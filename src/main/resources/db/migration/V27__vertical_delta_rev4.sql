@@ -32,6 +32,7 @@ ALTER TABLE ouf_ingestion.api_occurrence ADD COLUMN acquired_at timestamptz;
 ALTER TABLE ouf_ingestion.api_occurrence ADD COLUMN item_sha256 text;
 ALTER TABLE ouf_ingestion.api_occurrence ADD COLUMN rejected boolean NOT NULL DEFAULT false;
 ALTER TABLE ouf_ingestion.api_occurrence ADD COLUMN terminal_decision_ref text;
+ALTER TABLE ouf_ingestion.api_occurrence ADD COLUMN conflict_reported_at timestamptz;
 CREATE INDEX api_occurrence_open_r4 ON ouf_ingestion.api_occurrence(original_handoff)
   WHERE rejected AND terminal_decision_ref IS NULL;
 
@@ -39,6 +40,8 @@ ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN delta_rev4 boolean NOT NULL DEFA
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN watermark_at timestamptz;
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN watermark_id text;
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN watermark_floor timestamptz;
+ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN watermark_worker uuid;
+ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN watermark_slice_generation bigint;
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN snapshot_generation bigint NOT NULL DEFAULT 0;
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN snapshot_completed_at timestamptz;
 ALTER TABLE ouf_ingestion.api_cursor ADD COLUMN resume_override boolean NOT NULL DEFAULT false;

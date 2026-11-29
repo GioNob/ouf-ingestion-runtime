@@ -1,6 +1,8 @@
 package it.comune.trieste.ouf.ingestion;
 
+import it.comune.trieste.ouf.authorization.LocalAuthorization;
 import it.comune.trieste.ouf.authorization.ResourceContext;
+import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -32,7 +34,8 @@ public class VerticalRecoveryApi {
   void decide(@PathVariable("id") UUID run,@RequestBody VerticalCursorRepository.RecoveryDecision decision,HttpServletRequest request){
     var owner=authorize(run,request,"ingestion.run.resume");
     var bundle=PublishedExecutionMapper.map(runs.bundle(run));
-    cursors.recover(run,owner,bundle,decision);
+    if(!(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization policy))throw denied();
+    cursors.recover(run,owner,policy,bundle,decision);
   }
 
   private TrustedAuthorizationContext.Context authorize(UUID run,HttpServletRequest request,String capability){
@@ -45,7 +48,7 @@ public class VerticalRecoveryApi {
     return actor;
   }
 
-  private static ResponseStatusException denied(){
+  static ResponseStatusException denied(){
     return new ResponseStatusException(HttpStatus.FORBIDDEN,"ING_DELTA_DECISION_NOT_AUTHORIZED");
   }
 }

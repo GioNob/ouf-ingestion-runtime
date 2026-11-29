@@ -36,6 +36,10 @@ public final class RuntimePorts {private RuntimePorts(){}
       boolean terminalDiscard(){return "TERMINAL_DISCARD".equals(disposition);}
     }
     record Status(Optional<Outcome> outcome,String state,String failureCode,List<Conclusion> conclusions) {}
+    record ConflictEvidence(String occurrenceRef,String itemSha256) {}
+    default void reportConflict(String sourceId,UUID originalRun,String handoffId,ConflictEvidence evidence){
+      throw new GatewayFailure("ING_UDP_CONFLICT_REPORT_UNAVAILABLE",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
     default Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
       return new Status(read(tenant,sourceId,originalRun,handoffId),null,null,List.of());
     }

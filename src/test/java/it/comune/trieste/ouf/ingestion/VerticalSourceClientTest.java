@@ -22,6 +22,7 @@ class VerticalSourceClientTest {
   private HttpServer server;
   private ExecutionGatewayClient client;
   private final List<String> requests=new CopyOnWriteArrayList<>();
+  private final List<String> conflictBodies=new CopyOnWriteArrayList<>(),conflictKeys=new CopyOnWriteArrayList<>();
   private final AtomicReference<Reply> reply=new AtomicReference<>();
   private record Reply(int status,String body,Map<String,String> headers){}
   private static final String HANDOFF="api:"+"a".repeat(64);
@@ -33,6 +34,10 @@ class VerticalSourceClientTest {
     server.createContext("/",exchange->{
       try{
         requests.add(exchange.getRequestMethod()+" "+exchange.getRequestURI().getRawPath());
+        if(exchange.getRequestURI().getRawPath().endsWith("/conflicts")){
+          conflictBodies.add(new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8));
+          conflictKeys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+        }
         var r=reply.get();
         r.headers().forEach((k,v)->exchange.getResponseHeaders().add(k,v));
         byte[] body=r.body().getBytes(StandardCharsets.UTF_8);
@@ -78,6 +83,27 @@ class VerticalSourceClientTest {
     answer(403,"",Map.of());
     assertThatThrownBy(()->client.read("t","src",run,HANDOFF)).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,
         f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.AUTH_ROUTE));
+  }
+  @Test void rejectedOccurrenceHasItsOwnIdempotentRequestAndExactDurableReceipt()throws Exception{
+    String reference="api-page:"+UUID.randomUUID()+"/2/0",digest="b".repeat(64);
+    var evidence=new RuntimePorts.UdpOutcomePort.ConflictEvidence(reference,digest);
+    answer(503,"",Map.of("Retry-After","1"));
+    assertThatThrownBy(()->client.reportConflict("src",run,HANDOFF,evidence))
+      .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,f->{
+        assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+        assertThat(f.retryAfter()).contains(Duration.ofSeconds(1));
+      });
+    answer(200,Map.of("handoffId",HANDOFF,"durable",true,"occurrenceRef",reference,"itemSha256",digest),Map.of());
+    client.reportConflict("src",run,HANDOFF,evidence);
+    assertThat(requests).containsExactly("POST /api/internal/v1/handoffs/"+HANDOFF+"/conflicts",
+      "POST /api/internal/v1/handoffs/"+HANDOFF+"/conflicts");
+    assertThat(conflictKeys).containsExactly(reference,reference);
+    var payload=json.valueToTree(Map.of("sourceId","src","ingestionRunId",run.toString(),"handoffId",HANDOFF,
+      "occurrenceRef",reference,"itemSha256",digest));
+    assertThat(json.readTree(conflictBodies.getFirst())).isEqualTo(payload);
+    assertThat(json.readTree(conflictBodies.getLast())).isEqualTo(payload);
+    answer(201,Map.of("handoffId",HANDOFF,"durable",true,"occurrenceRef",reference,"itemSha256","0".repeat(64)),Map.of());
+    assertThatThrownBy(()->client.reportConflict("src",run,HANDOFF,evidence)).hasMessage("ING_UDP_CONFLICT_RECEIPT_INVALID");
   }
   @Test void fetchKeepsBodyHeadersAndTypedErrors()throws Exception{
     answer(200,"{\"items\":[]}",Map.of("X-Ouf-Source-Schema-Version","v1","X-Ouf-Source-Epoch","e1"));

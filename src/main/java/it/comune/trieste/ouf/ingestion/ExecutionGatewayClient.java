@@ -87,6 +87,22 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   @Override public Optional<RuntimePorts.UdpOutcomePort.Outcome> read(String tenant,String sourceId,UUID originalRun,String handoffId){
     return status(tenant,sourceId,originalRun,handoffId).outcome();
   }
+  @Override public void reportConflict(String sourceId,UUID originalRun,String handoffId,ConflictEvidence evidence){
+    if(!handoffId.matches("api:[a-f0-9]{64}") || !evidence.itemSha256().matches("[a-f0-9]{64}")
+        || !evidence.occurrenceRef().matches("api-page:[a-f0-9-]{36}/[0-9]+/[0-9]+"))
+      throw failure("ING_UDP_CONFLICT_EVIDENCE_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    var payload=Map.of("sourceId",sourceId,"ingestionRunId",originalRun.toString(),"handoffId",handoffId,
+      "occurrenceRef",evidence.occurrenceRef(),"itemSha256",evidence.itemSha256());
+    byte[] response=exchange("/api/internal/v1/handoffs/"+handoffId+"/conflicts",payload,65536,201);
+    com.fasterxml.jackson.databind.JsonNode receipt;
+    try{receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readTree(response);}
+    catch(IOException malformed){throw failure("ING_UDP_CONFLICT_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    if(receipt==null || !receipt.path("durable").booleanValue() || !handoffId.equals(receipt.path("handoffId").textValue())
+        || !evidence.occurrenceRef().equals(receipt.path("occurrenceRef").textValue())
+        || !evidence.itemSha256().equals(receipt.path("itemSha256").textValue()))
+      throw failure("ING_UDP_CONFLICT_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+  }
   @Override public RuntimePorts.UdpOutcomePort.Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
     if(handoffId==null || !handoffId.matches("api:[a-f0-9]{64}") || tenant==null || tenant.isBlank() || sourceId==null || originalRun==null)
       throw failure("ING_API_OUTCOME_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
@@ -146,7 +162,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean lake=LAKE_PATH.equals(path);
     boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
     boolean notice=path.endsWith("/schema-surveillance");
-    GatewayPacing.Lane lane=lake?pacing.lake:"/api/internal/v1/handoffs".equals(path)?pacing.handoff:null;
+    boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
+    GatewayPacing.Lane lane=lake?pacing.lake:("/api/internal/v1/handoffs".equals(path)||conflictReport)?pacing.handoff:null;
     HttpRequest request;
     try {
       var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(timeout)
@@ -156,6 +173,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         byte[] encoded=json.writeValueAsBytes(body);
         if(encoded.length>10_485_760)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
         if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
+        if(conflictReport && body instanceof Map<?,?> proof)
+          builder.header("Idempotency-Key",(String)proof.get("occurrenceRef"));
         builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(encoded));
       }
       if(lane!=null)lane.acquire();
@@ -165,7 +184,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || (notice && info.statusCode()==200) || (lake && info.statusCode()>=500)
+      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
           ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -194,7 +213,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean retry=(lake && status==408) || status==429 || status==502 || status==503 || status==504 ||
       (status==202 && "/api/internal/v1/handoffs".equals(path));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
-    if(status!=expected && !(notice && status==200)){
+    if(status!=expected && !((notice||conflictReport) && status==200)){
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))

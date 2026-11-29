@@ -263,9 +263,9 @@ try {
   assert.equal(blocked.reasonCode, 'NEW_PUBLICATION_REQUIRED');
   assert.equal(blocked.blockCode, 'SCHEMA_CHANGED');
   assert.ok(blocked.observedSchemaRef);
-  assert.equal(await sql(`select string_agg(e.source_object_id||':'||e.revision||':'||e.outcome,',' order by e.source_object_id,e.revision)
+  assert.equal(await sql(`select string_agg(e.source_object_id||':'||e.revision||':'||coalesce(e.rev4_outcome,e.outcome),',' order by e.source_object_id,e.revision)
     from api_event e join api_cursor c using(scope_id)
-    where c.source_id='ci-vertical-cantieri'`), 'library:1:APPLIED,library:2:APPLIED,new:1:APPLIED,new:2:RETIRED');
+    where c.source_id='ci-vertical-cantieri'`), 'library:1:APPLIED,library:2:APPLIED,new:1:APPLIED,new:2:RETIRED,new:3:REVISION_ADVANCED');
   assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
     where c.source_id='ci-vertical' and e.source_object_id='suspended'`), '0');
   fixture.reviseVertical();
@@ -327,6 +327,11 @@ try {
             and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
   });
   assert.deepEqual(returnedNotice.report, retryingNotice.report, 'predecessor changed the pending opening');
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    join api_occurrence o on o.original_handoff=e.handoff_id
+    join api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
+    where c.source_id='ci-vertical-cantieri' and e.source_object_id='new' and e.revision=3
+      and e.outcome='RETIRED' and e.rev4_outcome='REVISION_ADVANCED' and p.next_cursor='after-return'`), '1');
 
   function cantieriNotice(state, incident) {
     return fixture.schemaNotices.find(n => n.legacy && n.status === 200 && n.report.detail.state === state

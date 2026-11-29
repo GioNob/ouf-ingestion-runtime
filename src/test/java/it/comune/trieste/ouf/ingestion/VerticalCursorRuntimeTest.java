@@ -3,13 +3,20 @@ package it.comune.trieste.ouf.ingestion;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.*;
+import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.context.*;
+import org.springframework.web.server.ResponseStatusException;
 
 @SpringBootTest
 class VerticalCursorRuntimeTest {
@@ -32,6 +39,9 @@ class VerticalCursorRuntimeTest {
   private String fields;
   private String retainedFrom;
   private String mode="CURSOR",snapshotId="fixture-snapshot";
+  private String configuredEpoch="journal-A";
+  private boolean cursorSnapshot;
+  private UUID workerInstance=UUID.randomUUID();
   private List<List<Map<String,Object>>> snapshotPages=List.of();
   private final Instant snapshotCut=Instant.ofEpochSecond(60);
   private final UUID schedule=UUID.randomUUID();
@@ -44,13 +54,15 @@ class VerticalCursorRuntimeTest {
   private final Map<String,RuntimePorts.UdpOutcomePort.Outcome> udp=new LinkedHashMap<>();
   private final List<Map<String,Object>> watermarkRequests=new ArrayList<>();
   private final Map<String,List<RuntimePorts.UdpOutcomePort.Conclusion>> conclusions=new HashMap<>();
+  private final List<ConflictReport> conflictReports=new ArrayList<>();
+  private record ConflictReport(String handoff,RuntimePorts.UdpOutcomePort.ConflictEvidence evidence){}
   private record OutcomeRead(UUID run,String handoff){}
   private final List<OutcomeRead> outcomeReads=new ArrayList<>();
   private final Map<String,Long> revisions=new HashMap<>();
   private final Map<String,Boolean> retired=new HashMap<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
   private RuntimePorts.SourceFailure fault;
-  private int rawWrites,failRawAt=-1;
+  private int rawWrites,failRawAt=-1,crashRawAt=-1;
   private RuntimePorts.DataLakePort.Zone crashAfterLake;
   private final Map<String,String> lakeEffects=new HashMap<>();
   private int posts;
@@ -81,9 +93,9 @@ class VerticalCursorRuntimeTest {
     },"pageSize",10,
       "pollInterval","PT1M","operationalPolicy",Map.of("sourceTimeoutSeconds",20));
     Map<String,Object> extract=new HashMap<>(Map.of("mode","CURSOR","deltaModes",List.of("CURSOR"),"pageSize",10,
-        "bootstrap","CURSOR_FROM_START","deletions","EXPLICIT","maxLateness","PT10M","epoch","journal-A","retention","P7D"));
+        "bootstrap","CURSOR_FROM_START","deletions","EXPLICIT","maxLateness","PT10M","epoch",configuredEpoch,"retention","P7D"));
     extract.put("retainedFrom",null);
-    if(!"CURSOR".equals(mode)){
+    if(cursorSnapshot || !"CURSOR".equals(mode)){
       extract.put("mode",mode);
       extract.put("deltaModes",List.of("SNAPSHOT",mode));
       extract.put("bootstrap","SNAPSHOT");
@@ -144,7 +156,7 @@ class VerticalCursorRuntimeTest {
         "schemaVersion",observed,"fieldsSha256",fields,"snapshotId",snapshotId,"snapshotAt",snapshotCut.toString(),
         "snapshotComplete",!more,"hasMore",more,"items",snapshotPages.get(number)));
       page.put("next",more?"s"+(number+1):null);
-      if(!more)page.put("resume",Map.of("snapshotAt",snapshotCut.toString(),
+      if(!more)page.put("resume",Map.of("snapshotAt",snapshotCut.toString(),"cursor","c0",
         "watermark",Map.of("changedSince",snapshotCut.minus(Duration.ofMinutes(10)).toString())));
       return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
     }
@@ -177,6 +189,7 @@ class VerticalCursorRuntimeTest {
         db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
       var previous=lakeEffects.putIfAbsent(key,hash);
       if(previous!=null)assertThat(hash).isEqualTo(previous);
+      if(zone==RuntimePorts.DataLakePort.Zone.RAW && rawWrites-1==crashRawAt)throw new AssertionError("fixture crash during RAW persistence");
       if(zone==crashAfterLake){crashAfterLake=null;throw new AssertionError("fixture crash after "+zone);}
       return new RuntimePorts.DataLakePort.Receipt("lake:"+key,true);
     };
@@ -202,7 +215,12 @@ class VerticalCursorRuntimeTest {
       public Status status(String t,String s,UUID r,String h){
         return new Status(read(t,s,r,h),null,null,conclusions.getOrDefault(h,List.of()));
       }
-    });
+      public void reportConflict(String s,UUID r,String h,ConflictEvidence evidence){
+        assertThat(s).isEqualTo(source);
+        assertThat(accepted.get(h).path("ingestionRunId").textValue()).isEqualTo(r.toString());
+        conflictReports.add(new ConflictReport(h,evidence));
+      }
+    },workerInstance);
     RuntimePorts.GatewaySourcePort gateway=new RuntimePorts.GatewaySourcePort(){
       public byte[] fetch(String b,Map<String,Object> p,String c){throw new AssertionError("metadata required");}
       public RuntimePorts.SourcePage fetchPage(String b,Map<String,Object> p,String c,Duration timeout){
@@ -234,6 +252,19 @@ class VerticalCursorRuntimeTest {
   private TrustedAuthorizationContext.Context human(){
     return new TrustedAuthorizationContext.Context("fixture-human","HUMAN",tenant,
         Set.of("ingestion.run.resume","ingestion.run.abort"),"decision://fixture");
+  }
+  private TrustedAuthorizationContext.Context recoveryActor(LocalAuthorization engine)throws Exception{
+    String capability="ingestion.run.resume",subject="fixture-human";
+    var request=new MockHttpServletRequest();
+    var actorType=PrincipalContext.ActorType.HUMAN;
+    var principal=new PrincipalContext(subject,tenant,actorType,null,"fixture","issuer","audience",Set.of(capability));
+    request.setUserPrincipal(new TrustedPrincipal(principal));
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,engine);
+    var now=Instant.now();
+    var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(actorType));
+    var grant=new Grant("recovery",capability,tenant,subject,null,null,now.minusSeconds(10),now.plusSeconds(60));
+    TestAuthorization.install(engine,new PolicyBundle("recovery",1,now,List.of(descriptor),List.of(grant)));
+    return new TrustedAuthorizationContext().owner(request,capability);
   }
   private byte[] toBytes(Object value){try{return json.writeValueAsBytes(value);}catch(Exception e){throw new AssertionError(e);}}
   private Map<String,Object> event(String id,int revision,String op){
@@ -942,6 +973,94 @@ class VerticalCursorRuntimeTest {
     poll();epoch="new";poll();
     assertThat(state()).containsEntry("block_code","SOURCE_EPOCH_CHANGED").containsEntry("confirmed_cursor","c0");
   }
+  @ParameterizedTest
+  @ValueSource(booleans={false,true})
+  void epochRecoveryDrainsAdmissionsAndPreservesTheAbandonedPage(boolean snapshot)throws Exception{
+    var first=event("admitted",1,"UPSERT");
+    journal.add(List.of(first,event("unread",2,"UPSERT")));
+    crashRawAt=1;
+    assertThatThrownBy(this::poll).isInstanceOf(AssertionError.class).hasMessage("fixture crash during RAW persistence");
+    crashRawAt=-1;
+    var scope=(UUID)state().get("scope_id");
+    epoch=configuredEpoch="journal-B";
+    cursorSnapshot=snapshot;
+    var recovery=newRun();
+    poll(recovery);
+    assertThat(state()).containsEntry("block_code","SOURCE_EPOCH_CHANGED").containsEntry("confirmed_page",0L);
+    var action=snapshot?VerticalCursorRepository.RecoveryAction.RECOVER_SNAPSHOT:
+      VerticalCursorRepository.RecoveryAction.BOOTSTRAP_CURSOR;
+    var decision=new VerticalCursorRepository.RecoveryDecision((long)state().get("decision_version"),action,
+      "new source history",epoch,"NEW_HISTORY",null,null,null,null,null,null);
+    var policy=new LocalAuthorization(Clock.systemUTC(),Duration.ofMinutes(5));
+    var actor=recoveryActor(policy);
+    assertThatThrownBy(()->cursors.recover(recovery.runId(),actor,policy,bundle(),decision))
+      .hasMessage("ING_PARTITION_LEASE_LOST");
+
+    deliver(false);
+    poll();
+    assertThat(accepted).hasSize(1);
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    cursors.recover(recovery.runId(),actor,policy,bundle(),decision);
+    assertThat(db.sql("select cancelled,next_index,confirmed_at from ouf_ingestion.api_page where scope_id=:s and page_no=1")
+      .param("s",scope).query().singleRow())
+      .containsEntry("cancelled",true).containsEntry("next_index",1).containsEntry("confirmed_at",null);
+    assertThat(db.sql("select previous_page,next_epoch from ouf_ingestion.api_position_gap where scope_id=:s")
+      .param("s",scope).query().singleRow()).containsEntry("previous_page",0L).containsEntry("next_epoch",epoch);
+    journal.clear();
+    if(snapshot){
+      snapshotPages=List.of(List.of(first));
+      poll();
+      assertThat(db.sql("select source_object_id,last_revision from ouf_ingestion.api_snapshot_base where scope_id=:s")
+        .param("s",scope).query().singleRow()).containsEntry("source_object_id","admitted").containsEntry("last_revision",1L);
+      poll();deliver(false);poll();
+      assertThat(state()).containsEntry("confirmed_cursor","c0");
+    }else{
+      journal.add(List.of(first));
+      poll();deliver(false);poll();
+      assertThat(requests.get(1)).isNull();
+      assertThat(state()).containsEntry("confirmed_cursor","c1");
+    }
+    assertThat(accepted.values()).extracting(body->body.at("/apiObservation/epoch").textValue())
+      .containsExactlyInAnyOrder("journal-A",epoch);
+  }
+
+  @Test void recoveryRejectsAHumanGrantRevokedWhileWaitingForTheScopeLock()throws Exception{
+    poll();
+    configuredEpoch=epoch="journal-B";
+    var recovery=newRun();
+    poll(recovery);
+    var before=state();
+    var engine=new LocalAuthorization(Clock.systemUTC(),Duration.ofMinutes(5));
+    var actor=recoveryActor(engine);
+    var resource=new ResourceContext("run",recovery.runId().toString(),tenant,null,
+      Map.of("module","INGESTION","sourceRef",source,"jobRef",recovery.runId().toString()));
+    assertThat(actor.owner().decide("ingestion.run.resume",resource).allowed()).isTrue();
+    var decision=new VerticalCursorRepository.RecoveryDecision((long)before.get("decision_version"),
+      VerticalCursorRepository.RecoveryAction.KEEP_PAUSED,"keep paused",null,null,null,null,null,null,null,null);
+    String application="delta-decision-"+recovery.runId();
+    var policy=engine.currentSnapshot().bundle();
+    try(var executor=Executors.newSingleThreadExecutor()){
+      var blocked=tx.execute(transaction->{
+        db.sql("select 1 from ouf_ingestion.api_cursor where source_id=:s for update")
+          .param("s",source).query(Integer.class).single();
+        var result=executor.submit(()->tx.executeWithoutResult(other->{
+          db.sql("select set_config('application_name',:application,true)").param("application",application).query(String.class).single();
+          cursors.recover(recovery.runId(),actor,engine,bundle(),decision);
+        }));
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).until(()->db.sql("""
+          select exists(select 1 from pg_stat_activity where application_name=:application and cardinality(pg_blocking_pids(pid))>0)
+          """).param("application",application).query(Boolean.class).single());
+        try{TestAuthorization.install(engine,new PolicyBundle(policy.bundleId(),2,policy.publishedAt(),policy.capabilities(),List.of()));}
+        catch(Exception failure){throw new AssertionError(failure);}
+        return result;
+      });
+      assertThatThrownBy(()->blocked.get(10,TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+        .hasCauseInstanceOf(ResponseStatusException.class).hasStackTraceContaining("403 FORBIDDEN");
+    }
+    assertThat(state()).isEqualTo(before);
+    assertThat(db.sql("select count(*) from ouf_ingestion.api_position_decision where scope_id=:s")
+      .param("s",before.get("scope_id")).query(Long.class).single()).isZero();
+  }
   @Test void expiredCursorNeverResets(){
     poll();fault=new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"RETENTION",version,epoch,
       new byte[0],AdapterSpi.ErrorClass.DATA,null);poll();
@@ -1140,6 +1259,8 @@ class VerticalCursorRuntimeTest {
     journal.add(List.of(changed,changed));poll();
     var scope=(UUID)state().get("scope_id");
     String ref="api-page:"+scope+"/2/0",hash=VerticalSourceAdapter.itemDigest(json.valueToTree(changed));
+    poll();
+    assertThat(conflictReports).containsExactly(new ConflictReport(wire,new RuntimePorts.UdpOutcomePort.ConflictEvidence(ref,hash)));
     conclusions.put(wire,List.of(new RuntimePorts.UdpOutcomePort.Conclusion("decision-1","TERMINAL_DISCARD",ref,"0".repeat(64))));
     poll();
     assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code","EVENT_CONFLICT");
@@ -1155,6 +1276,9 @@ class VerticalCursorRuntimeTest {
     poll();
     assertThat(state()).containsEntry("confirmed_cursor","c2");
     assertThat(accepted).hasSize(1);
+    assertThat(conflictReports).containsExactly(
+      new ConflictReport(wire,new RuntimePorts.UdpOutcomePort.ConflictEvidence(ref,hash)),
+      new ConflictReport(wire,new RuntimePorts.UdpOutcomePort.ConflictEvidence("api-page:"+scope+"/2/1",hash)));
   }
 
   @Test void r9UnchangedPresenceCarriesGenerationAndTracksSeenOutcome()throws Exception{
@@ -1219,6 +1343,38 @@ class VerticalCursorRuntimeTest {
     assertThat(watermarkRequests.get(0)).containsEntry("changedSince",snapshotCut.minus(Duration.ofMinutes(10)).toString());
     assertThat(watermarkRequests.get(1)).containsEntry("cursor","w1").doesNotContainKey("changedSince");
     assertThat(watermarkRequests.get(2)).containsEntry("changedSince",at.minus(Duration.ofMinutes(11)).toString());
+  }
+  @ParameterizedTest
+  @ValueSource(strings={"partial first page","partial continuation","between slices"})
+  void interruptedWatermarkRestartsFromTheFirstRequest(String interruption)throws Exception{
+    mode="WATERMARK";
+    snapshotPages=List.of(List.of());
+    poll();poll();
+    long confirmed=(long)state().get("confirmed_page");
+    var first=event("already-admitted",1,"UPSERT");
+    var next=event("unread",2,"UPSERT");
+    boolean hasContinuation=!"partial first page".equals(interruption);
+    if(hasContinuation){
+      journal.add(List.of(first));journal.add(List.of(next));
+      poll();
+    }else journal.add(List.of(first,next));
+    if("between slices".equals(interruption))workerInstance=UUID.randomUUID();
+    else{
+      crashRawAt=1;
+      assertThatThrownBy(this::poll).isInstanceOf(AssertionError.class).hasMessage("fixture crash during RAW persistence");
+      crashRawAt=-1;
+    }
+    deliver(false);
+    assertThat(state()).containsEntry("confirmed_page",confirmed);
+    int requestsBeforeRestart=watermarkRequests.size();
+    poll();
+    assertThat(watermarkRequests.get(requestsBeforeRestart)).isEqualTo(watermarkRequests.getFirst())
+      .doesNotContainKeys("cursor","afterId");
+    if(hasContinuation)poll();
+    deliver(false);poll();
+    assertThat(accepted.values()).extracting(body->body.at("/sourceIdentity/sourceObjectId").textValue())
+      .containsExactlyInAnyOrder("already-admitted","unread");
+    assertThat(posts).isEqualTo(2);
   }
 
   @Test void snapshotGuardStopsAtTheExactThresholdBeforeAnyNewPublication()throws Exception{

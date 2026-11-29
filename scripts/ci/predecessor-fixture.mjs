@@ -144,6 +144,7 @@ export async function startFixture(dir) {
         { id: 'new', revision: 1, op: 'UPSERT', changedAt, properties: { id: 'new', name: 'New' } },
         { id: 'library', revision: 2, op: 'UPSERT', changedAt, properties: { id: 'library', name: 'Updated' } },
         { id: 'new', revision: 2, op: 'DELETE', changedAt },
+        { id: 'new', revision: 3, op: 'DELETE', changedAt: '2026-11-24T10:01:01Z' },
       ]);
       const lane = activeVertical('edicole');
       lane.fields = changedFields;
@@ -173,7 +174,8 @@ export async function startFixture(dir) {
       lane.journal.push([]);
     },
     appendCantieriDeltaAfterReturn() {
-      activeVertical('cantieri').journal.push([{ id: 'return', revision: 1, op: 'UPSERT',
+      const lane = activeVertical('cantieri');
+      lane.journal.push([lane.journal[1].at(-1), { id: 'return', revision: 1, op: 'UPSERT',
         changedAt: '2026-11-24T10:02:00Z', properties: { id: 'return', name: 'After return' } }]);
     },
     changeCantieriSchemaAfterReturn() {
@@ -201,7 +203,9 @@ export async function startFixture(dir) {
         if (envelope) return reply(200, envelope);
         const handoff = url.pathname.startsWith('/api/internal/v1/handoffs/') && apiHandoffs.get(url.pathname.split('/').at(-1));
         if (handoff) return reply(200, { handoff_id: handoff.handoffId, source_id: handoff.sourceIdentity.sourceId,
-          ingestion_run_id: handoff.ingestionRunId, outcome: handoff.operation === 'TOMBSTONE' ? 'RETIRED' : 'APPLIED' });
+          ingestion_run_id: handoff.ingestionRunId, outcome: handoff.operation === 'TOMBSTONE'
+            ? (handoff.sourceIdentity.sourceObjectId === 'new' && String(handoff.sourceIdentity.sourceRevision) === '3'
+              ? 'REVISION_ADVANCED' : 'RETIRED') : 'APPLIED' });
         if (current && url.pathname === publications + '/' + source + '/active') return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));

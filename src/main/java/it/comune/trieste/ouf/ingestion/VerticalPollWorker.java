@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.ingestion;
 import java.time.*;
 import java.util.*;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
@@ -14,9 +15,16 @@ public class VerticalPollWorker {
   private final RunStateRepository states;
   private final CanonicalRecordPipeline pipeline;
   private final RuntimePorts.UdpOutcomePort outcomes;
+  private final UUID workerInstance;
+  @Autowired
   public VerticalPollWorker(VerticalCursorRepository cursors,RunExecutionRepository runs,RunStateRepository states,
       CanonicalRecordPipeline pipeline,RuntimePorts.UdpOutcomePort outcomes){
+    this(cursors,runs,states,pipeline,outcomes,UUID.randomUUID());
+  }
+  VerticalPollWorker(VerticalCursorRepository cursors,RunExecutionRepository runs,RunStateRepository states,
+      CanonicalRecordPipeline pipeline,RuntimePorts.UdpOutcomePort outcomes,UUID workerInstance){
     this.cursors=cursors;this.runs=runs;this.states=states;this.pipeline=pipeline;this.outcomes=outcomes;
+    this.workerInstance=workerInstance;
   }
   static VerticalPollWorker requireEnabled(ObjectProvider<VerticalPollWorker> vertical){
     var worker=vertical==null?null:vertical.getIfAvailable();
@@ -29,7 +37,9 @@ public class VerticalPollWorker {
     if(lease.isEmpty()){runs.release(claim);return;}
     var l=lease.get();
     try{
-      switch(slice(adapter,b,profile,l,correlation)){
+      var result=slice(adapter,b,profile,l,correlation);
+      if("WATERMARK".equals(profile.mode()))cursors.finishWatermarkSlice(l);
+      switch(result){
         case PAUSED -> { /* The delivery owner was fenced and paused in the reconciliation transaction. */ }
         case MORE -> runs.release(claim);
         case WAIT -> runs.awaitVerticalOutcome(claim);
@@ -55,27 +65,28 @@ public class VerticalPollWorker {
     long deadline=System.nanoTime()+Duration.ofSeconds(45).toNanos();
     // Schema observation includes the already admitted handoffs. A terminal scope awaits a governed decision.
     var state=cursors.state(l);
-    boolean drainingGap=gapBlock(state.block()) && cursors.snapshot(l).isEmpty() && cursors.inFlight(l)>0;
+    boolean drainingGap=gapBlock(state.block()) && cursors.snapshot(l).isEmpty() && cursors.hasOpenOccurrences(l);
     boolean resolving=outcomeBlock(state.block())||drainingGap;
     if(state.block()!=null && !"SCHEMA_CHANGED".equals(state.block()) && !resolving){
       return Slice.BLOCKED_BEFORE;
     }
     if(!state.binding().equals(b.bindingRef()))return block(l,"SOURCE_BINDING_CHANGED");
-    if(!drainingGap && !state.epoch().equals(p.epoch())){cursors.blockEpoch(l,p.epoch());return Slice.BLOCKED;}
+    if(!drainingGap && !state.epoch().equals(p.epoch()))return epochChanged(l,p.epoch());
     String publication=CanonicalRecordPipeline.bundleRef(b);
     var claim=l.claim();
     if(!p.snapshotBootstrap() && "FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))
       states.advancePhase(claim.runId(),"CATCH_UP");
     if(!cursors.beginRead(l))return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:Slice.END;
+    if("WATERMARK".equals(p.mode()))cursors.beginWatermarkSlice(l,workerInstance);
     var read=readOutcomes(b,l,deadline);
     if(read!=null)return read;
     if(drainingGap)
-      return !cursors.completeOutcomeRead(l)?Slice.BLOCKED:cursors.inFlight(l)>0?Slice.WAIT:Slice.BLOCKED_BEFORE;
+      return !cursors.completeOutcomeRead(l)?Slice.BLOCKED:cursors.hasOpenOccurrences(l)?Slice.WAIT:Slice.BLOCKED_BEFORE;
     if(outcomeBlock(cursors.state(l).block()))return cursors.completeOutcomeRead(l)?Slice.WAIT:Slice.BLOCKED;
     if(cursors.draining(l))return cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
     var snapshot=cursors.snapshot(l);
     if(cursors.state(l).block()==null && (snapshot.isPresent() || cursors.snapshotDue(l,p)
-        && cursors.inFlight(l)==0
+        && cursors.inFlight(l)==0 && !cursors.hasOpenOccurrences(l)
         && !snapshotCompletedThisRun(l))){
       if(snapshot.isEmpty()){
         cursors.startSnapshot(l,p,publication);
@@ -99,6 +110,12 @@ public class VerticalPollWorker {
         if(pending.receipt()==null){
           if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
           cursors.reconcileReceipt(l,pending.wire());
+        }
+        var conflict=pending.conflict();
+        if(conflict!=null){
+          if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
+          outcomes.reportConflict(b.sourceId(),pending.run(),pending.wire(),conflict);
+          cursors.conflictReported(l,pending.wire(),conflict);
         }
       }
       catch(RuntimePorts.UdpOutcomePort.UnknownHandoff unknown){
@@ -153,7 +170,7 @@ public class VerticalPollWorker {
     }catch(RuntimePorts.SourceFailure f){
       if(f.status==410 && f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED){
         if("EPOCH_CHANGED".equals(f.reason) || f.epoch!=null && !state.epoch().equals(f.epoch)){
-          cursors.blockEpoch(l,f.epoch);return Slice.BLOCKED;
+          return epochChanged(l,f.epoch);
         }
         return block(l,"POSITION_LOST");
       }
@@ -163,7 +180,7 @@ public class VerticalPollWorker {
       return sourceFailure(l,f);
     }
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
-    if(!state.epoch().equals(page.epoch())){cursors.blockEpoch(l,page.epoch());return Slice.BLOCKED;}
+    if(!state.epoch().equals(page.epoch()))return epochChanged(l,page.epoch());
     if(!page.approved(p)){
       // Freeze the scope even if the metadata read races another schema change or fails.
       com.fasterxml.jackson.databind.JsonNode fields=null;
@@ -192,6 +209,10 @@ public class VerticalPollWorker {
   }
   private static boolean gapBlock(String block){
     return "POSITION_LOST".equals(block)||"SOURCE_EPOCH_CHANGED".equals(block);
+  }
+  private Slice epochChanged(VerticalCursorRepository.Lease l,String epoch){
+    cursors.blockEpoch(l,epoch);
+    return cursors.snapshot(l).isEmpty() && cursors.hasOpenOccurrences(l)?Slice.WAIT:Slice.BLOCKED;
   }
   private static boolean outcomeBlock(String block){
     return "EVENT_CONFLICT".equals(block)||"UDP_APPLICATION_REVIEW".equals(block);
