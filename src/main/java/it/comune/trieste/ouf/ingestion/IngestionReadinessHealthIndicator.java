@@ -43,7 +43,8 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
       new Migration("22","V22__lake_reconciliation.sql",-1453192261),
       new Migration("23","V23__human_decision_pause_time.sql",-334574814),
       new Migration("24","V24__vertical_cursor.sql",1315531867),
-      new Migration("25","V25__vertical_page_geometry.sql",1561962495));
+      new Migration("25","V25__vertical_page_geometry.sql",1561962495),
+      new Migration("26","V26__vertical_time_zero.sql",-1986767280));
   private final DataSource source;
   public IngestionReadinessHealthIndicator(DataSource source){this.source=source;}
 

@@ -102,13 +102,14 @@ public class VerticalCursorRepository {
   }
   @Transactional public void block(Lease l,String reason){
     fence(l);
-    db.sql("update ouf_ingestion.api_cursor set block_code=:c,incident_id=coalesce(incident_id,:id) where scope_id=:s")
+    db.sql("update ouf_ingestion.api_cursor set block_code=:c,incident_id=coalesce(notice_id,incident_id,:id) where scope_id=:s")
       .param("c",reason).param("s",l.scope).param("id",UUID.randomUUID()).update();
     if(Set.of("POSITION_LOST","SOURCE_EPOCH_CHANGED").contains(reason)){
       // §8: an open schema notice stays open and now reports the lost position.
       db.sql("""
         update ouf_ingestion.api_schema_notice n set payload=n.payload||jsonb_build_object('state','UPDATE',
-          'positionState',cast(:c as text),'observedAt',clock_timestamp()),version=n.version+1
+          'positionState',cast(:c as text),'gapFromCheckpointRef',n.payload->>'frozenCheckpointRef',
+          'observedAt',clock_timestamp()),version=n.version+1
         from ouf_ingestion.api_cursor c where c.scope_id=:s and n.notice_id=c.notice_id
         """).param("c",reason).param("s",l.scope).update();
     }
@@ -186,7 +187,7 @@ public class VerticalCursorRepository {
     db.sql("""
       update ouf_ingestion.runtime_issue i set status='RESOLVED',resolved_at=clock_timestamp(),
         resolution_reason='SOURCE_READ_RECOVERED',lock_version=lock_version+1 from ouf_ingestion.api_cursor c
-      where c.scope_id=:s and i.issue_id=c.incident_id and i.status='OPEN'
+      where c.scope_id=:s and i.issue_id=c.incident_id and i.issue_id is distinct from c.notice_id and i.status='OPEN'
       """).param("s",l.scope).update();
     int changed=db.sql("""
       update ouf_ingestion.api_cursor set retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null,incident_id=null,
@@ -197,6 +198,31 @@ public class VerticalCursorRepository {
     return true;
   }
   @Transactional public boolean completeRead(Lease l){fence(l);return readSucceeded(l);}
+  boolean timeZero(Lease l){
+    return db.sql("select exists(select 1 from ouf_ingestion.api_time_zero where run_id=:r and completed_at is null)")
+      .param("r",l.claim.runId()).query(Boolean.class).single();
+  }
+  boolean governedInitialization(Lease l){
+    return db.sql("""
+      select exists(select 1 from ouf_ingestion.api_time_zero z join ouf_ingestion.api_cursor c
+        on c.tenant_id=z.tenant_id and c.source_id=z.source_id and c.collection=z.collection
+        where c.scope_id=:s and (z.run_id=:r or z.completed_at is not null))
+      """).param("s",l.scope).param("r",l.claim.runId()).query(Boolean.class).single();
+  }
+  @Transactional public boolean finishTimeZero(Lease l){
+    fence(l);
+    int confirmed=db.sql("""
+      update ouf_ingestion.api_time_zero z set checkpoint_ref='api-position:'||c.scope_id||'/'||c.confirmed_page
+      from ouf_ingestion.api_cursor c join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.last_page
+      where c.scope_id=:scope and c.block_code is null and c.notice_id is null and c.confirmed_page=c.last_page
+        and p.confirmed_at is not null and not p.has_more and p.run_id=z.run_id and p.publication_ref=z.publication_ref
+        and z.run_id=:run and z.completed_at is null
+      """).param("scope",l.scope).param("run",l.claim.runId()).update();
+    if(confirmed==0)return false;
+    runs.inputExhausted(l.claim);
+    runs.completeDrained();
+    return true;
+  }
   @Transactional public boolean savePage(Lease l,String from,VerticalSourceAdapter.Page page,String publication,int limit){
     fence(l);
     var body=page.body();
@@ -446,9 +472,27 @@ public class VerticalCursorRepository {
       if(b.configuration().get("expectedFieldNames") instanceof List<?> projected)
         for(Object name:projected)if(!names.contains(name))differences.add(Map.of("field",name,"change","REMOVED"));
     }
-    var payload=Map.of("incidentKey","ingestion:"+l.tenant+":"+b.sourceId()+":"+notice,"state","OPEN",
-       "expectedSchemaRef",b.configuration().get("sourceSchemaRef"),"observedSchema",observed,
-       "frozenCheckpointRef","api-position:"+l.scope+"/"+s.confirmed,"differences",differences,"observationPolls",1);
+    var profile=VerticalSourceAdapter.profile(b);
+    String fingerprint=VerticalCanonicalJson.hash(json.valueToTree(Arrays.asList(page.version(),page.fields())));
+    var payload=new LinkedHashMap<String,Object>();
+    payload.put("incidentKey","ingestion:"+l.tenant+":"+b.sourceId()+":"+notice);
+    payload.put("state","OPEN");
+    payload.put("collection",profile.collection());
+    payload.put("publicationRef",publication);
+    payload.put("expectedSchemaRef",b.configuration().get("sourceSchemaRef"));
+    payload.put("observedSchemaRef","api-schema:"+l.scope+"/"+fingerprint);
+    payload.put("previousFingerprint",profile.fields());
+    payload.put("observedFingerprint",page.fields()==null?"unverified:"+fingerprint:page.fields());
+    payload.put("classification",differences.isEmpty()?"UNKNOWN":"BREAKING");
+    payload.put("observedSchema",observed);
+    payload.put("frozenCheckpointRef","api-position:"+l.scope+"/"+s.confirmed);
+    payload.put("differences",differences);
+    payload.put("observationPolls",1);
+    if(b.configuration().get("publishedBundle") instanceof Map<?,?> published){
+      if(published.get("createdFromOnboardingVersion") instanceof String parent)payload.put("parentVersionId",parent);
+      if(published.get("extractionProfile") instanceof Map<?,?> extraction && extraction.get("selection") instanceof Map<?,?> selection
+          && selection.get("unitProfileRef") instanceof Map<?,?> unit)payload.put("unitProfileRef",unit);
+    }
     db.sql("""
       with opening as (select cast(:body as jsonb)||jsonb_strip_nulls(jsonb_build_object('observedAt',statement_timestamp(),
         'positionExpiresAt',(select position_expires_at from ouf_ingestion.api_page where scope_id=:s and page_no=:n))) as doc)
@@ -456,11 +500,29 @@ public class VerticalCursorRepository {
         incident_key,open_payload,payload,observation_polls) select :id,:r,:s,:pub,:n,:c,:resume,:key,doc,doc,1 from opening
       on conflict(notice_id) do update set observation_polls=api_schema_notice.observation_polls+1,version=api_schema_notice.version+1,
         resume_page=greatest(api_schema_notice.resume_page,excluded.resume_page),
-        payload=api_schema_notice.payload||jsonb_build_object('state','UPDATE','observationPolls',api_schema_notice.observation_polls+1,'observedAt',clock_timestamp())
+        payload=(case when api_schema_notice.payload->>'observedSchemaRef' is distinct from excluded.payload->>'observedSchemaRef'
+            or excluded.payload#>'{observedSchema,fields}' is not null
+          then api_schema_notice.payload||(excluded.payload - ARRAY['frozenCheckpointRef','positionExpiresAt'])
+          else api_schema_notice.payload end)
+          - 'reason' || jsonb_build_object('state','UPDATE','observationPolls',api_schema_notice.observation_polls+1,'observedAt',clock_timestamp())
       """).param("id",notice).param("r",l.claim.runId()).param("s",l.scope).param("pub",publication).param("n",s.confirmed)
         .param("c",s.cursor).param("resume",s.last+1).param("key",payload.get("incidentKey")).param("body",encode(payload)).update();
     db.sql("update ouf_ingestion.api_cursor set block_code='SCHEMA_CHANGED',notice_id=:id where scope_id=:s")
       .param("id",notice).param("s",l.scope).update();
+    db.sql("""
+      insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)
+      select :id,run_id,source_id,'COLLECTION','ERROR','ING_SCHEMA_CHANGED',:e,correlation_id
+      from ouf_ingestion.ing_run where run_id=:r on conflict(issue_id) do nothing
+      """).param("id",notice).param("r",l.claim.runId()).param("e","api-position:"+l.scope).update();
+  }
+  boolean needsSchemaEvidence(UUID notice,VerticalSourceAdapter.Page page){
+    if(notice==null)return true;
+    return db.sql("""
+      select payload#>'{observedSchema,fields}' is null
+        or payload#>>'{observedSchema,schemaVersion}' is distinct from :version
+        or payload#>>'{observedSchema,fieldsSha256}' is distinct from :fields
+      from ouf_ingestion.api_schema_notice where notice_id=:id
+      """).param("id",notice).param("version",page.version()).param("fields",page.fields()).query(Boolean.class).single();
   }
   @Transactional public boolean schemaReturned(Lease l,String publication){
     fence(l);if(!readSucceeded(l))return false;
@@ -478,7 +540,14 @@ public class VerticalCursorRepository {
       update ouf_ingestion.api_schema_notice n set payload=n.payload||jsonb_build_object('state','RESOLVED','observedAt',clock_timestamp()),version=version+1
       from ouf_ingestion.api_cursor c where c.scope_id=:s and c.notice_id=n.notice_id and n.resume_page<=:n
       """).param("s",l.scope).param("n",page).update();
-    if(changed==1)db.sql("update ouf_ingestion.api_cursor set notice_id=null where scope_id=:s").param("s",l.scope).update();
+    if(changed==1){
+      db.sql("""
+        update ouf_ingestion.runtime_issue i set status='RESOLVED',resolved_at=clock_timestamp(),
+          resolution_reason='SOURCE_POSITION_CONFIRMED',lock_version=lock_version+1
+        from ouf_ingestion.api_cursor c where c.scope_id=:s and c.notice_id=i.issue_id and i.status='OPEN'
+        """).param("s",l.scope).update();
+      db.sql("update ouf_ingestion.api_cursor set notice_id=null where scope_id=:s").param("s",l.scope).update();
+    }
   }
   private byte[] bytes(Object o){try{return json.writeValueAsBytes(o);}catch(Exception e){throw VerticalSourceAdapter.badPage();}}
   private String encode(Object o){return new String(bytes(o),java.nio.charset.StandardCharsets.UTF_8);}

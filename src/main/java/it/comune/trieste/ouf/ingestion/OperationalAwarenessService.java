@@ -23,7 +23,7 @@ public class OperationalAwarenessService {
   }
 
   public List<Map<String,Object>> status(String source,int limit,TrustedAuthorizationContext.Context actor){
-    return sql.sql("""
+    var rows=sql.sql("""
       with page as materialized (
         select tenant_id,source_ref,publication_id,schedule_state,health_state,consecutive_failures,error_code,
                next_retry_at,circuit_open_until,job_ref,control_version,run_state,last_seen_at,correlation_id,
@@ -35,6 +35,132 @@ public class OperationalAwarenessService {
       """+OperationalRecovery.SELECT+" order by page.last_seen_at desc nulls last,page.source_ref")
       .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).query().listOfRows()
       .stream().map(recovery::project).toList();
+    if(source!=null && rows.size()==1){
+      var row=rows.getFirst();
+      if(row.get("publication_id") instanceof UUID publication){
+        var first=timeZero(source,publication,actor);
+        if(!first.isEmpty() && Objects.equals(row.get("job_ref"),first.getFirst().get("job_ref")))return first;
+      }
+      var delta=delta(source,actor);
+      if(delta.size()==1){
+        var current=delta.getFirst();
+        for(String field:List.of("nextAction","nextActor","reasonCode","workflowState","pollAfterSeconds",
+            "collection","publicationId","runId","confirmedCheckpointRef","incidentKey","blockCode")){
+          if(current.get(field)!=null)row.put(field,current.get(field));
+        }
+      }
+    }
+    return rows;
+  }
+
+  public List<Map<String,Object>> timeZero(String source,UUID publication,TrustedAuthorizationContext.Context actor){
+    return sql.sql("""
+      with page as materialized (
+        select z.tenant_id,z.source_id source_ref,z.publication_id,z.publication_ref,z.collection,
+          z.run_id job_ref,coalesce(r.state,case when z.receipt_id is null then 'DISABLED' else 'AWAITING_START' end) run_state,
+          r.failure_code error_code,z.checkpoint_ref,s.state schedule_state,r.control_version,r.correlation_id,
+          coalesce(r.updated_at,s.discovery_verified_at) last_seen_at,
+          z.completed_at is not null as time_zero_complete,z.receipt_id is not null as time_zero_confirmed,
+          s.publication_id=z.publication_id as current_publication,s.publication_enabled,
+          s.activation_blocked,c.block_code,r.state is not null as run_exists,true project_schedule
+        from ouf_ingestion.api_time_zero z
+        left join ouf_ingestion.ing_run r on r.run_id=z.run_id
+        left join ouf_ingestion.ing_schedule s on s.tenant_id=z.tenant_id and s.source_id=z.source_id
+        left join ouf_ingestion.api_cursor c on c.tenant_id=z.tenant_id and c.source_id=z.source_id and c.collection=z.collection
+        where z.tenant_id=:t and z.source_id=:s and z.publication_id=:p
+      )
+      """+OperationalRecovery.SELECT)
+      .param("t",actor.tenantId()).param("s",source).param("p",publication).query().listOfRows().stream()
+      .map(recovery::project).map(OperationalAwarenessService::timeZeroDecision).toList();
+  }
+
+  private static Map<String,Object> timeZeroDecision(Map<String,Object> row){
+    boolean complete=Boolean.TRUE.equals(row.remove("time_zero_complete"));
+    boolean confirmed=Boolean.TRUE.equals(row.remove("time_zero_confirmed"));
+    boolean current=Boolean.TRUE.equals(row.remove("current_publication"));
+    boolean enabled=Boolean.TRUE.equals(row.remove("publication_enabled"));
+    boolean blocked=Boolean.TRUE.equals(row.remove("activation_blocked"));
+    boolean started=Boolean.TRUE.equals(row.remove("run_exists"));
+    Object block=row.remove("block_code");
+    row.put("sourceId",row.get("source_ref"));
+    row.put("publicationId",row.get("publication_id"));
+    row.put("publicationRef",row.remove("publication_ref"));
+    if(row.get("job_ref")!=null)row.put("runId",row.get("job_ref"));
+    row.put("confirmedCheckpointRef",row.remove("checkpoint_ref"));
+    if(complete){
+      row.put("runState","COMPLETED");
+      row.put("udpHandoffConfirmed",true);
+      decision(row,"CALL_TOOL","SOURCE_API_TIME_ZERO_COMPLETE");
+    }else if(!current || confirmed && !enabled){
+      decision(row,"BLOCKED",current?"PUBLICATION_NOT_ENABLED":"NEW_PUBLICATION_REQUIRED");
+    }else if(!confirmed){
+      decision(row,"BLOCKED","SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED");
+    }else if("SCHEMA_CHANGED".equals(block)){
+      decision(row,"CALL_TOOL","SCHEMA_CHANGED");
+    }else if(block!=null || blocked || started && Set.of("PAUSED","FAILED","ABORTED").contains(row.get("run_state"))){
+      decision(row,"BLOCKED",block instanceof String code?code:"RUN_REVIEW_REQUIRED");
+    }else{
+      decision(row,"POLL","SOURCE_API_TIME_ZERO_RUNNING");
+    }
+    return row;
+  }
+
+  public List<Map<String,Object>> delta(String source,TrustedAuthorizationContext.Context actor){
+    return sql.sql("""
+      select c.source_id source_ref,c.collection,s.publication_id,s.publication_enabled,c.block_code,
+        'api-position:'||c.scope_id||'/'||c.confirmed_page "confirmedCheckpointRef",
+        n.incident_key "incidentKey", n.payload->>'observedSchemaRef' "observedSchemaRef",
+        n.payload->>'positionExpiresAt' "positionExpiresAt",n.payload->>'parentVersionId' "parentVersionId",
+        n.payload#>>'{unitProfileRef,profileId}' profile_id,
+        n.payload#>>'{unitProfileRef,profileVersion}' profile_version,
+        n.payload#>>'{unitProfileRef,unitRef}' unit_ref,n.payload#>>'{unitProfileRef,schemaHash}' schema_hash,
+        n.payload->>'positionState' "positionState",n.payload->>'gapFromCheckpointRef' "gapFromCheckpointRef",n.resume_page,
+        coalesce(n.observation_polls,0) "observationPolls",
+        latest.job_ref,latest.run_state,p.confirmed_at is not null and not p.has_more definitive
+      from ouf_ingestion.api_cursor c
+      join ouf_ingestion.ing_schedule s on s.tenant_id=c.tenant_id and s.source_id=c.source_id
+      left join ouf_ingestion.current_source_status latest on latest.tenant_id=c.tenant_id and latest.source_ref=c.source_id
+      left join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.last_page and p.run_id=latest.job_ref
+      left join ouf_ingestion.api_schema_notice n on n.notice_id=c.notice_id
+      where c.tenant_id=:t and c.source_id=:s
+      order by c.collection limit 100
+      """).param("t",actor.tenantId()).param("s",source).query().listOfRows().stream().map(row->{
+        Object block=row.remove("block_code");
+        boolean enabled=Boolean.TRUE.equals(row.remove("publication_enabled"));
+        boolean definitive=Boolean.TRUE.equals(row.remove("definitive"));
+        boolean hasNotice=row.remove("resume_page")!=null;
+        Object profile=row.remove("profile_id"), version=row.remove("profile_version");
+        Object unit=row.remove("unit_ref"), hash=row.remove("schema_hash");
+        if(profile!=null && version instanceof String v && v.matches("[0-9]{1,9}") && unit!=null && hash!=null)
+          row.put("unitProfileRef",Map.of("profileId",profile,"profileVersion",Integer.parseInt(v),"unitRef",unit,"schemaHash",hash));
+        Object state=row.get("run_state");
+        row.put("sourceId",row.get("source_ref"));
+        row.put("publicationId",row.get("publication_id"));
+        if(row.get("job_ref")!=null)row.put("runId",row.get("job_ref"));
+        if(!enabled){
+          decision(row,"BLOCKED","PUBLICATION_NOT_ENABLED");
+        }else if("SCHEMA_CHANGED".equals(block)){
+          row.put("blockCode",block);
+          decision(row,"CALL_TOOL","NEW_PUBLICATION_REQUIRED");
+        }else if(block instanceof String code){
+          decision(row,"BLOCKED",code);
+        }else if(!hasNotice && definitive && ("SUCCEEDED".equals(state)||"COMPLETED_WITH_WARNINGS".equals(state))){
+          decision(row,"DONE","SOURCE_API_DELTA_COMPLETE");
+        }else if("PAUSED".equals(state)||"FAILED".equals(state)||"ABORTED".equals(state)){
+          decision(row,"BLOCKED","RUN_REVIEW_REQUIRED");
+        }else{
+          decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
+        }
+        return row;
+      }).toList();
+  }
+
+  private static void decision(Map<String,Object> row,String action,String reason){
+    row.put("workflowState",reason);
+    row.put("reasonCode",reason);
+    row.put("nextAction",action);
+    if("BLOCKED".equals(action))row.put("nextActor","HUMAN_THS");
+    if("POLL".equals(action))row.put("pollAfterSeconds",5);
   }
 
   public List<Map<String,Object>> history(String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){

@@ -79,28 +79,37 @@ export async function startFixture(dir) {
   const policy = JSON.stringify({
     bundleId: 'fixture', version: 1, publishedAt: new Date().toISOString(),
     capabilities: [{ capabilityId: scope, operation: 'EXECUTE', requiredScope: scope, allowedActors: ['HUMAN'] }],
-    grants: [{ grantId: 'grant:read', capabilityId: scope, subjectId: 'reader', tenantId: tenant,
+    grants: [source, 'ci-vertical', 'ci-vertical-cantieri'].map(sourceRef => ({
+      grantId: 'grant:read:' + sourceRef, capabilityId: scope, subjectId: 'reader', tenantId: tenant,
       validFrom: new Date(Date.now() - 60000).toISOString(), validUntil: new Date(Date.now() + 3600000).toISOString(),
-      constraints: { resourceType: 'operational', resourceAttributes: { sourceRef: source },
-        allowedDetailLevels: ['TENANT_OPERATIONAL'] } }],
+      constraints: { resourceType: 'operational', resourceAttributes: { sourceRef },
+        allowedDetailLevels: ['TENANT_OPERATIONAL'] } })),
   });
   await mkdir(dir);
   for (const [file, data] of Object.entries({ token, key, policy })) {
     await writeFile(`${dir}/${file}`, data, { mode: 0o444 });
   }
-  let current, vertical, apiHandoff, currentFields = verticalFields;
+  let current;
+  const vertical = new Map();
+  const apiHandoffs = new Map();
+  const cursorTokens = ['after-library', 'after-delta'];
+  function activeVertical(collection) {
+    const lane = vertical.get(collection);
+    assert.ok(lane);
+    return lane;
+  }
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
     publish(sequence, value, latitude) {
       current = publication(sequence, value, latitude);
       return current.envelope.publicationId;
     },
-    publishVertical() {
-      const sourceId = 'ci-vertical';
-      vertical = publication(5, 'Library').envelope;
-      const b = vertical.bundle;
+    publishVertical(collection = 'edicole') {
+      const sourceId = collection === 'edicole' ? 'ci-vertical' : 'ci-vertical-' + collection;
+      const envelope = publication(5, 'Library').envelope;
+      const b = envelope.bundle;
       b.bundleId = 'bundle-' + sourceId;
-      vertical.sourceId = b.source.sourceId = b.semanticMapping.sourceType.sourceId = sourceId;
+      envelope.sourceId = b.source.sourceId = b.semanticMapping.sourceType.sourceId = sourceId;
       Object.assign(b.source, { sourceKind: 'EXTERNAL_API', acquisitionMode: 'PULL' });
       b.bindingRef = 'gateway://sources/ci';
       b.syncProfile = { pollInterval: 'PT1M', bootstrap: 'FULL_SNAPSHOT', incremental: 'CHANGE_TOKEN', pageSize: 10,
@@ -113,9 +122,52 @@ export async function startFixture(dir) {
       b.extractionProfile.runtime = { execution };
       Object.assign(execution, { acquisitionMode: 'VERTICAL_SOURCE_V1', adapterId: 'vertical-source-v1',
         adapterProfileRef: 'adapter://vertical-source/1', observationPolicy: 'PROVENANCE_OBSERVED_AT',
-        readParameters: { api: { collection: 'places', schemaVersion: 'v1', fieldsSha256: fieldsDigest(verticalFields), deltaMode: 'CURSOR', pageSize: 10 } } });
+        readParameters: { api: { collection, schemaVersion: 'v1', fieldsSha256: fieldsDigest(verticalFields), deltaMode: 'CURSOR', pageSize: 10 } } });
       delete b.checksum;
-      vertical.checksum = b.checksum = 'sha256:' + digest(JSON.stringify(b, sorted));
+      envelope.checksum = b.checksum = 'sha256:' + digest(JSON.stringify(b, sorted));
+      vertical.set(collection, { envelope, fields: verticalFields, schemaVersion: 'v1', journal: [[
+        { id: 'library', revision: 1, changedAt: '2026-11-24T10:00:00Z', op: 'UPSERT',
+          properties: { id: 'library', name: 'Library' } },
+      ]] });
+      return envelope.publicationId;
+    },
+    confirmVertical(collection = 'edicole') {
+      const envelope = activeVertical(collection).envelope;
+      const b = envelope.bundle;
+      envelope.timeZeroConfirmation ??= { receiptId: randomUUID(), tenantId: tenant, collection,
+        publicationRef: b.bundleId + ':' + b.bundleVersion + ':' + b.checksum };
+    },
+    disableVertical(collection) {
+      activeVertical(collection).envelope.sourceStatus = 'DISABLED';
+    },
+    verticalDelta() {
+      const changedAt = '2026-11-24T10:01:00Z';
+      activeVertical('cantieri').journal.push([
+        { id: 'new', revision: 1, op: 'UPSERT', changedAt, properties: { id: 'new', name: 'New' } },
+        { id: 'library', revision: 2, op: 'UPSERT', changedAt, properties: { id: 'library', name: 'Updated' } },
+        { id: 'new', revision: 2, op: 'DELETE', changedAt },
+      ]);
+      const lane = activeVertical('edicole');
+      lane.fields = changedFields;
+      lane.schemaVersion = 'v2';
+      lane.journal.push([
+        { id: 'suspended', revision: 1, op: 'UPSERT', changedAt, properties: { id: 'suspended', name: 'Revised', zone: null } },
+      ]);
+    },
+    reviseVertical() {
+      const lane = activeVertical('edicole');
+      const previous = lane.envelope;
+      const b = structuredClone(previous.bundle);
+      b.bundleVersion = String(previous.publicationSequence + 1);
+      b.createdFromOnboardingVersion = randomUUID();
+      Object.assign(b.extractionProfile.runtime.execution.readParameters.api,
+        { schemaVersion: lane.schemaVersion, fieldsSha256: fieldsDigest(lane.fields) });
+      delete b.checksum;
+      b.checksum = 'sha256:' + digest(JSON.stringify(b, sorted));
+      const { timeZeroConfirmation, ...metadata } = previous;
+      lane.envelope = { ...metadata, publicationId: randomUUID(), publicationSequence: previous.publicationSequence + 1,
+        onboardingVersionId: b.createdFromOnboardingVersion, checksum: b.checksum, bundle: b };
+      return lane.envelope.publicationId;
     },
   };
   const server = createServer(async (req, res) => {
@@ -128,10 +180,13 @@ export async function startFixture(dir) {
       if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
-        if (url.pathname === publications) return reply(200, { items: [current?.envelope, vertical].filter(Boolean), nextAfter: '' });
-        if (vertical && url.pathname === publications + '/ci-vertical/active') return reply(200, vertical);
-        if (apiHandoff && url.pathname === '/api/internal/v1/handoffs/' + apiHandoff.handoffId)
-          return reply(200, { handoff_id: apiHandoff.handoffId, source_id: 'ci-vertical', ingestion_run_id: apiHandoff.ingestionRunId, outcome: 'APPLIED' });
+        const envelopes = Array.from(vertical.values(), lane => lane.envelope);
+        if (url.pathname === publications) return reply(200, { items: [current?.envelope, ...envelopes].filter(Boolean), nextAfter: '' });
+        const envelope = envelopes.find(row => url.pathname === publications + '/' + row.sourceId + '/active');
+        if (envelope) return reply(200, envelope);
+        const handoff = url.pathname.startsWith('/api/internal/v1/handoffs/') && apiHandoffs.get(url.pathname.split('/').at(-1));
+        if (handoff) return reply(200, { handoff_id: handoff.handoffId, source_id: handoff.sourceIdentity.sourceId,
+          ingestion_run_id: handoff.ingestionRunId, outcome: handoff.operation === 'TOMBSTONE' ? 'RETIRED' : 'APPLIED' });
         if (current && url.pathname === publications + '/' + source + '/active') return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));
@@ -150,25 +205,32 @@ export async function startFixture(dir) {
         for await (const chunk of req) chunks.push(chunk);
         const bodyText = Buffer.concat(chunks).toString('utf8');
         const body = JSON.parse(bodyText);
-        if (url.pathname === '/internal/sources/v1/fetch' && vertical) {
-          assert.equal(body.bindingRef, vertical.bundle.bindingRef);
+        if (url.pathname === '/internal/sources/v1/fetch') {
           const p = body.parameters;
-          if (p.resource === 'COLLECTIONS') return reply(200, { schemaVersion: 'catalogue', collections: [
-            { collection: 'places', epoch: 'journal', retainedFrom: null, deltaModes: ['CURSOR'], deletions: 'EXPLICIT' }] });
-          if (p.resource === 'SCHEMA') return reply(200, { collection: 'places', schemaVersion: currentFields === verticalFields ? 'v1' : 'v2',
-            fieldsSha256: fieldsDigest(currentFields), fields: currentFields });
+          if (p.resource === 'COLLECTIONS') return reply(200, { schemaVersion: 'catalogue', collections:
+            [...vertical.keys()].map(collection =>
+              ({ collection, epoch: 'journal', retainedFrom: null, deltaModes: ['CURSOR'], deletions: 'EXPLICIT' })) });
+          const lane = activeVertical(p.collection);
+          assert.equal(body.bindingRef, lane.envelope.bundle.bindingRef);
+          assert.notEqual(p.collection, 'pending', 'an unconfirmed publication reached the origin');
+          const { schemaVersion, fields, journal } = lane;
+          if (p.resource === 'SCHEMA') return reply(200, { collection: p.collection, schemaVersion,
+            fieldsSha256: fieldsDigest(fields), fields });
           assert.equal(p.resource, 'ITEMS');
-          assert.equal(p.collection, 'places');
           assert.equal(p.mode, 'CURSOR');
-          const first = p.cursor === undefined;
-          currentFields = first ? verticalFields : changedFields;
-          if (!first) assert.equal(p.cursor, 'after-library');
-          return reply(200, { collection: 'places', mode: 'CURSOR', epoch: 'journal', schemaVersion: first ? 'v1' : 'v2',
-            fieldsSha256: fieldsDigest(first ? verticalFields : changedFields), next: 'after-library', hasMore: false,
-            items: first ? [{ id: 'library', revision: 1, changedAt: '2026-11-24T10:00:00Z', op: 'UPSERT',
-              properties: { id: 'library', name: 'Library' } }] : [] });
+          assert.ok(p.cursor === undefined || cursorTokens.includes(p.cursor));
+          const page = p.cursor === undefined ? 0 : cursorTokens.indexOf(p.cursor) + 1;
+          return reply(200, { collection: p.collection, mode: 'CURSOR', epoch: 'journal', schemaVersion,
+            fieldsSha256: fieldsDigest(fields), next: journal[page] ? cursorTokens[page] : p.cursor,
+            hasMore: page + 1 < journal.length, items: journal[page] ?? [] });
         }
-        if (url.pathname === '/api/onboarding/v1/sources/ci-vertical/schema-surveillance') return reply(201, { incidentKey: body.incidentKey });
+        if (url.pathname === '/api/onboarding/v1/sources/ci-vertical/schema-surveillance') {
+          assert.ok(body.observedSchemaRef);
+          assert.ok(body.observedFingerprint);
+          assert.ok(body.classification);
+          assert.ok(body.detail.incidentKey);
+          return reply(201, { detail: { incidentKey: body.detail.incidentKey } });
+        }
         if (url.pathname === '/api/semantic/v1/references:resolve-batch') {
           const pins = current.envelope.bundle.semanticReferenceBindings;
           assert.deepEqual(body.references, pins.map(({ semanticId, revisionId, publicationSetId }) => ({ semanticId, revisionId, publicationSetId })));
@@ -199,9 +261,9 @@ export async function startFixture(dir) {
         }
         if (url.pathname === '/api/internal/v1/handoffs') {
           if (body.apiObservation) {
-            assert.equal(body.sourceIdentity.sourceId, 'ci-vertical');
-            if (apiHandoff) assert.deepEqual(body, apiHandoff);
-            apiHandoff = body;
+            assert.ok(Array.from(vertical.values()).some(lane => lane.envelope.sourceId === body.sourceIdentity.sourceId));
+            if (apiHandoffs.has(body.handoffId)) assert.deepEqual(body, apiHandoffs.get(body.handoffId));
+            apiHandoffs.set(body.handoffId, body);
             return reply(201, { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId });
           }
           fixture.deliveries.push(body);
@@ -234,12 +296,13 @@ export async function startFixture(dir) {
   ];
   // Same signed receipt and owner-policy boundaries as GatewayReadReceiptVerifierTest
   // and OperationalOwnerAuthorizationTest. Each request binds its own body and audit headers.
-  fixture.read = async (base, operation) => {
+  fixture.read = async (base, operation, args = { sourceId: source, limit: 10 }) => {
     const path = '/api/internal/v1/ingestion/operations/' + operation;
-    const body = JSON.stringify({ sourceId: source, limit: 10 });
+    const body = JSON.stringify(args);
     const iat = Math.floor(Date.now() / 1000);
     const receipt = { v: 1, purpose: 'ingestion-read-owner', method: 'POST', path, bodyHash: digest(body),
-      capability: 'ouf.ingestion.' + operation, iat, exp: iat + 30, issuer, audience: 'gateway', workload: 'workload',
+      capability: 'ouf.ingestion.' + (operation === 'delta' ? 'delta.read' : operation),
+      iat, exp: iat + 30, issuer, audience: 'gateway', workload: 'workload',
       actor: 'HUMAN', subject: 'reader', tenant, acr: '1', roles: '', scope, idempotencyKey: randomUUID(),
       correlationId: randomUUID(), attemptId: randomUUID(), decisionRef: 'decision:fixture' };
     const encoded = Buffer.from(JSON.stringify(receipt)).toString('base64url');

@@ -49,7 +49,12 @@ public final class GatewayReadReceiptVerifier {
   }
   static boolean text(String s,int max){return s!=null&&!s.isBlank()&&s.length()<=max&&s.chars().noneMatch(c->Character.isISOControl(c));}
   static String capability(String path) {
-    return switch(path){case PREFIX+"status"->"ouf.ingestion.status";case PREFIX+"history"->"ouf.ingestion.history";default->throw denied();};
+    return switch(path){
+      case PREFIX+"status"->"ouf.ingestion.status";
+      case PREFIX+"history"->"ouf.ingestion.history";
+      case PREFIX+"delta"->"ouf.ingestion.delta.read";
+      default->throw denied();
+    };
   }
   static SecurityException denied(){return new SecurityException("INGESTION_GATEWAY_READ_RECEIPT_INVALID");}
   static byte[] decode(String value) {

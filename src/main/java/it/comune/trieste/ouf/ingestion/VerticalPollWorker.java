@@ -32,12 +32,15 @@ public class VerticalPollWorker {
       switch(slice(adapter,b,profile,l,correlation)){
         case PAUSED -> { /* The delivery owner was fenced and paused in the reconciliation transaction. */ }
         case MORE -> runs.release(claim);
+        case WAIT -> runs.awaitVerticalOutcome(claim);
+        case FIRST_COMPLETE -> { /* Checkpoint attestation and run drain were committed together. */ }
         case END -> {runs.inputExhausted(claim);runs.completeDrained();}
         case BLOCKED -> {
           var state=cursors.state(l);
           if("SCHEMA_CHANGED".equals(state.block())){
             // Let previously staged pages drain. The scope remains frozen across every subsequent slot.
-            runs.inputExhausted(claim);runs.completeDrained();
+            if(cursors.timeZero(l))runs.awaitVerticalOutcome(claim);
+            else{runs.inputExhausted(claim);runs.completeDrained();}
           }else if(!Set.of("RETRY_EXHAUSTED","SCHEMA_INCOMPATIBLE").contains(state.block()))runs.pause(claim,"ING_"+state.block());
         }
         // A durable block found by an earlier run already paused that run with its HUMAN decision. Later slots
@@ -46,7 +49,7 @@ public class VerticalPollWorker {
       }
     }finally{cursors.release(l);}
   }
-  private enum Slice { MORE, END, BLOCKED, BLOCKED_BEFORE, PAUSED }
+  private enum Slice { MORE, WAIT, FIRST_COMPLETE, END, BLOCKED, BLOCKED_BEFORE, PAUSED }
   private Slice slice(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,String correlation){
     long deadline=System.nanoTime()+Duration.ofSeconds(45).toNanos();
@@ -120,7 +123,8 @@ public class VerticalPollWorker {
       if(!last.more() && last.run().equals(claim.runId()))return cursors.completeRead(l)?finish(l):Slice.BLOCKED;
     }
     boolean observing="SCHEMA_CHANGED".equals(state.block());
-    if(!observing && state.last()-state.confirmed()>=p.maxPages())return cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
+    if(!observing && state.last()-state.confirmed()>=p.maxPages())
+      return !cursors.completeRead(l)?Slice.BLOCKED:cursors.governedInitialization(l)?Slice.WAIT:Slice.END;
     String from=observing?state.cursor():state.tail();
     VerticalSourceAdapter.Page page;
     try{
@@ -140,7 +144,7 @@ public class VerticalPollWorker {
     if(!page.approved(p)){
       // Freeze the scope even if the metadata read races another schema change or fails.
       com.fasterxml.jackson.databind.JsonNode fields=null;
-      if(state.notice()==null && page.fields()!=null){
+      if(page.fields()!=null && cursors.needsSchemaEvidence(state.notice(),page)){
         try{fields=adapter.noticeFields(b,p,page,correlation);}
         catch(RuntimePorts.GatewayFailure|IllegalArgumentException unavailable){/* The page itself proves drift. */}
       }
@@ -192,6 +196,11 @@ public class VerticalPollWorker {
     return page.more()?Slice.MORE:finish(l);
   }
   private Slice finish(VerticalCursorRepository.Lease l){
+    if(cursors.timeZero(l))return cursors.finishTimeZero(l)?Slice.FIRST_COMPLETE:Slice.WAIT;
+    if(cursors.governedInitialization(l)){
+      var state=cursors.state(l);
+      if(state.confirmed()!=state.last())return Slice.WAIT;
+    }
     if("CATCH_UP".equals(states.run(l.claim().runId()).get("phase")))states.advancePhase(l.claim().runId(),"DELTA");
     return Slice.END;
   }

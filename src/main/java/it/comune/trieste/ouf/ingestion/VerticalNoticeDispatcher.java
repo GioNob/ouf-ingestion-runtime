@@ -29,10 +29,10 @@ public class VerticalNoticeDispatcher {
       """).update();
     db.sql("""
       insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)
-      select n.notice_id,r.run_id,r.source_id,'COLLECTION','ERROR','ING_SCHEMA_NOTICE_DELIVERY_STOPPED',
+      select md5('schema-notice-delivery:'||n.notice_id)::uuid,r.run_id,r.source_id,'COLLECTION','ERROR','ING_SCHEMA_NOTICE_DELIVERY_STOPPED',
         'api-notice:'||n.notice_id,r.correlation_id from ouf_ingestion.api_schema_notice n
       join ouf_ingestion.ing_run r on r.run_id=n.producer_run where n.stopped and not exists(
-        select 1 from ouf_ingestion.runtime_issue i where i.issue_id=n.notice_id)
+        select 1 from ouf_ingestion.runtime_issue i where i.issue_id=md5('schema-notice-delivery:'||n.notice_id)::uuid)
       order by n.notice_id limit 1 on conflict(issue_id) do nothing
       """).update();
     var notice=db.sql("""

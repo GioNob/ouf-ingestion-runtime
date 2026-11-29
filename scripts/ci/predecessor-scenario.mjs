@@ -46,7 +46,7 @@ async function start(role, restart = false, futureMigrations = 0) {
       '--server.address=127.0.0.1', '--server.port=18133', '--spring.flyway.enabled=true',
       '--spring.flyway.ignore-migration-patterns=*:future',
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
-      ...(role === 'old' ? [] : ['--ouf.ingestion.vertical.enabled=true']), ...fixture.args);
+      '--ouf.ingestion.vertical.enabled=true', ...fixture.args);
   }
   assert.equal(await docker('inspect', '-f', '{{.Image}}', running), image);
   await waitFor(`Readiness of ${role}${restart ? ' after return' : ''}`, async () => {
@@ -147,10 +147,9 @@ try {
 
   await start('new');
   const upgradedHistory = await history('new');
-  // task-61g adds the vertical-source-v1 tables and page geometry on top of the deployed V23 history.
-  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V23 prefix');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['24', '25']);
-  assert.equal(oldHistory.at(-1).version, '23');
+  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V25 prefix');
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26']);
+  assert.equal(oldHistory.at(-1).version, '25');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.holdAck = true;
@@ -205,7 +204,7 @@ try {
   // Advance only the CI fixture's existing timer. The predecessor must detect exhaustion and write the pause itself.
   await sql(`update handoff_outbox set delivery_started_at=clock_timestamp()-interval '25 hours'
     where run_id='${held.run_id}' and state='FAILED_RETRYABLE'`, false);
-  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted handoff on V23', async () => {
+  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted handoff on V25', async () => {
     return await sql(`select floor(extract(epoch from r.paused_at+interval '24 hours')*1000)::bigint
       from ing_run r join handoff_outbox h using(run_id)
       where r.run_id='${held.run_id}' and r.state='PAUSED' and r.failure_code='ING_HANDOFF_BLOCKED'
@@ -230,17 +229,64 @@ try {
     firstDeadline ??= row.decisionDeadline;
     assert.equal(row.decisionDeadline, firstDeadline);
   }
-  console.log('PASS: predecessor pause on V23 has a stable decision deadline in status and history.');
+  console.log('PASS: predecessor pause on V25 has a stable decision deadline in status and history.');
 
-  fixture.publishVertical();
-  await waitFor('Candidate confirms a real API handoff and delivers a schema notice', async () =>
+  const vertical = fixture.publishVertical();
+  const cantieri = fixture.publishVertical('cantieri');
+  await waitFor('Both publications are scheduled as disabled before THS confirmation', async () =>
+    await sql("select count(*) from ing_schedule where source_id like 'ci-vertical%' and state='DISABLED'") === '2');
+  assert.equal(await sql("select count(*) from ing_run where source_id like 'ci-vertical%'"), '0');
+  const firstRun = async (sourceId, publicationId) => (await fixture.read(base, 'status', { sourceId, publicationId }))[0];
+  assert.equal((await firstRun('ci-vertical', vertical)).reasonCode, 'SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED');
+  assert.equal((await firstRun('ci-vertical-cantieri', cantieri)).reasonCode, 'SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED');
+  fixture.confirmVertical();
+  fixture.confirmVertical();
+  const edicoleRun = await waitFor('One first run confirms Edicole after a repeated receipt', async () =>
+    await sql(`select z.run_id from api_time_zero z join ing_run r using(run_id)
+       where z.publication_id='${vertical}' and z.completed_at is not null and r.state='SUCCEEDED'`));
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${vertical}'`), '1');
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${cantieri}'`), '0');
+  const edicoleStatus = await firstRun('ci-vertical', vertical);
+  assert.equal(edicoleStatus.runId, edicoleRun);
+  assert.equal(edicoleStatus.reasonCode, 'SOURCE_API_TIME_ZERO_COMPLETE');
+  assert.ok(edicoleStatus.confirmedCheckpointRef);
+  fixture.confirmVertical('cantieri');
+  await waitFor('Cantieri confirms its own first run', async () =>
+    (await firstRun('ci-vertical-cantieri', cantieri)).reasonCode === 'SOURCE_API_TIME_ZERO_COMPLETE');
+  fixture.verticalDelta();
+  await waitFor('Cantieri keeps advancing while Edicole freezes before its changed page', async () =>
     (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
       where c.source_id='ci-vertical' and c.confirmed_cursor='after-library' and c.block_code='SCHEMA_CHANGED'
-        and n.delivered_version>0`)) === '1');
+        and n.delivered_version=n.version
+        and exists(select 1 from api_cursor b where source_id='ci-vertical-cantieri' and confirmed_cursor='after-delta')`)) === '1');
+  const [blocked] = await fixture.read(base, 'delta', { sourceId: 'ci-vertical' });
+  assert.equal(blocked.reasonCode, 'NEW_PUBLICATION_REQUIRED');
+  assert.equal(blocked.blockCode, 'SCHEMA_CHANGED');
+  assert.ok(blocked.observedSchemaRef);
+  assert.equal(await sql(`select string_agg(e.source_object_id||':'||e.revision||':'||e.outcome,',' order by e.source_object_id,e.revision)
+    from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical-cantieri'`), 'library:1:APPLIED,library:2:APPLIED,new:1:APPLIED,new:2:RETIRED');
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical' and e.source_object_id='suspended'`), '0');
+  fixture.reviseVertical();
+  await waitFor('The approved revision resumes and closes only on the definitive outcome', async () =>
+    (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
+      where c.source_id='ci-vertical' and c.confirmed_cursor='after-delta' and c.notice_id is null
+        and n.incident_key='${blocked.incidentKey}' and n.payload->>'state'='RESOLVED' and n.delivered_version=n.version
+        and exists(select 1 from api_page p where p.scope_id=c.scope_id and p.page_no=n.resume_page
+          and p.from_cursor='after-library' and p.confirmed_at is not null)`)) === '1');
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical' and e.source_object_id='suspended' and e.outcome='APPLIED'`), '1');
+  assert.equal((await firstRun('ci-vertical', vertical)).runId, edicoleRun);
+  const pendingVertical = fixture.publishVertical('pending');
+  fixture.disableVertical('edicole');
+  fixture.disableVertical('cantieri');
+  await waitFor('Freeze the fixture before comparing evidence and testing unconfirmed admission on return', async () =>
+    await sql(`select count(*) from ing_schedule where source_id like 'ci-vertical%' and state='DISABLED'`) === '3');
   await docker('stop', '-t', '35', running);
   async function verticalState() {
     const snapshot = [];
-    for (const table of ['api_cursor', 'api_page', 'api_event', 'api_delivery', 'api_occurrence', 'api_schema_notice']) {
+    for (const table of ['api_cursor', 'api_page', 'api_event', 'api_delivery', 'api_occurrence', 'api_schema_notice', 'api_time_zero']) {
       const rows = await sql(`select jsonb_agg(to_jsonb(t) order by to_jsonb(t)) from ${table} t`);
       assert.ok(rows, table + ' must have candidate writes');
       snapshot.push(rows);
@@ -248,11 +294,16 @@ try {
     return snapshot;
   }
   const beforeReturn = await verticalState();
+  const beforePredecessorDiscovery = await sql("select clock_timestamp()");
   await start('old', true);
   assert.deepEqual(await history('new'), upgradedHistory);
+  await waitFor('Predecessor rediscovers the enabled upstream publication without admitting it', async () =>
+    await sql(`select count(*) from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED'
+      and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
   assert.deepEqual(await verticalState(), beforeReturn, 'predecessor changed API evidence');
   await docker('stop', '-t', '35', running);
-  console.log('PASS: predecessor restarted over the six tables populated by the candidate.');
+  console.log('PASS: predecessor preserves vertical evidence and the unconfirmed publication still has zero runs.');
 
   const nextVersion = upgradedHistory.at(-1).version + '.1';
   assert.match(nextVersion, /^\d+(?:\.\d+)+$/);

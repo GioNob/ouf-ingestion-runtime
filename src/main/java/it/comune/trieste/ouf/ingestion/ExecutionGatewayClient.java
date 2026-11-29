@@ -106,7 +106,23 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return exchangeResponse(path,body,limit,expected,Duration.ofSeconds(10),false).body();
   }
   void schemaNotice(String source,Map<String,Object> body){
-    exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",body,65536,200,Duration.ofSeconds(10),false);
+    var report=new LinkedHashMap<String,Object>();
+    var observed=body.get("observedSchema") instanceof Map<?,?> schema?schema:Map.of();
+    report.put("observedSchemaRef",body.getOrDefault("observedSchemaRef",body.get("frozenCheckpointRef")));
+    report.put("previousFingerprint",body.get("previousFingerprint"));
+    report.put("observedFingerprint",body.getOrDefault("observedFingerprint",
+      observed.get("fieldsSha256") instanceof String hash?hash:"unverified"));
+    report.put("classification",body.getOrDefault("classification","UNKNOWN"));
+    report.put("detail",body);
+    var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
+      report,65536,201,Duration.ofSeconds(10),false);
+    try{
+      var receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
+      String key=receipt.path("incidentKey").asText(receipt.path("detail").path("incidentKey").textValue());
+      if(!(body.get("incidentKey") instanceof String incident) || !incident.equals(key))throw new IOException();
+    }catch(IOException invalid){
+      throw failure("ING_SCHEMA_NOTICE_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
   }
   private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source){
     boolean lake=LAKE_PATH.equals(path);
@@ -121,6 +137,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       else {
         byte[] encoded=json.writeValueAsBytes(body);
         if(encoded.length>10_485_760)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
+        if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
         builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(encoded));
       }
       if(lane!=null)lane.acquire();
@@ -130,7 +147,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || (lake && info.statusCode()>=500)
+      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || (notice && info.statusCode()==200) || (lake && info.statusCode()>=500)
           ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -159,7 +176,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean retry=(lake && status==408) || status==429 || status==502 || status==503 || status==504 ||
       (status==202 && "/api/internal/v1/handoffs".equals(path));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
-    if(status!=expected && !(notice && status==201)){
+    if(status!=expected && !(notice && status==200)){
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))

@@ -17,6 +17,8 @@ class VerticalCursorRuntimeTest {
   @Autowired JdbcClient db;
   @Autowired RunExecutionRepository runs;
   @Autowired RunStateRepository states;
+  @Autowired ActivationRepository activations;
+  @Autowired OperationalAwarenessService awareness;
   @Autowired VerticalCursorRepository cursors;
   @Autowired DurablePipelineRepository durable;
   @Autowired QuarantineService quarantine;
@@ -253,6 +255,84 @@ class VerticalCursorRuntimeTest {
   private int occurrences(){
     return db.sql("select count(*) from ouf_ingestion.api_occurrence o join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
       .param("s",source).query(Integer.class).single();
+  }
+
+  @Test void firstRunNeedsConfirmationAndDefinitiveOutcomesBeforeOrdinaryPolls()throws Exception{
+    journal.add(List.of(event("edicola",1,"UPSERT")));
+    activations.reconcile(activation(null));
+    assertThat(states.claimDue("before-confirmation",Duration.ofMinutes(1))).isEmpty();
+    assertThat(firstStatus()).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED");
+    assertThat(itemRequests).isZero();
+    // Exercise the V25 upsert shape without a candidate transaction.
+    db.sql("update ouf_ingestion.ing_schedule set state='ACTIVE',publication_enabled=true where schedule_id=:s")
+      .param("s",schedule).update();
+    assertThat(states.claimDue("before-confirmation",Duration.ofMinutes(1))).isEmpty();
+
+    var receipt=UUID.randomUUID();
+    var approved=activation(receipt);
+    try(var workers=java.util.concurrent.Executors.newFixedThreadPool(2)){
+      var first=workers.submit(()->activations.reconcile(approved));
+      var duplicate=workers.submit(()->activations.reconcile(approved));
+      first.get(10,java.util.concurrent.TimeUnit.SECONDS);
+      duplicate.get(10,java.util.concurrent.TimeUnit.SECONDS);
+    }
+    assertThatThrownBy(()->activations.reconcile(activation(UUID.randomUUID())))
+      .hasMessage("ING_TIME_ZERO_RECEIPT_CONFLICT");
+    assertThat(firstStatus()).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING");
+    UUID first=scheduleRun();
+    poll(runs.claim("first-run",Duration.ofMinutes(2)).orElseThrow());
+    assertThat(firstStatus()).containsEntry("runId",first).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING");
+    assertThat(states.claimDue("before-outcome",Duration.ofMinutes(1))).isEmpty();
+    deliver(false);
+    assertThat(firstStatus()).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING");
+    assertThat(state()).containsEntry("confirmed_cursor",null);
+    db.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r").param("r",first).update();
+    poll(runs.claim("after-restart",Duration.ofMinutes(2)).orElseThrow());
+    assertThat(firstStatus()).containsEntry("runId",first).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_COMPLETE")
+      .containsEntry("udpHandoffConfirmed",true);
+    assertThat(state()).containsEntry("confirmed_cursor","c1");
+    assertThat(posts).isEqualTo(1);
+    activations.reconcile(activation(receipt));
+    assertThat(states.claimDue("before-cadence",Duration.ofMinutes(1))).isEmpty();
+    assertThat(db.sql("select count(*) from ouf_ingestion.ing_run where source_id=:s")
+      .param("s",source).query(Integer.class).single()).isOne();
+    UUID delta=scheduledPoll();
+    assertThat(delta).isNotEqualTo(first);
+    assertThat(firstStatus()).containsEntry("runId",first).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_COMPLETE");
+    assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","SOURCE_API_DELTA_COMPLETE");
+  }
+
+  @Test void aTransientPreflightFailureResumesTheSameFirstRun(){
+    activations.reconcile(activation(UUID.randomUUID()));
+    var beforeRestart=new RunCoordinator(states,id->bundle(),refs->{
+      throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    });
+    assertThat(beforeRestart.dispatchOne("before-restart")).isEmpty();
+    var pending=firstStatus();
+    assertThat(pending).containsEntry("run_state","PREFLIGHT").containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING");
+    assertThat(states.claimDue("before-backoff",Duration.ofMinutes(1))).isEmpty();
+    assertThat(scheduleRun()).isEqualTo(pending.get("runId"));
+    assertThat(db.sql("select count(*) from ouf_ingestion.ing_run where source_id=:s")
+      .param("s",source).query(Integer.class).single()).isOne();
+  }
+
+  private Map<String,Object> firstStatus(){
+    return awareness.timeZero(source,publication,human()).getFirst();
+  }
+  private PublishedActivation activation(UUID receipt){
+    var b=bundle();
+    var config=new LinkedHashMap<>(b.configuration());
+    var sync=new LinkedHashMap<>(PublishedActivation.map(config,"syncProfile"));
+    sync.put("retryBackoffSeconds",5);
+    sync.put("operationalPolicy",Map.of("sourceTimeoutSeconds",20,"maxRetryAttempts",3,"maxRetryElapsedSeconds",300));
+    config.put("syncProfile",sync);
+    var extraction=new LinkedHashMap<>(PublishedActivation.map(config,"extractionProfile"));
+    extraction.put("runtime",Map.of("execution",Map.of("acquisitionMode",VerticalSourceAdapter.MODE,
+      "readParameters",config.get("readParameters"))));
+    config.put("extractionProfile",extraction);
+    config.put("publishedBundle",Map.of("extractionProfile",extraction));
+    var discovered=new ExecutionBundle(b.bundleId(),b.bundleVersion(),b.checksum(),b.sourceId(),"PULL",b.bindingRef(),config);
+    return new PublishedActivation(publication,1,source,tenant,true,false,60,discovered,receipt);
   }
 
   @Test void fiftyPollsMatchArrivalLedgerAndImmutableHandoffs()throws Exception{
@@ -561,15 +641,35 @@ class VerticalCursorRuntimeTest {
   @Test void newPublicationResumesOnlyAfterMatchingPageCommits()throws Exception{
     observed="new";journal.add(List.of(event("a",1,"UPSERT")));poll();
     var notice=state().get("notice_id");assertThat(notice).isNotNull();
+    assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","NEW_PUBLICATION_REQUIRED")
+      .containsEntry("blockCode","SCHEMA_CHANGED").containsKey("observedSchemaRef");
     assertThat(occurrences()).isZero();
     version=observed;publication=UUID.randomUUID();
     db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
     var run=newRun();poll(run);poll(leasePartition(run.runId()));
     assertThat(state().get("notice_id")).isEqualTo(notice);
+    assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","SOURCE_API_DELTA_RUNNING");
     deliver(false);poll();
     assertThat(state().get("notice_id")).isNull();
     assertThat(db.sql("select payload->>'reason' from ouf_ingestion.api_schema_notice where notice_id=:n")
         .param("n",notice).query(String.class).single()).isEqualTo("REVISION_ACTIVATED");
+  }
+
+  @Test void newerRenderingUpdatesComparisonOnTheSameOpenIncident(){
+    poll();
+    journal.add(List.of());
+    observed="second";
+    poll();
+    var first=awareness.delta(source,human()).getFirst();
+    observed="third";
+    poll();
+    var latest=awareness.delta(source,human()).getFirst();
+    assertThat(latest).containsEntry("incidentKey",first.get("incidentKey")).containsEntry("observationPolls",2L)
+      .containsEntry("confirmedCheckpointRef",first.get("confirmedCheckpointRef"));
+    assertThat(latest.get("observedSchemaRef")).isNotEqualTo(first.get("observedSchemaRef"));
+    assertThat(db.sql("""
+      select count(*) from ouf_ingestion.runtime_issue where source_id=:s and issue_code='ING_SCHEMA_CHANGED' and status='OPEN'
+      """).param("s",source).query(Integer.class).single()).isOne();
   }
 
   @Test void firstSuspendedObservationGetsItsOutcomeBeforeTheNextDelivery()throws Exception{
@@ -779,6 +879,8 @@ class VerticalCursorRuntimeTest {
         new byte[0],AdapterSpi.ErrorClass.DATA,null);
     poll();dispatcher.dispatch();
     assertThat(sent.getLast()).containsEntry("positionState","POSITION_LOST").containsEntry("state","UPDATE");
+    assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","POSITION_LOST")
+      .containsEntry("nextActor","HUMAN_THS").containsKey("gapFromCheckpointRef");
     assertThat(sent.stream().map(m->m.get("incidentKey")).distinct()).hasSize(1);
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c0");
   }

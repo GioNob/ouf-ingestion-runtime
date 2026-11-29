@@ -8,6 +8,16 @@ paths:
       operationId: readIngestionStatus
       x-ouf-authorization-capability: ingestion.operations.read
       security: [{gatewayReadReceipt: []}, {workloadBearer: []}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sourceId: {type: string}
+                limit: {type: integer, minimum: 1, maximum: 100}
+                publicationId: {type: string, format: uuid, description: Selects the durable first run for this exact publication and source.}
+              dependentRequired: {publicationId: [sourceId]}
       responses:
         '200':
           description: Current operational state by authorized source
@@ -21,6 +31,25 @@ paths:
         '200':
           description: Operational state of authorized historical runs and pending publications
           content: {application/json: {schema: {$ref: '#/components/schemas/IngestionOperationalRead'}}}
+  /operations/delta:
+    post:
+      operationId: readIngestionDelta
+      x-ouf-authorization-capability: ingestion.operations.read
+      security: [{gatewayReadReceipt: []}, {workloadBearer: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sourceId]
+              properties:
+                sourceId: {type: string, minLength: 1, maxLength: 200}
+              additionalProperties: false
+      responses:
+        '200':
+          description: Authorized delta state, checkpoint and open schema incident for the source collection.
+          content: {application/json: {schema: {$ref: '#/components/schemas/IngestionDeltaRead'}}}
   /contracts/runs/{runId}:
     get:
       operationId: getPinnedContractsForRun
@@ -66,6 +95,27 @@ components:
   parameters:
     RunId: {in: path, name: runId, required: true, schema: {type: string, format: uuid}}
   schemas:
+    IngestionDeltaRead:
+      type: object
+      required: [items, partial, authorization]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [source_ref, collection, reasonCode, nextAction, confirmedCheckpointRef]
+            properties:
+              source_ref: {type: string}
+              collection: {type: string}
+              publicationId: {type: string, format: uuid}
+              confirmedCheckpointRef: {type: string}
+              reasonCode: {type: string}
+              nextAction: {type: string, enum: [POLL, DONE, BLOCKED, CALL_TOOL]}
+              incidentKey: {type: [string, 'null']}
+              observedSchemaRef: {type: [string, 'null']}
+              positionExpiresAt: {type: [string, 'null'], format: date-time}
+        partial: {type: boolean}
+        authorization: {type: string, enum: [AUTHORIZED, REDACTED]}
     IngestionOperationalRead:
       type: object
       required: [items, partial, authorization]
@@ -80,7 +130,7 @@ components:
         run_state: {type: string, description: Legacy state.}
         runState:
           type: string
-          description: COMPLETED requires a successful run, durable UDP acknowledgements for every handoff and a pinned typeCode.
+          description: Vertical first runs complete after a confirmed checkpoint and definitive UDP outcomes. Other runs use durable UDP acknowledgements and the pinned typeCode.
           enum: [AWAITING_START, BLOCKED, DISABLED, READY, PREFLIGHT, RUNNING, DRAINING, RETRY_WAIT, SUCCEEDED, COMPLETED, COMPLETED_WITH_WARNINGS, FAILED, PAUSED, ABORTED]
         recoveryAction: {$ref: '#/components/schemas/IngestionRecoveryAction'}
         semanticReference:
@@ -103,7 +153,7 @@ components:
           type: string
           format: date-time
           description: End of the owner window for the observed schedule review, in ISO-8601 UTC. It is based on durable pause or blocking incident evidence. Its expiry does not transition the schedule.
-        udpHandoffConfirmed: {type: boolean, description: The completed run has at least one handoff and each has a persisted durable acknowledgement.}
+        udpHandoffConfirmed: {type: boolean, description: The first vertical prefix has definitive outcomes or is empty. Other completed runs have at least one durably acknowledged handoff.}
         typeCode: {type: string, minLength: 1, description: Source type code pinned in the immutable configuration of a run with confirmed UDP handoff.}
         canonicalType:
           type: string
@@ -114,6 +164,15 @@ components:
           items: {type: string}
           description: semanticMapping.targetClasses[].classIri del bundle fissato nel run, in ordine; canonicalType è presente solo se la classe è una.
         runId: {type: string, format: uuid, description: Governed run target for a human decision.}
+        publicationId: {type: string, format: uuid}
+        publicationRef: {type: string}
+        collection: {type: string}
+        confirmedCheckpointRef: {type: [string, 'null']}
+        workflowState: {type: string}
+        reasonCode: {type: string}
+        nextAction: {type: string, enum: [POLL, DONE, BLOCKED, CALL_TOOL]}
+        nextActor: {type: string, enum: [HUMAN_THS]}
+        pollAfterSeconds: {type: integer, minimum: 1}
         expectedVersion: {type: integer, minimum: 0}
       allOf:
         - if:

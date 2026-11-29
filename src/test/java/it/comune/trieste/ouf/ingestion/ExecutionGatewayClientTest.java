@@ -72,4 +72,35 @@ class ExecutionGatewayClientTest {
       Files.writeString(token,"rotated-token");assertThatThrownBy(()->client.deliver(handoff,Map.of("handoffId",handoff.toString()),"key")).hasMessage("ING_EXECUTION_GATEWAY_403");
     }finally{server.stop(0);Files.deleteIfExists(token);}
   }
+
+  @Test void schemaNoticePostsOwnerReportAndRequiresMatchingReceipt()throws Exception{
+    var json=new ObjectMapper();
+    var expected=new java.util.concurrent.atomic.AtomicReference<Map<String,Object>>();
+    var status=new AtomicInteger(201);
+    var key=UUID.randomUUID().toString();
+    Path token=directory.resolve("workload-token");
+    Files.writeString(token,UUID.randomUUID().toString());
+    var server=HttpServer.create(new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),0),0);
+    server.createContext("/",exchange->{try{
+      expected.set(json.readValue(exchange.getRequestBody(),new com.fasterxml.jackson.core.type.TypeReference<>(){}));
+      String receiptKey=status.get()==202?"different":key;
+      byte[] response=json.writeValueAsBytes(Map.of("detail",Map.of("incidentKey",receiptKey)));
+      exchange.sendResponseHeaders(status.get()==202?201:status.get(),response.length);
+      exchange.getResponseBody().write(response);
+    }finally{exchange.close();}});
+    server.start();
+    try{
+      var address=new java.net.URI("http",null,server.getAddress().getAddress().getHostAddress(),
+        server.getAddress().getPort(),null,null,null);
+      var client=new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),address.toString(),token.toString());
+      var opening=Map.<String,Object>of("incidentKey",key,"state","OPEN","observedSchemaRef","api-schema:fixture",
+          "previousFingerprint","previous","observedFingerprint","observed","classification","UNKNOWN");
+      client.schemaNotice("edicole",opening);
+      assertThat(expected.get()).containsEntry("observedSchemaRef","api-schema:fixture").containsEntry("detail",opening);
+      status.set(200);
+      client.schemaNotice("edicole",opening);
+      status.set(202);
+      assertThatThrownBy(()->client.schemaNotice("edicole",opening)).hasMessage("ING_SCHEMA_NOTICE_RECEIPT_INVALID");
+    }finally{server.stop(0);}
+  }
 }
