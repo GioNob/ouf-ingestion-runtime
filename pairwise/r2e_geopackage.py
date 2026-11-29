@@ -6,6 +6,7 @@ from urllib.parse import urlparse,parse_qs
 root=pathlib.Path(__file__).resolve().parents[1]
 onboarding=pathlib.Path(os.environ['ONBOARDING_ROOT']).resolve();udp=pathlib.Path(os.environ['UDP_ROOT']).resolve()
 semantic=pathlib.Path(os.environ['SEMANTIC_ROOT']).resolve()
+reader_commit=os.environ['ONBOARDING_F3_SHA']
 evidence=root/'target/r2e-evidence';evidence.mkdir(parents=True,exist_ok=True)
 token=secrets.token_hex(32);human=secrets.token_hex(32);tokenfile=evidence/'workload.token';tokenfile.write_text(token);tokenfile.chmod(0o600)
 processes=[];logs=[];checks=[];ack_allowed=True;calls={'handoff':0,'nondurableResponse':0,'duplicateAck':0,'semantic':0}
@@ -123,7 +124,7 @@ try:
  check('restart_preserves_history',sql('select count(*) from ouf_udp.relationship_revision')==count)
  check('raw_feature_references_verified',sql("select count(*) from ouf_udp.handoff_intake h join ouf_udp.lake_object l on l.lake_object_id=h.source_raw_lake_object_id where l.state='VERIFIED'")=='5')
  (evidence/'human-scenario.json').write_text(json.dumps({'cameraBefore':before,'relationBefore':relation,'cameraAfter':after,'lineage':lineage},indent=2))
- (evidence/'summary.json').write_text(json.dumps({'status':'PASS','checks':checks,'calls':calls,'publisherCommit':os.environ['R2B_PUBLISHER_SHA'],'geoPackageReaderCommit':os.environ.get('R2E_READER_SHA'),'udpCommit':os.environ['R2B_UDP_SHA'],'runtimeCommit':os.environ.get('GITHUB_SHA'),'semanticCommit':os.environ['R2C_SEMANTIC_SHA'],'level':'FOUR_REAL_OWNER_JVM_PROCESSES_POSTGRES_MINIO_WITH_DECLARED_GATEWAY_IDENTITY_FIXTURES','limitations':['2D simple features only; 10 MiB files and 10000 features per layer','No territorial IGM certification; R2d limits unchanged','Browser, production IAM and Gateway deployment remain separate acceptance gates']},indent=2))
+ (evidence/'summary.json').write_text(json.dumps({'status':'PASS','checks':checks,'calls':calls,'publisherCommit':os.environ['R2B_PUBLISHER_SHA'],'geoPackageReaderCommit':reader_commit,'udpCommit':os.environ['R2B_UDP_SHA'],'runtimeCommit':os.environ.get('GITHUB_SHA'),'semanticCommit':os.environ['R2C_SEMANTIC_SHA'],'level':'FOUR_REAL_OWNER_JVM_PROCESSES_POSTGRES_MINIO_WITH_DECLARED_GATEWAY_IDENTITY_FIXTURES','limitations':['2D simple features only; 10 MiB files and 10000 features per layer','No territorial IGM certification; R2d limits unchanged','Browser, production IAM and Gateway deployment remain separate acceptance gates']},indent=2))
 finally:
  diagnostics={}
  for name,query in {'runs':"select coalesce(jsonb_agg(x),'[]'::jsonb) from (select source_id,state,failure_code from ouf_ingestion.ing_run limit 20)x",'udpJobs':"select coalesce(jsonb_agg(x),'[]'::jsonb) from (select state,safe_failure_code from ouf_udp.materialization_job limit 20)x",'checks':None}.items():

@@ -83,6 +83,10 @@ jobs:
             it.comune.trieste.ouf.geopackage.GeoPackageDepthTest ONB_FILE_LIMIT_EXCEEDED
       - name: Verify GeoPackage identity, late target reconciliation and human reads
         run: timeout --signal=TERM --kill-after=20s 10m python3 pairwise/r2e_geopackage.py
+      - name: Verify the R2e summary identifies the tested Onboarding parser
+        run: |
+          reader_commit=$(git -C .pairwise/onboarding-f3 rev-parse HEAD)
+          jq -e --arg commit "$reader_commit" '.geoPackageReaderCommit == $commit' target/r2e-evidence/summary.json
       - name: Print bounded diagnostic evidence
         if: always()
         run: |
