@@ -20,8 +20,9 @@ public class VerticalCursorRepository {
   }
   record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){}
   record State(long confirmed,long last,String cursor,String tail,String epoch,String binding,String block,UUID notice){}
-  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,JsonNode descriptors){}
-  record Pending(String wire,UUID run,long sequence,boolean missingReceipt,boolean supersededPublication){}
+  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema){}
+  record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,boolean inFlight,int attempts){}
+  enum MissingDelivery { DEFERRED, READER_PAUSED, OWNER_PAUSED }
   private record Original(String handoff,String digest){}
   record Admission(VerticalCursorRepository repository,Lease lease,Page page,int index,
       VerticalSourceAdapter.Event event,JsonNode item,Duration retention){}
@@ -84,12 +85,14 @@ public class VerticalCursorRepository {
   }
   public Optional<Page> tail(Lease l,long page){
     return db.sql("""
-      select page_no,run_id,publication_ref,next_index,item_count,has_more,page_body,rendered_schema,fields_sha256,schema_fields::text
+      select page_no,run_id,publication_ref,next_index,item_count,has_more,page_body,rendered_schema,fields_sha256,
+        schema_fields::text,schema_geometry::text
       from ouf_ingestion.api_page where scope_id=:s and page_no=:n
       """).param("s",l.scope).param("n",page).query((rs,n)->new Page(rs.getLong(1),rs.getObject(2,UUID.class),
-        rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),descriptors(rs.getString(10)))).optional();
+        rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),
+        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))))).optional();
   }
-  private JsonNode descriptors(String raw){
+  private JsonNode decodeSchema(String raw){
     try{return raw==null?null:json.readTree(raw);}
     catch(java.io.IOException invalid){throw VerticalSourceAdapter.badPage();}
   }
@@ -207,12 +210,14 @@ public class VerticalCursorRepository {
     if(!readSucceeded(l))return false;
     db.sql("""
       insert into ouf_ingestion.api_page(scope_id,page_no,run_id,publication_ref,from_cursor,next_cursor,has_more,item_count,page_body,
-        position_expires_at,rendered_schema,fields_sha256,schema_fields)
-      values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb))
+        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry)
+      values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb),cast(:geometry as jsonb))
       """).param("s",l.scope).param("n",s.last+1).param("r",l.claim.runId()).param("pub",publication).param("f",from)
         .param("version",page.version()).param("fields",page.fields())
         .param("next",next).param("m",body.get("hasMore").booleanValue()).param("i",body.get("items").size())
-        .param("schema",encode(page.descriptors())).param("body",bytes(body)).param("expires",body.path("positionExpiresAt").textValue()).update();
+        .param("schema",encode(page.schema()==null?null:page.schema().fields()))
+        .param("geometry",encode(page.schema()==null?null:page.schema().geometry()))
+        .param("body",bytes(body)).param("expires",body.path("positionExpiresAt").textValue()).update();
     db.sql("update ouf_ingestion.api_cursor set last_page=last_page+1 where scope_id=:s").param("s",l.scope).update();
     advance(l);
     return true;
@@ -341,20 +346,27 @@ public class VerticalCursorRepository {
     UUID rejected=quarantineItem(a.lease,a.page,a.index,failed,a.event.id(),code,rawRef,evidenceRef);
     return new CanonicalRecordPipeline.Result(failed,null,null,rejected,true);
   }
-  @Transactional public boolean supersededMissing(Lease l,Pending pending){
+  @Transactional public MissingDelivery supersededMissing(Lease l,Pending pending){
     fence(l);
-    UUID owner=db.sql("""
+    // A 404 observed during a live POST does not settle its outcome, even if the lease has since expired.
+    if(pending.inFlight)return MissingDelivery.DEFERRED;
+    var stopped=db.sql("""
       update ouf_ingestion.api_delivery d set stop_code='ING_ACTIVE_PUBLICATION_CHANGED',receipt_ref=null,lease_id=null,
         owner_run=case when r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS','ABORTED') then :reader else d.owner_run end
       from ouf_ingestion.ing_run r where r.run_id=d.owner_run and d.handoff_id=:h and d.run_id=:original
+        and d.attempts=:attempts and d.receipt_ref is not distinct from cast(:receipt as text)
+        and (d.lease_id is null or d.retry_at<=clock_timestamp())
       returning d.owner_run
-      """).param("h",pending.wire).param("original",pending.run).param("reader",l.claim.runId()).query(UUID.class).single();
+      """).param("h",pending.wire).param("original",pending.run).param("reader",l.claim.runId())
+        .param("attempts",pending.attempts).param("receipt",pending.receipt).query(UUID.class).optional();
+    if(stopped.isEmpty())return MissingDelivery.DEFERRED;
+    UUID owner=stopped.get();
     db.sql("select ouf_ingestion.block_handoff(:r)").param("r",owner).query().singleRow();
     db.sql("""
       update ouf_ingestion.api_cursor set block_code='API_DELIVERY_RECONCILIATION',incident_id=i.issue_id
       from ouf_ingestion.runtime_issue i where scope_id=:s and i.run_id=:r and i.issue_code='ING_HANDOFF_BLOCKED'
       """).param("s",l.scope).param("r",owner).update();
-    return owner.equals(l.claim.runId());
+    return owner.equals(l.claim.runId())?MissingDelivery.READER_PAUSED:MissingDelivery.OWNER_PAUSED;
   }
   public boolean draining(Lease l){
     return db.sql("""
@@ -366,7 +378,8 @@ public class VerticalCursorRepository {
   }
   public List<Pending> pending(Lease l){
     return db.sql("""
-      select e.handoff_id,d.run_id,d.sequence_no,d.receipt_ref is null,original.publication_id<>reader.publication_id
+      select e.handoff_id,d.run_id,d.sequence_no,d.receipt_ref,original.publication_id<>reader.publication_id,
+        d.lease_id is not null and d.retry_at>clock_timestamp(),d.attempts
       from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
       join ouf_ingestion.api_cursor c on c.scope_id=e.scope_id
       join ouf_ingestion.ing_run original on original.run_id=d.run_id
@@ -374,7 +387,7 @@ public class VerticalCursorRepository {
       where e.scope_id=:s and e.outcome is null and (d.receipt_ref is not null or original.publication_id<>reader.publication_id)
       order by (d.sequence_no>c.outcome_after) desc,d.sequence_no limit 100
       """).param("s",l.scope).param("r",l.claim.runId()).query((rs,n)->new Pending(rs.getString(1),rs.getObject(2,UUID.class),
-          rs.getLong(3),rs.getBoolean(4),rs.getBoolean(5))).list();
+          rs.getLong(3),rs.getString(4),rs.getBoolean(5),rs.getBoolean(6),rs.getInt(7))).list();
   }
   @Transactional public void inspectedThrough(Lease l,long sequence){
     fence(l);

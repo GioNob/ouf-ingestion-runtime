@@ -73,15 +73,19 @@ public class VerticalPollWorker {
       Optional<RuntimePorts.UdpOutcomePort.Outcome> outcome;
       try{
         outcome=outcomes.read(l.tenant(),b.sourceId(),pending.run(),pending.wire());
-        if(pending.missingReceipt()){
+        if(pending.receipt()==null){
           if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
           cursors.reconcileReceipt(l,pending.wire());
         }
       }
       catch(RuntimePorts.UdpOutcomePort.UnknownHandoff unknown){
-        // §14: UDP has no record of the handoff. Redeliver the immutable first admission.
+        // §14: redelivery of the immutable first admission requires the current publication.
         if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
-        if(pending.supersededPublication())return cursors.supersededMissing(l,pending)?Slice.PAUSED:Slice.BLOCKED_BEFORE;
+        if(pending.supersededPublication())return switch(cursors.supersededMissing(l,pending)){
+          case DEFERRED -> cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
+          case READER_PAUSED -> Slice.PAUSED;
+          case OWNER_PAUSED -> Slice.BLOCKED_BEFORE;
+        };
         cursors.redeliver(l,pending.wire());
         outcome=Optional.empty();
       }
@@ -171,7 +175,7 @@ public class VerticalPollWorker {
       long ordinal=Math.addExact(Math.multiplyExact(page.number(),1024),i);
       var item=items.get(i);
       VerticalSourceAdapter.Event event;
-      try{event=adapter.event(item,page.descriptors(),p,l.tenant(),b,ordinal);}
+      try{event=adapter.event(item,page.schema(),p,l.tenant(),b,ordinal);}
       catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){
         cursors.reject(l,page,i,null,"SCHEMA_INCOMPATIBLE",null);return Slice.BLOCKED;
       }

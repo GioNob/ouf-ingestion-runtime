@@ -24,8 +24,9 @@ class VerticalCursorRuntimeTest {
   @Autowired ObjectMapper json;
   @Autowired org.springframework.transaction.support.TransactionTemplate tx;
   private final String source="cursor-"+UUID.randomUUID(),tenant="fixture-tenant";
-  private final List<Map<String,Object>> schemaFields=List.of(Map.of("name","id","type","string","nullable",false,"description","Key"),
+  private List<Map<String,Object>> schemaFields=List.of(Map.of("name","id","type","string","nullable",false,"description","Key"),
       Map.of("name","name","type","string","nullable",false,"description","Name"));
+  private Map<String,Object> schemaGeometry;
   private String fields;
   private String retainedFrom;
   private final UUID schedule=UUID.randomUUID();
@@ -112,8 +113,11 @@ class VerticalCursorRuntimeTest {
       entry.put("retainedFrom",retainedFrom);
       return new RuntimePorts.SourcePage(toBytes(Map.of("collections",List.of(entry))),null,null);
     }
-    if("SCHEMA".equals(parameters.get("resource")))return new RuntimePorts.SourcePage(toBytes(Map.of(
-        "collection","places","schemaVersion",observed,"fieldsSha256",fields,"fields",schemaFields)),observed,epoch);
+    if("SCHEMA".equals(parameters.get("resource"))){
+      var metadata=new HashMap<>(Map.of("collection","places","schemaVersion",observed,"fieldsSha256",fields,"fields",schemaFields));
+      metadata.put("geometry",schemaGeometry);
+      return new RuntimePorts.SourcePage(toBytes(metadata),observed,epoch);
+    }
     assertThat(parameters).containsEntry("resource","ITEMS").containsEntry("collection","places").containsEntry("mode","CURSOR");
     String token=(String)parameters.get("cursor");
     int position=token==null?0:Integer.parseInt(token.substring(1));
@@ -189,11 +193,15 @@ class VerticalCursorRuntimeTest {
     return e;
   }
   private void deliver(boolean loseAck)throws Exception{
+    deliver(loseAck,()->{});
+  }
+  private void deliver(boolean loseAck,Runnable beforeIntake)throws Exception{
     RuntimePorts.DurableHandoffPort intake=(local,payload,wire)->{
       if(unavailableIntake)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       posts++;
       JsonNode body=json.valueToTree(payload);
       assertThat(body.get("handoffId").textValue()).isEqualTo(wire).matches("api:[a-f0-9]{64}");
+      beforeIntake.run();
       var first=accepted.putIfAbsent(wire,body);
       if(first==null){
         String id=body.at("/sourceIdentity/sourceObjectId").textValue();
@@ -593,6 +601,33 @@ class VerticalCursorRuntimeTest {
           .param("i",state().get("incident_id")).query(String.class).single()).isEqualTo("OPEN");
     }
   }
+  @Test void publicationChangeDuringPostPreservesTheLeaseAndReconcilesTheLateAck()throws Exception{
+    journal.add(List.of(event("in-flight",1,"UPSERT")));
+    UUID run=scheduledPoll();
+    var delivery=db.sql("select lease_id,receipt_ref,stop_code from ouf_ingestion.api_delivery where run_id=:r").param("r",run);
+    deliver(false,()->{
+      var inFlight=delivery.query().singleRow();
+      assertThat(inFlight.get("lease_id")).isNotNull();
+      assertThat(inFlight).containsEntry("receipt_ref",null).containsEntry("stop_code",null);
+      publication=UUID.randomUUID();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s")
+          .param("p",publication).param("s",schedule).update();
+      int requestsBefore404=itemRequests;
+      scheduledPoll(); // UDP still returns 404 while the original POST is in flight.
+      assertThat(delivery.query().singleRow()).isEqualTo(inFlight);
+      assertThat(states.run(run)).containsEntry("state","DRAINING");
+      assertThat(state()).containsEntry("block_code",null).containsEntry("confirmed_page",0L);
+      assertThat(itemRequests).isEqualTo(requestsBefore404);
+    });
+    String wire=accepted.keySet().iterator().next();
+    assertThat(delivery.query().singleRow()).containsEntry("receipt_ref","udp://handoffs/"+wire)
+        .containsEntry("lease_id",null).containsEntry("stop_code",null);
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    scheduledPoll();
+    assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+    assertThat(state()).containsEntry("block_code",null).containsEntry("confirmed_cursor","c1");
+    assertThat(posts).isOne();
+  }
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
   void exhaustedDeliveryNeedsHumanBudgetAndReconcilesOriginalEnvelope(boolean reachedUdp)throws Exception{
@@ -675,6 +710,33 @@ class VerticalCursorRuntimeTest {
     assertThat(lakeEffects).isEmpty();assertThat(posts).isZero();
     assertThat(db.sql("select count(*) from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r using(run_id) where r.source_id=:s and q.blocking and q.reason_code='ING_SCHEMA_INCOMPATIBLE'")
         .param("s",source).query(Integer.class).single()).isOne();
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void geometryTypeMustMatchTheDeclaredPointBeforeRaw(boolean matchingType)throws Exception{
+    schemaFields=List.of(schemaFields.get(0),Map.of("name","location","type","geometry","nullable",false,"description","Location"),
+        schemaFields.get(1));
+    schemaGeometry=Map.of("field","location","type","Point","crs","EPSG:4326");
+    fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    var geometry=matchingType?Map.of("type","Point","coordinates",List.of(12,45)):
+        Map.of("type","Polygon","coordinates",List.of(List.of(List.of(12,45),List.of(13,45),List.of(13,46),List.of(12,45))));
+    var item=event("place",1,"UPSERT");
+    item.put("properties",Map.of("id","place","name","Place","location",geometry));
+    journal.add(List.of(item));
+    UUID run=scheduledPoll();
+    deliver(false);
+    if(matchingType){
+      assertThat(rawWrites).isOne();
+      assertThat(posts).isOne();
+      assertThat(state()).containsEntry("block_code",null);
+    }else{
+      assertThat(rawWrites).isZero();
+      assertThat(lakeEffects).isEmpty();
+      assertThat(posts).isZero();
+      assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
+      assertThat(db.sql("select reason_code from ouf_ingestion.ing_quarantine where run_id=:r and blocking")
+          .param("r",run).query(String.class).single()).isEqualTo("ING_SCHEMA_INCOMPATIBLE");
+    }
   }
   @Test void onlyTheApprovedQuarantineRetriesTheStoredIndex(){
     var bad=event("bad",1,"UPSERT");bad.put("properties",Map.of("id","bad","name",false));

@@ -147,9 +147,9 @@ try {
 
   await start('new');
   const upgradedHistory = await history('new');
-  // task-61g adds V24 (vertical-source-v1 tables) on top of the deployed V23 history, unchanged.
+  // task-61g adds the vertical-source-v1 tables and page geometry on top of the deployed V23 history.
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V23 prefix');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['24']);
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['24', '25']);
   assert.equal(oldHistory.at(-1).version, '23');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
