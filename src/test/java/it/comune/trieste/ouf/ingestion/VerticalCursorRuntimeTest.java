@@ -173,8 +173,11 @@ class VerticalCursorRuntimeTest {
     var adapter=runtime();adapter.worker.poll(adapter,bundle(),claim,claim.runId().toString());
   }
   private void poll(){poll(newRun());}
-  private UUID scheduleRun(){
+  private void makeScheduleDue(){
     db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp() where schedule_id=:s").param("s",schedule).update();
+  }
+  private UUID scheduleRun(){
+    makeScheduleDue();
     return new RunCoordinator(states,id->{assertThat(id).isEqualTo(source);return bundle();},refs->{}).dispatchOne("scheduler").orElseThrow();
   }
   private RunExecutionWorker execution(){
@@ -304,12 +307,15 @@ class VerticalCursorRuntimeTest {
 
   @Test void aTransientPreflightFailureResumesTheSameFirstRun(){
     activations.reconcile(activation(UUID.randomUUID()));
+    // Reconciliation preserves the due date of the pre-created fixture schedule.
+    makeScheduleDue();
     var beforeRestart=new RunCoordinator(states,id->bundle(),refs->{
       throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
     });
     assertThat(beforeRestart.dispatchOne("before-restart")).isEmpty();
     var pending=firstStatus();
-    assertThat(pending).containsEntry("run_state","PREFLIGHT").containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING");
+    assertThat(pending).containsEntry("run_state","PREFLIGHT").containsEntry("reasonCode","SOURCE_API_TIME_ZERO_RUNNING")
+      .containsEntry("error_code","ING_EXECUTION_GATEWAY_UNAVAILABLE");
     assertThat(states.claimDue("before-backoff",Duration.ofMinutes(1))).isEmpty();
     assertThat(scheduleRun()).isEqualTo(pending.get("runId"));
     assertThat(db.sql("select count(*) from ouf_ingestion.ing_run where source_id=:s")
