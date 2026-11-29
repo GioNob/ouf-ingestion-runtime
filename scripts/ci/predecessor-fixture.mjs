@@ -92,7 +92,7 @@ export async function startFixture(dir) {
   let current;
   const vertical = new Map();
   const apiHandoffs = new Map();
-  const cursorTokens = ['after-library', 'after-delta', 'after-return'];
+  const cursorTokens = ['after-library', 'after-delta', 'after-return', 'after-legacy-recovery'];
   function activeVertical(collection) {
     const lane = vertical.get(collection);
     assert.ok(lane);
@@ -176,6 +176,14 @@ export async function startFixture(dir) {
       activeVertical('cantieri').journal.push([{ id: 'return', revision: 1, op: 'UPSERT',
         changedAt: '2026-11-24T10:02:00Z', properties: { id: 'return', name: 'After return' } }]);
     },
+    changeCantieriSchemaAfterReturn() {
+      const lane = activeVertical('cantieri');
+      lane.schemaVersion = 'v2';
+      lane.journal.push([]);
+    },
+    restoreCantieriSchema() {
+      activeVertical('cantieri').schemaVersion = 'v1';
+    },
   };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -231,25 +239,34 @@ export async function startFixture(dir) {
             fieldsSha256: fieldsDigest(fields), next: journal[page] ? cursorTokens[page] : p.cursor,
             hasMore: page + 1 < journal.length, items: journal[page] ?? [] });
         }
-        if (url.pathname === '/api/onboarding/v1/sources/ci-vertical/schema-surveillance') {
+        const noticeSource = url.pathname.match(/^\/api\/onboarding\/v1\/sources\/(ci-vertical(?:-cantieri)?)\/schema-surveillance$/)?.[1];
+        if (noticeSource) {
           const legacy = !Object.hasOwn(body, 'detail');
-          // Model the Gateway compatibility required by the pinned V25 client. The owner still receives the report shape.
-          const report = legacy ? {
-            observedSchemaRef: body.observedSchemaRef ?? body.frozenCheckpointRef,
-            previousFingerprint: body.previousFingerprint,
-            observedFingerprint: body.observedFingerprint ?? body.observedSchema?.fieldsSha256 ?? 'unverified',
-            classification: body.classification ?? 'UNKNOWN',
-            detail: body,
-          } : body;
-          assert.ok(report.observedSchemaRef);
-          assert.ok(report.observedFingerprint);
-          assert.ok(report.classification);
-          assert.match(report.detail.incidentKey, /^ingestion:tenant-a:ci-vertical:[0-9a-f-]{36}$/);
-          assert.ok(['OPEN', 'UPDATE', 'RESOLVED'].includes(report.detail.state));
+          const detail = legacy ? body : body.detail;
+          assert.match(detail.incidentKey, new RegExp(`^ingestion:${tenant}:${noticeSource}:[0-9a-f-]{36}$`));
+          assert.ok(['OPEN', 'UPDATE', 'RESOLVED'].includes(detail.state));
+          let { observedSchemaRef, previousFingerprint, observedFingerprint, classification } = body;
+          // Match the V25 fallback in Gateway's admit_source_api_notice.lua for every notice state.
+          if (legacy && observedSchemaRef === undefined && observedFingerprint === undefined && classification === undefined) {
+            const { schemaVersion, fieldsSha256 } = detail.observedSchema ?? {};
+            const position = detail.frozenCheckpointRef?.match(/^api-position:([A-Za-z0-9_-]{1,128})\/[0-9]+$/);
+            if (!position || typeof schemaVersion !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(schemaVersion)
+                || (fieldsSha256 != null && (typeof fieldsSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fieldsSha256)))) {
+              return reply(400, { code: 'SOURCE_REQUEST_INVALID' });
+            }
+            const evidenceHash = digest(JSON.stringify([schemaVersion, fieldsSha256 ?? null]));
+            observedSchemaRef = `api-schema:${position[1]}/${evidenceHash}`;
+            observedFingerprint = fieldsSha256 ?? `unverified:${evidenceHash}`;
+            classification = 'UNKNOWN';
+          }
+          if (!observedSchemaRef || !observedFingerprint || !['UNCHANGED', 'ADDITIVE', 'BREAKING', 'UNKNOWN'].includes(classification)) {
+            return reply(400, { code: 'SOURCE_REQUEST_INVALID' });
+          }
+          const report = legacy ? { observedSchemaRef, previousFingerprint, observedFingerprint, classification, detail } : body;
           const key = req.headers['idempotency-key'];
           if (legacy) assert.equal(key, undefined);
           else assert.equal(key, 'schema-notice:sha256:' + digest(bodyText));
-          const status = fixture.holdSchemaNotice ? 503 : legacy ? 200 : 201;
+          const status = fixture.holdSchemaNotice ? 503 : 200;
           fixture.schemaNotices.push({ legacy, status, report });
           return reply(status, { detail: { incidentKey: report.detail.incidentKey } });
         }

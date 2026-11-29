@@ -327,12 +327,54 @@ try {
             and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
   });
   assert.deepEqual(returnedNotice.report, retryingNotice.report, 'predecessor changed the pending opening');
+
+  function cantieriNotice(state, incident) {
+    return fixture.schemaNotices.find(n => n.legacy && n.status === 200 && n.report.detail.state === state
+      && (incident ? n.report.detail.incidentKey === incident
+        : n.report.detail.incidentKey.startsWith('ingestion:tenant-a:ci-vertical-cantieri:')));
+  }
+  fixture.changeCantieriSchemaAfterReturn();
+  const legacyOpening = await waitFor('V25 opens a new Cantieri incident in its original wire format', async () => {
+    const opened = cantieriNotice('OPEN');
+    if (!opened) return false;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${opened.report.detail.incidentKey}' and n.delivered_version>0 and not n.stopped
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-return'`) === '1' && opened;
+  });
+  const legacyIncident = legacyOpening.report.detail.incidentKey;
+  const legacyUpdate = await waitFor('V25 delivers UPDATE without advancing the frozen checkpoint', async () => {
+    const updated = cantieriNotice('UPDATE', legacyIncident);
+    if (!updated) return false;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${legacyIncident}' and n.delivered_version>1 and not n.stopped
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-return'`) === '1' && updated;
+  });
+  fixture.restoreCantieriSchema();
+  const legacyResolution = await waitFor('V25 delivers RESOLVED after confirming the recovered page', async () => {
+    const resolved = cantieriNotice('RESOLVED', legacyIncident);
+    if (!resolved) return false;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c using(scope_id)
+      join api_page p on p.scope_id=n.scope_id and p.page_no=n.resume_page
+      where n.incident_key='${legacyIncident}' and n.payload->>'state'='RESOLVED'
+        and n.delivered_version=n.version and not n.stopped and c.notice_id is null
+        and c.confirmed_cursor='after-legacy-recovery' and p.from_cursor='after-return'
+        and p.confirmed_at is not null`) === '1' && resolved;
+  });
+  const { detail: openingDetail, ...openingMetadata } = legacyOpening.report;
+  for (const { report: { detail, ...metadata } } of [legacyOpening, legacyUpdate, legacyResolution]) {
+    for (const field of ['observedSchemaRef', 'observedFingerprint', 'classification']) {
+      assert.equal(Object.hasOwn(detail, field), false, `V25 unexpectedly sent ${field}`);
+    }
+    assert.deepEqual(metadata, openingMetadata);
+    assert.equal(detail.frozenCheckpointRef, openingDetail.frozenCheckpointRef);
+  }
+  assert.equal(legacyResolution.report.detail.reason, 'SCHEMA_RETURNED');
   for (const [table, condition] of Object.entries(evidence)) {
     const after = new Set(JSON.parse(await evidenceRows(table, condition)).map(row => JSON.stringify(row)));
     for (const row of beforeReturn.get(table)) assert.ok(after.has(row), 'predecessor changed retained ' + table + ' evidence');
   }
   await docker('stop', '-t', '35', running);
-  console.log('PASS: predecessor delivers the pending notice through the compatibility fixture, advances Cantieri and preserves the admission gate.');
+  console.log('PASS: predecessor redelivers the pending notice, delivers the V25 notice lifecycle and preserves the admission gate.');
 
   const nextVersion = upgradedHistory.at(-1).version + '.1';
   assert.match(nextVersion, /^\d+(?:\.\d+)+$/);
