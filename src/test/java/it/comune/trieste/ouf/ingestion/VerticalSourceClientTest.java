@@ -46,9 +46,13 @@ class VerticalSourceClientTest {
       }finally{exchange.close();}
     });
     server.start();
-    client=new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),"http://127.0.0.1:"+server.getAddress().getPort(),token.toString());
+    client=gatewayClient(new GatewayPacing(key->null));
   }
   @AfterEach void stop(){server.stop(0);}
+  private ExecutionGatewayClient gatewayClient(GatewayPacing pacing){
+    return new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),
+        "http://127.0.0.1:"+server.getAddress().getPort(),directory.resolve("token").toString(),pacing);
+  }
   private void answer(int status,Object body,Map<String,String> headers)throws Exception{
     reply.set(new Reply(status,body==null?"":body instanceof String s?s:json.writeValueAsString(body),headers));
   }
@@ -87,14 +91,18 @@ class VerticalSourceClientTest {
   @Test void rejectedOccurrenceHasItsOwnIdempotentRequestAndExactDurableReceipt()throws Exception{
     String reference="api-page:"+UUID.randomUUID()+"/2/0",digest="b".repeat(64);
     var evidence=new RuntimePorts.UdpOutcomePort.ConflictEvidence(reference,digest);
+    // Retry-After reaches the cap even with jitter. The 500 ms fallback stays below it.
+    var pacing=new GatewayPacing(Map.of("ouf.ingestion.gateway.handoff-per-minute","120",
+      "ouf.ingestion.gateway.server-wait-max-seconds","1")::get);
+    var conflictClient=gatewayClient(pacing);
     answer(503,"",Map.of("Retry-After","1"));
-    assertThatThrownBy(()->client.reportConflict("src",run,HANDOFF,evidence))
+    assertThatThrownBy(()->conflictClient.reportConflict("src",run,HANDOFF,evidence))
       .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,f->{
         assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         assertThat(f.retryAfter()).contains(Duration.ofSeconds(1));
       });
     answer(200,Map.of("handoffId",HANDOFF,"durable",true,"occurrenceRef",reference,"itemSha256",digest),Map.of());
-    client.reportConflict("src",run,HANDOFF,evidence);
+    conflictClient.reportConflict("src",run,HANDOFF,evidence);
     assertThat(requests).containsExactly("POST /api/internal/v1/handoffs/"+HANDOFF+"/conflicts",
       "POST /api/internal/v1/handoffs/"+HANDOFF+"/conflicts");
     assertThat(conflictKeys).containsExactly(reference,reference);
@@ -103,7 +111,7 @@ class VerticalSourceClientTest {
     assertThat(json.readTree(conflictBodies.getFirst())).isEqualTo(payload);
     assertThat(json.readTree(conflictBodies.getLast())).isEqualTo(payload);
     answer(201,Map.of("handoffId",HANDOFF,"durable",true,"occurrenceRef",reference,"itemSha256","0".repeat(64)),Map.of());
-    assertThatThrownBy(()->client.reportConflict("src",run,HANDOFF,evidence)).hasMessage("ING_UDP_CONFLICT_RECEIPT_INVALID");
+    assertThatThrownBy(()->conflictClient.reportConflict("src",run,HANDOFF,evidence)).hasMessage("ING_UDP_CONFLICT_RECEIPT_INVALID");
   }
   @Test void fetchKeepsBodyHeadersAndTypedErrors()throws Exception{
     answer(200,"{\"items\":[]}",Map.of("X-Ouf-Source-Schema-Version","v1","X-Ouf-Source-Epoch","e1"));
