@@ -76,7 +76,17 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -Dtest=OpenApiReleaseGateTest test
       - name: Build non-root container
-        run: docker build --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime -t ouf-ingestion:${{ github.sha }} . && test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
+        run: |
+          set -euo pipefail
+          image="ouf-ingestion:$GITHUB_SHA"
+          docker build --build-context packaged-application=target \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime \
+            -t "$image" - < Dockerfile
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = "10002:10002"
+          jar_digest="$(sha256sum target/ingestion-runtime-*.jar | cut -d ' ' -f 1)"
+          image_digest="$(docker run --rm --network none --entrypoint sha256sum "$image" /app/app.jar | cut -d ' ' -f 1)"
+          test -n "$jar_digest" && test "$image_digest" = "$jar_digest"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
         env:
