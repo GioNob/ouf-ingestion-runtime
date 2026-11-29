@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 public record PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution,UUID timeZeroReceipt) {
   private static final String PLAINTEXT_FORBIDDEN="ONB_API_PLAINTEXT_FORBIDDEN";
   private static final Set<String> SECRET_FIELDS=Set.of("credential","credentials","password","passwd","secret",
-      "clientsecret","apikey","accesstoken","refreshtoken","bearertoken","authorization","cookie","credentialref");
+      "clientsecret","apikey","token","accesstoken","refreshtoken","bearertoken","authorization","cookie","credentialref");
   private static final Pattern CREDENTIAL_VALUE=Pattern.compile(
     "(?i)^(basic|bearer)\\s+|://[^/?#\\s]+@|[?&](password|secret|api[_-]?key|access[_-]?token|token)=");
   public PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution){

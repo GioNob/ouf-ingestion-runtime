@@ -305,6 +305,45 @@ class VerticalCursorRuntimeTest {
     assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","SOURCE_API_DELTA_COMPLETE");
   }
 
+  @Test void confirmedRevisionResumesAnIncompleteFirstRunAfterSchemaDrift()throws Exception{
+    journal.add(List.of(event("before",1,"UPSERT")));
+    journal.add(List.of(event("after",1,"UPSERT")));
+    var originalPublication=publication;
+    var originalReceipt=UUID.randomUUID();
+    activations.reconcile(activation(originalReceipt));
+    var originalRun=scheduledPoll();
+    observed="revised";
+    poll(runs.claim("schema-drift",Duration.ofMinutes(2)).orElseThrow());
+    var notice=state().get("notice_id");
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_page",0L);
+    activations.reconcile(activation(originalReceipt));
+    assertThat(states.run(originalRun)).containsEntry("state","RUNNING");
+    deliver(true);
+
+    publication=UUID.randomUUID();
+    version=observed;
+    activations.reconcile(activation(null,2));
+    assertThat(states.claimDue("replacement-without-confirmation",Duration.ofMinutes(1))).isEmpty();
+    assertThat(firstStatus()).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED");
+    assertThat(states.run(originalRun)).containsEntry("state","DRAINING");
+
+    activations.reconcile(activation(UUID.randomUUID(),2));
+    var revisedRun=scheduledPoll();
+    assertThat(revisedRun).isNotEqualTo(originalRun);
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("notice_id",notice);
+    poll(runs.claim("revised-page",Duration.ofMinutes(2)).orElseThrow());
+    deliver(false);
+    db.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r").param("r",revisedRun).update();
+    poll(runs.claim("revised-outcome",Duration.ofMinutes(2)).orElseThrow());
+    assertThat(firstStatus()).containsEntry("runId",revisedRun).containsEntry("reasonCode","SOURCE_API_TIME_ZERO_COMPLETE");
+    assertThat(state()).containsEntry("confirmed_cursor","c2").containsEntry("notice_id",null);
+    assertThat(posts).isEqualTo(2);
+    assertThat(outcomeReads).anyMatch(read->read.run().equals(originalRun));
+    assertThat(db.sql("select run_id,receipt_id,checkpoint_ref,completed_at from ouf_ingestion.api_time_zero where publication_id=:p")
+      .param("p",originalPublication).query().singleRow()).containsEntry("run_id",originalRun).containsEntry("receipt_id",originalReceipt)
+      .containsEntry("checkpoint_ref",null).containsEntry("completed_at",null);
+  }
+
   @Test void aTransientPreflightFailureResumesTheSameFirstRun(){
     activations.reconcile(activation(UUID.randomUUID()));
     // Reconciliation preserves the due date of the pre-created fixture schedule.
@@ -326,6 +365,9 @@ class VerticalCursorRuntimeTest {
     return awareness.timeZero(source,publication,human()).getFirst();
   }
   private PublishedActivation activation(UUID receipt){
+    return activation(receipt,1);
+  }
+  private PublishedActivation activation(UUID receipt,long sequence){
     var b=bundle();
     var config=new LinkedHashMap<>(b.configuration());
     var sync=new LinkedHashMap<>(PublishedActivation.map(config,"syncProfile"));
@@ -338,7 +380,7 @@ class VerticalCursorRuntimeTest {
     config.put("extractionProfile",extraction);
     config.put("publishedBundle",Map.of("extractionProfile",extraction));
     var discovered=new ExecutionBundle(b.bundleId(),b.bundleVersion(),b.checksum(),b.sourceId(),"PULL",b.bindingRef(),config);
-    return new PublishedActivation(publication,1,source,tenant,true,false,60,discovered,receipt);
+    return new PublishedActivation(publication,sequence,source,tenant,true,false,60,discovered,receipt);
   }
 
   @Test void fiftyPollsMatchArrivalLedgerAndImmutableHandoffs()throws Exception{

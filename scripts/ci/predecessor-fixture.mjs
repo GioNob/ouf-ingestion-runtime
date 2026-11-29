@@ -92,7 +92,7 @@ export async function startFixture(dir) {
   let current;
   const vertical = new Map();
   const apiHandoffs = new Map();
-  const cursorTokens = ['after-library', 'after-delta'];
+  const cursorTokens = ['after-library', 'after-delta', 'after-return'];
   function activeVertical(collection) {
     const lane = vertical.get(collection);
     assert.ok(lane);
@@ -100,6 +100,7 @@ export async function startFixture(dir) {
   }
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
+    holdSchemaNotice: false, schemaNotices: [],
     publish(sequence, value, latitude) {
       current = publication(sequence, value, latitude);
       return current.envelope.publicationId;
@@ -137,9 +138,6 @@ export async function startFixture(dir) {
       envelope.timeZeroConfirmation ??= { receiptId: randomUUID(), tenantId: tenant, collection,
         publicationRef: b.bundleId + ':' + b.bundleVersion + ':' + b.checksum };
     },
-    disableVertical(collection) {
-      activeVertical(collection).envelope.sourceStatus = 'DISABLED';
-    },
     verticalDelta() {
       const changedAt = '2026-11-24T10:01:00Z';
       activeVertical('cantieri').journal.push([
@@ -168,6 +166,15 @@ export async function startFixture(dir) {
       lane.envelope = { ...metadata, publicationId: randomUUID(), publicationSequence: previous.publicationSequence + 1,
         onboardingVersionId: b.createdFromOnboardingVersion, checksum: b.checksum, bundle: b };
       return lane.envelope.publicationId;
+    },
+    changeEdicoleSchemaBeforeReturn() {
+      const lane = activeVertical('edicole');
+      lane.schemaVersion = 'v3';
+      lane.journal.push([]);
+    },
+    appendCantieriDeltaAfterReturn() {
+      activeVertical('cantieri').journal.push([{ id: 'return', revision: 1, op: 'UPSERT',
+        changedAt: '2026-11-24T10:02:00Z', properties: { id: 'return', name: 'After return' } }]);
     },
   };
   const server = createServer(async (req, res) => {
@@ -225,11 +232,26 @@ export async function startFixture(dir) {
             hasMore: page + 1 < journal.length, items: journal[page] ?? [] });
         }
         if (url.pathname === '/api/onboarding/v1/sources/ci-vertical/schema-surveillance') {
-          assert.ok(body.observedSchemaRef);
-          assert.ok(body.observedFingerprint);
-          assert.ok(body.classification);
-          assert.ok(body.detail.incidentKey);
-          return reply(201, { detail: { incidentKey: body.detail.incidentKey } });
+          const legacy = !Object.hasOwn(body, 'detail');
+          // Model the Gateway compatibility required by the pinned V25 client. The owner still receives the report shape.
+          const report = legacy ? {
+            observedSchemaRef: body.observedSchemaRef ?? body.frozenCheckpointRef,
+            previousFingerprint: body.previousFingerprint,
+            observedFingerprint: body.observedFingerprint ?? body.observedSchema?.fieldsSha256 ?? 'unverified',
+            classification: body.classification ?? 'UNKNOWN',
+            detail: body,
+          } : body;
+          assert.ok(report.observedSchemaRef);
+          assert.ok(report.observedFingerprint);
+          assert.ok(report.classification);
+          assert.match(report.detail.incidentKey, /^ingestion:tenant-a:ci-vertical:[0-9a-f-]{36}$/);
+          assert.ok(['OPEN', 'UPDATE', 'RESOLVED'].includes(report.detail.state));
+          const key = req.headers['idempotency-key'];
+          if (legacy) assert.equal(key, undefined);
+          else assert.equal(key, 'schema-notice:sha256:' + digest(bodyText));
+          const status = fixture.holdSchemaNotice ? 503 : legacy ? 200 : 201;
+          fixture.schemaNotices.push({ legacy, status, report });
+          return reply(status, { detail: { incidentKey: report.detail.incidentKey } });
         }
         if (url.pathname === '/api/semantic/v1/references:resolve-batch') {
           const pins = current.envelope.bundle.semanticReferenceBindings;

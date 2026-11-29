@@ -41,6 +41,14 @@ class PublishedActivationTest {
   e.put("checksum",b.get("checksum"));
   assertThatThrownBy(()->PublishedActivation.decode(e,"tenant-a",JSON)).hasMessage("ONB_API_PLAINTEXT_FORBIDDEN");
  }
+ @Test void rejectsOpaqueTokenInHashedVerticalBundle(){
+  var e=verticalEnvelope();
+  var b=PublishedActivation.map(e,"bundle");
+  b.put("connection",List.of(Map.of("token",UUID.randomUUID().toString())));
+  hash(b);
+  e.put("checksum",b.get("checksum"));
+  assertThatThrownBy(()->PublishedActivation.decode(e,"tenant-a",JSON)).hasMessage("ONB_API_PLAINTEXT_FORBIDDEN");
+ }
  private static Map<String,Object> verticalEnvelope(){
   var e=envelope("edicole",false,1);
   var b=PublishedActivation.map(e,"bundle");

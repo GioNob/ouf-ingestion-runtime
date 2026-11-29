@@ -24,6 +24,7 @@ public class ActivationRepository {
    .param("id",UUID.randomUUID()).param("tenant",a.tenantId()).param("source",a.sourceId()).param("cadence",a.intervalSeconds()).param("state",enabled?"ACTIVE":"DISABLED").param("publication",a.publicationId()).param("sequence",a.sequence()).param("hash",a.execution().checksum()).param("once",a.once()).param("enabled",enabled).param("bundle",encode(a.execution())).param("sync",encode(a.execution().configuration().get("syncProfile"))).update();
   db.sql("update ouf_ingestion.ing_run r set state=case when r.admission_pending then 'PAUSED' else 'FAILED' end,failure_code='ING_ACTIVATION_SUPERSEDED',updated_at=transaction_timestamp() from ouf_ingestion.ing_schedule s where r.schedule_id=s.schedule_id and s.source_id=:source and r.state='PREFLIGHT' and (s.lease_until is null or s.lease_until<=transaction_timestamp()) and (r.publication_id is distinct from s.publication_id or r.bundle_checksum<>s.publication_checksum or not s.publication_enabled)").param("source",a.sourceId()).update();
   db.sql("update ouf_ingestion.ing_partition p set state=r.state from ouf_ingestion.ing_run r where p.run_id=r.run_id and r.source_id=:source and r.state in ('FAILED','PAUSED') and r.failure_code='ING_ACTIVATION_SUPERSEDED' and p.state='PREFLIGHT'").param("source",a.sourceId()).update();
+  if(collection!=null)drainSupersededTimeZero(a,collection);
 
   // Adopt a pre-V21 blocked MANAGED admission lacking a controllable run.
   // The upsert above locks this source and only its exact current publication qualifies.
@@ -47,6 +48,30 @@ public class ActivationRepository {
       db.sql("insert into ouf_ingestion.ing_partition(run_id,partition_key,state) values(:r,'default','PAUSED')").param("r",run).update();
     }
   }
+ }
+ private void drainSupersededTimeZero(PublishedActivation a,String collection){
+  // Keep observing on the original run until discovery installs a replacement.
+  // Preserve the receipt, cursor and deliveries for reconciliation by the new publication.
+  db.sql("""
+    with superseded as (
+      select r.run_id,p.partition_key from ouf_ingestion.ing_schedule s
+      join ouf_ingestion.ing_run r on r.schedule_id=s.schedule_id and r.tenant_id=s.tenant_id and r.source_id=s.source_id
+      join ouf_ingestion.ing_partition p using(run_id)
+      join ouf_ingestion.api_time_zero z on z.run_id=r.run_id
+      join ouf_ingestion.api_cursor c on c.tenant_id=z.tenant_id and c.source_id=z.source_id and c.collection=z.collection
+      where s.tenant_id=:tenant and s.source_id=:source and s.publication_id=:publication
+        and r.publication_id<>s.publication_id and z.collection=:collection and z.completed_at is null
+        and c.block_code='SCHEMA_CHANGED' and p.state=r.state
+        and (r.state='RUNNING' or (r.state='PAUSED' and r.failure_code='ING_ACTIVE_PUBLICATION_CHANGED'))
+      for update of r,p skip locked
+    ), draining as (
+      update ouf_ingestion.ing_partition p set state='DRAINING',retry_at=null,lease_owner=null,lease_until=null
+      from superseded x where p.run_id=x.run_id and p.partition_key=x.partition_key returning p.run_id
+    )
+    update ouf_ingestion.ing_run r set state='DRAINING',failure_code='ING_ACTIVATION_SUPERSEDED',updated_at=clock_timestamp()
+    from draining d where r.run_id=d.run_id
+    """).param("tenant",a.tenantId()).param("source",a.sourceId()).param("publication",a.publicationId())
+    .param("collection",collection).update();
  }
  private void registerTimeZero(PublishedActivation a,String collection){
   db.sql("""

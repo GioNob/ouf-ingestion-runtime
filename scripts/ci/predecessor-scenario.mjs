@@ -279,21 +279,34 @@ try {
     where c.source_id='ci-vertical' and e.source_object_id='suspended' and e.outcome='APPLIED'`), '1');
   assert.equal((await firstRun('ci-vertical', vertical)).runId, edicoleRun);
   const pendingVertical = fixture.publishVertical('pending');
-  fixture.disableVertical('edicole');
-  fixture.disableVertical('cantieri');
-  await waitFor('Freeze the fixture before comparing evidence and testing unconfirmed admission on return', async () =>
-    await sql(`select count(*) from ing_schedule where source_id like 'ci-vertical%' and state='DISABLED'`) === '3');
+  fixture.holdSchemaNotice = true;
+  fixture.changeEdicoleSchemaBeforeReturn();
+  const retryingNotice = await waitFor('Candidate persists a retryable notice while both confirmed collections stay active', async () => {
+    const failed = fixture.schemaNotices.find(n => !n.legacy && n.status === 503 && n.report.detail.state === 'OPEN');
+    if (!failed) return false;
+    const { incidentKey } = failed.report.detail;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${incidentKey}' and n.delivered_version=0 and n.attempts>0 and not n.stopped
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
+        and (select count(*) from ing_schedule where source_id in ('ci-vertical','ci-vertical-cantieri')
+             and state='ACTIVE' and publication_enabled)=2
+        and exists(select 1 from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED')`) === '1' && failed;
+  });
   await docker('stop', '-t', '35', running);
-  async function verticalState() {
-    const snapshot = [];
-    for (const table of ['api_cursor', 'api_page', 'api_event', 'api_delivery', 'api_occurrence', 'api_schema_notice', 'api_time_zero']) {
-      const rows = await sql(`select jsonb_agg(to_jsonb(t) order by to_jsonb(t)) from ${table} t`);
-      assert.ok(rows, table + ' must have candidate writes');
-      snapshot.push(rows);
-    }
-    return snapshot;
+  const evidence = {
+    api_page: 'confirmed_at is not null', api_event: 'outcome is not null', api_delivery: 'receipt_ref is not null',
+    api_occurrence: 'true', api_schema_notice: "payload->>'state'='RESOLVED' and delivered_version=version", api_time_zero: 'true',
+  };
+  function evidenceRows(table, condition) {
+    return sql(`select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)), '[]') from ${table} t where ${condition}`);
   }
-  const beforeReturn = await verticalState();
+  const beforeReturn = new Map();
+  for (const [table, condition] of Object.entries(evidence)) {
+    const rows = JSON.parse(await evidenceRows(table, condition));
+    assert.ok(rows.length, table + ' must have candidate writes');
+    beforeReturn.set(table, rows.map(row => JSON.stringify(row)));
+  }
+  fixture.holdSchemaNotice = false;
   const beforePredecessorDiscovery = await sql("select clock_timestamp()");
   await start('old', true);
   assert.deepEqual(await history('new'), upgradedHistory);
@@ -301,9 +314,25 @@ try {
     await sql(`select count(*) from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED'
       and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
-  assert.deepEqual(await verticalState(), beforeReturn, 'predecessor changed API evidence');
+  fixture.appendCantieriDeltaAfterReturn();
+  const returnedNotice = await waitFor('Predecessor delivers the pending notice and processes the independent collection', async () => {
+    const incident = retryingNotice.report.detail.incidentKey;
+    const delivered = fixture.schemaNotices.find(n => n.legacy && n.status === 200 && n.report.detail.incidentKey === incident);
+    if (!delivered) return false;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${incident}' and n.delivered_version>0 and not n.stopped
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
+        and exists(select 1 from api_cursor b join api_event e using(scope_id)
+          where b.source_id='ci-vertical-cantieri' and b.confirmed_cursor='after-return'
+            and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
+  });
+  assert.deepEqual(returnedNotice.report, retryingNotice.report, 'predecessor changed the pending opening');
+  for (const [table, condition] of Object.entries(evidence)) {
+    const after = new Set(JSON.parse(await evidenceRows(table, condition)).map(row => JSON.stringify(row)));
+    for (const row of beforeReturn.get(table)) assert.ok(after.has(row), 'predecessor changed retained ' + table + ' evidence');
+  }
   await docker('stop', '-t', '35', running);
-  console.log('PASS: predecessor preserves vertical evidence and the unconfirmed publication still has zero runs.');
+  console.log('PASS: predecessor delivers the pending notice through the compatibility fixture, advances Cantieri and preserves the admission gate.');
 
   const nextVersion = upgradedHistory.at(-1).version + '.1';
   assert.match(nextVersion, /^\d+(?:\.\d+)+$/);
