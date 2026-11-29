@@ -46,6 +46,7 @@ public final class GeoPackageReader implements AutoCloseable {
   private static final int MAX_FILE = 10 * MIB;
   private static final int MAX_LAYERS = 64;
   private static final int MAX_COLUMNS = 256;
+  private static final int MAX_METADATA_TEXT_BYTES = 1024;
   private static final int MAX_ROWS = 10_000;
   private static final int MAX_ELEMENTS = 100_000;
   private static final int MAX_DEPTH = 16;
@@ -128,7 +129,6 @@ public final class GeoPackageReader implements AutoCloseable {
       execute("PRAGMA query_only=ON");
       execute("PRAGMA cache_size=-2048");
       execute("PRAGMA mmap_size=0");
-      execute("PRAGMA temp_store=MEMORY");
       requirePragma("trusted_schema", 0);
       requirePragma("query_only", 1);
       requirePragma("application_id", 0x47504b47);
@@ -208,18 +208,22 @@ public final class GeoPackageReader implements AutoCloseable {
             .map(column -> numeric(column, "'integer','real'")).toList()) : "NULL,NULL,NULL,NULL";
     String selectedFilter = selected == null ? "" : " AND table_name COLLATE BINARY=?";
     int limit = selected == null ? MAX_LAYERS + 1 : 2;
-    var entries = new ArrayList<Contents>();
+    var entries = new TreeMap<byte[], Contents>(Arrays::compareUnsigned);
     var names = new HashSet<String>();
+    String nameBytes = "CAST(table_name AS BLOB)";
+    String nameLength = "length(" + nameBytes + ")";
     scan("SELECT CASE WHEN typeof(table_name)='text' THEN table_name END,"
-        + srid + "," + extent + ",length(CAST(table_name AS BLOB))"
+        + srid + "," + extent + "," + nameLength
+        + ",CASE WHEN " + nameLength + "<=" + MAX_METADATA_TEXT_BYTES + " THEN " + nameBytes + " END"
         + " FROM main.gpkg_contents NOT INDEXED WHERE data_type COLLATE BINARY='features'"
-        + selectedFilter + " ORDER BY table_name COLLATE BINARY LIMIT " + limit, selected, r -> {
+        + selectedFilter + " LIMIT " + limit, selected, r -> {
       if (entries.size() == MAX_LAYERS) throw limit("featureTables", false);
       String name = text(r, 1, 7);
       if (name == null || !names.add(name)) throw invalid();
-      entries.add(new Contents(name, integer(r, 2), extent(r)));
+      // Use SQLite's encoded bytes to preserve COLLATE BINARY layer ordinals.
+      entries.put(r.getBytes(8), new Contents(name, integer(r, 2), extent(r)));
     }, false);
-    return entries;
+    return List.copyOf(entries.values());
   }
 
   private Validated validate(Contents entry) {
@@ -330,11 +334,12 @@ public final class GeoPackageReader implements AutoCloseable {
       String name = quote(column.name());
       projection.add("typeof(" + name + "),length(CAST(" + name + " AS BLOB))," + name);
     }
-    var rows = new ArrayList<Map<String, Object>>();
+    // Ordering after the row checks keeps wide projections out of SQLite's native sorter.
+    var rows = new TreeMap<Long, Map<String, Object>>();
     scan("SELECT " + String.join(",", projection) + " FROM main." + quote(layer.name())
-        + " ORDER BY " + quote(layer.primaryKey()) + " LIMIT " + (maxRows + 1), null, r -> {
+        + " NOT INDEXED LIMIT " + (maxRows + 1), null, r -> {
       if (rows.size() == maxRows) throw limit("features", true);
-      budget.reserve(192L + 80L * layer.columns().size());
+      budget.reserve(256L + 80L * layer.columns().size());
       var values = new LinkedHashMap<String, Object>();
       int index = 1;
       for (var column : layer.columns()) {
@@ -347,15 +352,15 @@ public final class GeoPackageReader implements AutoCloseable {
           value = Map.of("crs", layer.crs(), "geoJson", geo);
         } else {
           value = attribute(r, index, maxCellChars);
-          if (column.primaryKey() && (!(value instanceof Integer || value instanceof Long)
-              || !rows.isEmpty() && value.equals(rows.getLast().get(column.name())))) throw reject(PRIMARY_KEY);
         }
+        if (column.primaryKey() && !(value instanceof Integer || value instanceof Long)) throw reject(PRIMARY_KEY);
         values.put(column.name(), value);
         index += 3;
       }
-      rows.add(Collections.unmodifiableMap(values));
+      long key = ((Number) values.get(layer.primaryKey())).longValue();
+      if (rows.putIfAbsent(key, Collections.unmodifiableMap(values)) != null) throw reject(PRIMARY_KEY);
     }, true);
-    return List.copyOf(rows);
+    return List.copyOf(rows.values());
   }
 
   private Object attribute(ResultSet r, int index, int maxCellChars) throws SQLException {
@@ -408,7 +413,7 @@ public final class GeoPackageReader implements AutoCloseable {
 
   private String text(ResultSet r, int index, int lengthIndex) throws SQLException {
     long length = r.getLong(lengthIndex);
-    if (length > 1024) throw limit("metadataTextBytes", true);
+    if (length > MAX_METADATA_TEXT_BYTES) throw limit("metadataTextBytes", true);
     budget.reserve(96 + 8 * length);
     return r.getString(index);
   }
@@ -419,19 +424,19 @@ public final class GeoPackageReader implements AutoCloseable {
     scan("SELECT 1 FROM pragma_table_list(?) WHERE schema='main' AND name=?1 AND type='table'", name,
         r -> found[0] = true, true);
     if (!found[0]) return Optional.empty();
-    var columns = new ArrayList<Column>();
+    var columns = new TreeMap<Integer, Column>();
     boolean[] hidden = {false};
-    scan("SELECT name,type,\"notnull\",pk,hidden,length(CAST(name AS BLOB)),length(CAST(type AS BLOB))"
-        + " FROM pragma_table_xinfo(?,'main') ORDER BY cid LIMIT " + (MAX_COLUMNS + 1), name, r -> {
+    scan("SELECT name,type,\"notnull\",pk,hidden,length(CAST(name AS BLOB)),length(CAST(type AS BLOB)),cid"
+        + " FROM pragma_table_xinfo(?,'main') LIMIT " + (MAX_COLUMNS + 1), name, r -> {
       if (columns.size() == MAX_COLUMNS) throw limit("columns", true);
       budget.reserve(96);
       String column = text(r, 1, 6);
       if (!identifier(column)) throw reject(INVALID);
       int pk = r.getInt(4);
       hidden[0] |= r.getInt(5) != 0;
-      columns.add(new Column(column, text(r, 2, 7), r.getInt(3) == 0 && pk == 0, pk > 0));
+      columns.put(r.getInt(8), new Column(column, text(r, 2, 7), r.getInt(3) == 0 && pk == 0, pk > 0));
     }, true);
-    return Optional.of(new Table(List.copyOf(columns), hidden[0]));
+    return Optional.of(new Table(List.copyOf(columns.values()), hidden[0]));
   }
 
   private static boolean identifier(String name) {
@@ -542,7 +547,7 @@ public final class GeoPackageReader implements AutoCloseable {
         if (envelope == 1) {
           for (int i = 0; i < 4; i++) finite(input.getDouble());
         }
-        var geometry = (Map<String, Object>) wkb(0, 0, true);
+        var geometry = (Map<String, Object>) wkb(1, 0, true);
         if (input.hasRemaining()) throw reject(INVALID);
         budget.check();
         return geometry;
@@ -562,7 +567,7 @@ public final class GeoPackageReader implements AutoCloseable {
       if ((type & 0xc0000000) != 0 || type / 1000 >= 1 && type / 1000 <= 3 && type % 1000 >= 1
           && type % 1000 <= 7) throw reject(DIMENSIONS);
       if (type < 1 || type > 7 || expected != 0 && expected != type) throw reject(INVALID);
-      if (depth == 0) rootType = type;
+      if (depth == 1) rootType = type;
       Object payload = switch (type) {
         case 1 -> {
           consume(1);

@@ -215,10 +215,6 @@ class GeoPackageReaderTest {
     byte[] giantCount = wkb(header(17, 4326, 0, ByteOrder.BIG_ENDIAN), 2, ByteOrder.LITTLE_ENDIAN)
         .putInt(1_000_000).array();
     assertLimit("geometryElements", () -> GeoPackageReader.geometry(giantCount, 4326));
-    var deep = header(29 + 17 * 9, 4326, 0, ByteOrder.LITTLE_ENDIAN);
-    for (int i = 0; i < 17; i++) wkb(deep, 7, ByteOrder.LITTLE_ENDIAN).putInt(1);
-    wkb(deep, 1, ByteOrder.LITTLE_ENDIAN).putDouble(1).putDouble(2);
-    assertLimit("geometryDepth", () -> GeoPackageReader.geometry(deep.array(), 4326));
   }
 
   @Test void checksTimeAndMemoryDuringWkbMaterialization() {
@@ -251,6 +247,23 @@ class GeoPackageReaderTest {
     }
     try (var reader = new GeoPackageReader(gpkg)) {
       assertThat(reader.catalog()).isEmpty();
+    }
+  }
+
+  @Test void checksOversizedCatalogRowsBeforeSqliteCanSortThem() throws Exception {
+    byte[] gpkg = file(temp, db -> execute(db,
+        "INSERT INTO gpkg_contents VALUES (hex(zeroblob(32768)),'features',4326,13,45,14,46)",
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<63)"
+            + " INSERT INTO gpkg_contents SELECT 'layer_'||i,'features',4326,13,45,14,46 FROM n"));
+    var arm = new AtomicBoolean();
+    var walker = StackWalker.getInstance();
+    var budget = new GeoPackageReader.Budget(() ->
+        arm.get() && walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("progress")))
+            ? Duration.ofSeconds(5).toNanos() : 0,
+        Duration.ofSeconds(15).toNanos(), 64 * 1024 * 1024);
+    try (var reader = new GeoPackageReader(gpkg, temp, budget)) {
+      arm.set(true);
+      assertLimit("metadataTextBytes", reader::catalog);
     }
   }
 

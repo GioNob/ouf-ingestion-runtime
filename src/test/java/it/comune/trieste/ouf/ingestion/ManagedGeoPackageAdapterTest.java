@@ -35,6 +35,21 @@ class ManagedGeoPackageAdapterTest {
     assertThat(first.get(0).provenance()).containsEntry("layer","cameras").containsKey("contentHash");
     assertThat(ManagedGeoPackageAdapter.identity("src","cabinets",Map.of("code","CAM-1"),List.of("code"))).isNotEqualTo(first.get(0).sourceObjectId());
   }
+  @Test void interruptedReadCanResumeFromTheSameCheckpoint() throws Exception {
+    var checkpoint = Map.<String,Object>of("ordinal", 1);
+    Thread.currentThread().interrupt();
+    try {
+      assertThatThrownBy(() -> read("cameras", checkpoint))
+          .isInstanceOfSatisfying(AdapterSpi.AdapterException.class, e -> {
+            assertThat(e.code()).isEqualTo("ING_GPKG_CANCELLED");
+            assertThat(e.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+          });
+      assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    } finally {
+      Thread.interrupted();
+    }
+    assertThat(read("cameras", checkpoint)).containsExactly(read("cameras", Map.of()).getLast());
+  }
   @Test void lengthEncodingPreventsCompositeDelimiterCollisions(){
     String a=ManagedGeoPackageAdapter.identity("s","l",Map.of("a","x\u001fb=y","b","z"),List.of("a","b"));
     String b=ManagedGeoPackageAdapter.identity("s","l",Map.of("a","x","b","y\u001fb=z"),List.of("a","b"));assertThat(a).isNotEqualTo(b);

@@ -34,6 +34,7 @@ public final class ManagedGeoPackageAdapter implements AdapterSpi {
         records.add(new SourceRecord(id,records.size()+1,row,Map.of("managedObjectRef",bundle.bindingRef(),"contentHash",hash,"layer",layerName,"featureId",row.get(layer.primaryKey()),"geometryColumn",layer.geometryColumn(),"sourceCrs",layer.crs(),"srsId",layer.srsId())));
       }
     }catch(GeoPackageReader.ReadFailure e){
+      if("GPKG_CANCELLED".equals(e.code()))throw error("ING_GPKG_CANCELLED",ErrorClass.TRANSIENT_SOURCE);
       if(e.isClassificationFailure())throw error("ING_MANAGED_GPKG_"+e.code(),ErrorClass.DATA);
       if("concurrentReads".equals(e.exceededLimit()))throw error("ING_GPKG_CONCURRENCY_LIMIT",ErrorClass.TRANSIENT_SOURCE);
       throw error("ING_GPKG_INVALID_OR_UNSUPPORTED",ErrorClass.DATA);
