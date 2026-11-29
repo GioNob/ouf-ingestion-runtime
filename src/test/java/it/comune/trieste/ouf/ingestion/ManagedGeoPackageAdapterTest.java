@@ -1,11 +1,31 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.*;
+import it.comune.trieste.ouf.geopackage.GeoPackageFixtures;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class ManagedGeoPackageAdapterTest {
+  @TempDir Path temp;
+
+  @Test void rejectsOnlyTheSelectedLayerAndReportsItsClassification() throws Exception {
+    for (boolean rejectedFirst : List.of(true, false)) {
+      byte[] bytes = GeoPackageFixtures.mixed(temp, rejectedFirst);
+      String valid = rejectedFirst ? "z_valid" : "a_valid";
+      String rejected = rejectedFirst ? "a_rejected" : "z_rejected";
+      var rows = read(bytes, Map.of(), Map.of("layer", valid, "identityFields", List.of("fid")));
+      assertThat(rows).extracting(row -> row.provenance().get("featureId")).containsExactly(4, 19);
+      assertThatThrownBy(() -> read(bytes, Map.of(), Map.of("layer", rejected)))
+          .isInstanceOfSatisfying(AdapterSpi.AdapterException.class, e -> {
+            assertThat(e.code()).isEqualTo("ING_MANAGED_GPKG_GPKG_PRIMARY_KEY_INVALID");
+            assertThat(e.errorClass()).isEqualTo(AdapterSpi.ErrorClass.DATA);
+          });
+    }
+  }
+
   @Test void stableFeatureKeysSurviveReloadAndResumeWhileLayersRemainSeparate()throws Exception{
     var first=read("cameras",Map.of());var reload=read("cameras-reloaded",Map.of());
     assertThat(first.get(0).sourceObjectId()).isEqualTo(reload.get(1).sourceObjectId());
@@ -26,7 +46,12 @@ class ManagedGeoPackageAdapterTest {
     return read(fixture,checkpoint,Map.of());
   }
   private List<AdapterSpi.SourceRecord> read(String fixture,Map<String,Object> checkpoint,Map<String,Object> changes)throws Exception{
-    byte[] bytes=getClass().getResourceAsStream("/geopackage/"+fixture+".gpkg").readAllBytes();String hash="sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    try (var input = getClass().getResourceAsStream("/geopackage/" + fixture + ".gpkg")) {
+      return read(input.readAllBytes(), checkpoint, changes);
+    }
+  }
+  private List<AdapterSpi.SourceRecord> read(byte[] bytes,Map<String,Object> checkpoint,Map<String,Object> changes)throws Exception{
+    String hash="sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     var config=new LinkedHashMap<String,Object>(Map.<String,Object>of("expectedSize",bytes.length,"expectedHash",hash,"layer","cameras","sourceCrs","EPSG:4326","geometryColumn","geom","identityFields",List.of("code"),"maxRows",100,"maxCellChars",1000));config.putAll(changes);
     var adapter=new ManagedGeoPackageAdapter((ref,size,expected)->bytes);
     var bundle=new ExecutionBundle("b","1","checksum","src","INTERNAL_MANAGED_GEOPACKAGE","object://fixture",config);var rows=new ArrayList<AdapterSpi.SourceRecord>();
