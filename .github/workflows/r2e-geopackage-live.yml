@@ -19,6 +19,7 @@ jobs:
       UDP_ROOT: ${{ github.workspace }}/.pairwise/udp
       R2B_PUBLISHER_SHA: 808b717ed4bddeb7e6b22ec42dfb32095464ed2c
       R2B_UDP_SHA: 933443ca5484cd4ca9b08d67227860938148ea1b
+      R2E_READER_SHA: 2e2254f2620033773842c77565c2ecc7f3a19781
       OUF_R2E_INPUT: ${{ github.workspace }}/src/test/resources/geopackage/cameras.gpkg
       OUF_R2E_INPUT_RELOADED: ${{ github.workspace }}/src/test/resources/geopackage/cameras-reloaded.gpkg
       PGPASSWORD: ci-only-password
@@ -30,8 +31,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-source-onboarding
-          ref: 808b717ed4bddeb7e6b22ec42dfb32095464ed2c
+          ref: ${{ env.R2B_PUBLISHER_SHA }}
           path: .pairwise/onboarding
+      - name: Check out the shared R2e reader revision
+        uses: actions/checkout@v4
+        with:
+          repository: GioNob/ouf-ingestion-runtime
+          ref: ${{ env.R2E_READER_SHA }}
+          path: .pairwise/geopackage-reader
+          sparse-checkout: src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java
+          sparse-checkout-cone-mode: false
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-udp-object-resolution
@@ -44,6 +53,10 @@ jobs:
           path: .pairwise/semantic
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '21', cache: maven}
+      - name: Install the shared reader in the pinned R2e publisher
+        run: |
+          reader=src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java
+          cp ".pairwise/geopackage-reader/$reader" ".pairwise/onboarding/$reader"
       - name: Verify profiler and adapter parser parity
         run: cmp src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java .pairwise/onboarding/src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java
       - name: Start real object storage
