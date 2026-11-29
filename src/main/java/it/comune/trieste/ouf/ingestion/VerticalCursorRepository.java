@@ -785,8 +785,9 @@ public class VerticalCursorRepository {
     if(matches.size()!=1)throw lost();
     var c=matches.getFirst();
     UUID scope=(UUID)c.get("scope_id");
+    String sourceId=(String)c.get("source_id");
     var resource=new ResourceContext("run",run.toString(),actor.tenantId(),null,
-      Map.of("module","INGESTION","sourceRef",c.get("source_id"),"jobRef",run.toString()));
+      Map.of("module","INGESTION","sourceRef",sourceId,"jobRef",run.toString()));
     requireRecoveryGrant(actor,policy,resource);
     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
       @Override public void beforeCommit(boolean readOnly){requireRecoveryGrant(actor,policy,resource);}
