@@ -38,14 +38,14 @@ public class VerticalNoticeDispatcher {
     var notice=db.sql("""
       with candidate as (
         select n.notice_id,c.source_id from ouf_ingestion.api_schema_notice n join ouf_ingestion.api_cursor c using(scope_id)
-        where not stopped and delivered_version<version and (retry_at is null or retry_at<=clock_timestamp())
-          and attempts<128 and (started_at is null or started_at+interval '24 hours'>clock_timestamp())
+        where not n.stopped and n.delivered_version<n.version and (n.retry_at is null or n.retry_at<=clock_timestamp())
+          and n.attempts<128 and (n.started_at is null or n.started_at+interval '24 hours'>clock_timestamp())
           and exists(select 1 from ouf_ingestion.ing_schedule s where s.source_id=c.source_id and s.tenant_id=c.tenant_id
             and s.publication_enabled and s.discovery_verified_at+interval '5 minutes'>clock_timestamp())
         order by n.retry_at nulls first,n.notice_id for update of n skip locked limit 1
       )
-      update ouf_ingestion.api_schema_notice n set started_at=coalesce(started_at,clock_timestamp()),
-        attempts=attempts+1,retry_at=clock_timestamp()+interval '30 seconds'
+      update ouf_ingestion.api_schema_notice n set started_at=coalesce(n.started_at,clock_timestamp()),
+        attempts=n.attempts+1,retry_at=clock_timestamp()+interval '30 seconds'
       from candidate c where n.notice_id=c.notice_id
       returning n.notice_id,n.version,n.delivered_version,n.attempts,c.source_id,
         (case when n.delivered_version=0 then n.open_payload else n.payload end)::text
