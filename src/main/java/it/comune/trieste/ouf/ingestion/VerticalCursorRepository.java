@@ -21,7 +21,7 @@ public class VerticalCursorRepository {
   record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){}
   record State(long confirmed,long last,String cursor,String tail,String epoch,String binding,String block,UUID notice){}
   record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema){}
-  record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,boolean inFlight,int attempts){}
+  record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,int attempts){}
   enum MissingDelivery { DEFERRED, READER_PAUSED, OWNER_PAUSED }
   private record Original(String handoff,String digest){}
   record Admission(VerticalCursorRepository repository,Lease lease,Page page,int index,
@@ -150,7 +150,7 @@ public class VerticalCursorRepository {
       """).param("r",l.claim.runId()).param("i",UUID.randomUUID()).param("s",l.scope).update()==1)pauseRead(l);
     return changed==1;
   }
-  @Transactional public void transientFailure(Lease l,String code,Duration wait){
+  @Transactional public boolean transientFailure(Lease l,String code,Duration wait){
     fence(l);
     int attempts=db.sql("select retry_attempts from ouf_ingestion.api_cursor where scope_id=:s").param("s",l.scope).query(Integer.class).single();
     long delay=RetryPolicy.delay(attempts,0,wait);
@@ -164,7 +164,10 @@ public class VerticalCursorRepository {
     if("RETRY_EXHAUSTED".equals(state(l).block())){
       db.sql("update ouf_ingestion.api_cursor set exhausted_run=:r where scope_id=:s").param("s",l.scope).param("r",l.claim.runId()).update();
       pauseRead(l);
-    }else issue(l,code.replaceFirst("^ING_",""));
+      return false;
+    }
+    issue(l,code.replaceFirst("^ING_",""));
+    return true;
   }
   @Transactional public boolean withinReadBudget(Lease l){
     fence(l);
@@ -348,17 +351,16 @@ public class VerticalCursorRepository {
   }
   @Transactional public MissingDelivery supersededMissing(Lease l,Pending pending){
     fence(l);
-    // A 404 observed during a live POST does not settle its outcome, even if the lease has since expired.
-    if(pending.inFlight)return MissingDelivery.DEFERRED;
+    // A claimed POST can still reach UDP after its local lease expires.
+    if(pending.attempts>0 || pending.receipt!=null)return MissingDelivery.DEFERRED;
     var stopped=db.sql("""
-      update ouf_ingestion.api_delivery d set stop_code='ING_ACTIVE_PUBLICATION_CHANGED',receipt_ref=null,lease_id=null,
+      update ouf_ingestion.api_delivery d set stop_code='ING_ACTIVE_PUBLICATION_CHANGED',lease_id=null,
         owner_run=case when r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS','ABORTED') then :reader else d.owner_run end
       from ouf_ingestion.ing_run r where r.run_id=d.owner_run and d.handoff_id=:h and d.run_id=:original
-        and d.attempts=:attempts and d.receipt_ref is not distinct from cast(:receipt as text)
-        and (d.lease_id is null or d.retry_at<=clock_timestamp())
+        and d.attempts=0 and d.receipt_ref is null
       returning d.owner_run
       """).param("h",pending.wire).param("original",pending.run).param("reader",l.claim.runId())
-        .param("attempts",pending.attempts).param("receipt",pending.receipt).query(UUID.class).optional();
+        .query(UUID.class).optional();
     if(stopped.isEmpty())return MissingDelivery.DEFERRED;
     UUID owner=stopped.get();
     db.sql("select ouf_ingestion.block_handoff(:r)").param("r",owner).query().singleRow();
@@ -367,6 +369,11 @@ public class VerticalCursorRepository {
       from ouf_ingestion.runtime_issue i where scope_id=:s and i.run_id=:r and i.issue_code='ING_HANDOFF_BLOCKED'
       """).param("s",l.scope).param("r",owner).update();
     return owner.equals(l.claim.runId())?MissingDelivery.READER_PAUSED:MissingDelivery.OWNER_PAUSED;
+  }
+  @Transactional public boolean retryMissing(Lease l,Pending pending){
+    // Resume the bounded outcome scan at this same handoff, including after a restart.
+    inspectedThrough(l,pending.sequence-1);
+    return transientFailure(l,"UDP_HANDOFF_NOT_FOUND",null);
   }
   public boolean draining(Lease l){
     return db.sql("""
@@ -378,8 +385,7 @@ public class VerticalCursorRepository {
   }
   public List<Pending> pending(Lease l){
     return db.sql("""
-      select e.handoff_id,d.run_id,d.sequence_no,d.receipt_ref,original.publication_id<>reader.publication_id,
-        d.lease_id is not null and d.retry_at>clock_timestamp(),d.attempts
+      select e.handoff_id,d.run_id,d.sequence_no,d.receipt_ref,original.publication_id<>reader.publication_id,d.attempts
       from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
       join ouf_ingestion.api_cursor c on c.scope_id=e.scope_id
       join ouf_ingestion.ing_run original on original.run_id=d.run_id
@@ -387,7 +393,7 @@ public class VerticalCursorRepository {
       where e.scope_id=:s and e.outcome is null and (d.receipt_ref is not null or original.publication_id<>reader.publication_id)
       order by (d.sequence_no>c.outcome_after) desc,d.sequence_no limit 100
       """).param("s",l.scope).param("r",l.claim.runId()).query((rs,n)->new Pending(rs.getString(1),rs.getObject(2,UUID.class),
-          rs.getLong(3),rs.getString(4),rs.getBoolean(5),rs.getBoolean(6),rs.getInt(7))).list();
+          rs.getLong(3),rs.getString(4),rs.getBoolean(5),rs.getInt(6))).list();
   }
   @Transactional public void inspectedThrough(Lease l,long sequence){
     fence(l);

@@ -82,7 +82,7 @@ public class VerticalPollWorker {
         // §14: redelivery of the immutable first admission requires the current publication.
         if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
         if(pending.supersededPublication())return switch(cursors.supersededMissing(l,pending)){
-          case DEFERRED -> cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
+          case DEFERRED -> cursors.retryMissing(l,pending)?Slice.MORE:Slice.BLOCKED;
           case READER_PAUSED -> Slice.PAUSED;
           case OWNER_PAUSED -> Slice.BLOCKED_BEFORE;
         };
@@ -161,10 +161,8 @@ public class VerticalPollWorker {
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
     if(f.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)return block(l,f.safeCode().replaceFirst("^ING_",""));
-    cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null));
-    if("RETRY_EXHAUSTED".equals(cursors.state(l).block()))return Slice.BLOCKED;
     // The scope owns this incident across runs. claim() wakes this partition at the durable retry_at.
-    return Slice.MORE;
+    return cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null))?Slice.MORE:Slice.BLOCKED;
   }
   private Slice processPage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalCursorRepository.Page page,String correlation,long deadline){

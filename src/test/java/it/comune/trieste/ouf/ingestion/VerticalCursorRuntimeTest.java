@@ -37,6 +37,8 @@ class VerticalCursorRuntimeTest {
   private final List<List<Map<String,Object>>> journal=new ArrayList<>();
   private final List<String> requests=new ArrayList<>();
   private final Map<String,RuntimePorts.UdpOutcomePort.Outcome> udp=new LinkedHashMap<>();
+  private record OutcomeRead(UUID run,String handoff){}
+  private final List<OutcomeRead> outcomeReads=new ArrayList<>();
   private final Map<String,Long> revisions=new HashMap<>();
   private final Map<String,Boolean> retired=new HashMap<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
@@ -153,6 +155,7 @@ class VerticalCursorRuntimeTest {
     }
     var worker=new VerticalPollWorker(storage,runs,states,pipe,(t,s,r,h)->{
       assertThat(t).isEqualTo(tenant);assertThat(s).isEqualTo(source);
+      outcomeReads.add(new OutcomeRead(r,h));
       if(lostByUdp.contains(h) || !accepted.containsKey(h))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
       return Optional.ofNullable(udp.get(h));
     });
@@ -237,6 +240,15 @@ class VerticalCursorRuntimeTest {
   }
   private Map<String,Object> state(){
     return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s").param("s",source).query().singleRow();
+  }
+  private void makeReadDue(){
+    db.sql("update ouf_ingestion.api_cursor set retry_at=clock_timestamp() where source_id=:s")
+        .param("s",source).update();
+  }
+  private void replacePublication(){
+    publication=UUID.randomUUID();
+    db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s")
+        .param("p",publication).param("s",schedule).update();
   }
   private int occurrences(){
     return db.sql("select count(*) from ouf_ingestion.api_occurrence o join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
@@ -582,9 +594,7 @@ class VerticalCursorRuntimeTest {
   void publicationChangeReconcilesOldIntakeWithoutSendingUnderOldAuthority(boolean lostAck)throws Exception{
     journal.add(List.of(event("original",1,"UPSERT")));UUID run=scheduledPoll();
     if(lostAck)deliver(true);
-    publication=UUID.randomUUID();
-    db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s")
-        .param("p",publication).param("s",schedule).update();
+    replacePublication();
     scheduledPoll();deliver(false);
     if(lostAck){
       assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
@@ -601,31 +611,103 @@ class VerticalCursorRuntimeTest {
           .param("i",state().get("incident_id")).query(String.class).single()).isEqualTo("OPEN");
     }
   }
-  @Test void publicationChangeDuringPostPreservesTheLeaseAndReconcilesTheLateAck()throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"false,false","false,true","true,false","true,true"})
+  void publicationChangeDuringPostReconcilesIntakeThenOutcome(boolean expiredBeforeGet,boolean loseAck)throws Exception{
     journal.add(List.of(event("in-flight",1,"UPSERT")));
     UUID run=scheduledPoll();
-    var delivery=db.sql("select lease_id,receipt_ref,stop_code from ouf_ingestion.api_delivery where run_id=:r").param("r",run);
-    deliver(false,()->{
+    var delivery=db.sql("select handoff_id,attempts,lease_id,receipt_ref,stop_code from ouf_ingestion.api_delivery where run_id=:r").param("r",run);
+    String wire=(String)delivery.query().singleRow().get("handoff_id");
+    var read=new OutcomeRead(run,wire);
+    deliver(loseAck,()->{
+      replacePublication();
+      if(expiredBeforeGet)db.sql("update ouf_ingestion.api_delivery set retry_at=clock_timestamp()-interval '1 second' where run_id=:r")
+          .param("r",run).update();
       var inFlight=delivery.query().singleRow();
       assertThat(inFlight.get("lease_id")).isNotNull();
-      assertThat(inFlight).containsEntry("receipt_ref",null).containsEntry("stop_code",null);
-      publication=UUID.randomUUID();
-      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s")
-          .param("p",publication).param("s",schedule).update();
-      int requestsBefore404=itemRequests;
-      scheduledPoll(); // UDP still returns 404 while the original POST is in flight.
+      assertThat(inFlight).containsEntry("attempts",1).containsEntry("receipt_ref",null).containsEntry("stop_code",null);
+      UUID reader=scheduledPoll(); // The original POST has yet to reach UDP.
+      assertThat(state()).containsEntry("retry_run",reader).containsEntry("retry_attempts",1)
+          .containsEntry("block_code",null).containsEntry("confirmed_page",0L);
+      assertThat(execution().executeOne("restarted-before-retry")).isEmpty();
+      assertThat(outcomeReads).containsExactly(read);
       assertThat(delivery.query().singleRow()).isEqualTo(inFlight);
       assertThat(states.run(run)).containsEntry("state","DRAINING");
-      assertThat(state()).containsEntry("block_code",null).containsEntry("confirmed_page",0L);
-      assertThat(itemRequests).isEqualTo(requestsBefore404);
+      assertThat(itemRequests).isOne();
     });
-    String wire=accepted.keySet().iterator().next();
+    assertThat(delivery.query().singleRow()).containsEntry("receipt_ref",expiredBeforeGet || loseAck?null:"udp://handoffs/"+wire);
+    deliver(false);
+    assertThat(posts).isOne();
+    var definitive=udp.remove(wire);
+    assertThat(definitive).isEqualTo(RuntimePorts.UdpOutcomePort.Outcome.APPLIED);
+    UUID reader=(UUID)state().get("retry_run");
+    makeReadDue();
+    assertThat(execution().executeOne("restarted-at-retry")).contains(reader);
     assertThat(delivery.query().singleRow()).containsEntry("receipt_ref","udp://handoffs/"+wire)
         .containsEntry("lease_id",null).containsEntry("stop_code",null);
-    assertThat(state()).containsEntry("confirmed_page",0L);
+    assertThat(outcomeReads).containsExactly(read,read);
+    assertThat(state()).containsEntry("confirmed_page",0L).containsEntry("confirmed_cursor",null);
+    udp.put(wire,definitive);
     scheduledPoll();
+    assertThat(outcomeReads).containsExactly(read,read,read);
     assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
     assertThat(state()).containsEntry("block_code",null).containsEntry("confirmed_cursor","c1");
+    assertThat(posts).isOne();
+  }
+  @Test void claimedDeliveryThatNeverReachedUdpStopsReadingAtTheDeadline()throws Exception{
+    journal.add(List.of(event("unreceived",1,"UPSERT")));
+    UUID original=scheduledPoll();
+    unavailableIntake=true;deliver(true);
+    String wire=db.sql("select handoff_id from ouf_ingestion.api_delivery where run_id=:r and attempts=1 and receipt_ref is null")
+        .param("r",original).query(String.class).single();
+    replacePublication();
+    UUID reader=scheduledPoll();
+    var incident=state().get("incident_id");
+    assertThat(incident).isNotNull();
+    assertThat(state()).containsEntry("retry_attempts",1).containsEntry("block_code",null);
+    db.sql("update ouf_ingestion.api_cursor set retry_started_at=clock_timestamp()-interval '24 hours' where source_id=:s")
+        .param("s",source).update();
+    assertThat(execution().executeOne("restarted-at-deadline")).contains(reader);
+    unavailableIntake=false;deliver(false);
+    assertThat(state()).containsEntry("block_code","RETRY_EXHAUSTED").containsEntry("incident_id",incident)
+        .containsEntry("retry_attempts",1).containsEntry("confirmed_page",0L);
+    assertThat(states.run(reader)).containsEntry("state","PAUSED");
+    assertThat(outcomeReads).containsExactly(new OutcomeRead(original,wire));
+    assertThat(itemRequests).isOne();assertThat(posts).isZero();
+  }
+  @Test void supersededMissingHandoffExhaustsOneReadBudgetAndRecoversWithHumanRenewal()throws Exception{
+    journal.add(List.of(event("missing",1,"UPSERT")));
+    UUID original=scheduledPoll();
+    deliver(true);
+    String wire=accepted.keySet().iterator().next();
+    lostByUdp.add(wire);
+    replacePublication();
+    UUID reader=scheduledPoll();
+    var incident=state().get("incident_id");
+    assertThat(incident).isNotNull();
+    assertThat(state()).containsEntry("retry_attempts",1).containsEntry("retry_limit",128).containsEntry("retry_seconds",86400L);
+    for(int attempt=2;attempt<=128;attempt++){
+      makeReadDue();
+      assertThat(execution().executeOne("restarted-reader")).contains(reader);
+    }
+    assertThat(states.run(reader)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RETRY_EXHAUSTED");
+    scheduledPoll();deliver(false);
+    assertThat(state()).containsEntry("incident_id",incident).containsEntry("retry_attempts",128)
+        .containsEntry("block_code","RETRY_EXHAUSTED").containsEntry("confirmed_page",0L);
+    var issues=db.sql("select status from ouf_ingestion.runtime_issue where source_id=:s").param("s",source);
+    assertThat(issues.query(String.class).list()).containsExactly("OPEN");
+    assertThat(outcomeReads).hasSize(128).containsOnly(new OutcomeRead(original,wire));
+    assertThat(states.run(original)).containsEntry("state","DRAINING");
+    assertThat(itemRequests).isOne();assertThat(posts).isOne();
+
+    controls().resume(reader,0,human(),"udp-restored",new RunRecoveryBudget.Request(2,60,"UDP_RESTORED"));
+    assertThat(state()).containsEntry("incident_id",incident).containsEntry("retry_limit",2);
+    lostByUdp.remove(wire);makeReadDue();
+    assertThat(execution().executeOne("renewed-reader")).contains(reader);
+    assertThat(outcomeReads).hasSize(129).containsOnly(new OutcomeRead(original,wire));
+    assertThat(issues.query(String.class).list()).containsExactly("RESOLVED");
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code",null);
+    assertThat(states.run(original)).containsEntry("state","SUCCEEDED");
     assertThat(posts).isOne();
   }
   @org.junit.jupiter.params.ParameterizedTest
