@@ -70,8 +70,16 @@ jobs:
       - name: Verify the same WKB depth boundary with the Onboarding F3 parser
         run: |
           f3=.pairwise/onboarding-f3
-          mvn -B -ntp -f "$f3/pom.xml" -DskipTests compile dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
-          java -cp "$f3/target/classes:target/test-classes:$(cat "$f3/target/r2-classpath.txt")" \
+          # The F3 application expects a different Authorization SDK under the same Maven coordinates.
+          # Compile the pinned parser in isolation so the probe does not build the F3 application.
+          mvn -B -ntp -f "$f3/pom.xml" dependency:build-classpath \
+            -DincludeScope=test -DexcludeArtifactIds=authorization-sdk -Dmdep.outputFile=target/r2-classpath.txt
+          dependencies=$(cat "$f3/target/r2-classpath.txt")
+          classes="$f3/target/geopackage-classes"
+          mkdir -p "$classes"
+          javac --release 21 -cp "$dependencies" -d "$classes" \
+            "$f3/src/main/java/it/comune/trieste/ouf/geopackage/"*.java
+          java -cp "$classes:target/test-classes:$dependencies" \
             it.comune.trieste.ouf.geopackage.GeoPackageDepthTest ONB_FILE_LIMIT_EXCEEDED
       - name: Verify GeoPackage identity, late target reconciliation and human reads
         run: timeout --signal=TERM --kill-after=20s 10m python3 pairwise/r2e_geopackage.py
