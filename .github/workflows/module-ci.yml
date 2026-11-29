@@ -35,7 +35,16 @@ jobs:
           ref: 0bf7a926e7a348a02f348e2444a020f135769a80
           path: .pairwise/authorization
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - name: Cache Maven dependencies for clean verify
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          # Save a fresh cache after verification, including the clean lifecycle plugin.
+          path: /home/runner/.m2/repository
+          key: ingestion-verify-maven-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('**/pom.xml') }}
+            setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('pom.xml', 'vendor/authorization-sdk/pom.xml') }}
       - name: Verify and package
         run: |
           bash scripts/install-authorization-sdk.sh
