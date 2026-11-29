@@ -1,0 +1,220 @@
+package it.comune.trieste.ouf.ingestion;
+
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.*;
+import java.io.IOException;
+import java.time.*;
+import java.util.*;
+
+/** The durable worker owns pagination. A record cursor alone cannot express an empty page or an outcome barrier. */
+final class VerticalSourceAdapter implements AdapterSpi {
+  static final String MODE="VERTICAL_SOURCE_V1", ID="vertical-source-v1";
+  private final RuntimePorts.GatewaySourcePort gateway;
+  private final ObjectMapper json;
+  final VerticalPollWorker worker;
+
+  VerticalSourceAdapter(RuntimePorts.GatewaySourcePort gateway,ObjectMapper json,VerticalPollWorker worker){
+    this.gateway=gateway;
+    this.json=json.copy().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    this.worker=worker;
+  }
+  public String adapterId(){return ID;}
+  public Set<String> acquisitionModes(){return Set.of(MODE);}
+  public Compatibility compatibility(){return new Compatibility("1.0.0","1.0.0");}
+  public RecordCursor open(ExecutionBundle b,Checkpoint c){throw new IllegalStateException("ING_API_PAGE_WORKER_REQUIRED");}
+
+  record Profile(String collection,String version,String fields,String epoch,int pageSize,int maxPages,
+                 Duration retention,Duration timeout,boolean revisionFromTime) {}
+  static Profile profile(ExecutionBundle b){
+    try{return checkedProfile(b);}
+    catch(IllegalArgumentException|DateTimeException|ArithmeticException malformed){throw invalid();}
+  }
+  private static Profile checkedProfile(ExecutionBundle b){
+    var c=b.configuration();
+    var extraction=PublishedActivation.map(c,"extractionProfile");
+    var sync=PublishedActivation.map(extraction,"sync");
+    var publishedSync=PublishedActivation.map(c,"syncProfile");
+    var read=PublishedActivation.map(PublishedActivation.map(c,"readParameters"),"api");
+    String collection=text(read,"collection"), fields=text(read,"fieldsSha256");
+    int size=integer(read,"pageSize"), max=sync.containsKey("maxInFlightPages")?integer(sync,"maxInFlightPages"):4;
+    var retention=Duration.parse(text(sync,"retention"));
+    var lateness=Duration.parse(text(sync,"maxLateness"));
+    var policy=PublishedActivation.map(publishedSync,"operationalPolicy");
+    int timeout=integer(policy,"sourceTimeoutSeconds");
+    String revision=String.valueOf(sync.getOrDefault("revisionFrom","REVISION"));
+    Duration cadence=Duration.parse(text(publishedSync,"pollInterval"));
+    Duration margin=sync.containsKey("clockMargin")?Duration.parse(text(sync,"clockMargin")):Duration.ofMinutes(1);
+    int guard=sync.containsKey("massDeletionGuard")?integer(sync,"massDeletionGuard"):20;
+    if(!ID.equals(c.get("adapterId")) || !"adapter://vertical-source/1".equals(c.get("adapterProfileRef"))
+        || b.bindingRef()==null || !b.bindingRef().matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}")
+        || !collection.matches("[a-z][a-z0-9_-]{0,62}") || !fields.matches("[0-9a-f]{64}")
+        || !"CURSOR".equals(read.get("deltaMode")) || !"CURSOR".equals(sync.get("mode"))
+        || !"CURSOR_FROM_START".equals(sync.get("bootstrap")) || !"EXPLICIT".equals(sync.get("deletions"))
+        || !sync.containsKey("retainedFrom") || sync.get("retainedFrom")!=null
+        || !(sync.get("deltaModes") instanceof List<?> modes) || !modes.contains("CURSOR")
+        || !"CHANGE_TOKEN".equals(publishedSync.get("incremental")) || !"FULL_SNAPSHOT".equals(publishedSync.get("bootstrap"))
+        || size!=integer(sync,"pageSize") || size!=integer(publishedSync,"pageSize") || size<1 || size>1000
+        || max<1 || max>16 || timeout<1 || timeout>300 || retention.isNegative() || retention.isZero()
+        || lateness.isNegative() || sync.get("reconcileEvery")!=null || !List.of("REVISION","CHANGED_AT").contains(revision)
+        || cadence.compareTo(Duration.ofMinutes(1))<0 || cadence.compareTo(Duration.ofDays(31))>0
+        || retention.compareTo(cadence.multipliedBy(3))<0 || margin.isNegative() || margin.compareTo(Duration.ofMinutes(10))>0
+        || guard<1 || guard>100
+        || sync.containsKey("pollInterval") && !Duration.parse(text(sync,"pollInterval")).equals(cadence)
+        || sync.containsKey("fieldsSha256") && !fields.equals(sync.get("fieldsSha256"))
+        || sync.containsKey("schemaVersion") && !Objects.equals(read.get("schemaVersion"),sync.get("schemaVersion"))
+        || !List.of("id").equals(c.get("identityFields"))
+        || !"FULL_SNAPSHOT".equals(PublishedActivation.map(c,"changeRepresentationProfile").get("mode")))
+      throw invalid();
+    return new Profile(collection,text(read,"schemaVersion"),fields,text(sync,"epoch"),size,max,
+        retention.plus(lateness).plusDays(1),Duration.ofSeconds(timeout),"CHANGED_AT".equals(revision));
+  }
+  private static int integer(Map<String,Object> map,String key){
+    Object value=map.get(key);
+    if(!(value instanceof Integer || value instanceof Long))throw invalid();
+    return Math.toIntExact(((Number)value).longValue());
+  }
+  private static String text(Map<String,Object> map,String key){return PublishedActivation.text(map,key);}
+  static IllegalArgumentException invalid(){return new IllegalArgumentException("ING_EXECUTION_PROFILE_INVALID");}
+
+  record Page(JsonNode body,String version,String fields,String epoch,JsonNode descriptors) {
+    boolean approved(Profile p){return p.version.equals(version) && p.fields.equals(fields);}
+  }
+  Page fetch(ExecutionBundle b,Profile p,String cursor,String correlation){
+    var parameters=new LinkedHashMap<String,Object>();
+    parameters.put("resource","ITEMS");parameters.put("collection",p.collection);
+    parameters.put("mode","CURSOR");parameters.put("limit",p.pageSize);
+    if(cursor!=null)parameters.put("cursor",cursor);
+    var response=gateway.fetchPage(b.bindingRef(),parameters,correlation,p.timeout);
+    var page=parse(response.body());
+    String version=required(page,"schemaVersion"),epoch=required(page,"epoch");
+    if(!p.collection.equals(required(page,"collection")) || !"CURSOR".equals(required(page,"mode"))
+        || response.schemaVersion()!=null && !version.equals(response.schemaVersion())
+        || response.epoch()!=null && !epoch.equals(response.epoch()))throw badPage();
+    String fields=page.path("fieldsSha256").textValue();
+    if(!epoch.equals(p.epoch))return new Page(page,version,fields,epoch,null);
+    JsonNode descriptors=null;
+    if(fields==null){
+      var schema=gateway.fetchPage(b.bindingRef(),Map.of("resource","SCHEMA","collection",p.collection),correlation,p.timeout);
+      var observed=parse(schema.body());
+      if(!p.collection.equals(required(observed,"collection"))
+          || schema.schemaVersion()!=null && !schema.schemaVersion().equals(required(observed,"schemaVersion")))throw badPage();
+      if(schema.epoch()!=null && !epoch.equals(schema.epoch()))return new Page(page,version,null,schema.epoch(),null);
+      fields=required(observed,"fieldsSha256");
+      if(!version.equals(required(observed,"schemaVersion")))return new Page(page,version,null,epoch,null); // G3: never approved
+      if(page.path("items").size()>0 && version.equals(p.version) && fields.equals(p.fields))
+        descriptors=verifiedFields(observed,fields);
+    }
+    var rendering=new Page(page,version,fields,epoch,descriptors);
+    if(rendering.approved(p) && page.path("items").size()>0 && descriptors==null){
+      descriptors=noticeFields(b,p,rendering,correlation);
+      if(descriptors==null)return new Page(page,version,null,epoch,null);
+    }
+    return new Page(page,version,fields,epoch,descriptors);
+  }
+  JsonNode parse(byte[] bytes){
+    try{var node=json.readTree(bytes);if(node==null || !node.isObject())throw badPage();return node;}
+    catch(IOException invalid){throw badPage();}
+  }
+  /** A publication can outlive source retention. Check after reading the tokenless page, before admitting it. */
+  String bootstrapBlock(ExecutionBundle b,Profile p,String correlation){
+    var catalog=parse(gateway.fetchPage(b.bindingRef(),Map.of("resource","COLLECTIONS"),correlation,p.timeout).body());
+    var entries=catalog.path("collections");
+    if(!entries.isArray())throw badPage();
+    JsonNode selected=null;
+    for(var entry:entries)if(p.collection.equals(entry.path("collection").textValue())){
+      if(selected!=null)throw badPage();
+      selected=entry;
+    }
+    if(selected==null || !selected.has("retainedFrom") || !selected.path("epoch").isTextual())return "API_BOOTSTRAP_UNPROVEN";
+    if(!p.epoch.equals(selected.get("epoch").textValue()))return "SOURCE_EPOCH_CHANGED";
+    return selected.get("retainedFrom").isNull()?null:"POSITION_LOST";
+  }
+  /** Read metadata only. Never attach the fields of a later rendering to the frozen notice. */
+  JsonNode noticeFields(ExecutionBundle b,Profile p,Page page,String correlation){
+    var response=gateway.fetchPage(b.bindingRef(),Map.of("resource","SCHEMA","collection",p.collection),correlation,p.timeout);
+    var schema=parse(response.body());
+    if(!p.collection.equals(required(schema,"collection")) || !page.version.equals(required(schema,"schemaVersion"))
+        || response.schemaVersion()!=null && !page.version.equals(response.schemaVersion())
+        || response.epoch()!=null && !page.epoch.equals(response.epoch()))return null;
+    return verifiedFields(schema,page.fields);
+  }
+  private JsonNode verifiedFields(JsonNode schema,String fingerprint){
+    var fields=schema.path("fields");
+    if(!fields.isArray() || fields.size()>1024)throw badPage();
+    var ordered=new TreeMap<String,JsonNode>();
+    for(var field:fields){
+      if(!field.isObject() || field.size()!=4 || !field.path("nullable").isBoolean() || !field.path("description").isTextual()
+          || !field.path("type").isTextual() || ordered.put(required(field,"name"),field)!=null)throw badPage();
+    }
+    var sorted=json.createArrayNode();ordered.values().forEach(sorted::add);
+    var digest=VerticalCanonicalJson.hash(sorted);
+    return digest.equals(fingerprint) && digest.equals(required(schema,"fieldsSha256"))?fields:null;
+  }
+  static String required(JsonNode node,String key){
+    String value=node.path(key).textValue();
+    if(value==null || value.isEmpty())throw badPage();
+    return value;
+  }
+  static IllegalArgumentException badPage(){return new IllegalArgumentException("ING_API_RESPONSE_INVALID");}
+  record Event(String id,long revision,String version,String digest,String wireId,SourceRecord record) {}
+  private static void validateProperties(JsonNode properties,JsonNode descriptors,long ordinal){
+    if(!properties.isObject() || descriptors==null || !descriptors.isArray() || properties.size()!=descriptors.size())throw badPage();
+    for(var field:descriptors){
+      var value=properties.path(required(field,"name"));
+      if(value.isNull() && field.path("nullable").booleanValue())continue;
+      String type=required(field,"type");
+      boolean valid=switch(type){
+        case "string" -> value.isTextual();
+        case "integer" -> value.isIntegralNumber();
+        case "decimal" -> value.isNumber();
+        case "boolean" -> value.isBoolean();
+        case "date","datetime" -> {
+          if(!value.isTextual())yield false;
+          if(type.equals("date"))LocalDate.parse(value.textValue());else OffsetDateTime.parse(value.textValue());
+          yield true;
+        }
+        case "geometry" -> {
+          if(!value.isObject())yield false;
+          ValueGeometry.geoJson(value.toString(),ordinal);
+          yield true;
+        }
+        default -> false;
+      };
+      if(!valid)throw badPage();
+    }
+  }
+  Event event(JsonNode item,JsonNode descriptors,Profile p,String tenant,ExecutionBundle b,long ordinal){
+    String id=required(item,"id");
+    if(id.codePointCount(0,id.length())>256 || id.codePoints().anyMatch(Character::isISOControl))throw badPage();
+    String op=required(item,"op"), changed=required(item,"changedAt");
+    Instant at=OffsetDateTime.parse(changed).toInstant();
+    long revision;
+    if(p.revisionFromTime){
+      revision=Math.addExact(Math.multiplyExact(at.getEpochSecond(),1_000_000L),at.getNano()/1000);
+    }else{
+      var r=item.path("revision");
+      if(!r.isIntegralNumber() || !r.canConvertToLong())throw badPage();
+      revision=r.longValue();
+    }
+    var properties=item.path("properties");
+    if("UPSERT".equals(op))validateProperties(properties,descriptors,ordinal);
+    if("UPSERT".equals(op) && b.configuration().get("expectedFieldNames") instanceof List<?> expected
+        && expected.stream().anyMatch(field->!properties.has((String)field)))throw badPage();
+    if(revision<1 || !("DELETE".equals(op)?!item.has("properties"):
+        "UPSERT".equals(op) && properties.isObject() && id.equals(properties.path("id").textValue())))throw badPage();
+    String digest=VerticalCanonicalJson.hash(item);
+    // handoffId (ouf.delta-position.v1 §2). The revision stays decimal text (G1): binary64 JCS numbers collide above 2^53.
+    var key=json.createArrayNode().add(tenant).add(b.sourceId()).add(p.collection).add("EVENT")
+        .add(id).add(Long.toString(revision)).addNull().add(CanonicalRecordPipeline.bundleRef(b));
+    String wireId="api:"+VerticalCanonicalJson.hash(key);
+    Map<String,Object> observation=new LinkedHashMap<>(Map.of("schema","ouf.api-observation.v1","kind","EVENT",
+        "epoch",p.epoch,"renderedSchemaVersion",p.version,"itemSha256",digest));
+    observation.put("generation",null);observation.put("snapshotAt",null);
+    Map<String,Object> provenance=Map.of("operation","DELETE".equals(op)?"TOMBSTONE":"UPSERT","observedAt",changed,
+        "sourceRevision",Long.toString(revision),"apiObservation",observation);
+    Map<String,Object> data=properties.isObject()?json.convertValue(properties,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}):Map.of();
+    return new Event(id,revision,p.version,digest,wireId,new SourceRecord(id,ordinal,data,provenance));
+  }
+}

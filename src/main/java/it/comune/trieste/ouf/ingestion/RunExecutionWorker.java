@@ -30,6 +30,10 @@ public final class RunExecutionWorker {
       ExecutionBundle bundle=PublishedExecutionMapper.map(snapshot);
       AdapterSpi adapter=adapters.resolve(bundle);
       verifyAdapter(adapter,bundle);
+      if(adapter instanceof VerticalSourceAdapter vertical){
+        vertical.worker.poll(vertical,bundle,claim,context.correlationId());
+        return Optional.of(claim.runId());
+      }
       boolean exhausted=false;
       long batchDeadline=System.nanoTime()+Duration.ofSeconds(45).toNanos();
       runs.requireCurrent(claim);

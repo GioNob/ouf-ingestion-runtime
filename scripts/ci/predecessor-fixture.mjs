@@ -18,6 +18,9 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const issuer = 'https://auth.test/realms/ouf';
 const sorted = (_, v) => v && typeof v === 'object' && !Array.isArray(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v;
+const verticalFields = ['id', 'name'].map(name => ({ name, type: 'string', nullable: false, description: name }));
+const changedFields = [...verticalFields, { name: 'zone', type: 'string', nullable: true, description: 'Zone' }];
+const fieldsDigest = fields => digest(JSON.stringify(fields, sorted));
 const targetVocabulary = 'https://example.test/vocabulary/place-type@' + randomUUID();
 const definition = { targetVocabulary, entries: [{ code: 'ST', concept }] };
 const map = {
@@ -85,12 +88,34 @@ export async function startFixture(dir) {
   for (const [file, data] of Object.entries({ token, key, policy })) {
     await writeFile(`${dir}/${file}`, data, { mode: 0o444 });
   }
-  let current;
+  let current, vertical, apiHandoff, currentFields = verticalFields;
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
     publish(sequence, value, latitude) {
       current = publication(sequence, value, latitude);
       return current.envelope.publicationId;
+    },
+    publishVertical() {
+      const sourceId = 'ci-vertical';
+      vertical = publication(5, 'Library').envelope;
+      const b = vertical.bundle;
+      b.bundleId = 'bundle-' + sourceId;
+      vertical.sourceId = b.source.sourceId = b.semanticMapping.sourceType.sourceId = sourceId;
+      Object.assign(b.source, { sourceKind: 'EXTERNAL_API', acquisitionMode: 'PULL' });
+      b.bindingRef = 'gateway://sources/ci';
+      b.syncProfile = { pollInterval: 'PT1M', bootstrap: 'FULL_SNAPSHOT', incremental: 'CHANGE_TOKEN', pageSize: 10,
+        retryBackoffSeconds: 5, operationalPolicy: { timeZone: 'UTC', misfireToleranceSeconds: 60, sourceTimeoutSeconds: 20,
+          maxRetryAttempts: 10, maxRetryElapsedSeconds: 3600, incidentDedupWindowSeconds: 300, operationalRetentionDays: 30,
+          operationalVisibilityClass: 'TENANT_OPERATIONAL' } };
+      b.extractionProfile.sync = { mode: 'CURSOR', deltaModes: ['CURSOR'], pageSize: 10, bootstrap: 'CURSOR_FROM_START',
+        deletions: 'EXPLICIT', maxLateness: 'PT10M', epoch: 'journal', retention: 'P7D', retainedFrom: null };
+      const execution = b.extractionProfile.runtime.execution;
+      b.extractionProfile.runtime = { execution };
+      Object.assign(execution, { acquisitionMode: 'VERTICAL_SOURCE_V1', adapterId: 'vertical-source-v1',
+        adapterProfileRef: 'adapter://vertical-source/1', observationPolicy: 'PROVENANCE_OBSERVED_AT',
+        readParameters: { api: { collection: 'places', schemaVersion: 'v1', fieldsSha256: fieldsDigest(verticalFields), deltaMode: 'CURSOR', pageSize: 10 } } });
+      delete b.checksum;
+      vertical.checksum = b.checksum = 'sha256:' + digest(JSON.stringify(b, sorted));
     },
   };
   const server = createServer(async (req, res) => {
@@ -103,7 +128,10 @@ export async function startFixture(dir) {
       if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
-        if (url.pathname === publications) return reply(200, { items: current ? [current.envelope] : [], nextAfter: '' });
+        if (url.pathname === publications) return reply(200, { items: [current?.envelope, vertical].filter(Boolean), nextAfter: '' });
+        if (vertical && url.pathname === publications + '/ci-vertical/active') return reply(200, vertical);
+        if (apiHandoff && url.pathname === '/api/internal/v1/handoffs/' + apiHandoff.handoffId)
+          return reply(200, { handoff_id: apiHandoff.handoffId, source_id: 'ci-vertical', ingestion_run_id: apiHandoff.ingestionRunId, outcome: 'APPLIED' });
         if (current && url.pathname === publications + '/' + source + '/active') return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));
@@ -122,6 +150,25 @@ export async function startFixture(dir) {
         for await (const chunk of req) chunks.push(chunk);
         const bodyText = Buffer.concat(chunks).toString('utf8');
         const body = JSON.parse(bodyText);
+        if (url.pathname === '/internal/sources/v1/fetch' && vertical) {
+          assert.equal(body.bindingRef, vertical.bundle.bindingRef);
+          const p = body.parameters;
+          if (p.resource === 'COLLECTIONS') return reply(200, { schemaVersion: 'catalogue', collections: [
+            { collection: 'places', epoch: 'journal', retainedFrom: null, deltaModes: ['CURSOR'], deletions: 'EXPLICIT' }] });
+          if (p.resource === 'SCHEMA') return reply(200, { collection: 'places', schemaVersion: currentFields === verticalFields ? 'v1' : 'v2',
+            fieldsSha256: fieldsDigest(currentFields), fields: currentFields });
+          assert.equal(p.resource, 'ITEMS');
+          assert.equal(p.collection, 'places');
+          assert.equal(p.mode, 'CURSOR');
+          const first = p.cursor === undefined;
+          currentFields = first ? verticalFields : changedFields;
+          if (!first) assert.equal(p.cursor, 'after-library');
+          return reply(200, { collection: 'places', mode: 'CURSOR', epoch: 'journal', schemaVersion: first ? 'v1' : 'v2',
+            fieldsSha256: fieldsDigest(first ? verticalFields : changedFields), next: 'after-library', hasMore: false,
+            items: first ? [{ id: 'library', revision: 1, changedAt: '2026-11-24T10:00:00Z', op: 'UPSERT',
+              properties: { id: 'library', name: 'Library' } }] : [] });
+        }
+        if (url.pathname === '/api/onboarding/v1/sources/ci-vertical/schema-surveillance') return reply(201, { incidentKey: body.incidentKey });
         if (url.pathname === '/api/semantic/v1/references:resolve-batch') {
           const pins = current.envelope.bundle.semanticReferenceBindings;
           assert.deepEqual(body.references, pins.map(({ semanticId, revisionId, publicationSetId }) => ({ semanticId, revisionId, publicationSetId })));
@@ -151,6 +198,12 @@ export async function startFixture(dir) {
           return reply(201, { durable: true, contentHash: hash, objectRef });
         }
         if (url.pathname === '/api/internal/v1/handoffs') {
+          if (body.apiObservation) {
+            assert.equal(body.sourceIdentity.sourceId, 'ci-vertical');
+            if (apiHandoff) assert.deepEqual(body, apiHandoff);
+            apiHandoff = body;
+            return reply(201, { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId });
+          }
           fixture.deliveries.push(body);
           fixture.deliveryBodies.push(bodyText);
           if (fixture.holdAck) {

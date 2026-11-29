@@ -1,0 +1,737 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.*;
+import java.time.*;
+import java.util.*;
+import org.junit.jupiter.api.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.*;
+
+@SpringBootTest
+class VerticalCursorRuntimeTest {
+  @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
+  @Autowired JdbcClient db;
+  @Autowired RunExecutionRepository runs;
+  @Autowired RunStateRepository states;
+  @Autowired VerticalCursorRepository cursors;
+  @Autowired DurablePipelineRepository durable;
+  @Autowired QuarantineService quarantine;
+  @Autowired FrozenContractValidator contracts;
+  @Autowired ObjectMapper json;
+  @Autowired org.springframework.transaction.support.TransactionTemplate tx;
+  private final String source="cursor-"+UUID.randomUUID(),tenant="fixture-tenant";
+  private final List<Map<String,Object>> schemaFields=List.of(Map.of("name","id","type","string","nullable",false,"description","Key"),
+      Map.of("name","name","type","string","nullable",false,"description","Name"));
+  private String fields;
+  private String retainedFrom;
+  private final UUID schedule=UUID.randomUUID();
+  private UUID publication=UUID.randomUUID();
+  private String version="approved",observed="approved",epoch="journal-A";
+  private int fetches,itemRequests;
+  private boolean revokeAfterRaw;
+  private final List<List<Map<String,Object>>> journal=new ArrayList<>();
+  private final List<String> requests=new ArrayList<>();
+  private final Map<String,RuntimePorts.UdpOutcomePort.Outcome> udp=new LinkedHashMap<>();
+  private final Map<String,Long> revisions=new HashMap<>();
+  private final Map<String,Boolean> retired=new HashMap<>();
+  private final Map<String,JsonNode> accepted=new HashMap<>();
+  private RuntimePorts.SourceFailure fault;
+  private int rawWrites,failRawAt=-1;
+  private RuntimePorts.DataLakePort.Zone crashAfterLake;
+  private final Map<String,String> lakeEffects=new HashMap<>();
+  private int posts;
+  private boolean rollbackAdmission,unavailableIntake,abortDuringIntake;
+  private final Set<String> lostByUdp=new HashSet<>();
+
+  @BeforeEach void register(){
+    // These tests run real, database-wide claimers against the shared integration test database.
+    db.sql("truncate table ouf_ingestion.ing_run cascade").update();
+    db.sql("update ouf_ingestion.ing_schedule set state='DISABLED'").update();
+    db.sql("update ouf_ingestion.runtime_pressure_policy set state='NORMAL',global_running_limit=128 where policy_key='GLOBAL'").update();
+    fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    db.sql("""
+      insert into ouf_ingestion.ing_schedule(schedule_id,tenant_id,source_id,interval_seconds,next_run_at,
+        publication_id,publication_enabled,discovery_verified_at) values(:i,:t,:s,60,'infinity',:p,true,clock_timestamp())
+      """).param("i",schedule).param("t",tenant).param("s",source).param("p",publication).update();
+  }
+  @AfterEach void stopFixture(){
+    db.sql("update ouf_ingestion.ing_schedule set state='DISABLED',publication_enabled=false where schedule_id=:s").param("s",schedule).update();
+    db.sql("update ouf_ingestion.ing_run set state='PAUSED' where source_id=:s and state in ('RUNNING','DRAINING')")
+      .param("s",source).update();
+  }
+  private ExecutionBundle bundle(){
+    var sync=Map.of("bootstrap","FULL_SNAPSHOT","incremental","CHANGE_TOKEN","pageSize",10,
+      "pollInterval","PT1M","operationalPolicy",Map.of("sourceTimeoutSeconds",20));
+    Map<String,Object> extract=new HashMap<>(Map.of("mode","CURSOR","deltaModes",List.of("CURSOR"),"pageSize",10,
+        "bootstrap","CURSOR_FROM_START","deletions","EXPLICIT","maxLateness","PT10M","epoch","journal-A","retention","P7D"));
+    extract.put("retainedFrom",null);
+    var c=new HashMap<String,Object>();
+    c.put("extractionProfile",Map.of("sync",extract));c.put("syncProfile",sync);
+    c.put("readParameters",Map.of("api",Map.of("collection","places","schemaVersion",version,"fieldsSha256",fields,
+        "deltaMode","CURSOR","pageSize",10)));
+    c.put("adapterId",VerticalSourceAdapter.ID);c.put("adapterProfileRef","adapter://vertical-source/1");
+    c.put("identityFields",List.of("id"));c.put("expectedFieldNames",List.of("id","name"));
+    c.put("pinnedReferences",List.of("semantic@1"));
+    c.put("typeCode","place");c.put("sourceSchemaRef","schema:places:1");c.put("sourceSchemaId","places");
+    c.put("sourceSchemaVersion","1");c.put("semanticPublicationSetRef","set:1");c.put("observationPolicy","PROVENANCE_OBSERVED_AT");
+    c.put("changeRepresentationProfile",Map.of("mode","FULL_SNAPSHOT"));c.put("adapterRuntimeVersion","1.0.0");
+    c.put("propertyMappings",List.of(Map.of("sourceField","name","targetPropertyIri","urn:name","transform","IDENTITY")));
+    return new ExecutionBundle("bundle",version,"sha256:fixture",source,VerticalSourceAdapter.MODE,"gateway://sources/fixture",c);
+  }
+  private RunExecutionRepository.Claim newRun(){
+    UUID run=UUID.randomUUID();
+    db.sql("""
+      insert into ouf_ingestion.ing_run(run_id,source_id,tenant_id,bundle_id,bundle_version,bundle_checksum,mode,phase,state,
+        correlation_id,schedule_id,publication_id) values(:r,:s,:t,'bundle',:v,'sha256:fixture','FULL_SNAPSHOT',
+        'FULL_SNAPSHOT','RUNNING',:corr,:schedule,:pub)
+      """).param("r",run).param("s",source).param("t",tenant).param("v",version).param("corr",run.toString())
+        .param("schedule",schedule).param("pub",publication).update();
+    return leasePartition(run);
+  }
+  private RunExecutionRepository.Claim leasePartition(UUID run){
+    var worker=UUID.randomUUID().toString();
+    long generation=db.sql("""
+      insert into ouf_ingestion.ing_partition(run_id,partition_key,state,lease_owner,lease_generation,lease_until,batch_started_at)
+      values(:r,'default','RUNNING',:w,1,clock_timestamp()+interval '2 minutes',clock_timestamp())
+      on conflict(run_id,partition_key) do update set lease_owner=:w,lease_generation=ing_partition.lease_generation+1,
+        lease_until=clock_timestamp()+interval '2 minutes',batch_started_at=clock_timestamp()
+      returning lease_generation
+      """).param("r",run).param("w",worker).query(Long.class).single();
+    return new RunExecutionRepository.Claim(run,"default",Map.of(),generation,worker);
+  }
+  private RuntimePorts.SourcePage fetch(String binding,Map<String,Object> parameters,String correlation){
+    if("ITEMS".equals(parameters.get("resource")))itemRequests++;
+    if(fault!=null)throw fault;
+    assertThat(binding).isEqualTo("gateway://sources/fixture");
+    if("COLLECTIONS".equals(parameters.get("resource"))){
+      var entry=new HashMap<>(Map.of("collection","places","epoch",epoch));
+      entry.put("retainedFrom",retainedFrom);
+      return new RuntimePorts.SourcePage(toBytes(Map.of("collections",List.of(entry))),null,null);
+    }
+    if("SCHEMA".equals(parameters.get("resource")))return new RuntimePorts.SourcePage(toBytes(Map.of(
+        "collection","places","schemaVersion",observed,"fieldsSha256",fields,"fields",schemaFields)),observed,epoch);
+    assertThat(parameters).containsEntry("resource","ITEMS").containsEntry("collection","places").containsEntry("mode","CURSOR");
+    String token=(String)parameters.get("cursor");
+    int position=token==null?0:Integer.parseInt(token.substring(1));
+    requests.add(token);fetches++;
+    boolean available=position<journal.size();
+    Map<String,Object> page=Map.of("collection","places","mode","CURSOR","epoch",epoch,"schemaVersion",observed,
+      "fieldsSha256",fields,"items",available?journal.get(position):List.of(),"next","c"+(available?position+1:position),
+      "hasMore",position+1<journal.size());
+    return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
+  }
+  private VerticalSourceAdapter runtime(){
+    var lake=(RuntimePorts.DataLakePort)(zone,run,id,body,hash,key)->{
+      if(zone==RuntimePorts.DataLakePort.Zone.RAW && rawWrites++==failRawAt)
+        throw new RuntimePorts.GatewayFailure("ING_LAKE_TRANSPORT_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      if(revokeAfterRaw && zone==RuntimePorts.DataLakePort.Zone.RAW)
+        db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
+      var previous=lakeEffects.putIfAbsent(key,hash);
+      if(previous!=null)assertThat(hash).isEqualTo(previous);
+      if(zone==crashAfterLake){crashAfterLake=null;throw new AssertionError("fixture crash after "+zone);}
+      return new RuntimePorts.DataLakePort.Receipt("lake:"+key,true);
+    };
+    var pipe=new CanonicalRecordPipeline(json,contracts,durable,quarantine,lake);
+    var storage=cursors;
+    if(rollbackAdmission){
+      storage=mock(VerticalCursorRepository.class,org.mockito.AdditionalAnswers.delegatesTo(cursors));
+      doAnswer(call->{
+        tx.executeWithoutResult(status->{
+          cursors.admit(call.getArgument(0),call.getArgument(1),call.getArgument(2),call.getArgument(3),call.getArgument(4));
+          status.setRollbackOnly();
+        });
+        throw new AssertionError("fixture crash before admission commit");
+      }).when(storage).admit(any(),any(),any(),any(),any());
+    }
+    var worker=new VerticalPollWorker(storage,runs,states,pipe,(t,s,r,h)->{
+      assertThat(t).isEqualTo(tenant);assertThat(s).isEqualTo(source);
+      if(lostByUdp.contains(h) || !accepted.containsKey(h))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
+      return Optional.ofNullable(udp.get(h));
+    });
+    RuntimePorts.GatewaySourcePort gateway=new RuntimePorts.GatewaySourcePort(){
+      public byte[] fetch(String b,Map<String,Object> p,String c){throw new AssertionError("metadata required");}
+      public RuntimePorts.SourcePage fetchPage(String b,Map<String,Object> p,String c,Duration timeout){
+        return VerticalCursorRuntimeTest.this.fetch(b,p,c);
+      }
+    };
+    return new VerticalSourceAdapter(gateway,json,worker);
+  }
+  private void poll(RunExecutionRepository.Claim claim){
+    var adapter=runtime();adapter.worker.poll(adapter,bundle(),claim,claim.runId().toString());
+  }
+  private void poll(){poll(newRun());}
+  private UUID scheduleRun(){
+    db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp() where schedule_id=:s").param("s",schedule).update();
+    return new RunCoordinator(states,id->{assertThat(id).isEqualTo(source);return bundle();},refs->{}).dispatchOne("scheduler").orElseThrow();
+  }
+  private RunExecutionWorker execution(){
+    return new RunExecutionWorker(runs,b->runtime(),null,null,states,b->assertThat(b.sourceId()).isEqualTo(source));
+  }
+  private UUID scheduledPoll(){
+    UUID run=scheduleRun();assertThat(execution().executeOne("reader")).contains(run);return run;
+  }
+  private RunLifecycleService controls(){
+    return new RunLifecycleService(db,json,refs->{},tx.getTransactionManager());
+  }
+  private TrustedAuthorizationContext.Context human(){
+    return new TrustedAuthorizationContext.Context("fixture-human","HUMAN",tenant,
+        Set.of("ingestion.run.resume","ingestion.run.abort"),"decision://fixture");
+  }
+  private byte[] toBytes(Object value){try{return json.writeValueAsBytes(value);}catch(Exception e){throw new AssertionError(e);}}
+  private Map<String,Object> event(String id,int revision,String op){
+    var e=new LinkedHashMap<String,Object>(Map.of("id",id,"revision",revision,"op",op,
+      "changedAt",Instant.EPOCH.plusSeconds(revision).toString()));
+    if("UPSERT".equals(op))e.put("properties",Map.of("id",id,"name","value-"+revision));
+    return e;
+  }
+  private void deliver(boolean loseAck)throws Exception{
+    RuntimePorts.DurableHandoffPort intake=(local,payload,wire)->{
+      if(unavailableIntake)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      posts++;
+      JsonNode body=json.valueToTree(payload);
+      assertThat(body.get("handoffId").textValue()).isEqualTo(wire).matches("api:[a-f0-9]{64}");
+      var first=accepted.putIfAbsent(wire,body);
+      if(first==null){
+        String id=body.at("/sourceIdentity/sourceObjectId").textValue();
+        long rev=Long.parseLong(body.at("/sourceIdentity/sourceRevision").textValue());
+        boolean remove="TOMBSTONE".equals(body.get("operation").textValue());
+        assertThat(body.has("canonicalPayload")).isEqualTo(!remove);
+        assertThat(body.at("/sourceIdentity/observedAt").textValue()).isEqualTo(Instant.EPOCH.plusSeconds(rev).toString());
+        var outcome=RuntimePorts.UdpOutcomePort.Outcome.SUPERSEDED;
+        if(rev>revisions.getOrDefault(id,0L)){
+          outcome=remove?RuntimePorts.UdpOutcomePort.Outcome.RETIRED:Boolean.TRUE.equals(retired.get(id))
+            ?RuntimePorts.UdpOutcomePort.Outcome.REACTIVATED:RuntimePorts.UdpOutcomePort.Outcome.APPLIED;
+          revisions.put(id,rev);retired.put(id,remove);
+        }
+        udp.put(wire,outcome);
+      }else assertThat(body).isEqualTo(first);
+      if(abortDuringIntake){
+        UUID owner=UUID.fromString(body.get("ingestionRunId").textValue());
+        tx.executeWithoutResult(status->controls().abort(owner,0,human(),"abort-in-flight"));
+      }
+      if(loseAck)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      return new RuntimePorts.DurableHandoffPort.Receipt("udp://handoffs/"+wire,true);
+    };
+    var dispatcher=new VerticalDeliveryDispatcher(db,json,intake,(t,s,r,h)->{
+      if(!accepted.containsKey(h) || lostByUdp.contains(h))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
+      return Optional.empty(); // Durable intake, application still pending.
+    });
+    db.sql("""
+      update ouf_ingestion.api_delivery d set retry_at=clock_timestamp() from ouf_ingestion.ing_run r
+      where d.run_id=r.run_id and r.source_id=:s and receipt_ref is null
+      """).param("s",source).update();
+    for(int i=0;i<10 && dispatcher.dispatchOne();i++){if(loseAck)break;}
+    runs.completeDrained();
+  }
+  private Map<String,Object> state(){
+    return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s").param("s",source).query().singleRow();
+  }
+  private int occurrences(){
+    return db.sql("select count(*) from ouf_ingestion.api_occurrence o join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
+      .param("s",source).query(Integer.class).single();
+  }
+
+  @Test void fiftyPollsMatchArrivalLedgerAndImmutableHandoffs()throws Exception{
+    var expected=new ArrayList<Map<String,Object>>();
+    for(int n=0;n<50;n++){
+      String id=" object "+(n/2)+" ";
+      var e=event(id,n%2==0?2:1,n%2==0?"DELETE":"UPSERT");
+      var arrivals=n%5==0?List.of(e,e):List.of(e);
+      expected.addAll(arrivals);journal.add(arrivals);
+      if(n==10){
+        observed="changed";scheduledPoll();scheduledPoll();
+        assertThat(occurrences()).isEqualTo(expected.size()-arrivals.size());
+        assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","c10");
+        observed=version;
+        UUID resuming=scheduledPoll();assertThat(execution().executeOne("resuming")).contains(resuming);
+      }else scheduledPoll();
+      assertThat(state()).containsEntry("confirmed_page",(long)n);
+      deliver(true);deliver(false);
+      assertThat(state()).containsEntry("confirmed_page",(long)n);
+    }
+    scheduledPoll(); // Reads the last definitive outcome, then commits an empty page.
+    assertThat(state()).containsEntry("confirmed_cursor","c50").containsEntry("confirmed_page",51L);
+    assertThat(occurrences()).isEqualTo(expected.size());
+    var arrivals=db.sql("""
+      select e.first_envelope::text from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
+      join ouf_ingestion.api_cursor c on c.scope_id=o.scope_id where c.source_id=:s order by page_no,item_index
+      """).param("s",source).query(String.class).list();
+    for(int i=0;i<arrivals.size();i++){
+      var envelope=json.readTree(arrivals.get(i));var item=expected.get(i);
+      assertThat(envelope.at("/sourceIdentity/sourceObjectId").textValue()).isEqualTo(item.get("id"));
+      assertThat(envelope.at("/apiObservation/itemSha256").textValue()).isEqualTo(VerticalCanonicalJson.hash(json.valueToTree(item)));
+    }
+    assertThat(udp).hasSize(50);
+    assertThat(posts).isEqualTo(50); // a pending owner row reconciles the lost transport ACK
+    assertThat(udp.values().stream().filter(o->o==RuntimePorts.UdpOutcomePort.Outcome.RETIRED)).hasSize(25);
+    assertThat(udp.values().stream().filter(o->o==RuntimePorts.UdpOutcomePort.Outcome.SUPERSEDED)).hasSize(25);
+    assertThat(retired.values()).containsOnly(true);
+    assertThat(requests.stream().filter(Objects::isNull)).hasSize(1);
+    // I1: every arrival covered by the confirmed position has an occurrence whose original has a definitive outcome.
+    var covered=db.sql("""
+      select e.outcome from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
+      join ouf_ingestion.api_cursor c on c.scope_id=o.scope_id where c.source_id=:s and o.page_no<=c.confirmed_page
+      """).param("s",source).query(String.class).list();
+    assertThat(covered).hasSize(expected.size()).doesNotContainNull();
+    // I2: one handoff per observation key, and the recorded outcome is the owner's.
+    var keys=db.sql("""
+      select e.source_object_id||'#'||e.revision,e.handoff_id,e.outcome from ouf_ingestion.api_event e
+      join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s
+      """).param("s",source).query((rs,n)->List.of(rs.getString(1),rs.getString(2),rs.getString(3))).list();
+    assertThat(keys.stream().map(List::getFirst).distinct()).hasSize(50);
+    for(var key:keys)assertThat(udp.get(key.get(1)).name()).isEqualTo(key.get(2));
+    // I5: an UPSERT older than the applied TOMBSTONE stays SUPERSEDED, and the object remains retired.
+    for(var key:keys)if(key.getFirst().endsWith("#1"))assertThat(key.get(2)).isEqualTo("SUPERSEDED");
+  }
+
+  @Test void restartBetweenPollsNeitherRereadsNorSkips()throws Exception{
+    for(int n=0;n<3;n++)journal.add(List.of(event("r"+n,1,"UPSERT")));
+    poll();poll();                 // two slots, two runs: pages 0 and 1, each read exactly once
+    deliver(false);poll();         // a third run after the outcomes: page 2
+    deliver(false);poll();poll();  // the end of the journal is read from the confirmed next, never from the start
+    assertThat(requests).containsExactly(null,"c1","c2","c3","c3");
+    assertThat(state()).containsEntry("confirmed_cursor","c3").containsEntry("confirmed_page",5L);
+    assertThat(accepted).hasSize(3);
+  }
+  @Test void crashAfterPageSaveAndBetweenAdmissionsResumesTheStoredPage()throws Exception{
+    journal.add(List.of(event("k0",1,"UPSERT"),event("k1",1,"UPSERT"),event("k2",1,"DELETE")));
+    failRawAt=1;
+    var crashed=newRun();
+    assertThatThrownBy(()->poll(crashed)).isInstanceOf(RuntimePorts.GatewayFailure.class);
+    assertThat(db.sql("select next_index from ouf_ingestion.api_page p join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
+        .param("s",source).query(Integer.class).single()).isEqualTo(1);
+    assertThat(occurrences()).isEqualTo(1);
+    // A later slot cannot change the idempotency key of the unresolved lake write.
+    poll();
+    assertThat(occurrences()).isEqualTo(1);
+    poll(leasePartition(crashed.runId()));
+    assertThat(fetches).isEqualTo(1);
+    assertThat(occurrences()).isEqualTo(3);
+    deliver(false);poll();
+    assertThat(accepted).hasSize(3);
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code",null);
+  }
+  @Test void twoWritersNeverShareTheScope(){
+    var profile=VerticalSourceAdapter.profile(bundle());
+    var first=newRun();var second=newRun();
+    var lease=cursors.acquire(first,bundle(),profile).orElseThrow();
+    assertThat(cursors.acquire(second,bundle(),profile)).isEmpty();
+    cursors.release(lease);
+    var successor=cursors.acquire(second,bundle(),profile).orElseThrow();
+    assertThat(successor.generation()).isGreaterThan(lease.generation());
+    assertThatThrownBy(()->cursors.block(lease,"FENCED")).hasMessage("ING_PARTITION_LEASE_LOST");
+    cursors.release(successor);
+  }
+  @Test void unknownHandoffIsRedeliveredWithTheFirstEnvelope()throws Exception{
+    journal.add(List.of(event("lost",1,"UPSERT")));poll();deliver(false);
+    String wire=accepted.keySet().iterator().next();
+    lostByUdp.add(wire);poll();
+    assertThat(db.sql("select receipt_ref is null from ouf_ingestion.api_delivery where handoff_id=:h").param("h",wire)
+        .query(Boolean.class).single()).isTrue();
+    deliver(false);lostByUdp.clear();poll();
+    assertThat(accepted).hasSize(1);
+    assertThat(posts).isEqualTo(2);
+    assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"503,SOURCE_UNAVAILABLE","429,SOURCE_RATE_LIMITED"})
+  void unavailableSourceWaitsForRetryAfterWithoutMovingThePosition(int status,RuntimePorts.SourceCode code){
+    scheduledPoll();
+    fault=new RuntimePorts.SourceFailure(status,code,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofSeconds(7));
+    UUID run=scheduledPoll();
+    var incident=state().get("incident_id");assertThat(incident).isNotNull();
+    assertThat(db.sql("select issue_code from ouf_ingestion.runtime_issue where issue_id=:i and status='OPEN'")
+        .param("i",incident).query(String.class).single()).isEqualTo("ING_"+code);
+    assertThat(state()).containsEntry("retry_attempts",1);
+    assertThat(db.sql("select retry_at>=retry_started_at+interval '7 seconds' from ouf_ingestion.api_cursor where source_id=:s")
+        .param("s",source).query(Boolean.class).single()).isTrue();
+    int before=itemRequests;fault=null;
+    assertThat(execution().executeOne("early")).isEmpty();assertThat(itemRequests).isEqualTo(before);
+    assertThat(state()).containsEntry("confirmed_cursor","c0").containsEntry("block_code",null);
+    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(15)).until(()->execution().executeOne("due").equals(Optional.of(run)));
+    assertThat(itemRequests).isEqualTo(before+1);
+    assertThat(state()).containsEntry("retry_attempts",0).containsEntry("incident_id",null).containsEntry("confirmed_page",2L);
+    assertThat(db.sql("select count(*) from ouf_ingestion.runtime_issue where source_id=:s and status='OPEN'")
+        .param("s",source).query(Integer.class).single()).isZero();
+  }
+  @Test void emptyPageIsConfirmedAtOnce(){
+    poll();
+    assertThat(state()).containsEntry("confirmed_page",1L).containsEntry("confirmed_cursor","c0");
+    assertThat(db.sql("select confirmed_at is not null from ouf_ingestion.api_page p join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
+        .param("s",source).query(Boolean.class).single()).isTrue();
+  }
+  @Test void compactionSincePublicationBlocksTokenlessBootstrap(){
+    retainedFrom="2026-11-25T09:00:00Z";
+    journal.add(List.of(event("survivor",1,"UPSERT")));poll();
+    assertThat(state()).containsEntry("block_code","POSITION_LOST").containsEntry("last_page",0L);
+    assertThat(lakeEffects).isEmpty();assertThat(occurrences()).isZero();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(RuntimePorts.DataLakePort.Zone.class)
+  void lossOfEachLakeReceiptReusesTheOriginalEffect(RuntimePorts.DataLakePort.Zone zone)throws Exception{
+    journal.add(List.of(event("lake",1,"UPSERT")));
+    crashAfterLake=zone;
+    var original=newRun();
+    assertThatThrownBy(()->poll(original)).isInstanceOf(AssertionError.class).hasMessage("fixture crash after "+zone);
+    assertThat(occurrences()).isZero();
+    var atCrash=Map.copyOf(lakeEffects);
+    poll();
+    assertThat(lakeEffects).isEqualTo(atCrash);
+    poll(leasePartition(original.runId()));deliver(false);poll();
+    assertThat(lakeEffects).hasSize(3).containsAllEntriesOf(atCrash);
+    assertThat(occurrences()).isOne();
+    assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+
+  @Test void revocationAfterRawPreservesItsReceiptAndStopsAllLaterEffects(){
+    journal.add(List.of(event("revoked",1,"UPSERT")));revokeAfterRaw=true;
+    UUID run=scheduledPoll();
+    assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_ACTIVE_PUBLICATION_CHANGED");
+    assertThat(db.sql("select effect from ouf_ingestion.lake_write_evidence where run_id=:r and receipt_ref is not null")
+        .param("r",run).query(String.class).list()).containsExactly("raw");
+    assertThat(lakeEffects).hasSize(1);assertThat(occurrences()).isZero();
+    assertThat(state()).containsEntry("confirmed_page",0L);
+  }
+
+  @Test void pausedRunAndRevokedPublicationCannotDispatch()throws Exception{
+    journal.add(List.of(event("paused",1,"UPSERT")));var run=newRun();poll(run);
+    db.sql("update ouf_ingestion.ing_run set state='PAUSED' where run_id=:r").param("r",run.runId()).update();
+    deliver(false);assertThat(posts).isZero();
+    db.sql("update ouf_ingestion.ing_run set state='DRAINING' where run_id=:r").param("r",run.runId()).update();
+    db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
+    deliver(false);assertThat(posts).isZero();
+    assertThat(state()).containsEntry("confirmed_page",0L);
+  }
+
+  @Test void admissionRollbackLeavesOnlyTheReceiptedLakeEffects()throws Exception{
+    journal.add(List.of(event("atomic",1,"UPSERT")));var run=newRun();
+    rollbackAdmission=true;
+    assertThatThrownBy(()->poll(run)).isInstanceOf(AssertionError.class).hasMessage("fixture crash before admission commit");
+    assertThat(lakeEffects).hasSize(3);
+    var atCrash=Map.copyOf(lakeEffects);
+    assertThat(occurrences()).isZero();
+    for(String table:List.of("ing_lineage","processing_attempt","checkpoint_history","api_delivery"))
+      assertThat(db.sql("select count(*) from ouf_ingestion."+table+" where run_id=:r").param("r",run.runId())
+          .query(Integer.class).single()).as(table).isZero();
+    assertThat(db.sql("select count(*) from ouf_ingestion.api_event e join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
+        .param("s",source).query(Integer.class).single()).isZero();
+    rollbackAdmission=false;poll(leasePartition(run.runId()));deliver(false);poll();
+    assertThat(lakeEffects).isEqualTo(atCrash);assertThat(posts).isOne();
+    assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+
+  @Test void expiredHumanSessionCanBeRenewedBeforeTheSameRetryAfter(){
+    fault=new RuntimePorts.SourceFailure(503,RuntimePorts.SourceCode.SOURCE_UNAVAILABLE,null,version,epoch,new byte[0],
+        AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofSeconds(12));
+    UUID run=scheduledPoll();var incident=state().get("incident_id");var retryAt=state().get("retry_at");
+    db.sql("update ouf_ingestion.api_cursor set retry_started_at=clock_timestamp()-interval '25 hours' where source_id=:s")
+        .param("s",source).update();
+    assertThat(execution().executeOne("initial-expiry")).contains(run);
+    assertThat(states.run(run)).containsEntry("failure_code","ING_RETRY_EXHAUSTED");
+    controls().resume(run,0,human(),"first",new RunRecoveryBudget.Request(3,1,"SOURCE_REPAIRED"));
+    var first=state().get("recovery_session");
+    assertThat(first).isNotNull();
+    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->{
+      assertThat(execution().executeOne("session-expiry")).isEmpty();
+      return "PAUSED".equals(states.run(run).get("state"));
+    });
+    assertThat(state()).containsEntry("block_code","RETRY_EXHAUSTED").containsEntry("incident_id",incident);
+    assertThat(itemRequests).isOne();
+    var grant=new RunRecoveryBudget.Request(3,60,"OUTAGE_RECOVERY");
+    controls().resume(run,1,human(),"second",grant);
+    assertThat(state()).containsEntry("retry_at",retryAt).containsEntry("incident_id",incident).containsEntry("retry_limit",3);
+    assertThat(state().get("recovery_session")).isNotNull().isNotEqualTo(first);
+    assertThatThrownBy(()->controls().resume(run,1,human(),"duplicate",grant)).isInstanceOf(IllegalStateException.class);
+    assertThat(execution().executeOne("early")).isEmpty();
+    fault=null;
+    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(16)).until(()->execution().executeOne("due").equals(Optional.of(run)));
+    assertThat(state()).containsEntry("confirmed_cursor","c0").containsEntry("recovery_session",null);
+    assertThat(db.sql("select state||':'||attempts from ouf_ingestion.run_recovery_session where run_id=:r order by epoch")
+        .param("r",run).query(String.class).list()).containsExactly("EXHAUSTED:0","COMPLETED:1");
+    assertThat(db.sql("select status from ouf_ingestion.runtime_issue where source_id=:s")
+        .param("s",source).query(String.class).list()).containsExactly("RESOLVED");
+    assertThat(db.sql("select detail_json#>>'{previousBudgets,0,retry_attempts}' from ouf_ingestion.audit_event where resource_id=:r and event_type='API_READ_BUDGET_RENEWED' order by detail_json#>>'{previousBudgets,0,retry_attempts}'")
+        .param("r",run.toString()).query(String.class).list()).containsExactly("0","1");
+  }
+
+  @Test void outOfOrderOutcomesAndEmptyPagesCannotPassTheFirstPendingPage()throws Exception{
+    for(int i=0;i<5;i++)journal.add(i==2?List.of():List.of(event("k"+i,1,"UPSERT")));
+    for(int i=0;i<5;i++)poll();
+    assertThat(requests).containsExactly(null,"c1","c2","c3");
+    assertThat(state()).containsEntry("confirmed_page",0L).containsEntry("last_page",4L);
+    deliver(false);
+    String head=udp.keySet().iterator().next();
+    var delayed=udp.remove(head);
+    poll();
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    assertThat(fetches).isEqualTo(4);
+    udp.put(head,delayed);poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c4").containsEntry("last_page",5L);
+    deliver(false);poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c5");
+  }
+
+  @Test void conflictReturnedByUdpAfterDurableReceiptFreezesThePrefix()throws Exception{
+    journal.add(List.of(event("key",1,"UPSERT")));poll();deliver(false);
+    var handoff=accepted.keySet().iterator().next();
+    udp.put(handoff,RuntimePorts.UdpOutcomePort.Outcome.CONFLICT);
+    poll();poll();
+    assertThat(fetches).isEqualTo(1);
+    assertThat(state()).containsEntry("confirmed_page",0L).containsEntry("block_code","EVENT_CONFLICT");
+    assertThat(db.sql("select outcome from ouf_ingestion.api_event where handoff_id=:h")
+        .param("h",handoff).query(String.class).single()).isEqualTo("CONFLICT");
+  }
+
+  @Test void pageAndOutcomeCommitsSurviveRollbackAndReplay()throws Exception{
+    journal.add(List.of(event("rollback",1,"UPSERT")));
+    var b=bundle();var p=VerticalSourceAdapter.profile(b);
+    var claim=newRun();var l=cursors.acquire(claim,b,p).orElseThrow();
+    assertThat(cursors.beginRead(l)).isTrue();
+    var page=runtime().fetch(b,p,null,"fixture");
+    tx.executeWithoutResult(status->{
+      cursors.savePage(l,null,page,CanonicalRecordPipeline.bundleRef(b),p.pageSize());
+      status.setRollbackOnly();
+    });
+    assertThat(state()).containsEntry("last_page",0L);
+    cursors.savePage(l,null,page,CanonicalRecordPipeline.bundleRef(b),p.pageSize());
+    cursors.release(l);
+    // The page committed, but no item started. Another run can finish from the persisted bytes.
+    poll();deliver(false);
+    assertThat(fetches).isEqualTo(1);
+    String wire=accepted.keySet().iterator().next();
+    var reader=cursors.acquire(newRun(),b,p).orElseThrow();
+    tx.executeWithoutResult(status->{
+      cursors.outcome(reader,wire,udp.get(wire));
+      status.setRollbackOnly();
+    });
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    assertThat(cursors.pending(reader)).extracting(VerticalCursorRepository.Pending::wire).containsExactly(wire);
+    cursors.outcome(reader,wire,udp.get(wire));cursors.outcome(reader,wire,udp.get(wire));
+    assertThat(state()).containsEntry("confirmed_page",1L).containsEntry("confirmed_cursor","c1");
+    assertThat(occurrences()).isOne();
+    cursors.release(reader);
+  }
+
+  @Test void schemaChangeOnSecondPageDrainsOnlyPreviouslyAdmittedItems()throws Exception{
+    journal.add(List.of(event("before",1,"UPSERT")));journal.add(List.of(event("after",1,"UPSERT")));
+    var run=newRun();poll(run);
+    observed="changed";poll(leasePartition(run.runId()));deliver(false);poll();
+    var notice=state().get("notice_id");
+    assertThat(state()).containsEntry("confirmed_page",0L).containsEntry("block_code","SCHEMA_CHANGED");
+    assertThat(occurrences()).isOne();
+    assertThat(db.sql("select observation_polls from ouf_ingestion.api_schema_notice where notice_id=:id")
+        .param("id",notice).query(Long.class).single()).isEqualTo(2L);
+    assertThat(db.sql("select payload#>>'{observedSchema,fields,0,name}' from ouf_ingestion.api_schema_notice where notice_id=:id")
+        .param("id",notice).query(String.class).single()).isEqualTo("id");
+    observed=version;var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));
+    assertThat(occurrences()).isEqualTo(2);
+    assertThat(state()).containsEntry("notice_id",notice);
+    deliver(false);poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c2").containsEntry("notice_id",null);
+    assertThat(accepted.values().stream().map(e->e.at("/sourceIdentity/sourceObjectId").asText()).toList())
+        .containsExactlyInAnyOrder("before","after");
+  }
+
+  @Test void newPublicationResumesOnlyAfterMatchingPageCommits()throws Exception{
+    observed="new";journal.add(List.of(event("a",1,"UPSERT")));poll();
+    var notice=state().get("notice_id");assertThat(notice).isNotNull();
+    assertThat(occurrences()).isZero();
+    version=observed;publication=UUID.randomUUID();
+    db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
+    var run=newRun();poll(run);poll(leasePartition(run.runId()));
+    assertThat(state().get("notice_id")).isEqualTo(notice);
+    deliver(false);poll();
+    assertThat(state().get("notice_id")).isNull();
+    assertThat(db.sql("select payload->>'reason' from ouf_ingestion.api_schema_notice where notice_id=:n")
+        .param("n",notice).query(String.class).single()).isEqualTo("REVISION_ACTIVATED");
+  }
+
+  @Test void firstSuspendedObservationGetsItsOutcomeBeforeTheNextDelivery()throws Exception{
+    journal.add(List.of(event("first",1,"UPSERT"),event("second",1,"UPSERT")));
+    observed="changed";scheduledPoll();observed=version;
+    UUID run=scheduledPoll();assertThat(execution().executeOne("resume")).contains(run);
+    assertThat(states.run(run)).containsEntry("state","DRAINING");
+    deliver(false);
+    String first=accepted.keySet().iterator().next();
+    var delayed=udp.remove(first);
+    scheduledPoll();deliver(false);
+    assertThat(accepted.values()).extracting(e->e.at("/sourceIdentity/sourceObjectId").asText()).containsExactly("first");
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    udp.put(first,delayed);scheduledPoll();deliver(false);
+    assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+    scheduledPoll();assertThat(posts).isEqualTo(2);
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("notice_id",null);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void publicationChangeReconcilesOldIntakeWithoutSendingUnderOldAuthority(boolean lostAck)throws Exception{
+    journal.add(List.of(event("original",1,"UPSERT")));UUID run=scheduledPoll();
+    if(lostAck)deliver(true);
+    publication=UUID.randomUUID();
+    db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s")
+        .param("p",publication).param("s",schedule).update();
+    scheduledPoll();deliver(false);
+    if(lostAck){
+      assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+      assertThat(state()).containsEntry("block_code",null).containsEntry("confirmed_cursor","c1");
+      assertThat(posts).isOne();
+    }else{
+      assertThat(state()).containsEntry("block_code","API_DELIVERY_RECONCILIATION").containsEntry("confirmed_page",0L);
+      assertThat(posts).isZero();
+      assertThat(states.run(run)).containsEntry("state","PAUSED");
+      tx.executeWithoutResult(status->controls().abort(run,1,human(),"abort-fixture"));
+      assertThat(db.sql("select detail_json->>'handoffsWithoutAck' from ouf_ingestion.audit_event where event_type='RUN_ABORTED' and resource_id=:r")
+          .param("r",run.toString()).query(String.class).single()).isEqualTo("1");
+      assertThat(db.sql("select status from ouf_ingestion.runtime_issue where issue_id=:i")
+          .param("i",state().get("incident_id")).query(String.class).single()).isEqualTo("OPEN");
+    }
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void exhaustedDeliveryNeedsHumanBudgetAndReconcilesOriginalEnvelope(boolean reachedUdp)throws Exception{
+    journal.add(List.of(event("budget",1,"UPSERT")));UUID run=scheduledPoll();
+    String envelope=db.sql("select first_envelope::text from ouf_ingestion.api_event join ouf_ingestion.api_delivery using(handoff_id) where run_id=:r")
+        .param("r",run).query(String.class).single();
+    db.sql("update ouf_ingestion.api_delivery set attempts=127 where run_id=:r").param("r",run).update();
+    unavailableIntake=!reachedUdp;deliver(true);
+    assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_HANDOFF_BLOCKED");
+    deliver(false);assertThat(posts).isEqualTo(reachedUdp?1:0);
+    controls().resume(run,1,human(),"udp-restored",new RunRecoveryBudget.Request(2,60,"UDP_RESTORED"));
+    unavailableIntake=false;deliver(false);
+    assertThat(accepted).containsOnlyKeys(json.readTree(envelope).get("handoffId").textValue());
+    assertThat(accepted.values()).containsExactly(json.readTree(envelope));
+    assertThat(posts).isOne();
+    assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+    assertThat(db.sql("select attempts from ouf_ingestion.api_delivery where run_id=:r").param("r",run).query(Integer.class).single()).isEqualTo(129);
+    scheduledPoll();assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+  @Test void abortAuditsAndFencesTheInFlightVerticalHandoff()throws Exception{
+    journal.add(List.of(event("in-flight",1,"UPSERT")));UUID run=scheduledPoll();
+    abortDuringIntake=true;deliver(false);
+    assertThat(states.run(run)).containsEntry("state","ABORTED");
+    assertThat(db.sql("select detail_json->>'handoffsWithoutAck',detail_json->>'inFlightHandoffs' from ouf_ingestion.audit_event where resource_id=:r and event_type='RUN_ABORTED'")
+        .param("r",run.toString()).query((rs,n)->List.of(rs.getString(1),rs.getString(2))).single()).containsExactly("1","1");
+    assertThat(db.sql("select receipt_ref is null and lease_id is null from ouf_ingestion.api_delivery where owner_run=:r")
+        .param("r",run).query(Boolean.class).single()).isTrue();
+    assertThat(state()).containsEntry("confirmed_page",0L);assertThat(posts).isOne();
+  }
+  @Test void conflictingOlderEventFreezesPrefixAndKeepsBothProofs()throws Exception{
+    var old=event("a",1,"UPSERT");journal.add(List.of(old,event("a",2,"DELETE")));poll();deliver(false);
+    old=new LinkedHashMap<>(old);old.put("properties",Map.of("id","a","name","different"));
+    journal.add(List.of(old));poll();
+    assertThat(state()).containsEntry("block_code","EVENT_CONFLICT").containsEntry("confirmed_cursor","c1");
+    var before=fetches;poll();assertThat(fetches).isEqualTo(before);
+    assertThat(accepted).hasSize(2);
+  }
+  @Test void epochAndExpiredCursorKeepLastConfirmedPosition(){
+    poll();epoch="new";poll();
+    assertThat(state()).containsEntry("block_code","SOURCE_EPOCH_CHANGED").containsEntry("confirmed_cursor","c0");
+  }
+  @Test void expiredCursorNeverResets(){
+    poll();fault=new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"RETENTION",version,epoch,
+      new byte[0],AdapterSpi.ErrorClass.DATA,null);poll();
+    assertThat(state()).containsEntry("block_code","POSITION_LOST").containsEntry("confirmed_cursor","c0");
+  }
+  @Test void lostNoticeAckReplaysOpeningAndExpiredPositionKeepsTheNoticeOpen(){
+    poll();observed="new";poll();
+    var notice=state().get("notice_id");
+    var sent=new ArrayList<Map<String,Object>>();
+    var gateway=mock(ExecutionGatewayClient.class);
+    doAnswer(call->{
+      Map<String,Object> body=call.getArgument(1);
+      sent.add(Map.copyOf(body));
+      if(sent.size()==1)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      return null;
+    }).when(gateway).schemaNotice(eq(source),anyMap());
+    var dispatcher=new VerticalNoticeDispatcher(db,gateway,json);dispatcher.dispatch();
+    poll();
+    db.sql("update ouf_ingestion.api_schema_notice set retry_at=clock_timestamp() where notice_id=:n")
+        .param("n",notice).update();
+    dispatcher.dispatch();dispatcher.dispatch();
+    assertThat(sent).hasSize(3);
+    assertThat(sent.get(1)).isEqualTo(sent.getFirst()).containsEntry("state","OPEN");
+    assertThat(sent.get(2)).containsEntry("state","UPDATE").containsEntry("observationPolls",2);
+    fault=new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"RETENTION",version,epoch,
+        new byte[0],AdapterSpi.ErrorClass.DATA,null);
+    poll();dispatcher.dispatch();
+    assertThat(sent.getLast()).containsEntry("positionState","POSITION_LOST").containsEntry("state","UPDATE");
+    assertThat(sent.stream().map(m->m.get("incidentKey")).distinct()).hasSize(1);
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c0");
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void matchingSchemaEnvelopeStillRejectsAnInvalidProperty(boolean nullValue)throws Exception{
+    var bad=event("bad",1,"UPSERT");
+    var props=new HashMap<String,Object>();props.put("id","bad");props.put("name",nullValue?null:42);
+    bad.put("properties",props);journal.add(List.of(bad));poll();deliver(false);
+    assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
+    assertThat(lakeEffects).isEmpty();assertThat(posts).isZero();
+    assertThat(db.sql("select count(*) from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r using(run_id) where r.source_id=:s and q.blocking and q.reason_code='ING_SCHEMA_INCOMPATIBLE'")
+        .param("s",source).query(Integer.class).single()).isOne();
+  }
+  @Test void onlyTheApprovedQuarantineRetriesTheStoredIndex(){
+    var bad=event("bad",1,"UPSERT");bad.put("properties",Map.of("id","bad","name",false));
+    journal.add(List.of(event("before",1,"UPSERT"),bad,event("after",1,"UPSERT")));
+    UUID run=scheduledPoll();
+    UUID q=db.sql("select quarantine_id from ouf_ingestion.ing_quarantine where run_id=:r").param("r",run).query(UUID.class).single();
+    var proof=quarantine.get(q).get("evidence_ref");
+    assertThat(proof.toString()).endsWith("/1/1");
+    scheduledPoll();
+    assertThat(quarantine.get(q)).containsEntry("lifecycle_state","OPEN").containsEntry("lifecycle_version",0L);
+    assertThatThrownBy(()->controls().resume(run,0,human(),"no-item-decision")).hasMessage("ING_QUARANTINE_RETRY_REQUIRED");
+    quarantine.markRetryReady(q,0,human(),"approve-item");
+    scheduledPoll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE");
+    controls().resume(run,0,human(),"resume-item");
+    assertThat(execution().executeOne("approved-retry")).contains(run);
+    assertThat(quarantine.get(q)).containsEntry("lifecycle_state","OPEN").containsEntry("lifecycle_version",2L)
+        .containsEntry("evidence_ref",proof);
+    assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
+    assertThat(occurrences()).isOne();assertThat(itemRequests).isOne();assertThat(lakeEffects).hasSize(3);
+  }
+  @Test void repairedWorkerResumesTheApprovedItemAndResolvesItOnUdpOutcome()throws Exception{
+    journal.add(List.of(event("before",1,"UPSERT"),event("target",1,"UPSERT")));
+    UUID run=scheduleRun();
+    // The original worker rejected valid bytes. Its replacement receives exactly the stored page.
+    var original=spy(runtime());
+    doThrow(VerticalSourceAdapter.badPage()).when(original).event(
+        argThat(item->"target".equals(item.path("id").asText())),any(),any(),eq(tenant),any(),anyLong());
+    assertThat(new RunExecutionWorker(runs,b->original,null,null,states).executeOne("original")).contains(run);
+    UUID q=db.sql("select quarantine_id from ouf_ingestion.ing_quarantine where run_id=:r").param("r",run).query(UUID.class).single();
+    quarantine.markRetryReady(q,0,human(),"authorize-retry");
+    controls().resume(run,0,human(),"repaired-worker");
+    assertThat(execution().executeOne("repaired")).contains(run);
+    assertThat(occurrences()).isEqualTo(2);assertThat(itemRequests).isOne();assertThat(rawWrites).isEqualTo(2);
+    deliver(false);
+    assertThat(quarantine.get(q)).containsEntry("lifecycle_state","RETRY_READY");
+    scheduledPoll();
+    assertThat(quarantine.get(q)).containsEntry("lifecycle_state","RESOLVED").containsEntry("lifecycle_version",2L);
+    assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+    assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+  @Test void invalidIdIsDurablyQuarantinedBeforeCursorAdvance(){
+    journal.add(List.of(event("bad\u0001",1,"UPSERT")));poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
+    assertThat(occurrences()).isZero();
+  }
+  @Test void retryAfterAndExhaustionSurviveNewRuns(){
+    fault=new RuntimePorts.SourceFailure(429,RuntimePorts.SourceCode.SOURCE_RATE_LIMITED,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofHours(3));
+    UUID run=scheduledPoll();var incident=state().get("incident_id");assertThat(incident).isNotNull();
+    assertThat(db.sql("select retry_at>=retry_started_at+interval '3 hours' from ouf_ingestion.api_cursor where source_id=:s")
+      .param("s",source).query(Boolean.class).single()).isTrue();
+    assertThat(execution().executeOne("early")).isEmpty();
+    assertThat(itemRequests).isOne();assertThat(state()).containsEntry("retry_attempts",1).containsEntry("confirmed_page",0L);
+    db.sql("update ouf_ingestion.api_cursor set retry_started_at=clock_timestamp()-interval '25 hours' where source_id=:s")
+      .param("s",source).update();assertThat(execution().executeOne("expired")).contains(run);
+    assertThat(itemRequests).isOne();assertThat(state()).containsEntry("incident_id",incident);
+    assertThat(state()).containsEntry("block_code","RETRY_EXHAUSTED").containsEntry("retry_attempts",1);
+  }
+}

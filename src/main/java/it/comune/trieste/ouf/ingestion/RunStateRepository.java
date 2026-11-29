@@ -35,7 +35,7 @@ public class RunStateRepository {
           and (:pressure not in ('HARD_PRESSURE','RECOVERY') or workload_class<>'BOOTSTRAP')
           and ((select total from admitted)<(select case when :pressure='SOFT_PRESSURE' then greatest(1,global_running_limit/2)
                   when :pressure='RECOVERY' then 1 else global_running_limit end from policy)
-              or exists(select 1 from ouf_ingestion.ing_run rp where rp.schedule_id=s.schedule_id and rp.state='PREFLIGHT'))
+              or exists(select 1 from ouf_ingestion.ing_run rp where rp.schedule_id=s.schedule_id and rp.state in ('PREFLIGHT','DRAINING')))
           and not %s
           and not exists(select 1 from ouf_ingestion.source_health h where h.source_id=s.source_id
               and (h.retry_not_before>transaction_timestamp() or h.circuit_open_until>transaction_timestamp()

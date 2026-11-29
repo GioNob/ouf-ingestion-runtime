@@ -21,6 +21,11 @@ public class RunExecutionRepository {
         from ouf_ingestion.ing_partition p join ouf_ingestion.ing_run r using(run_id)
         left join ouf_ingestion.source_health sh on sh.source_id=r.source_id
         where %s and (p.retry_at is null or %s<=clock_timestamp())
+          and not exists(select 1 from ouf_ingestion.api_cursor c where c.retry_run=r.run_id
+            and c.block_code is distinct from 'RETRY_EXHAUSTED' and c.retry_at>clock_timestamp()
+            and c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()
+            and not exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=c.recovery_session
+              and (g.deadline_at<=clock_timestamp() or g.attempts>=g.max_attempts)))
           and (p.retry_started_at is null or p.retry_started_at+interval '24 hours'<=clock_timestamp()
             or not exists(select 1 from ouf_ingestion.ing_schedule s where %s and not (%s)))
           and (p.lease_until is null or p.lease_until<clock_timestamp())
@@ -35,7 +40,8 @@ public class RunExecutionRepository {
         lease_until=clock_timestamp()+(:ms*interval '1 millisecond'),lease_generation=lease_generation+1
       from candidate c where p.run_id=c.run_id and p.partition_key=c.partition_key
       returning p.run_id,p.partition_key,p.checkpoint_json::text,p.lease_generation,
-                c.publication_id is not null and p.retry_at is not null
+                c.publication_id is not null and (p.retry_at is not null or exists(
+                  select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id))
       """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,CURRENT_PUBLICATION,FRESH_DISCOVERY))
     .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
     if(claimed.isPresent()){
@@ -116,9 +122,11 @@ public class RunExecutionRepository {
   @Transactional public void pause(Claim c,RunCoordinator.Failure failure){
     pause(c,failure.code());RunStateRepository.recordReferenceFailure(sql,c.runId(),failure);
   }
-  @Transactional public void pause(Claim c,String code){if("ING_RECOVERY_BUDGET_EXHAUSTED".equals(code))RunRecoveryBudget.exhausted(sql,c.runId());owned(c,"update ouf_ingestion.ing_partition set state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='PAUSED',failure_code=:c,updated_at=transaction_timestamp() where run_id=:r and state='RUNNING'").param("c",safe(code)).param("r",c.runId()).update();}
+  @Transactional public void pause(Claim c,String code){if("ING_RETRY_EXHAUSTED".equals(code))
+      sql.sql("update ouf_ingestion.run_recovery_session set state='EXHAUSTED' where run_id=:r and state='ACTIVE'").param("r",c.runId()).update();
+    if("ING_RECOVERY_BUDGET_EXHAUSTED".equals(code))RunRecoveryBudget.exhausted(sql,c.runId());owned(c,"update ouf_ingestion.ing_partition set state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='PAUSED',failure_code=:c,updated_at=transaction_timestamp() where run_id=:r and state='RUNNING'").param("c",safe(code)).param("r",c.runId()).update();}
   @Transactional public void inputExhausted(Claim c){owned(c,"update ouf_ingestion.ing_partition set state='DRAINING',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='DRAINING',updated_at=transaction_timestamp() where run_id=:r and state='RUNNING' and not exists(select 1 from ouf_ingestion.ing_partition where run_id=:r and state<>'DRAINING')").param("r",c.runId()).update();}
-  @Transactional public int completeDrained(){sql.sql("update ouf_ingestion.ing_partition p set state='SUCCEEDED' where p.state='DRAINING' and exists(select 1 from ouf_ingestion.ing_run r where r.run_id=p.run_id and r.state='DRAINING') and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.partition_key=p.partition_key and h.state<>'ACKED')").update();int completed=sql.sql("update ouf_ingestion.ing_run r set state=case when exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and not q.blocking) or exists(select 1 from ouf_ingestion.runtime_issue i where i.run_id=r.run_id and i.severity='WARNING' and i.status='OPEN') then 'COMPLETED_WITH_WARNINGS' else 'SUCCEEDED' end,updated_at=transaction_timestamp() where r.state='DRAINING' and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED') and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))").update();
+  @Transactional public int completeDrained(){sql.sql("update ouf_ingestion.ing_partition p set state='SUCCEEDED' where p.state='DRAINING' and exists(select 1 from ouf_ingestion.ing_run r where r.run_id=p.run_id and r.state='DRAINING') and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.partition_key=p.partition_key and h.state<>'ACKED') and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id and d.receipt_ref is null)").update();int completed=sql.sql("update ouf_ingestion.ing_run r set state=case when exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and not q.blocking) or exists(select 1 from ouf_ingestion.runtime_issue i where i.run_id=r.run_id and i.severity='WARNING' and i.status='OPEN') then 'COMPLETED_WITH_WARNINGS' else 'SUCCEEDED' end,updated_at=transaction_timestamp() where r.state='DRAINING' and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED') and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))").update();
     sql.sql("update ouf_ingestion.run_recovery_session s set state='COMPLETED' from ouf_ingestion.ing_run r where s.run_id=r.run_id and s.state='ACTIVE' and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')").update();
     sql.sql("update ouf_ingestion.runtime_issue i set status='RESOLVED',resolution_reason='RECOVERY_COMPLETED',resolved_at=clock_timestamp(),lock_version=lock_version+1 from ouf_ingestion.ing_run r where i.run_id=r.run_id and i.issue_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED') and i.status='OPEN' and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')").update();
     return completed;

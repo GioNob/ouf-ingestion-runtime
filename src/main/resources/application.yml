@@ -39,3 +39,8 @@ ouf.ingestion.gateway-read:
 
 ouf.ingestion.recovery:
   human-decision-window: ${OUF_ING_RECOVERY_HUMAN_DECISION_WINDOW:PT24H}
+
+# vertical-source-v1 (ouf.delta-position.v1). Off until UDP serves definitive outcomes (§14) and the Gateway
+# admits fetch, the outcome read and the schema notice for the Ingestion workload. Values come from the installation profile.
+ouf.ingestion.vertical:
+  enabled: ${OUF_ING_VERTICAL_ENABLED:false}

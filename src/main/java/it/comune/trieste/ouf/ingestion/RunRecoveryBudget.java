@@ -56,6 +56,19 @@ final class RunRecoveryBudget {
   static void exhausted(JdbcClient sql,UUID run){
     transaction();
     sql.sql("update ouf_ingestion.run_recovery_session set state='EXHAUSTED' where run_id=:r and state='ACTIVE'").param("r",run).update();
+    int vertical=sql.sql("""
+      update ouf_ingestion.api_cursor c set block_code='RETRY_EXHAUSTED',exhausted_run=:r,writer_run=null,lease_until=null,
+        generation=generation+1 where c.exhausted_run=:r and c.recovery_session is not null and c.incident_id is not null
+        and (c.block_code is null or c.block_code in ('RETRY_EXHAUSTED','SCHEMA_CHANGED'))
+      """).param("r",run).update();
+    if(vertical!=0){
+      sql.sql("""
+        update ouf_ingestion.runtime_issue i set issue_code='ING_API_RETRY_EXHAUSTED',lock_version=lock_version+1
+        from ouf_ingestion.api_cursor c where c.exhausted_run=:r and i.issue_id=c.incident_id and i.status='OPEN'
+        and i.issue_code<>'ING_API_RETRY_EXHAUSTED'
+        """).param("r",run).update();
+      return;
+    }
     sql.sql("insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id) select :i,run_id,source_id,'RECOVERY','ERROR','ING_RECOVERY_BUDGET_EXHAUSTED',:e,correlation_id from ouf_ingestion.ing_run where run_id=:r on conflict(run_id) where issue_code='ING_RECOVERY_BUDGET_EXHAUSTED' do update set status='OPEN',resolved_at=null,lock_version=runtime_issue.lock_version+1")
       .param("i",UUID.randomUUID()).param("r",run).param("e","run-recovery:"+run).update();
   }

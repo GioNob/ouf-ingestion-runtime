@@ -46,7 +46,7 @@ async function start(role, restart = false, futureMigrations = 0) {
       '--server.address=127.0.0.1', '--server.port=18133', '--spring.flyway.enabled=true',
       '--spring.flyway.ignore-migration-patterns=*:future',
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
-      ...fixture.args);
+      ...(role === 'old' ? [] : ['--ouf.ingestion.vertical.enabled=true']), ...fixture.args);
   }
   assert.equal(await docker('inspect', '-f', '{{.Image}}', running), image);
   await waitFor(`Readiness of ${role}${restart ? ' after return' : ''}`, async () => {
@@ -147,7 +147,9 @@ try {
 
   await start('new');
   const upgradedHistory = await history('new');
-  assert.deepEqual(upgradedHistory, oldHistory, 'task-51b must preserve the deployed V23 schema');
+  // task-61g adds V24 (vertical-source-v1 tables) on top of the deployed V23 history, unchanged.
+  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V23 prefix');
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['24']);
   assert.equal(oldHistory.at(-1).version, '23');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
@@ -228,8 +230,29 @@ try {
     firstDeadline ??= row.decisionDeadline;
     assert.equal(row.decisionDeadline, firstDeadline);
   }
-  await docker('stop', '-t', '35', running);
   console.log('PASS: predecessor pause on V23 has a stable decision deadline in status and history.');
+
+  fixture.publishVertical();
+  await waitFor('Candidate confirms a real API handoff and delivers a schema notice', async () =>
+    (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
+      where c.source_id='ci-vertical' and c.confirmed_cursor='after-library' and c.block_code='SCHEMA_CHANGED'
+        and n.delivered_version>0`)) === '1');
+  await docker('stop', '-t', '35', running);
+  async function verticalState() {
+    const snapshot = [];
+    for (const table of ['api_cursor', 'api_page', 'api_event', 'api_delivery', 'api_occurrence', 'api_schema_notice']) {
+      const rows = await sql(`select jsonb_agg(to_jsonb(t) order by to_jsonb(t)) from ${table} t`);
+      assert.ok(rows, table + ' must have candidate writes');
+      snapshot.push(rows);
+    }
+    return snapshot;
+  }
+  const beforeReturn = await verticalState();
+  await start('old', true);
+  assert.deepEqual(await history('new'), upgradedHistory);
+  assert.deepEqual(await verticalState(), beforeReturn, 'predecessor changed API evidence');
+  await docker('stop', '-t', '35', running);
+  console.log('PASS: predecessor restarted over the six tables populated by the candidate.');
 
   const nextVersion = upgradedHistory.at(-1).version + '.1';
   assert.match(nextVersion, /^\d+(?:\.\d+)+$/);

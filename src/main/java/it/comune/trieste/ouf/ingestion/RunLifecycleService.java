@@ -16,7 +16,8 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 public class RunLifecycleService {
   private final JdbcClient sql;private final ObjectMapper json;private final RuntimePorts.SemanticPort contracts;private final TransactionTemplate transactions;
   public RunLifecycleService(JdbcClient sql,ObjectMapper json,RuntimePorts.SemanticPort contracts,PlatformTransactionManager manager){this.sql=sql;this.json=json;this.contracts=contracts;this.transactions=new TransactionTemplate(manager);}
-  @Transactional public Map<String,Object> pause(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation){Map<String,Object> current=locked(run,actor);expectVersion(current,version);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='PAUSED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);sql.sql("update ouf_ingestion.ing_partition set handoff_resume_state=case when state in ('RUNNING','DRAINING') and exists(select 1 from ouf_ingestion.handoff_outbox where run_id=:r and delivery_session_id is not null and state<>'ACKED') then state else handoff_resume_state end,state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and state<>'SUCCEEDED'").param("r",run).update();sql.sql("update ouf_ingestion.handoff_outbox set lease_until=clock_timestamp() where run_id=:r and state='DELIVERING'").param("r",run).update();
+  @Transactional public Map<String,Object> pause(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation){Map<String,Object> current=locked(run,actor);expectVersion(current,version);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='PAUSED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);sql.sql("update ouf_ingestion.ing_partition set handoff_resume_state=case when state in ('RUNNING','DRAINING') and (exists(select 1 from ouf_ingestion.handoff_outbox where run_id=:r and delivery_session_id is not null and state<>'ACKED') or exists(select 1 from ouf_ingestion.api_delivery where owner_run=:r and delivery_session_id is not null and receipt_ref is null)) then state else handoff_resume_state end,state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and state<>'SUCCEEDED'").param("r",run).update();sql.sql("update ouf_ingestion.handoff_outbox set lease_until=clock_timestamp() where run_id=:r and state='DELIVERING'").param("r",run).update();
+    sql.sql("update ouf_ingestion.api_delivery set lease_id=null where owner_run=:r and lease_id is not null").param("r",run).update();
     if(Boolean.TRUE.equals(current.get("admission_pending"))){
       sql.sql("update ouf_ingestion.ing_schedule s set state='PAUSED',activation_blocked=true,lease_owner=null,lease_until=null,lock_version=lock_version+1 from ouf_ingestion.ing_run r where r.run_id=:r and r.schedule_id=s.schedule_id and r.publication_id=s.publication_id")
         .param("r",run).update();
@@ -47,6 +48,42 @@ public class RunLifecycleService {
     boolean handoff=RecoveryAction.flag(facts,"handoff_recovery");
     boolean reconcileLake="HUMAN_RESUME_REQUIRED".equals(facts.get("lake_next_action"));
     UUID session=RunRecoveryBudget.grant(sql,run,version,actor,correlation,budget);
+    if("ING_SCHEMA_INCOMPATIBLE".equals(current.get("failure_code")) && sql.sql("""
+        select exists(select 1 from ouf_ingestion.api_page where item_run=:r and quarantine_id is not null)
+        """).param("r",run).query(Boolean.class).single()){
+      int released=sql.sql("""
+        update ouf_ingestion.api_cursor c set block_code=null,generation=generation+1,writer_run=null,lease_until=null
+        from ouf_ingestion.api_page p join ouf_ingestion.ing_quarantine q using(quarantine_id)
+        join ouf_ingestion.ing_run r on r.run_id=q.run_id join ouf_ingestion.ing_schedule s on s.schedule_id=r.schedule_id
+        where c.scope_id=p.scope_id and c.last_page=p.page_no and p.next_index=p.quarantine_index and p.item_run=:r
+          and c.block_code='SCHEMA_INCOMPATIBLE' and q.lifecycle_state='RETRY_READY' and q.authorization_decision_ref is not null
+          and q.run_id=:r and c.tenant_id=:t and r.publication_id=s.publication_id and s.publication_enabled
+          and s.discovery_verified_at+interval '5 minutes'>clock_timestamp()
+        """).param("r",run).param("t",actor.tenantId()).update();
+      if(released!=1)throw new IllegalStateException("ING_QUARANTINE_RETRY_REQUIRED");
+    }
+    boolean verticalRead=sql.sql("""
+      select exists(select 1 from ouf_ingestion.api_cursor where exhausted_run=:r and recovery_session is not null)
+      """).param("r",run).query(Boolean.class).single();
+    if("ING_RETRY_EXHAUSTED".equals(current.get("failure_code")) || verticalRead){
+      var prior=sql.sql("""
+        select c.scope_id,c.incident_id,c.retry_attempts,c.retry_started_at from ouf_ingestion.api_cursor c
+        join ouf_ingestion.ing_run r on r.run_id=c.exhausted_run join ouf_ingestion.ing_schedule s on s.schedule_id=r.schedule_id
+        where c.exhausted_run=:r and c.tenant_id=:t and (c.block_code='RETRY_EXHAUSTED' or
+          (c.recovery_session is not null and (c.block_code is null or c.block_code='SCHEMA_CHANGED'))) and r.publication_id=s.publication_id
+          and s.publication_enabled and s.discovery_verified_at+interval '5 minutes'>clock_timestamp() for update of c
+        """).param("r",run).param("t",actor.tenantId()).query().listOfRows();
+      if(prior.size()!=1)throw new IllegalStateException("ING_ACTIVE_PUBLICATION_CHANGED");
+      audit("API_READ_BUDGET_RENEWED",run,actor,correlation,Map.of("previousBudgets",prior,"sessionId",session));
+      sql.sql("""
+        update ouf_ingestion.api_cursor set block_code=case when exists(select 1 from ouf_ingestion.api_schema_notice n
+          where n.notice_id=api_cursor.notice_id and n.payload->>'reason' is null) then 'SCHEMA_CHANGED' end,
+          generation=generation+1,writer_run=null,lease_until=null,recovery_session=:g,retry_attempts=0,
+          retry_run=exhausted_run,retry_started_at=clock_timestamp(),retry_limit=:a,retry_seconds=:d
+        where scope_id=:s
+        """).param("g",session).param("a",budget.maxAttempts()).param("d",budget.maxElapsedSeconds())
+          .param("s",prior.getFirst().get("scope_id")).update();
+    }
     boolean admission=Boolean.TRUE.equals(current.get("admission_pending"));
     if(admission){
       var previous=sql.sql("""
@@ -63,11 +100,16 @@ public class RunLifecycleService {
     if(!priorRetries.isEmpty())audit("ACQUISITION_BUDGET_RENEWED",run,actor,correlation,Map.of("previousBudgets",priorRetries,"sessionId",session));
     String target=admission?"PREFLIGHT":"RUNNING";
     if(handoff){
-      var renewed=sql.sql("""
+      var renewed=new ArrayList<>(sql.sql("""
         update ouf_ingestion.handoff_outbox set state='FAILED_RETRYABLE',delivery_stop_reason=null,delivery_session_id=:session,lease_owner=null,lease_until=null
         where run_id=:r and %s
         returning handoff_id,attempts
-        """.formatted(RENEWABLE_HANDOFF)).param("session",session).param("r",run).query().listOfRows();
+        """.formatted(RENEWABLE_HANDOFF)).param("session",session).param("r",run).query().listOfRows());
+      renewed.addAll(sql.sql("""
+        update ouf_ingestion.api_delivery set stop_code=null,lease_id=null,delivery_session_id=:session
+        where owner_run=:r and receipt_ref is null and (stop_code='ING_HANDOFF_BUDGET_EXHAUSTED'
+          or (stop_code is null and delivery_session_id is not null)) returning handoff_id,attempts
+        """).param("session",session).param("r",run).query().listOfRows());
       if(renewed.size()!=1 || sql.sql("select exists(select 1 from ouf_ingestion.handoff_outbox where run_id=:r and state='FAILED_TERMINAL')")
           .param("r",run).query(Boolean.class).single())throw new IllegalStateException("ING_EFFECT_DISPOSITION_REQUIRED");
       if(!sql.sql("select exists(select 1 from ouf_ingestion.ing_partition where run_id=:r and state='PAUSED' and handoff_resume_state is distinct from 'DRAINING')")
@@ -95,14 +137,19 @@ public class RunLifecycleService {
         || actor.decisionRef()==null || actor.decisionRef().isBlank())throw new SecurityException("ING_HUMAN_ABORT_AUTHORITY_REQUIRED");
     Map<String,Object> current=locked(run,actor);expectVersion(current,version);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='ABORTED',failure_code='ING_OPERATOR_ABORTED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);
     var pending=sql.sql("""
-      select count(*) filter(where state<>'ACKED') without_ack,
-             count(*) filter(where state='DELIVERING') in_flight
-      from ouf_ingestion.handoff_outbox where run_id=:r
+      select count(*) filter(where pending) without_ack,count(*) filter(where delivering) in_flight from (
+        select state<>'ACKED' pending,state='DELIVERING' delivering from ouf_ingestion.handoff_outbox where run_id=:r
+        union all select receipt_ref is null,receipt_ref is null and lease_id is not null
+          from ouf_ingestion.api_delivery where owner_run=:r) effects
       """).param("r",run).query().singleRow();
     sql.sql("update ouf_ingestion.ing_partition set state='ABORTED',lease_owner=null,lease_until=null where run_id=:r and state<>'SUCCEEDED'").param("r",run).update();sql.sql("update ouf_ingestion.run_recovery_session set state='CANCELLED' where run_id=:r and state='ACTIVE'").param("r",run).update();sql.sql("""
       update ouf_ingestion.handoff_outbox set state='FAILED_TERMINAL',lease_owner=null,lease_until=null,
         last_error_code=case when state='DELIVERING' then 'ING_HANDOFF_OUTCOME_UNCONFIRMED' else coalesce(last_error_code,'ING_OPERATOR_ABORTED') end
       where run_id=:r and state<>'ACKED'
+      """).param("r",run).update();
+    sql.sql("""
+      update ouf_ingestion.api_delivery set stop_code=coalesce(stop_code,'ING_OPERATOR_ABORTED'),lease_id=null
+      where owner_run=:r and receipt_ref is null
       """).param("r",run).update();
     if(Boolean.TRUE.equals(current.get("admission_pending"))){
       sql.sql("""
@@ -115,6 +162,8 @@ public class RunLifecycleService {
       update ouf_ingestion.runtime_issue set status='RESOLVED',resolution_reason='RUN_ABORTED',
         resolution_actor=:actor,authorization_decision_ref=:decision,resolved_at=clock_timestamp(),lock_version=lock_version+1
       where run_id=:r and status='OPEN' and issue_code in ('ING_HANDOFF_BLOCKED','ING_RECOVERY_BUDGET_EXHAUSTED')
+        and not exists(select 1 from ouf_ingestion.api_cursor c where c.incident_id=runtime_issue.issue_id
+          and c.block_code='API_DELIVERY_RECONCILIATION')
       """).param("actor",actor.subject()).param("decision",actor.decisionRef()).param("r",run).update();
     audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
   public Map<String,Object> view(UUID run,TrustedAuthorizationContext.Context actor){List<Map<String,Object>> rows=sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,state,phase,failure_code,control_version,created_at,updated_at,lake_cause_code,lake_next_action from ouf_ingestion.ing_run join ouf_ingestion.run_lake_recovery using(run_id) where run_id=:r and tenant_id=:t").param("r",run).param("t",actor.tenantId()).query().listOfRows();if(rows.isEmpty())throw new NoSuchElementException("ING_RUN_NOT_FOUND");Map<String,Object> result=new LinkedHashMap<>(rows.getFirst());var budget=sql.sql("select session_id,epoch,profile_ref,state,max_attempts,attempts,max_elapsed_seconds,deadline_at,greatest(0,max_attempts-attempts) remaining_attempts,(select sum(attempts) from ouf_ingestion.run_recovery_session history where history.run_id=:r) cumulative_attempts from ouf_ingestion.run_recovery_session where run_id=:r order by epoch desc limit 1").param("r",run).query().listOfRows();if(!budget.isEmpty())result.put("recoveryBudget",budget.getFirst());return result;}

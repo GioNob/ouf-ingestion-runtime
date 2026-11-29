@@ -1,10 +1,10 @@
 # Ritorno al predecessore di Ingestion (D-080)
 
-Il predecessore D-080 è `aafeb5683b5b00b7730e6491ff9956a9fb914231`, in esercizio dal 22 novembre 2026 con schema V23. Il candidato task-51b usa lo stesso schema. Il job confronta l’intera cronologia Flyway prima e dopo l’avvio del candidato. [Workflow del modulo](../.github/workflows/module-ci.yml)
+Il predecessore per il task 61g è `c91d215202dcfb15ba6688bad912f1e37fb91d0a` (PR #56, schema V23). Per qualificare la coppia esatta occorre passare questo SHA nel parametro manuale `predecessor`. Il default del workflow è ancora `aafeb5683b5b00b7730e6491ff9956a9fb914231`. [Workflow del modulo](../.github/workflows/module-ci.yml)
 
 La seconda pubblicazione perde una ricevuta lake NORMALIZED. Il candidato ripete lo stesso corpo e lascia un handoff da ritentare. Il predecessore deve consegnarlo, elaborare una terza pubblicazione e fornire la scadenza di decisione per una quarta pubblicazione sospesa.
 
-Il ritorno verifica dati e handoff scritti dal candidato con pubblicazioni leggibili da entrambe le revisioni. Il binario in esercizio conserva il tetto di 32 pin durante una nuova verifica. La ripresa sul predecessore di un run più ampio resta un limite funzionale anche a schema V23 identico.
+Il ritorno verifica dati e handoff scritti dal candidato con pubblicazioni leggibili da entrambe le revisioni. Il predecessore del 61g include la verifica in batch di PR #56.
 
 ## Regola per le migrazioni
 
@@ -33,7 +33,11 @@ Il job gira su push e pull request. Nel lancio manuale il parametro `predecessor
 3. Il candidato parte sullo stesso database, applica le proprie migrazioni e legge il run precedente via API. Elabora una seconda pubblicazione. La fixture risponde HTTP 503 con `Retry-After` alla consegna. La CI attende `FAILED_RETRYABLE` persistito e controlla che il watermark punti ancora al primo handoff.
 4. Dopo lo stop del candidato riparte lo stesso container predecessore, con Flyway attivo e `*:future`. La CI richiede readiness `UP` e la stessa cronologia Flyway lasciata dal candidato. Il predecessore deve ritentare la consegna con lo stesso payload, handoff ID e chiave persistita, ottenere l'ACK e avanzare il watermark al secondo handoff.
 5. Le API autenticate `status` e `history` devono restituire gli ID delle pubblicazioni e dei run attesi. Una terza pubblicazione deve completarsi sul predecessore. Il totale finale è di tre run, tre partizioni e tre righe di outbox.
-6. La CI ferma il predecessore e simula il rilascio successivo sullo stesso database. Un container temporaneo usa l’immagine candidata e una directory Flyway aggiuntiva generata sul runner. La migrazione di prova (V23.1 con questo candidato) crea una tabella dedicata. La CI controlla la presenza della tabella, l’unica nuova riga SQL riuscita e l’integrità della cronologia precedente.
+6. Sullo stesso database la CI prova il ritorno dopo le scritture verticali descritte sotto. Un container temporaneo applica poi la migrazione sintetica V24.1. La CI controlla la tabella di prova e la cronologia Flyway.
 7. Fermato il container temporaneo, riparte lo stesso container candidato del passo 3 con le sole migrazioni del rilascio. Il job richiede HTTP 200, readiness `UP`, `FUTURE_MIGRATIONS_PRESENT`, conteggio 1 e cronologia identica a quella del passo 6.
 
 Le scritture passano dai worker di attivazione, acquisizione e consegna dell'immagine. Le interrogazioni di controllo usano una sessione PostgreSQL in sola lettura. Il Gateway di test riprende il trasporto Bearer di `pairwise/r2b_serving.py`, la fixture CSV di `ManagedRepeatabilityRuntimeTest` e il formato di ricevuta firmata di `GatewayReadReceiptVerifierTest`. I peer di Onboarding, Semantic, object storage, Lake e UDP sono simulati sul runner. Token, chiave e grant di lettura sono locali alla prova.
+
+## Task-61g (V24)
+
+Il candidato aggiunge sei tabelle in V24. Lo scenario pubblica una collezione su un secondo sourceId, attende la conferma del cursore da UDP e la consegna di un avviso per la pagina successiva. Ferma il candidato, fotografa tutte le righe di `api_cursor`, `api_page`, `api_event`, `api_delivery`, `api_occurrence` e `api_schema_notice`, poi confronta la fotografia dopo il riavvio della stessa immagine V23. La prova richiede gli SHA e gli image ID del job. Il predecessore usa le tabelle comuni di run, partizioni, tentativi, lineage, checkpoint e `handoff_outbox`. Le consegne verticali risiedono in `api_delivery`.
