@@ -55,27 +55,47 @@ public class VerticalPollWorker {
     long deadline=System.nanoTime()+Duration.ofSeconds(45).toNanos();
     // Schema observation includes the already admitted handoffs. A terminal scope awaits a governed decision.
     var state=cursors.state(l);
-    if(state.block()!=null && !"SCHEMA_CHANGED".equals(state.block())){
+    boolean drainingGap=gapBlock(state.block()) && cursors.snapshot(l).isEmpty() && cursors.inFlight(l)>0;
+    boolean resolving=outcomeBlock(state.block())||drainingGap;
+    if(state.block()!=null && !"SCHEMA_CHANGED".equals(state.block()) && !resolving){
       return Slice.BLOCKED_BEFORE;
     }
     if(!state.binding().equals(b.bindingRef()))return block(l,"SOURCE_BINDING_CHANGED");
-    if(!state.epoch().equals(p.epoch()))return block(l,"SOURCE_EPOCH_CHANGED");
+    if(!drainingGap && !state.epoch().equals(p.epoch())){cursors.blockEpoch(l,p.epoch());return Slice.BLOCKED;}
     String publication=CanonicalRecordPipeline.bundleRef(b);
     var claim=l.claim();
-    if("FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))states.advancePhase(claim.runId(),"CATCH_UP");
+    if(!p.snapshotBootstrap() && "FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))
+      states.advancePhase(claim.runId(),"CATCH_UP");
     if(!cursors.beginRead(l))return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:Slice.END;
     var read=readOutcomes(b,l,deadline);
     if(read!=null)return read;
+    if(drainingGap)
+      return !cursors.completeOutcomeRead(l)?Slice.BLOCKED:cursors.inFlight(l)>0?Slice.WAIT:Slice.BLOCKED_BEFORE;
+    if(outcomeBlock(cursors.state(l).block()))return cursors.completeOutcomeRead(l)?Slice.WAIT:Slice.BLOCKED;
     if(cursors.draining(l))return cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
+    var snapshot=cursors.snapshot(l);
+    if(cursors.state(l).block()==null && (snapshot.isPresent() || cursors.snapshotDue(l,p)
+        && cursors.inFlight(l)==0
+        && !snapshotCompletedThisRun(l))){
+      if(snapshot.isEmpty()){
+        cursors.startSnapshot(l,p,publication);
+        snapshot=cursors.snapshot(l);
+      }
+      return snapshot(adapter,b,p,l,snapshot.orElseThrow(),correlation,publication,deadline);
+    }
+    if(p.snapshotBootstrap() && cursors.state(l).block()==null && "FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))
+      states.advancePhase(claim.runId(),"CATCH_UP");
+    if("SNAPSHOT".equals(p.mode()) && snapshotCompletedThisRun(l))
+      return cursors.completeRead(l)?finish(l):Slice.BLOCKED;
     return consume(adapter,b,p,l,correlation,publication,deadline);
   }
   /** Reconcile a bounded batch. Only the owner can supply definitive application outcomes. */
   private Slice readOutcomes(ExecutionBundle b,VerticalCursorRepository.Lease l,long deadline){
     long inspected=0;
     for(var pending:cursors.pending(l)){
-      Optional<RuntimePorts.UdpOutcomePort.Outcome> outcome;
+      RuntimePorts.UdpOutcomePort.Status status;
       try{
-        outcome=outcomes.read(l.tenant(),b.sourceId(),pending.run(),pending.wire());
+        status=outcomes.status(l.tenant(),b.sourceId(),pending.run(),pending.wire());
         if(pending.receipt()==null){
           if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
           cursors.reconcileReceipt(l,pending.wire());
@@ -90,14 +110,13 @@ public class VerticalPollWorker {
           case OWNER_PAUSED -> Slice.BLOCKED_BEFORE;
         };
         cursors.redeliver(l,pending.wire());
-        outcome=Optional.empty();
+        status=null;
       }
       catch(RuntimePorts.GatewayFailure f){return sourceFailure(l,f);}
       catch(IllegalArgumentException malformed){return block(l,"API_OUTCOME_INVALID");}
-      if(outcome.isPresent()){
+      if(status!=null){
         if(!cursors.withinReadBudget(l))return Slice.BLOCKED;
-        cursors.outcome(l,pending.wire(),outcome.get());
-        if(outcome.get()==RuntimePorts.UdpOutcomePort.Outcome.CONFLICT)return Slice.BLOCKED;
+        cursors.status(l,pending.wire(),status);
       }
       inspected=pending.sequence();
       if(System.nanoTime()>=deadline)break;
@@ -110,7 +129,7 @@ public class VerticalPollWorker {
     var claim=l.claim();
     var state=cursors.state(l);
     var tail=cursors.tail(l,state.last());
-    if(state.block()==null && tail.isPresent()){
+    if(state.block()==null && !state.resumeOverride() && tail.isPresent() && Set.of("CURSOR","WATERMARK").contains(tail.get().mode())){
       var last=tail.get();
       if(last.index()<last.size()){
         // A crash or a new slot resumes the stored page after its last durable admission (§10).
@@ -123,16 +142,20 @@ public class VerticalPollWorker {
       if(!last.more() && last.run().equals(claim.runId()))return cursors.completeRead(l)?finish(l):Slice.BLOCKED;
     }
     boolean observing="SCHEMA_CHANGED".equals(state.block());
-    if(!observing && state.last()-state.confirmed()>=p.maxPages())
+    if(!observing && cursors.inFlight(l)>=p.maxPages())
       return !cursors.completeRead(l)?Slice.BLOCKED:cursors.governedInitialization(l)?Slice.WAIT:Slice.END;
     String from=observing?state.cursor():state.tail();
     VerticalSourceAdapter.Page page;
     try{
-      page=adapter.fetch(b,p,from,correlation);
+      String mode="SNAPSHOT".equals(p.mode())?"SNAPSHOT":p.mode();
+      page="CURSOR".equals(mode)?adapter.fetch(b,p,from,correlation)
+        :adapter.fetch(b,p,mode,from,"WATERMARK".equals(mode)?cursors.changedSince(l,p.lookback()):null,correlation);
     }catch(RuntimePorts.SourceFailure f){
       if(f.status==410 && f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED){
-        return block(l,"EPOCH_CHANGED".equals(f.reason) || f.epoch!=null && !state.epoch().equals(f.epoch)
-          ?"SOURCE_EPOCH_CHANGED":"POSITION_LOST");
+        if("EPOCH_CHANGED".equals(f.reason) || f.epoch!=null && !state.epoch().equals(f.epoch)){
+          cursors.blockEpoch(l,f.epoch);return Slice.BLOCKED;
+        }
+        return block(l,"POSITION_LOST");
       }
       return sourceFailure(l,f);
     }catch(RuntimePorts.GatewayFailure f){
@@ -140,7 +163,7 @@ public class VerticalPollWorker {
       return sourceFailure(l,f);
     }
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
-    if(!state.epoch().equals(page.epoch()))return block(l,"SOURCE_EPOCH_CHANGED");
+    if(!state.epoch().equals(page.epoch())){cursors.blockEpoch(l,page.epoch());return Slice.BLOCKED;}
     if(!page.approved(p)){
       // Freeze the scope even if the metadata read races another schema change or fails.
       com.fasterxml.jackson.databind.JsonNode fields=null;
@@ -152,16 +175,68 @@ public class VerticalPollWorker {
     }
     if(observing)return cursors.schemaReturned(l,publication)?Slice.MORE:Slice.BLOCKED;
     try{
-      if(from==null){
+      if(from==null && "CURSOR".equals(p.mode())){
         String failure=adapter.bootstrapBlock(b,p,correlation);
-        if(failure!=null)return block(l,failure);
+        if(failure!=null)return block(l,state.resumeOverride() && "API_BOOTSTRAP_UNPROVEN".equals(failure)?"POSITION_LOST":failure);
       }
-      if(!cursors.savePage(l,from,page,publication,p.pageSize()))return Slice.BLOCKED;
+      if(!("CURSOR".equals(p.mode())?cursors.savePage(l,from,page,publication,p.pageSize()):
+          cursors.savePage(l,from,page,publication,p.pageSize(),p.mode())))return Slice.BLOCKED;
     }
     catch(RuntimePorts.GatewayFailure failure){return sourceFailure(l,failure);}
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
     var saved=cursors.tail(l,state.last()+1).orElseThrow();
     return processPage(adapter,b,p,l,saved,correlation,deadline);
+  }
+  private boolean snapshotCompletedThisRun(VerticalCursorRepository.Lease l){
+    return cursors.snapshotCompletedThisRun(l);
+  }
+  private static boolean gapBlock(String block){
+    return "POSITION_LOST".equals(block)||"SOURCE_EPOCH_CHANGED".equals(block);
+  }
+  private static boolean outcomeBlock(String block){
+    return "EVENT_CONFLICT".equals(block)||"UDP_APPLICATION_REVIEW".equals(block);
+  }
+  private Slice snapshot(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
+      VerticalCursorRepository.Lease l,VerticalCursorRepository.Snapshot s,String correlation,String publication,long deadline){
+    if(!s.publication().equals(publication)){
+      if("READING".equals(s.state())){cursors.cancelSnapshot(l);return cursors.completeRead(l)?Slice.MORE:Slice.BLOCKED;}
+      return block(l,"API_PARTIAL_PAGE_RECONCILIATION");
+    }
+    if("VALIDATED".equals(s.state())){
+      if(!cursors.completeRead(l))return Slice.BLOCKED;
+      var page=cursors.tail(l,s.applied()+1).orElseThrow();
+      if(page.index()==page.size()){
+        cursors.advanceSnapshot(l);
+        return cursors.snapshot(l).isEmpty()?Slice.MORE:Slice.WAIT;
+      }
+      return processPage(adapter,b,p,l,page,correlation,deadline,s);
+    }
+    try{
+      var page=adapter.fetch(b,p,"SNAPSHOT",s.cursor(),null,correlation);
+      if(!s.epoch().equals(page.epoch())){cursors.blockEpoch(l,page.epoch());return Slice.BLOCKED;}
+      if(!page.approved(p)){
+        cursors.cancelSnapshot(l);
+        cursors.observe(l,b,page,null);
+        return Slice.BLOCKED;
+      }
+      var items=page.body().path("items");
+      if(!items.isArray() || items.size()>p.pageSize())throw VerticalSourceAdapter.badPage();
+      var seen=new ArrayList<String>();
+      for(var item:items){
+        var event=adapter.observation(item,page.schema(),p,l.tenant(),b,0,s.generation(),
+          VerticalSourceAdapter.required(page.body(),"snapshotAt"));
+        seen.add(event.id());
+      }
+      if(!cursors.stageSnapshot(l,s,page,p,seen))return Slice.BLOCKED;
+      return cursors.state(l).block()==null?Slice.MORE:Slice.BLOCKED;
+    }catch(RuntimePorts.SourceFailure f){
+      if(f.status==410 && f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED){
+        if("EPOCH_CHANGED".equals(f.reason)){cursors.blockEpoch(l,f.epoch);return Slice.BLOCKED;}
+        return block(l,"POSITION_LOST");
+      }
+      return sourceFailure(l,f);
+    }catch(RuntimePorts.GatewayFailure f){return sourceFailure(l,f);}
+    catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){return block(l,"API_RESPONSE_INVALID");}
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
     if(f.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)return block(l,f.safeCode().replaceFirst("^ING_",""));
@@ -170,6 +245,11 @@ public class VerticalPollWorker {
   }
   private Slice processPage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalCursorRepository.Page page,String correlation,long deadline){
+    return processPage(adapter,b,p,l,page,correlation,deadline,null);
+  }
+  private Slice processPage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
+      VerticalCursorRepository.Lease l,VerticalCursorRepository.Page page,String correlation,long deadline,
+      VerticalCursorRepository.Snapshot snapshot){
     var items=adapter.parse(page.body()).get("items");
     var claim=l.claim();
     for(int i=page.index();i<page.size();i++){
@@ -177,13 +257,17 @@ public class VerticalPollWorker {
       long ordinal=Math.addExact(Math.multiplyExact(page.number(),1024),i);
       var item=items.get(i);
       VerticalSourceAdapter.Event event;
-      try{event=adapter.event(item,page.schema(),p,l.tenant(),b,ordinal);}
+      try{
+        event=snapshot==null?adapter.event(item,page.schema(),p,l.tenant(),b,ordinal):
+          "ABSENCE".equals(page.mode())?adapter.absence(item,p,l.tenant(),b,ordinal):
+          adapter.observation(item,page.schema(),p,l.tenant(),b,ordinal,snapshot.generation(),snapshot.at());
+      }
       catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){
         cursors.reject(l,page,i,null,"SCHEMA_INCOMPATIBLE",null);return Slice.BLOCKED;
       }
       var admission=new VerticalCursorRepository.Admission(cursors,l,page,i,event,item,p.retention());
       if(cursors.previouslySeen(admission)){
-        if(cursors.state(l).block()!=null)return Slice.BLOCKED;
+        if(cursors.state(l).block()!=null)return outcomeBlock(cursors.state(l).block())?Slice.WAIT:Slice.BLOCKED;
         continue;
       }
       if(!cursors.claimItem(admission))return cursors.state(l).block()==null?Slice.END:Slice.BLOCKED;
@@ -192,6 +276,10 @@ public class VerticalPollWorker {
         Map.of("apiPage",page.number(),"nextIndex",i+1),Map.of(),claim);
       var result=pipeline.process(command,admission);
       if(!result.succeeded())return Slice.BLOCKED;
+    }
+    if(snapshot!=null){
+      cursors.advanceSnapshot(l);
+      return cursors.snapshot(l).isEmpty()?Slice.MORE:Slice.WAIT;
     }
     return page.more()?Slice.MORE:finish(l);
   }

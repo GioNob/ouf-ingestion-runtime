@@ -85,6 +85,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   /** ouf.delta-position.v1 §14. The original envelope fixes source and run; a different owner row is never accepted. */
   @Override public Optional<RuntimePorts.UdpOutcomePort.Outcome> read(String tenant,String sourceId,UUID originalRun,String handoffId){
+    return status(tenant,sourceId,originalRun,handoffId).outcome();
+  }
+  @Override public RuntimePorts.UdpOutcomePort.Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
     if(handoffId==null || !handoffId.matches("api:[a-f0-9]{64}") || tenant==null || tenant.isBlank() || sourceId==null || originalRun==null)
       throw failure("ING_API_OUTCOME_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
     byte[] body=exchange("/api/internal/v1/handoffs/"+handoffId,null,65536,200);
@@ -96,10 +99,25 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     if(!handoffId.equals(row.get("handoff_id")) || !sourceId.equals(row.get("source_id"))
         || !originalRun.toString().equals(row.get("ingestion_run_id")))
       throw failure("ING_API_OUTCOME_MISMATCH",AdapterSpi.ErrorClass.CONFIGURATION);
-    Object outcome=row.get("outcome");
-    if(!row.containsKey("outcome"))return Optional.empty();
-    try{return Optional.of(RuntimePorts.UdpOutcomePort.Outcome.valueOf((String)outcome));}
-    catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    try{
+      var outcome=row.containsKey("outcome")
+          ?Optional.of(RuntimePorts.UdpOutcomePort.Outcome.valueOf((String)row.get("outcome"))):Optional.<RuntimePorts.UdpOutcomePort.Outcome>empty();
+      var conclusions=new ArrayList<RuntimePorts.UdpOutcomePort.Conclusion>();
+      if(row.containsKey("conclusions")){
+        if(!(row.get("conclusions") instanceof List<?> list))throw new IllegalArgumentException();
+        for(var entry:list){
+          if(!(entry instanceof Map<?,?> conclusion))throw new IllegalArgumentException();
+          String decision=(String)conclusion.get("decisionRef"),disposition=(String)conclusion.get("disposition");
+          String occurrence=(String)conclusion.get("occurrenceRef"),digest=(String)conclusion.get("itemSha256");
+          if(decision==null || decision.isBlank() || decision.length()>512
+              || !Set.of("TERMINAL_DISCARD","RETRY_AUTHORIZED","APPLIED").contains(disposition)
+              || (occurrence==null)!=(digest==null) || digest!=null && !digest.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException();
+          conclusions.add(new RuntimePorts.UdpOutcomePort.Conclusion(decision,disposition,occurrence,digest));
+        }
+      }
+      return new RuntimePorts.UdpOutcomePort.Status(outcome,(String)row.get("state"),(String)row.get("failure_code"),List.copyOf(conclusions));
+    }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
   private byte[] exchange(String path,Object body,int limit,int expected){

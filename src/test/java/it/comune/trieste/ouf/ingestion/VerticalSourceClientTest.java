@@ -256,4 +256,32 @@ class VerticalSourceClientTest {
     assertThat(adapter.fetch(b,p,null,"corr").approved(p)).isFalse();
     assertThatThrownBy(()->adapter.fetch(b,p,null,"corr")).hasMessage("ING_API_RESPONSE_INVALID");
   }
+
+  @Test void theSameExactIdentityInTwoEpochsHasDifferentHandoffs()throws Exception{
+    var bundle=PublishedExecutionMapper.map(publishedVertical(Map.of(),"PULL"));
+    var profile=VerticalSourceAdapter.profile(bundle);
+    var configuration=new LinkedHashMap<>(bundle.configuration());
+    var extraction=new LinkedHashMap<>(PublishedActivation.map(configuration,"extractionProfile"));
+    var sync=new LinkedHashMap<>(PublishedActivation.map(extraction,"sync"));
+    sync.put("epoch","next-epoch");
+    extraction.put("sync",sync);configuration.put("extractionProfile",extraction);
+    var changed=new ExecutionBundle(bundle.bundleId(),bundle.bundleVersion(),bundle.checksum(),
+      bundle.sourceId(),bundle.acquisitionMode(),bundle.bindingRef(),configuration);
+    var adapter=new VerticalSourceAdapter(mock(RuntimePorts.GatewaySourcePort.class),json,null);
+    var item=json.readTree("{\"id\":\" x \",\"op\":\"DELETE\",\"changedAt\":\"2026-11-29T08:00:00Z\",\"revision\":9223372036854775807}");
+    var first=adapter.event(item,null,profile,"tenant",bundle,0);
+    var second=adapter.event(item,null,VerticalSourceAdapter.profile(changed),"tenant",changed,0);
+    var vector=json.valueToTree(Arrays.asList("tenant",bundle.sourceId(),profile.collection(),profile.epoch(),
+      "EVENT"," x ","9223372036854775807",null,CanonicalRecordPipeline.bundleRef(bundle)));
+    assertThat(first.wireId()).isEqualTo("api:"+VerticalCanonicalJson.hash(vector)).isNotEqualTo(second.wireId());
+    assertThat(first.digest()).isEqualTo(second.digest());
+  }
+
+  @Test void revisionInputKeepsConsecutiveIntegersAboveBinary64Distinct()throws Exception{
+    var first=json.readTree("{\"id\":\"x\",\"op\":\"DELETE\",\"changedAt\":\"2026-11-29T08:00:00Z\",\"revision\":9007199254740992}");
+    var second=json.readTree("{\"id\":\"x\",\"op\":\"DELETE\",\"changedAt\":\"2026-11-29T08:00:00Z\",\"revision\":9007199254740993}");
+    assertThat(VerticalSourceAdapter.itemDigest(first)).isNotEqualTo(VerticalSourceAdapter.itemDigest(second));
+    assertThat(VerticalSourceAdapter.itemDigest(second)).isEqualTo(VerticalCanonicalJson.hash(json.readTree(
+      "{\"id\":\"x\",\"op\":\"DELETE\",\"changedAt\":\"2026-11-29T08:00:00Z\",\"revision\":\"9007199254740993\"}")));
+  }
 }

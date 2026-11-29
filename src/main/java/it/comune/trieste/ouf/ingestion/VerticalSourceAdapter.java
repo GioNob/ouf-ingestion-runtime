@@ -26,7 +26,8 @@ final class VerticalSourceAdapter implements AdapterSpi {
   public RecordCursor open(ExecutionBundle b,Checkpoint c){throw new IllegalStateException("ING_API_PAGE_WORKER_REQUIRED");}
 
   record Profile(String collection,String version,String fields,String epoch,int pageSize,int maxPages,
-                 Duration retention,Duration timeout,boolean revisionFromTime) {}
+                 Duration retention,Duration timeout,boolean revisionFromTime,String mode,boolean snapshot,
+                 boolean snapshotBootstrap,boolean explicit,Duration lookback,int massDeletionGuard,Duration reconcileEvery) {}
   static Profile profile(ExecutionBundle b){
     try{return checkedProfile(b);}
     catch(IllegalArgumentException|DateTimeException|ArithmeticException malformed){throw invalid();}
@@ -47,17 +48,34 @@ final class VerticalSourceAdapter implements AdapterSpi {
     Duration cadence=Duration.parse(text(publishedSync,"pollInterval"));
     Duration margin=sync.containsKey("clockMargin")?Duration.parse(text(sync,"clockMargin")):Duration.ofMinutes(1);
     int guard=sync.containsKey("massDeletionGuard")?integer(sync,"massDeletionGuard"):20;
+    String mode=text(sync,"mode"), bootstrap=text(sync,"bootstrap"), deletions=text(sync,"deletions");
+    if(!(sync.get("deltaModes") instanceof List<?> modes))throw invalid();
+    boolean snapshot=modes.contains("SNAPSHOT"), snapshotBootstrap="SNAPSHOT".equals(bootstrap);
+    boolean explicit="EXPLICIT".equals(deletions);
+    Duration minimumLookback=lateness.plus(margin);
+    Duration lookback=sync.get("lookback")==null?minimumLookback:Duration.parse(text(sync,"lookback"));
+    Duration reconcile=sync.get("reconcileEvery")==null?null:Duration.parse(text(sync,"reconcileEvery"));
+    String incremental=switch(mode){
+      case "CURSOR" -> "CHANGE_TOKEN";
+      case "WATERMARK" -> "LAST_MODIFIED";
+      case "SNAPSHOT" -> "SNAPSHOT_DIFF";
+      default -> throw invalid();
+    };
     if(!ID.equals(c.get("adapterId")) || !"adapter://vertical-source/1".equals(c.get("adapterProfileRef"))
         || b.bindingRef()==null || !b.bindingRef().matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}")
         || !collection.matches("[a-z][a-z0-9_-]{0,62}") || !fields.matches("[0-9a-f]{64}")
-        || !"CURSOR".equals(read.get("deltaMode")) || !"CURSOR".equals(sync.get("mode"))
-        || !"CURSOR_FROM_START".equals(sync.get("bootstrap")) || !"EXPLICIT".equals(sync.get("deletions"))
-        || !sync.containsKey("retainedFrom") || sync.get("retainedFrom")!=null
-        || !(sync.get("deltaModes") instanceof List<?> modes) || !modes.contains("CURSOR")
-        || !"CHANGE_TOKEN".equals(publishedSync.get("incremental")) || !"FULL_SNAPSHOT".equals(publishedSync.get("bootstrap"))
+        || !Set.of("CURSOR","WATERMARK","SNAPSHOT").contains(mode) || !mode.equals(read.get("deltaMode")) || !modes.contains(mode)
+        || snapshotBootstrap && !snapshot
+        || !snapshotBootstrap && (snapshot || !"CURSOR_FROM_START".equals(bootstrap) || !"CURSOR".equals(mode)
+            || !sync.containsKey("retainedFrom") || sync.get("retainedFrom")!=null)
+        || !explicit && (!"SNAPSHOT_ABSENCE".equals(deletions) || !snapshot || !"SNAPSHOT".equals(mode) && reconcile==null)
+        || !"FULL_SNAPSHOT".equals(publishedSync.get("bootstrap"))
+        || !incremental.equals(publishedSync.get("incremental"))
+        || "WATERMARK".equals(mode) && lookback.compareTo(minimumLookback)<0
+        || reconcile!=null && (!snapshot || reconcile.isZero() || reconcile.isNegative())
         || size!=integer(sync,"pageSize") || size!=integer(publishedSync,"pageSize") || size<1 || size>1000
         || max<1 || max>16 || timeout<1 || timeout>300 || retention.isNegative() || retention.isZero()
-        || lateness.isNegative() || sync.get("reconcileEvery")!=null || !List.of("REVISION","CHANGED_AT").contains(revision)
+        || lateness.isNegative() || !List.of("REVISION","CHANGED_AT").contains(revision)
         || cadence.compareTo(Duration.ofMinutes(1))<0 || cadence.compareTo(Duration.ofDays(31))>0
         || retention.compareTo(cadence.multipliedBy(3))<0 || margin.isNegative() || margin.compareTo(Duration.ofMinutes(10))>0
         || guard<1 || guard>100
@@ -68,7 +86,7 @@ final class VerticalSourceAdapter implements AdapterSpi {
         || !"FULL_SNAPSHOT".equals(PublishedActivation.map(c,"changeRepresentationProfile").get("mode")))
       throw invalid();
     return new Profile(collection,text(read,"schemaVersion"),fields,text(sync,"epoch"),size,max,
-        retention.plus(lateness).plusDays(1),Duration.ofSeconds(timeout),"CHANGED_AT".equals(revision));
+        retention.plus(lateness).plusDays(1),Duration.ofSeconds(timeout),"CHANGED_AT".equals(revision),mode,snapshot,snapshotBootstrap,explicit,lookback,guard,reconcile);
   }
   private static int integer(Map<String,Object> map,String key){
     Object value=map.get(key);
@@ -83,14 +101,21 @@ final class VerticalSourceAdapter implements AdapterSpi {
     boolean approved(Profile p){return p.version.equals(version) && p.fields.equals(fields);}
   }
   Page fetch(ExecutionBundle b,Profile p,String cursor,String correlation){
+    return fetch(b,p,p.mode,cursor,null,correlation);
+  }
+  Page fetch(ExecutionBundle b,Profile p,String mode,String cursor,Instant changedSince,String correlation){
     var parameters=new LinkedHashMap<String,Object>();
     parameters.put("resource","ITEMS");parameters.put("collection",p.collection);
-    parameters.put("mode","CURSOR");parameters.put("limit",p.pageSize);
+    parameters.put("mode",mode);parameters.put("limit",p.pageSize);
     if(cursor!=null)parameters.put("cursor",cursor);
+    else if("WATERMARK".equals(mode)){
+      if(changedSince==null)throw badPage();
+      parameters.put("changedSince",changedSince.toString());
+    }
     var response=gateway.fetchPage(b.bindingRef(),parameters,correlation,p.timeout);
     var page=parse(response.body());
     String version=required(page,"schemaVersion"),epoch=required(page,"epoch");
-    if(!p.collection.equals(required(page,"collection")) || !"CURSOR".equals(required(page,"mode"))
+    if(!p.collection.equals(required(page,"collection")) || !mode.equals(required(page,"mode"))
         || response.schemaVersion()!=null && !version.equals(response.schemaVersion())
         || response.epoch()!=null && !epoch.equals(response.epoch()))throw badPage();
     String fields=page.path("fieldsSha256").textValue();
@@ -163,7 +188,8 @@ final class VerticalSourceAdapter implements AdapterSpi {
     return value;
   }
   static IllegalArgumentException badPage(){return new IllegalArgumentException("ING_API_RESPONSE_INVALID");}
-  record Event(String id,long revision,String version,String digest,String wireId,SourceRecord record) {}
+  record Event(String id,long revision,String version,String digest,String wireId,SourceRecord record,
+               String epoch,String kind,Long generation,Instant changedAt,String legacyDigest) {}
   private static void validateProperties(JsonNode properties,Schema schema,long ordinal){
     if(schema==null)throw badPage();
     var descriptors=schema.fields();
@@ -196,6 +222,9 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
   }
   Event event(JsonNode item,Schema schema,Profile p,String tenant,ExecutionBundle b,long ordinal){
+    return observation(item,schema,p,tenant,b,ordinal,null,null);
+  }
+  Event observation(JsonNode item,Schema schema,Profile p,String tenant,ExecutionBundle b,long ordinal,Long generation,String snapshotAt){
     String id=required(item,"id");
     if(id.codePointCount(0,id.length())>256 || id.codePoints().anyMatch(Character::isISOControl))throw badPage();
     String op=required(item,"op"), changed=required(item,"changedAt");
@@ -214,17 +243,42 @@ final class VerticalSourceAdapter implements AdapterSpi {
         && expected.stream().anyMatch(field->!properties.has((String)field)))throw badPage();
     if(revision<1 || !("DELETE".equals(op)?!item.has("properties"):
         "UPSERT".equals(op) && properties.isObject() && id.equals(properties.path("id").textValue())))throw badPage();
-    String digest=VerticalCanonicalJson.hash(item);
-    // handoffId (ouf.delta-position.v1 §2). The revision stays decimal text (G1): binary64 JCS numbers collide above 2^53.
-    var key=json.createArrayNode().add(tenant).add(b.sourceId()).add(p.collection).add("EVENT")
-        .add(id).add(Long.toString(revision)).addNull().add(CanonicalRecordPipeline.bundleRef(b));
+    String kind=generation==null?"EVENT":"DELETE".equals(op)?"SNAPSHOT_DELETE":"PRESENCE";
+    if("DELETE".equals(op) && !p.explicit)throw badPage();
+    Map<String,Object> data=properties.isObject()?json.convertValue(properties,
+        new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}):Map.of();
+    return observation(p,tenant,b,ordinal,id,revision,kind,generation,snapshotAt,changed,op,data,
+        itemDigest(item),VerticalCanonicalJson.hash(item));
+  }
+  static String itemDigest(JsonNode item){
+    if(!item.isObject())throw badPage();
+    var canonical=(com.fasterxml.jackson.databind.node.ObjectNode)item.deepCopy();
+    if(item.has("revision")){
+      var received=item.get("revision");
+      if(!received.isIntegralNumber() || !received.canConvertToLong() || received.longValue()<1)throw badPage();
+      canonical.put("revision",Long.toString(received.longValue()));
+    }
+    return VerticalCanonicalJson.hash(canonical);
+  }
+  Event absence(JsonNode proof,Profile p,String tenant,ExecutionBundle b,long ordinal){
+    String id=required(proof,"sourceObjectId"),at=required(proof,"snapshotAt");
+    return observation(p,tenant,b,ordinal,id,Long.parseLong(required(proof,"lastRevision")),"ABSENCE",
+        proof.get("generation").longValue(),at,at,"DELETE",Map.of(),VerticalCanonicalJson.hash(proof),null);
+  }
+  private Event observation(Profile p,String tenant,ExecutionBundle b,long ordinal,String id,long revision,String kind,
+      Long generation,String snapshotAt,String changed,String op,Map<String,Object> data,String digest,String legacyDigest){
+    var key=json.createArrayNode().add(tenant).add(b.sourceId()).add(p.collection).add(p.epoch).add(kind)
+        .add(id).add(Long.toString(revision));
+    if(generation==null)key.addNull();else key.add(generation.longValue());
+    key.add(CanonicalRecordPipeline.bundleRef(b));
     String wireId="api:"+VerticalCanonicalJson.hash(key);
-    Map<String,Object> observation=new LinkedHashMap<>(Map.of("schema","ouf.api-observation.v1","kind","EVENT",
+    var observation=new LinkedHashMap<String,Object>(Map.of("schema","ouf.api-observation.v1","kind",kind,
         "epoch",p.epoch,"renderedSchemaVersion",p.version,"itemSha256",digest));
-    observation.put("generation",null);observation.put("snapshotAt",null);
-    Map<String,Object> provenance=Map.of("operation","DELETE".equals(op)?"TOMBSTONE":"UPSERT","observedAt",changed,
-        "sourceRevision",Long.toString(revision),"apiObservation",observation);
-    Map<String,Object> data=properties.isObject()?json.convertValue(properties,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}):Map.of();
-    return new Event(id,revision,p.version,digest,wireId,new SourceRecord(id,ordinal,data,provenance));
+    observation.put("generation",generation);observation.put("snapshotAt",snapshotAt);
+    var provenance=new LinkedHashMap<String,Object>(Map.of("operation","DELETE".equals(op)?"TOMBSTONE":"UPSERT",
+        "observedAt",changed,"sourceRevision",Long.toString(revision),"apiObservation",observation));
+    if(generation!=null)provenance.put("eventSequence",generation);
+    return new Event(id,revision,p.version,digest,wireId,new SourceRecord(id,ordinal,data,provenance),
+        p.epoch,kind,generation,OffsetDateTime.parse(changed).toInstant(),legacyDigest);
   }
 }

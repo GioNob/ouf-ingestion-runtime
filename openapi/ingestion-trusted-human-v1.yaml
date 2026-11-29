@@ -37,6 +37,48 @@ paths:
       parameters: [{$ref: '#/components/parameters/Id'}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RunControlRequest'}}}}
       responses: {'200': {description: Run terminally aborted without watermark advancement}, '409': {description: Terminal run or optimistic conflict}}
+  /runs/{id}/delta-decision:
+    get:
+      operationId: readIngestionDeltaDecisionEvidence
+      x-ouf-mcp-tool-eligible: false
+      x-ouf-requires-human-user: true
+      x-ouf-authorization-capability: ingestion.run.read
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {description: Frozen checkpoint and manifest evidence scoped to the source and run}
+        '403': {description: Current HUMAN grant missing}
+    post:
+      operationId: commitIngestionDeltaDecision
+      x-ouf-mcp-tool-eligible: false
+      x-ouf-requires-human-user: true
+      x-ouf-authorization-capability: ingestion.run.resume
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedVersion, action, reason]
+              properties:
+                expectedVersion: {type: integer, minimum: 0}
+                action: {enum: [KEEP_PAUSED, RECOVER_SNAPSHOT, BOOTSTRAP_CURSOR, CONFIRM_MANIFEST]}
+                reason: {type: string, minLength: 1, maxLength: 1024}
+                epoch: {type: string}
+                epochPolicy: {enum: [NEW_HISTORY, SAME_HISTORY]}
+                continuityRef: {type: string}
+                snapshotGeneration: {type: integer, minimum: 1}
+                manifestSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                snapshotAt: {type: string, format: date-time}
+                activeCount: {type: integer, minimum: 0}
+                missingCount: {type: integer, minimum: 0}
+              allOf:
+                - if: {properties: {action: {const: CONFIRM_MANIFEST}}, required: [action]}
+                  then: {required: [snapshotGeneration, manifestSha256, snapshotAt, activeCount, missingCount]}
+      responses:
+        '204': {description: Durable decision recorded against the current frozen evidence}
+        '403': {description: Current HUMAN grant missing}
+        '409': {description: Frozen evidence changed or the scope is leased}
   /issues:
     get:
       operationId: searchIngestionRuntimeIssues

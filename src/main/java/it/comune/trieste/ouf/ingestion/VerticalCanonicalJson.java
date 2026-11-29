@@ -9,9 +9,12 @@ import java.util.*;
 final class VerticalCanonicalJson {
   private VerticalCanonicalJson(){}
   static String hash(JsonNode node){
+    return ExecutionGatewayClient.hash(bytes(node)).substring(7);
+  }
+  static byte[] bytes(JsonNode node){
     var out=new StringBuilder();
     append(node,out);
-    return ExecutionGatewayClient.hash(out.toString().getBytes(StandardCharsets.UTF_8)).substring(7);
+    return out.toString().getBytes(StandardCharsets.UTF_8);
   }
   private static void append(JsonNode n,StringBuilder out){
     if(n.isObject()){

@@ -30,8 +30,15 @@ public final class RuntimePorts {private RuntimePorts(){}
   }
   /** ouf.delta-position.v1 §14: empty while UDP has no definitive outcome; {@link UnknownHandoff} on 404. */
   public interface UdpOutcomePort {
-    enum Outcome { APPLIED,DUPLICATE,DUPLICATE_REPUBLISHED,SUPERSEDED,RETIRED,REACTIVATED,SEEN,CONFLICT }
+    enum Outcome { APPLIED,DUPLICATE,DUPLICATE_REPUBLISHED,SUPERSEDED,RETIRED,REACTIVATED,SEEN,CONFLICT,REVISION_ADVANCED }
     Optional<Outcome> read(String tenant,String sourceId,UUID originalRun,String handoffId);
+    record Conclusion(String decisionRef,String disposition,String occurrenceRef,String itemSha256) {
+      boolean terminalDiscard(){return "TERMINAL_DISCARD".equals(disposition);}
+    }
+    record Status(Optional<Outcome> outcome,String state,String failureCode,List<Conclusion> conclusions) {}
+    default Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
+      return new Status(read(tenant,sourceId,originalRun,handoffId),null,null,List.of());
+    }
     /** UDP does not know the handoff: the caller redelivers the immutable first envelope. */
     final class UnknownHandoff extends RuntimeException {
       public UnknownHandoff(){super("ING_API_HANDOFF_UNKNOWN");}

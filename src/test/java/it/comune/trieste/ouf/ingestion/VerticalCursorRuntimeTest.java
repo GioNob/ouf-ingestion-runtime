@@ -31,6 +31,9 @@ class VerticalCursorRuntimeTest {
   private Map<String,Object> schemaGeometry;
   private String fields;
   private String retainedFrom;
+  private String mode="CURSOR",snapshotId="fixture-snapshot";
+  private List<List<Map<String,Object>>> snapshotPages=List.of();
+  private final Instant snapshotCut=Instant.ofEpochSecond(60);
   private final UUID schedule=UUID.randomUUID();
   private UUID publication=UUID.randomUUID();
   private String version="approved",observed="approved",epoch="journal-A";
@@ -39,6 +42,8 @@ class VerticalCursorRuntimeTest {
   private final List<List<Map<String,Object>>> journal=new ArrayList<>();
   private final List<String> requests=new ArrayList<>();
   private final Map<String,RuntimePorts.UdpOutcomePort.Outcome> udp=new LinkedHashMap<>();
+  private final List<Map<String,Object>> watermarkRequests=new ArrayList<>();
+  private final Map<String,List<RuntimePorts.UdpOutcomePort.Conclusion>> conclusions=new HashMap<>();
   private record OutcomeRead(UUID run,String handoff){}
   private final List<OutcomeRead> outcomeReads=new ArrayList<>();
   private final Map<String,Long> revisions=new HashMap<>();
@@ -69,15 +74,24 @@ class VerticalCursorRuntimeTest {
       .param("s",source).update();
   }
   private ExecutionBundle bundle(){
-    var sync=Map.of("bootstrap","FULL_SNAPSHOT","incremental","CHANGE_TOKEN","pageSize",10,
+    var sync=Map.of("bootstrap","FULL_SNAPSHOT","incremental",switch(mode){
+      case "WATERMARK" -> "LAST_MODIFIED";
+      case "SNAPSHOT" -> "SNAPSHOT_DIFF";
+      default -> "CHANGE_TOKEN";
+    },"pageSize",10,
       "pollInterval","PT1M","operationalPolicy",Map.of("sourceTimeoutSeconds",20));
     Map<String,Object> extract=new HashMap<>(Map.of("mode","CURSOR","deltaModes",List.of("CURSOR"),"pageSize",10,
         "bootstrap","CURSOR_FROM_START","deletions","EXPLICIT","maxLateness","PT10M","epoch","journal-A","retention","P7D"));
     extract.put("retainedFrom",null);
+    if(!"CURSOR".equals(mode)){
+      extract.put("mode",mode);
+      extract.put("deltaModes",List.of("SNAPSHOT",mode));
+      extract.put("bootstrap","SNAPSHOT");
+    }
     var c=new HashMap<String,Object>();
     c.put("extractionProfile",Map.of("sync",extract));c.put("syncProfile",sync);
     c.put("readParameters",Map.of("api",Map.of("collection","places","schemaVersion",version,"fieldsSha256",fields,
-        "deltaMode","CURSOR","pageSize",10)));
+        "deltaMode",mode,"pageSize",10)));
     c.put("adapterId",VerticalSourceAdapter.ID);c.put("adapterProfileRef","adapter://vertical-source/1");
     c.put("identityFields",List.of("id"));c.put("expectedFieldNames",List.of("id","name"));
     c.put("pinnedReferences",List.of("semantic@1"));
@@ -122,6 +136,29 @@ class VerticalCursorRuntimeTest {
       metadata.put("geometry",schemaGeometry);
       return new RuntimePorts.SourcePage(toBytes(metadata),observed,epoch);
     }
+    if("SNAPSHOT".equals(parameters.get("mode"))){
+      String token=(String)parameters.get("cursor");
+      int number=token==null?0:Integer.parseInt(token.substring(1));
+      boolean more=number+1<snapshotPages.size();
+      var page=new LinkedHashMap<String,Object>(Map.of("collection","places","mode","SNAPSHOT","epoch",epoch,
+        "schemaVersion",observed,"fieldsSha256",fields,"snapshotId",snapshotId,"snapshotAt",snapshotCut.toString(),
+        "snapshotComplete",!more,"hasMore",more,"items",snapshotPages.get(number)));
+      page.put("next",more?"s"+(number+1):null);
+      if(!more)page.put("resume",Map.of("snapshotAt",snapshotCut.toString(),
+        "watermark",Map.of("changedSince",snapshotCut.minus(Duration.ofMinutes(10)).toString())));
+      return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
+    }
+    if("WATERMARK".equals(parameters.get("mode"))){
+      assertThat(parameters).doesNotContainKey("afterId");
+      String token=(String)parameters.get("cursor");
+      int number=token==null?0:Integer.parseInt(token.substring(1));
+      boolean more=number+1<journal.size();
+      var page=new LinkedHashMap<String,Object>(Map.of("collection","places","mode","WATERMARK","epoch",epoch,
+        "schemaVersion",observed,"fieldsSha256",fields,"hasMore",more,"items",number<journal.size()?journal.get(number):List.of()));
+      page.put("next",more?"w"+(number+1):null);
+      watermarkRequests.add(new LinkedHashMap<>(parameters));
+      return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
+    }
     assertThat(parameters).containsEntry("resource","ITEMS").containsEntry("collection","places").containsEntry("mode","CURSOR");
     String token=(String)parameters.get("cursor");
     int position=token==null?0:Integer.parseInt(token.substring(1));
@@ -155,11 +192,16 @@ class VerticalCursorRuntimeTest {
         throw new AssertionError("fixture crash before admission commit");
       }).when(storage).admit(any(),any(),any(),any(),any());
     }
-    var worker=new VerticalPollWorker(storage,runs,states,pipe,(t,s,r,h)->{
-      assertThat(t).isEqualTo(tenant);assertThat(s).isEqualTo(source);
-      outcomeReads.add(new OutcomeRead(r,h));
-      if(lostByUdp.contains(h) || !accepted.containsKey(h))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
-      return Optional.ofNullable(udp.get(h));
+    var worker=new VerticalPollWorker(storage,runs,states,pipe,new RuntimePorts.UdpOutcomePort(){
+      public Optional<Outcome> read(String t,String s,UUID r,String h){
+        assertThat(t).isEqualTo(tenant);assertThat(s).isEqualTo(source);
+        outcomeReads.add(new OutcomeRead(r,h));
+        if(lostByUdp.contains(h) || !accepted.containsKey(h))throw new UnknownHandoff();
+        return Optional.ofNullable(udp.get(h));
+      }
+      public Status status(String t,String s,UUID r,String h){
+        return new Status(read(t,s,r,h),null,null,conclusions.getOrDefault(h,List.of()));
+      }
     });
     RuntimePorts.GatewaySourcePort gateway=new RuntimePorts.GatewaySourcePort(){
       public byte[] fetch(String b,Map<String,Object> p,String c){throw new AssertionError("metadata required");}
@@ -216,7 +258,8 @@ class VerticalCursorRuntimeTest {
         long rev=Long.parseLong(body.at("/sourceIdentity/sourceRevision").textValue());
         boolean remove="TOMBSTONE".equals(body.get("operation").textValue());
         assertThat(body.has("canonicalPayload")).isEqualTo(!remove);
-        assertThat(body.at("/sourceIdentity/observedAt").textValue()).isEqualTo(Instant.EPOCH.plusSeconds(rev).toString());
+        String at="ABSENCE".equals(body.at("/apiObservation/kind").textValue())?snapshotCut.toString():Instant.EPOCH.plusSeconds(rev).toString();
+        assertThat(body.at("/sourceIdentity/observedAt").textValue()).isEqualTo(at);
         var outcome=RuntimePorts.UdpOutcomePort.Outcome.SUPERSEDED;
         if(rev>revisions.getOrDefault(id,0L)){
           outcome=remove?RuntimePorts.UdpOutcomePort.Outcome.RETIRED:Boolean.TRUE.equals(retired.get(id))
@@ -411,7 +454,7 @@ class VerticalCursorRuntimeTest {
     for(int i=0;i<arrivals.size();i++){
       var envelope=json.readTree(arrivals.get(i));var item=expected.get(i);
       assertThat(envelope.at("/sourceIdentity/sourceObjectId").textValue()).isEqualTo(item.get("id"));
-      assertThat(envelope.at("/apiObservation/itemSha256").textValue()).isEqualTo(VerticalCanonicalJson.hash(json.valueToTree(item)));
+      assertThat(envelope.at("/apiObservation/itemSha256").textValue()).isEqualTo(VerticalSourceAdapter.itemDigest(json.valueToTree(item)));
     }
     assertThat(udp).hasSize(50);
     assertThat(posts).isEqualTo(50); // a pending owner row reconciles the lost transport ACK
@@ -1027,5 +1070,172 @@ class VerticalCursorRuntimeTest {
       .param("s",source).update();assertThat(execution().executeOne("expired")).contains(run);
     assertThat(itemRequests).isOne();assertThat(state()).containsEntry("incident_id",incident);
     assertThat(state()).containsEntry("block_code","RETRY_EXHAUSTED").containsEntry("retry_attempts",1);
+  }
+
+  // UDP owns object identity and state. These fixtures assert the ingestion-side wire operation,
+  // owner result, occurrence, and position barrier for each applicable rule.
+  @org.junit.jupiter.params.ParameterizedTest(name="{0}")
+  @org.junit.jupiter.params.provider.CsvSource({
+    "R1,UPSERT,APPLIED",
+    "R5,UPSERT,SUPERSEDED",
+    "R6,UPSERT,APPLIED",
+    "R7,DELETE,RETIRED",
+    "R8,UPSERT,REACTIVATED",
+    "R12_earlier,UPSERT,SUPERSEDED",
+    "R12_later,UPSERT,REACTIVATED",
+    "R13_equal,DELETE,DUPLICATE",
+    "R13_greater,DELETE,REVISION_ADVANCED",
+    "R14,DELETE,RETIRED"
+  })
+  void definitiveDeltaOutcomeConfirmsExactlyOnce(String rule,String operation,String ownerOutcome)throws Exception{
+    var item=event(rule,1,operation);
+    journal.add(List.of(item));poll();deliver(false);
+    var wire=accepted.keySet().iterator().next();
+    assertThat(accepted.get(wire).at("/apiObservation/kind").textValue()).isEqualTo("EVENT");
+    assertThat(accepted.get(wire).path("operation").textValue()).isEqualTo("DELETE".equals(operation)?"TOMBSTONE":"UPSERT");
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    udp.put(wire,RuntimePorts.UdpOutcomePort.Outcome.valueOf(ownerOutcome));
+    journal.add(List.of(item));poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c2");
+    assertThat(occurrences()).isEqualTo(2);
+    assertThat(accepted).hasSize(1);
+    assertThat(db.sql("select coalesce(rev4_outcome,outcome) from ouf_ingestion.api_event where handoff_id=:h")
+      .param("h",wire).query(String.class).single()).isEqualTo(ownerOutcome);
+  }
+
+  @Test void r2ReplayUsesOriginalEnvelopeAndAddsAnOccurrence()throws Exception{
+    var item=event(" exact id ",1,"UPSERT");
+    journal.add(List.of(item));poll();deliver(false);
+    var wire=accepted.keySet().iterator().next();
+    var first=accepted.get(wire).deepCopy();
+    journal.add(List.of(item));poll();deliver(false);
+    assertThat(accepted).containsOnlyKeys(wire).containsEntry(wire,first);
+    assertThat(occurrences()).isEqualTo(2);
+    assertThat(state()).containsEntry("confirmed_cursor","c2");
+  }
+
+  @Test void r3SecondRenderingGetsItsOwnEvidenceAndR4ChecksThatRenderingFirst()throws Exception{
+    var item=event("rendered",1,"UPSERT");
+    journal.add(List.of(item));poll();deliver(false);poll();
+    version="second-rendering";observed=version;replacePublication();
+    var second=new LinkedHashMap<>(item);
+    second.put("properties",Map.of("id","rendered","name","second rendering"));
+    journal.add(List.of(second));poll();deliver(false);
+    var wire=accepted.entrySet().stream().filter(e->version.equals(e.getValue().at("/apiObservation/renderedSchemaVersion").textValue()))
+      .findFirst().orElseThrow().getKey();
+    udp.put(wire,RuntimePorts.UdpOutcomePort.Outcome.DUPLICATE_REPUBLISHED);
+    journal.add(List.of(item));poll();
+    assertThat(accepted).hasSize(2);
+    assertThat(state()).containsEntry("confirmed_cursor","c2").containsEntry("block_code","EVENT_CONFLICT");
+    assertThat(db.sql("select original_handoff from ouf_ingestion.api_occurrence where rejected and scope_id=:s")
+      .param("s",state().get("scope_id")).query(String.class).single()).isEqualTo(wire);
+  }
+
+  @Test void r4TerminalDiscardMatchesOnlyTheRejectedOccurrenceAndFingerprint()throws Exception{
+    var item=event("conflict",1,"UPSERT");
+    journal.add(List.of(item));poll();deliver(false);
+    String wire=accepted.keySet().iterator().next();
+    var changed=new LinkedHashMap<>(item);
+    changed.put("properties",Map.of("id","conflict","name","discordant"));
+    journal.add(List.of(changed,changed));poll();
+    var scope=(UUID)state().get("scope_id");
+    String ref="api-page:"+scope+"/2/0",hash=VerticalSourceAdapter.itemDigest(json.valueToTree(changed));
+    conclusions.put(wire,List.of(new RuntimePorts.UdpOutcomePort.Conclusion("decision-1","TERMINAL_DISCARD",ref,"0".repeat(64))));
+    poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code","EVENT_CONFLICT");
+    conclusions.put(wire,List.of(new RuntimePorts.UdpOutcomePort.Conclusion("decision-1","TERMINAL_DISCARD",ref,hash)));
+    poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code","EVENT_CONFLICT");
+    assertThat(db.sql("""
+      select terminal_decision_ref from ouf_ingestion.api_occurrence
+      where scope_id=:s and rejected order by item_index
+      """).param("s",scope).query((rs,n)->rs.getString(1)).list()).containsExactly("decision-1",null);
+    conclusions.put(wire,List.of(new RuntimePorts.UdpOutcomePort.Conclusion("decision-1","TERMINAL_DISCARD",ref,hash),
+      new RuntimePorts.UdpOutcomePort.Conclusion("decision-2","TERMINAL_DISCARD","api-page:"+scope+"/2/1",hash)));
+    poll();
+    assertThat(state()).containsEntry("confirmed_cursor","c2");
+    assertThat(accepted).hasSize(1);
+  }
+
+  @Test void r9UnchangedPresenceCarriesGenerationAndTracksSeenOutcome()throws Exception{
+    mode="SNAPSHOT";
+    snapshotPages=List.of(List.of(event("existing",1,"UPSERT")));
+    poll();poll();deliver(false);
+    String wire=accepted.keySet().iterator().next();
+    udp.put(wire,RuntimePorts.UdpOutcomePort.Outcome.SEEN);
+    poll();
+    assertThat(accepted.get(wire).at("/apiObservation/kind").textValue()).isEqualTo("PRESENCE");
+    assertThat(accepted.get(wire).at("/changeRepresentation/eventSequence").longValue()).isEqualTo(1L);
+    assertThat(state()).containsEntry("confirmed_page",1L);
+  }
+
+  @Test void r10AbsenceUsesTheFrozenBaseAndASeparateTombstone()throws Exception{
+    mode="SNAPSHOT";
+    var base=new ArrayList<Map<String,Object>>();
+    for(int i=0;i<6;i++)base.add(event("base-"+i,1,"UPSERT"));
+    snapshotPages=List.of(base);
+    poll();poll();deliver(false);poll();
+    snapshotId="fixture-snapshot-two";
+    snapshotPages=List.of(base.subList(0,5));
+    poll();poll();deliver(false);poll();deliver(false);
+    var absence=accepted.entrySet().stream().filter(e->"ABSENCE".equals(e.getValue().at("/apiObservation/kind").textValue()))
+      .findFirst().orElseThrow();
+    assertThat(absence.getValue().at("/sourceIdentity/sourceObjectId").textValue()).isEqualTo("base-5");
+    assertThat(absence.getValue().at("/sourceIdentity/sourceRevision").textValue()).isEqualTo("1");
+    assertThat(absence.getValue().has("canonicalPayload")).isFalse();
+    assertThat(state()).containsEntry("confirmed_page",1L);
+    udp.put(absence.getKey(),RuntimePorts.UdpOutcomePort.Outcome.RETIRED);
+    poll();
+    assertThat(state()).containsEntry("confirmed_page",3L);
+  }
+
+  @Test void r11IncompleteSnapshotDoesNotPublishItsCandidatePresence()throws Exception{
+    mode="SNAPSHOT";
+    snapshotPages=List.of(List.of(event("candidate",1,"UPSERT")),List.of());
+    poll();deliver(false);
+    assertThat(accepted).isEmpty();
+    assertThat(state()).containsEntry("confirmed_page",0L);
+    poll();deliver(false);
+    assertThat(accepted).isEmpty();
+    poll();deliver(false);
+    String wire=accepted.keySet().iterator().next();
+    udp.put(wire,RuntimePorts.UdpOutcomePort.Outcome.REACTIVATED);
+    poll();
+    assertThat(state()).containsEntry("confirmed_page",2L);
+  }
+
+  @Test void watermarkStartsWithInclusiveLookbackAndKeepsContinuationSeparate()throws Exception{
+    mode="WATERMARK";
+    snapshotPages=List.of(List.of());
+    poll();poll();
+    var later=new LinkedHashMap<>(event("watermark",1,"UPSERT"));
+    Instant at=snapshotCut.plus(Duration.ofMinutes(20));
+    later.put("changedAt",at.toString());
+    journal.add(List.of(later));journal.add(List.of());
+    // The mock sink checks changedAt against revision for ordinary fixture events.
+    later.put("revision",at.getEpochSecond());
+    poll();deliver(false);poll();poll();
+    assertThat(watermarkRequests).hasSizeGreaterThanOrEqualTo(3);
+    assertThat(watermarkRequests.get(0)).containsEntry("changedSince",snapshotCut.minus(Duration.ofMinutes(10)).toString());
+    assertThat(watermarkRequests.get(1)).containsEntry("cursor","w1").doesNotContainKey("changedSince");
+    assertThat(watermarkRequests.get(2)).containsEntry("changedSince",at.minus(Duration.ofMinutes(11)).toString());
+  }
+
+  @Test void snapshotGuardStopsAtTheExactThresholdBeforeAnyNewPublication()throws Exception{
+    mode="SNAPSHOT";
+    var base=new ArrayList<Map<String,Object>>();
+    for(int i=0;i<5;i++)base.add(event("guard-"+i,1,"UPSERT"));
+    snapshotPages=List.of(base);
+    poll();poll();deliver(false);poll();
+    int before=posts;
+    snapshotId="guard-next";snapshotPages=List.of(base.subList(0,4));
+    poll();poll();deliver(false);
+    assertThat(posts).isEqualTo(before);
+    assertThat(state()).containsEntry("confirmed_page",1L).containsEntry("block_code","MASS_DELETION_GUARD");
+    assertThat(db.sql("""
+      select active_count,missing_count,manifest_sha256 from ouf_ingestion.api_snapshot
+      where scope_id=:s and state='VALIDATED'
+      """).param("s",state().get("scope_id")).query().singleRow())
+      .containsEntry("active_count",5L).containsEntry("missing_count",1L).containsKey("manifest_sha256");
   }
 }

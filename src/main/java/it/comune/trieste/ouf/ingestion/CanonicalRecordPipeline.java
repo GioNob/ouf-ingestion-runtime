@@ -43,7 +43,8 @@ public final class CanonicalRecordPipeline {
       Config cfg=configuration(c.bundle());
       Instant acquired=c.claim()==null?clock.instant():durable.acquiredAt(c.claim(),c.sequenceNo(),clock.instant());
       String observed=admission==null?observedAt(c.record(),cfg,acquired):(String)c.record().provenance().get("observedAt");
-      byte[] raw=bytes(admission==null?c.record().payload():admission.item());String rawHash=hash(raw);
+      byte[] raw=admission!=null && "ABSENCE".equals(admission.event().kind())
+          ?VerticalCanonicalJson.bytes(admission.item()):bytes(admission==null?c.record().payload():admission.item());String rawHash=hash(raw);
       RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw",admission);rawRef=rawReceipt.objectRef();
       RecordMetadata metadata=metadata(c.record());Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
       Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);

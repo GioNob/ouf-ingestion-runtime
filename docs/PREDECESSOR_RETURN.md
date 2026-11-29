@@ -41,3 +41,7 @@ Le scritture passano dai worker di attivazione, acquisizione e consegna dell'imm
 ## Task-61g (V24)
 
 Il candidato aggiunge sei tabelle in V24. Lo scenario pubblica una collezione su un secondo sourceId, attende la conferma del cursore da UDP e la consegna di un avviso per la pagina successiva. Ferma il candidato, fotografa tutte le righe di `api_cursor`, `api_page`, `api_event`, `api_delivery`, `api_occurrence` e `api_schema_notice`, poi confronta la fotografia dopo il riavvio della stessa immagine V23. La prova richiede gli SHA e gli image ID del job. Il predecessore usa le tabelle comuni di run, partizioni, tentativi, lineage, checkpoint e `handoff_outbox`. Le consegne verticali risiedono in `api_delivery`.
+
+## Posizione delta rev4
+
+V27 conserva le chiavi e i vincoli V24–V26. Il predecessore V25 può continuare a leggere e scrivere nelle collezioni `CURSOR` che usano gli stati compatibili. Le nuove ammissioni conservano l'impronta V25 nella colonna precedente e l'impronta rev4 nella busta immutabile. La CI prova questo percorso con il ritorno dopo le scritture del candidato. Un marcatore durevole impedisce al predecessore di prendere la lease di collezioni che hanno iniziato uno snapshot, registrato decisioni rev4 o usato nuovi stati incompatibili. Il riavvio del candidato può riprendere queste collezioni dalla posizione durevole. Le acquisizioni CSV conservano il percorso precedente.

@@ -19,17 +19,20 @@ public class VerticalCursorRepository {
     this.runs=runs;this.db=db;this.durable=durable;this.quarantine=quarantine;this.json=json;
   }
   record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){}
-  record State(long confirmed,long last,String cursor,String tail,String epoch,String binding,String block,UUID notice){}
-  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema){}
+  record State(long confirmed,long last,String cursor,String tail,String epoch,String binding,String block,UUID notice,boolean resumeOverride){}
+  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema,String mode){}
+  record Snapshot(long generation,String epoch,String publication,String state,long applied,String id,String at,
+                  String cursor,String resume,boolean recovery){}
   record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,int attempts){}
   enum MissingDelivery { DEFERRED, READER_PAUSED, OWNER_PAUSED }
-  private record Original(String handoff,String digest){}
+  private record Original(String handoff,String digest,boolean rev4,byte[] firstPage,int firstIndex){}
   record Admission(VerticalCursorRepository repository,Lease lease,Page page,int index,
       VerticalSourceAdapter.Event event,JsonNode item,Duration retention){}
 
   private static IllegalStateException lost(){return new IllegalStateException("ING_PARTITION_LEASE_LOST");}
   @Transactional public Optional<Lease> acquire(RunExecutionRepository.Claim claim,ExecutionBundle b,VerticalSourceAdapter.Profile p){
     RunRecoveryBudget.requireCurrent(db,claim);
+    db.sql("select set_config('ouf_ingestion.delta_rev4_worker','on',true)").query(String.class).single();
     // The governed source deadline can exceed the ordinary two-minute worker slice.
     db.sql("""
       update ouf_ingestion.ing_partition set lease_until=greatest(lease_until,clock_timestamp()+:d*interval '1 second')
@@ -77,20 +80,20 @@ public class VerticalCursorRepository {
   }
   public State state(Lease l){
     return db.sql("""
-      select confirmed_page,last_page,confirmed_cursor,p.next_cursor,c.epoch,c.binding_ref,block_code,notice_id
+      select confirmed_page,last_page,confirmed_cursor,case when c.bootstrap_pending then null when c.resume_override then c.confirmed_cursor else nullif(p.next_cursor,'') end,c.epoch,c.binding_ref,block_code,notice_id,c.resume_override
       from ouf_ingestion.api_cursor c left join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.last_page
       where c.scope_id=:s
       """).param("s",l.scope).query((rs,n)->new State(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4),
-        rs.getString(5),rs.getString(6),rs.getString(7),rs.getObject(8,UUID.class))).single();
+        rs.getString(5),rs.getString(6),rs.getString(7),rs.getObject(8,UUID.class),rs.getBoolean(9))).single();
   }
   public Optional<Page> tail(Lease l,long page){
     return db.sql("""
       select page_no,run_id,publication_ref,next_index,item_count,has_more,page_body,rendered_schema,fields_sha256,
-        schema_fields::text,schema_geometry::text
+        schema_fields::text,schema_geometry::text,position_mode
       from ouf_ingestion.api_page where scope_id=:s and page_no=:n
       """).param("s",l.scope).param("n",page).query((rs,n)->new Page(rs.getLong(1),rs.getObject(2,UUID.class),
         rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),
-        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))))).optional();
+        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12))).optional();
   }
   private JsonNode decodeSchema(String raw){
     try{return raw==null?null:json.readTree(raw);}
@@ -102,7 +105,11 @@ public class VerticalCursorRepository {
   }
   @Transactional public void block(Lease l,String reason){
     fence(l);
-    db.sql("update ouf_ingestion.api_cursor set block_code=:c,incident_id=coalesce(notice_id,incident_id,:id) where scope_id=:s")
+    db.sql("""
+      update ouf_ingestion.api_cursor set block_code=:c,incident_id=coalesce(notice_id,incident_id,:id),
+        decision_version=decision_version+case when block_code is distinct from :c then 1 else 0 end
+      where scope_id=:s
+      """)
       .param("c",reason).param("s",l.scope).param("id",UUID.randomUUID()).update();
     if(Set.of("POSITION_LOST","SOURCE_EPOCH_CHANGED").contains(reason)){
       // §8: an open schema notice stays open and now reports the lost position.
@@ -115,6 +122,15 @@ public class VerticalCursorRepository {
     }
     issue(l,reason);
   }
+  @Transactional public void blockEpoch(Lease l,String observedEpoch){
+    fence(l);
+    db.sql("""
+      update ouf_ingestion.api_cursor set blocked_epoch=:e,decision_version=decision_version+
+        case when blocked_epoch is distinct from :e then 1 else 0 end where scope_id=:s
+      """)
+      .param("s",l.scope).param("e",observedEpoch).update();
+    block(l,"SOURCE_EPOCH_CHANGED");
+  }
   /** §14: UDP answered 404 for a delivered handoff. The same envelope goes out again within the delivery budget. */
   @Transactional public void redeliver(Lease l,String handoff){
     fence(l);
@@ -122,7 +138,7 @@ public class VerticalCursorRepository {
       update ouf_ingestion.api_delivery d set receipt_ref=null,retry_at=clock_timestamp(),
         owner_run=case when owner.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS') then :r else owner.run_id end
       from ouf_ingestion.api_event e,ouf_ingestion.ing_run owner where d.owner_run=owner.run_id and e.handoff_id=d.handoff_id and e.scope_id=:s and d.handoff_id=:h
-        and d.receipt_ref is not null and d.stop_code is null and e.outcome is null
+        and d.receipt_ref is not null and d.stop_code is null and e.outcome is null and e.rev4_outcome is null and e.terminal_decision_ref is null and e.udp_failure_code is null
       """).param("s",l.scope).param("h",handoff).param("r",l.claim.runId()).update();
   }
   private void issue(Lease l,String code){
@@ -198,6 +214,15 @@ public class VerticalCursorRepository {
     return true;
   }
   @Transactional public boolean completeRead(Lease l){fence(l);return readSucceeded(l);}
+  @Transactional public boolean completeOutcomeRead(Lease l){
+    fence(l);
+    if(expireRead(l))return false;
+    db.sql("""
+      update ouf_ingestion.api_cursor set retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null
+      where scope_id=:s
+      """).param("s",l.scope).update();
+    return true;
+  }
   boolean timeZero(Lease l){
     return db.sql("select exists(select 1 from ouf_ingestion.api_time_zero where run_id=:r and completed_at is null)")
       .param("r",l.claim.runId()).query(Boolean.class).single();
@@ -224,12 +249,12 @@ public class VerticalCursorRepository {
     return true;
   }
   @Transactional public boolean savePage(Lease l,String from,VerticalSourceAdapter.Page page,String publication,int limit){
+    return savePage(l,from,page,publication,limit,"CURSOR");
+  }
+  @Transactional public boolean savePage(Lease l,String from,VerticalSourceAdapter.Page page,String publication,int limit,String mode){
     fence(l);
     var body=page.body();
-    String next=VerticalSourceAdapter.required(body,"next");
-    if(!body.path("hasMore").isBoolean() || !body.path("items").isArray() || body.get("items").size()>limit
-        || next.equals(from) && (body.get("hasMore").booleanValue() || !body.get("items").isEmpty()))
-      throw VerticalSourceAdapter.badPage();
+    String next=pageCursor(body,mode,from,limit);
     if(body.hasNonNull("positionExpiresAt")){
       try{java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(body,"positionExpiresAt"));}
       catch(java.time.DateTimeException invalid){throw VerticalSourceAdapter.badPage();}
@@ -237,33 +262,68 @@ public class VerticalCursorRepository {
     var s=state(l);
     if(s.block!=null || !Objects.equals(from,s.tail))throw lost();
     if(!readSucceeded(l))return false;
+    if(!"CURSOR".equals(mode))requireRev4(l);
+    insertPage(l,s.last+1,from,next,page,publication,mode,null);
+    db.sql("update ouf_ingestion.api_cursor set resume_override=false,bootstrap_pending=false where scope_id=:s").param("s",l.scope).update();
+    advance(l);
+    return true;
+  }
+  private static String pageCursor(JsonNode body,String mode,String from,int limit){
+    if(!body.path("hasMore").isBoolean() || !body.path("items").isArray() || body.get("items").size()>limit || !body.has("next"))
+      throw VerticalSourceAdapter.badPage();
+    boolean more=body.path("hasMore").booleanValue();
+    String next=body.get("next").isNull()?null:VerticalSourceAdapter.required(body,"next");
+    if("CURSOR".equals(mode)){
+      if(next==null || next.equals(from) && (more || !body.get("items").isEmpty()))throw VerticalSourceAdapter.badPage();
+    }else if(more!=(next!=null) || more && next.equals(from))throw VerticalSourceAdapter.badPage();
+    return next;
+  }
+  private void insertPage(Lease l,long number,String from,String next,VerticalSourceAdapter.Page page,String publication,String mode,Long generation){
+    var body=page.body();
     db.sql("""
       insert into ouf_ingestion.api_page(scope_id,page_no,run_id,publication_ref,from_cursor,next_cursor,has_more,item_count,page_body,
-        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry)
-      values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb),cast(:geometry as jsonb))
-      """).param("s",l.scope).param("n",s.last+1).param("r",l.claim.runId()).param("pub",publication).param("f",from)
+        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry,position_mode,snapshot_generation)
+      values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb),
+        cast(:geometry as jsonb),:mode,:g)
+      """).param("s",l.scope).param("n",number).param("r",l.claim.runId()).param("pub",publication).param("f",from)
+        .param("mode",mode).param("g",generation)
         .param("version",page.version()).param("fields",page.fields())
-        .param("next",next).param("m",body.get("hasMore").booleanValue()).param("i",body.get("items").size())
+        .param("next",next==null?"":next).param("m",body.get("hasMore").booleanValue()).param("i",body.get("items").size())
         .param("schema",encode(page.schema()==null?null:page.schema().fields()))
         .param("geometry",encode(page.schema()==null?null:page.schema().geometry()))
         .param("body",bytes(body)).param("expires",body.path("positionExpiresAt").textValue()).update();
     db.sql("update ouf_ingestion.api_cursor set last_page=last_page+1 where scope_id=:s").param("s",l.scope).update();
-    advance(l);
-    return true;
   }
   // R2 and R4 span publications when the rendering is the same.
   @Transactional public boolean previouslySeen(Admission a){
     fence(a.lease);
     var e=a.event;
     var existing=db.sql("""
-      select handoff_id,item_sha256 from ouf_ingestion.api_event where scope_id=:s and source_object_id=:id
-        and revision=:r and rendered_schema=:v order by handoff_id limit 1
+      select e.handoff_id,case when e.delta_rev4 then e.first_envelope #>> '{apiObservation,itemSha256}'
+        else e.item_sha256 end,e.delta_rev4,p.page_body,o.item_index
+      from ouf_ingestion.api_event e
+      join ouf_ingestion.api_delivery d using(handoff_id)
+      left join ouf_ingestion.api_occurrence o on o.original_handoff=e.handoff_id
+        and o.page_no=d.sequence_no/1024 and o.item_index=d.sequence_no%1024
+      left join ouf_ingestion.api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
+      where e.scope_id=:s and e.source_object_id=:id and e.observation_epoch=:epoch and e.observation_kind=:kind
+        and (e.revision=:r or e.observation_kind='ABSENCE') and e.rendered_schema=:v
+        and e.observation_generation is not distinct from cast(:g as bigint)
+      order by d.sequence_no limit 1
       """).param("s",a.lease.scope).param("id",e.id()).param("r",e.revision())
-        .param("v",e.version()).query((rs,n)->new Original(rs.getString(1),rs.getString(2))).optional();
+        .param("v",e.version()).param("epoch",e.epoch()).param("kind",e.kind()).param("g",e.generation())
+        .query((rs,n)->new Original(rs.getString(1),rs.getString(2),rs.getBoolean(3),rs.getBytes(4),rs.getInt(5))).optional();
     if(existing.isEmpty())return false;
     var original=existing.get();
-    if(!e.digest().equals(original.digest)){
-      reject(a.lease,a.page,a.index,e.id(),"EVENT_CONFLICT",original.handoff);return true;
+    String firstDigest=original.digest;
+    if(!original.rev4 && original.firstPage!=null){
+      var first=decodeSchema(new String(original.firstPage,java.nio.charset.StandardCharsets.UTF_8))
+          .path("items").path(original.firstIndex);
+      firstDigest=VerticalSourceAdapter.itemDigest(first);
+    }
+    if(!e.digest().equals(firstDigest)){
+      rejectConflict(a,original.handoff);
+      return true;
     }
     occurrence(a,original.handoff);
     advance(a.lease);
@@ -304,11 +364,15 @@ public class VerticalCursorRepository {
     durable.stageVerticalHistory(c,attempt,lineage);
     db.sql("""
       insert into ouf_ingestion.api_event(handoff_id,scope_id,source_object_id,revision,publication_ref,
-        rendered_schema,item_sha256,lineage_id,first_envelope,retain_until)
-      values(:h,:s,:id,:r,:pub,:v,:digest,:o,cast(:body as jsonb),clock_timestamp()+:keep*interval '1 second')
+        rendered_schema,item_sha256,lineage_id,first_envelope,retain_until,delta_rev4)
+      values(:h,:s,:id,:r,
+        case when :kind='EVENT' and not exists(select 1 from ouf_ingestion.api_event e where e.scope_id=:s
+          and e.source_object_id=:id and e.revision=:r and e.publication_ref=:pub)
+        then :pub else 'rev4:'||:h end,
+        :v,:digest,:o,cast(:body as jsonb),clock_timestamp()+:keep*interval '1 second',true)
       """).param("h",a.event.wireId()).param("s",a.lease.scope).param("id",a.event.id()).param("r",a.event.revision())
         .param("pub",c.bundleRef()).param("v",a.event.version())
-        .param("digest",a.event.digest()).param("o",lineage).param("body",encode(c.payload()))
+        .param("kind",a.event.kind()).param("digest",a.event.legacyDigest()==null?a.event.digest():a.event.legacyDigest()).param("o",lineage).param("body",encode(c.payload()))
         .param("keep",RetryPolicy.seconds(a.retention)).update();
     db.sql("insert into ouf_ingestion.api_delivery(handoff_id,local_id,run_id,owner_run,sequence_no) values(:h,:id,:r,:r,:n)")
       .param("h",a.event.wireId()).param("id",outbox).param("r",c.runId()).param("n",c.sequenceNo()).update();
@@ -316,16 +380,31 @@ public class VerticalCursorRepository {
     fence(a.lease);
   }
   private void occurrence(Admission a,String original){
+    occurrence(a,original,null);
+  }
+  private void occurrence(Admission a,String original,UUID rejected){
     db.sql("""
-      insert into ouf_ingestion.api_occurrence(scope_id,page_no,item_index,original_handoff,quarantine_id)
-      select scope_id,page_no,next_index,:h,quarantine_id from ouf_ingestion.api_page
+      insert into ouf_ingestion.api_occurrence(scope_id,page_no,item_index,original_handoff,quarantine_id,
+        item_sha256,rejected,occurrence_lineage_id,acquired_at)
+      select scope_id,page_no,next_index,:h,coalesce(cast(:q as uuid),quarantine_id),:digest,:rejected,:lineage,clock_timestamp()
+      from ouf_ingestion.api_page
       where scope_id=:s and page_no=:n and next_index=:i
-      """).param("s",a.lease.scope).param("n",a.page.number).param("i",a.index).param("h",original).update();
+      """).param("s",a.lease.scope).param("n",a.page.number).param("i",a.index).param("h",original)
+        .param("q",rejected).param("lineage",UUID.randomUUID()).param("digest",a.event.digest()).param("rejected",rejected!=null).update();
     int advanced=db.sql("""
       update ouf_ingestion.api_page set next_index=next_index+1,item_run=null,quarantine_id=null,quarantine_index=null where scope_id=:s and page_no=:n and next_index=:i
       """).param("s",a.lease.scope).param("n",a.page.number).param("i",a.index).update();
     if(advanced!=1)throw lost();
-    resolveQuarantine(a.lease,original);
+    if(rejected==null)resolveQuarantine(a.lease,original);
+  }
+  private void rejectConflict(Admission a,String original){
+    var l=a.lease;
+    String ref="api-page:"+l.scope+"/"+a.page.number+"/"+a.index;
+    requireRev4(l);
+    UUID rejected=quarantine.quarantine(l.claim.runId(),null,a.event.id(),"ING_EVENT_CONFLICT",
+        ref,original,l.claim.runId().toString(),true);
+    occurrence(a,original,rejected);
+    block(l,"EVENT_CONFLICT");
   }
   @Transactional public void reject(Lease l,Page page,int index,String id,String code,String original){
     fence(l);
@@ -361,7 +440,7 @@ public class VerticalCursorRepository {
         update ouf_ingestion.ing_quarantine q set state='RELEASED',lifecycle_state='RESOLVED',lifecycle_version=lifecycle_version+1,
           resolved_at=clock_timestamp(),resolution_reason='DEFINITIVE_UDP_OUTCOME'
         from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
-        where o.scope_id=:s and o.original_handoff=:h and e.outcome<>'CONFLICT'
+        where o.scope_id=:s and o.original_handoff=:h and coalesce(e.rev4_outcome,e.outcome)<>'CONFLICT' and not o.rejected
           and q.quarantine_id=o.quarantine_id and q.lifecycle_state='RETRY_READY' returning q.quarantine_id)
       update ouf_ingestion.runtime_issue i set status='RESOLVED',resolved_at=clock_timestamp(),
         resolution_reason='DEFINITIVE_UDP_OUTCOME',lock_version=lock_version+1
@@ -416,7 +495,11 @@ public class VerticalCursorRepository {
       join ouf_ingestion.api_cursor c on c.scope_id=e.scope_id
       join ouf_ingestion.ing_run original on original.run_id=d.run_id
       join ouf_ingestion.ing_run reader on reader.run_id=:r
-      where e.scope_id=:s and e.outcome is null and (d.receipt_ref is not null or original.publication_id<>reader.publication_id)
+      where e.scope_id=:s and (
+        ((coalesce(e.rev4_outcome,e.outcome) is null or e.outcome='CONFLICT') and e.terminal_decision_ref is null
+          and (d.receipt_ref is not null or original.publication_id<>reader.publication_id))
+        or exists(select 1 from ouf_ingestion.api_occurrence o where o.original_handoff=e.handoff_id
+          and o.rejected and o.terminal_decision_ref is null))
       order by (d.sequence_no>c.outcome_after) desc,d.sequence_no limit 100
       """).param("s",l.scope).param("r",l.claim.runId()).query((rs,n)->new Pending(rs.getString(1),rs.getObject(2,UUID.class),
           rs.getLong(3),rs.getString(4),rs.getBoolean(5),rs.getInt(6))).list();
@@ -434,29 +517,444 @@ public class VerticalCursorRepository {
       """).param("receipt","udp://handoffs/"+wire).param("h",wire).param("s",l.scope).update();
   }
   @Transactional public void outcome(Lease l,String handoff,RuntimePorts.UdpOutcomePort.Outcome outcome){
+    status(l,handoff,new RuntimePorts.UdpOutcomePort.Status(Optional.of(outcome),null,null,List.of()));
+  }
+  @Transactional public void status(Lease l,String handoff,RuntimePorts.UdpOutcomePort.Status status){
     fence(l);
-    int changed=db.sql("update ouf_ingestion.api_event set outcome=:o where scope_id=:s and handoff_id=:h and (outcome is null or outcome=:o)")
-      .param("s",l.scope).param("h",handoff).param("o",outcome.name()).update();
-    if(changed!=1)throw new IllegalStateException("ING_API_OUTCOME_DIVERGED");
-    if(outcome==RuntimePorts.UdpOutcomePort.Outcome.CONFLICT)block(l,"EVENT_CONFLICT");
-    else {resolveQuarantine(l,handoff);advance(l);}
+    // A single owner response can introduce a conflict and already carry its authorized conclusion.
+    if(status.outcome().orElse(null)==RuntimePorts.UdpOutcomePort.Outcome.CONFLICT)
+      db.sql("update ouf_ingestion.api_event set outcome='CONFLICT' where scope_id=:s and handoff_id=:h and outcome is null and rev4_outcome is null")
+        .param("s",l.scope).param("h",handoff).update();
+    for(var conclusion:status.conclusions()){
+      if(!recordConclusion(l,handoff,conclusion))continue;
+      if(conclusion.terminalDiscard())requireRev4(l);
+      if(conclusion.terminalDiscard() && conclusion.occurrenceRef()!=null){
+        db.sql("""
+          with closed as (
+            update ouf_ingestion.api_occurrence o set terminal_decision_ref=:decision
+            where scope_id=:s and original_handoff=:h and rejected and terminal_decision_ref is null
+              and item_sha256=:digest and 'api-page:'||scope_id||'/'||page_no||'/'||item_index=:occurrence
+            returning quarantine_id)
+          , original_discard as (
+            update ouf_ingestion.api_event e set terminal_decision_ref=:decision
+            from ouf_ingestion.api_occurrence o join ouf_ingestion.api_delivery d on d.handoff_id=o.original_handoff
+            where e.handoff_id=o.original_handoff and e.scope_id=:s and e.handoff_id=:h and e.outcome='CONFLICT'
+              and e.terminal_decision_ref is null and d.sequence_no=o.page_no*1024+o.item_index
+              and not o.rejected and coalesce(o.item_sha256,e.item_sha256)=:digest
+              and 'api-page:'||o.scope_id||'/'||o.page_no||'/'||o.item_index=:occurrence)
+          , resolved_quarantine as (
+            update ouf_ingestion.ing_quarantine q set lifecycle_state='RESOLVED',state='RELEASED',
+              lifecycle_version=lifecycle_version+1,resolved_at=clock_timestamp(),resolution_reason='AUTHORIZED_TERMINAL_DISCARD'
+            from closed where q.quarantine_id=closed.quarantine_id returning q.quarantine_id)
+          update ouf_ingestion.runtime_issue i set status='RESOLVED',resolved_at=clock_timestamp(),
+            resolution_reason='AUTHORIZED_TERMINAL_DISCARD',lock_version=lock_version+1
+          from resolved_quarantine q where i.quarantine_id=q.quarantine_id and i.status='OPEN'
+          """).param("s",l.scope).param("h",handoff).param("decision",conclusion.decisionRef())
+            .param("digest",conclusion.itemSha256()).param("occurrence",conclusion.occurrenceRef()).update();
+      }else if(conclusion.occurrenceRef()==null && conclusion.terminalDiscard()){
+        // A conflict needs an exact rejected occurrence, never a handoff-wide discard.
+        db.sql("""
+          update ouf_ingestion.api_event set terminal_decision_ref=:decision
+          where scope_id=:s and handoff_id=:h and outcome is null and terminal_decision_ref is null
+          """).param("s",l.scope).param("h",handoff).param("decision",conclusion.decisionRef()).update();
+      }
+    }
+    if(status.outcome().isPresent()){
+      var outcome=status.outcome().get();
+      if(outcome!=RuntimePorts.UdpOutcomePort.Outcome.CONFLICT && !applicationAuthorized(l,handoff))return;
+      int changed=db.sql("""
+        update ouf_ingestion.api_event set outcome=case when :o='REVISION_ADVANCED' then null else :o end,
+          rev4_outcome=case when :o='REVISION_ADVANCED' then :o end,udp_failure_code=null
+        where scope_id=:s and handoff_id=:h and terminal_decision_ref is null
+          and (coalesce(rev4_outcome,outcome) is null or outcome='CONFLICT' or coalesce(rev4_outcome,outcome)=:o)
+        """).param("s",l.scope).param("h",handoff).param("o",outcome.name()).update();
+      if(changed!=1 && !(outcome==RuntimePorts.UdpOutcomePort.Outcome.CONFLICT && db.sql("""
+          select exists(select 1 from ouf_ingestion.api_event where scope_id=:s and handoff_id=:h
+            and outcome='CONFLICT' and terminal_decision_ref is not null)
+          """).param("s",l.scope).param("h",handoff).query(Boolean.class).single()))
+        throw new IllegalStateException("ING_API_OUTCOME_DIVERGED");
+      if(outcome==RuntimePorts.UdpOutcomePort.Outcome.CONFLICT){
+        if(changed==1 && !gapBlock(l))block(l,"EVENT_CONFLICT");
+      }
+      else {if(outcome==RuntimePorts.UdpOutcomePort.Outcome.REVISION_ADVANCED)requireRev4(l);resolveQuarantine(l,handoff);}
+    }else if(Set.of("FAILED","QUARANTINED","PAUSED").contains(Objects.toString(status.state(),""))){
+      String failure=status.failureCode();
+      if(failure==null || !failure.matches("UDP_[A-Z0-9_]{1,76}"))failure="UDP_APPLICATION_PENDING_REVIEW";
+      int changed=db.sql("""
+        update ouf_ingestion.api_event set udp_failure_code=:code
+        where scope_id=:s and handoff_id=:h and outcome is null and terminal_decision_ref is null
+        """).param("s",l.scope).param("h",handoff).param("code",failure).update();
+      if(changed==1){requireRev4(l);if(!gapBlock(l))block(l,"UDP_APPLICATION_REVIEW");}
+    }
+    closeOutcomeBlock(l);
+    advance(l);
+  }
+  private boolean applicationAuthorized(Lease l,String handoff){
+    return db.sql("""
+      select e.udp_failure_code is null and e.outcome is distinct from 'CONFLICT' or exists(
+        select 1 from ouf_ingestion.api_handoff_conclusion c where c.handoff_id=e.handoff_id
+          and c.disposition in ('RETRY_AUTHORIZED','APPLIED') and c.occurrence_ref='')
+      from ouf_ingestion.api_event e where e.scope_id=:s and e.handoff_id=:h
+      """).param("s",l.scope).param("h",handoff).query(Boolean.class).single();
+  }
+  private boolean gapBlock(Lease l){
+    String code=state(l).block;
+    return "POSITION_LOST".equals(code)||"SOURCE_EPOCH_CHANGED".equals(code);
+  }
+  private boolean recordConclusion(Lease l,String handoff,RuntimePorts.UdpOutcomePort.Conclusion conclusion){
+    return db.sql("""
+      insert into ouf_ingestion.api_handoff_conclusion(handoff_id,decision_ref,disposition,occurrence_ref,item_sha256)
+      select e.handoff_id,:d,:action,coalesce(cast(:ref as text),''),:hash
+      from ouf_ingestion.api_event e where scope_id=:s and handoff_id=:h and
+        (cast(:ref as text) is null or exists(select 1 from ouf_ingestion.api_occurrence o
+          where o.original_handoff=e.handoff_id and o.item_sha256=:hash
+            and 'api-page:'||o.scope_id||'/'||o.page_no||'/'||o.item_index=:ref))
+      on conflict do nothing
+      """).param("d",conclusion.decisionRef()).param("action",conclusion.disposition())
+      .param("ref",conclusion.occurrenceRef()).param("hash",conclusion.itemSha256()).param("s",l.scope).param("h",handoff)
+      .update()==1;
+  }
+  private void requireRev4(Lease l){
+    db.sql("update ouf_ingestion.api_cursor set delta_rev4=true where scope_id=:s and not delta_rev4").param("s",l.scope).update();
+  }
+  private void closeOutcomeBlock(Lease l){
+    db.sql("""
+      with cleared as (
+        update ouf_ingestion.api_cursor c set block_code=case when notice_id is not null then 'SCHEMA_CHANGED' end
+        where scope_id=:s and block_code in ('EVENT_CONFLICT','UDP_APPLICATION_REVIEW')
+          and not exists(select 1 from ouf_ingestion.api_event e where e.scope_id=c.scope_id
+            and e.terminal_decision_ref is null and (e.outcome='CONFLICT' or e.udp_failure_code is not null))
+          and not exists(select 1 from ouf_ingestion.api_occurrence o where o.scope_id=c.scope_id
+            and o.rejected and o.terminal_decision_ref is null)
+        returning incident_id)
+      update ouf_ingestion.runtime_issue i set status='RESOLVED',resolved_at=clock_timestamp(),
+        resolution_reason='DEFINITIVE_UDP_OUTCOME',lock_version=lock_version+1
+      from cleared where i.issue_id=cleared.incident_id and i.status='OPEN'
+      """).param("s",l.scope).update();
+    db.sql("update ouf_ingestion.api_cursor set incident_id=null where scope_id=:s and block_code is null and retry_run is null")
+      .param("s",l.scope).update();
   }
   private void advance(Lease l){
     var s=state(l);
-    if(s.block!=null)return;
-    for(long page=s.confirmed+1;page<=s.last;page++){
-      var done=db.sql("""
-        update ouf_ingestion.api_page p set confirmed_at=clock_timestamp()
-        where scope_id=:s and page_no=:n and next_index=item_count and not exists(
-          select 1 from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
-          where o.scope_id=p.scope_id and o.page_no=p.page_no and (e.outcome is null or e.outcome='CONFLICT'))
-        returning next_cursor
-        """).param("s",l.scope).param("n",page).query(String.class).optional();
-      if(done.isEmpty())break;
-      db.sql("update ouf_ingestion.api_cursor set confirmed_page=:n,confirmed_cursor=:c where scope_id=:s")
-        .param("s",l.scope).param("n",page).param("c",done.get()).update();
-      resolveNotice(l,page);
+    boolean lostPosition=Set.of("POSITION_LOST","SOURCE_EPOCH_CHANGED").contains(Objects.toString(s.block,""));
+    if(s.block!=null && !lostPosition)return;
+    var snapshot=snapshot(l);
+    if(snapshot.isPresent()){
+      if(!lostPosition && "VALIDATED".equals(snapshot.get().state))advanceSnapshot(l,s,snapshot.get());
+      return;
     }
+    for(long page=s.confirmed+1;page<=s.last;page++){
+      if(!confirmPage(l,page)){
+        boolean cancelled=db.sql("select cancelled from ouf_ingestion.api_page where scope_id=:s and page_no=:n")
+          .param("s",l.scope).param("n",page).query(Boolean.class).single();
+        if(cancelled)continue;
+        break;
+      }
+      db.sql("""
+        update ouf_ingestion.api_cursor c set confirmed_page=p.page_no,confirmed_cursor=nullif(p.next_cursor,'')
+        from ouf_ingestion.api_page p where p.scope_id=c.scope_id and c.scope_id=:s and p.page_no=:n
+        """).param("s",l.scope).param("n",page).update();
+      updateWatermark(l,page);
+      if(!lostPosition)resolveNotice(l,page);
+    }
+  }
+  private boolean confirmPage(Lease l,long page){
+    return db.sql("""
+      update ouf_ingestion.api_page p set confirmed_at=coalesce(confirmed_at,clock_timestamp())
+      where scope_id=:s and page_no=:n and not cancelled and next_index=item_count and not exists(
+        select 1 from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
+        where o.scope_id=p.scope_id and o.page_no=p.page_no and
+          (o.rejected and o.terminal_decision_ref is null or not o.rejected and
+            (coalesce(e.rev4_outcome,e.outcome) is null or e.outcome='CONFLICT') and e.terminal_decision_ref is null))
+      """).param("s",l.scope).param("n",page).update()==1;
+  }
+  private void updateWatermark(Lease l,long page){
+    db.sql("""
+      with greatest_item as (
+        select cast(e.first_envelope #>> '{sourceIdentity,observedAt}' as timestamptz) as at,e.source_object_id as id
+        from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
+        join ouf_ingestion.api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
+        where o.scope_id=:s and o.page_no=:n and p.position_mode='WATERMARK' and not o.rejected
+        order by 1 desc, e.source_object_id collate "C" desc limit 1)
+      update ouf_ingestion.api_cursor c set watermark_at=i.at,watermark_id=i.id
+      from greatest_item i where c.scope_id=:s and
+        (c.watermark_at is null or (c.watermark_at,c.watermark_id collate "C")<(i.at,i.id collate "C"))
+      """).param("s",l.scope).param("n",page).update();
+  }
+  java.time.Instant changedSince(Lease l,Duration lookback){
+    return db.sql("""
+      select coalesce(watermark_at - :seconds*interval '1 second',watermark_floor) from ouf_ingestion.api_cursor where scope_id=:s
+      """).param("s",l.scope).param("seconds",java.math.BigDecimal.valueOf(lookback.getSeconds()).add(
+        java.math.BigDecimal.valueOf(lookback.getNano(),9)))
+      .query((rs,n)->{var at=rs.getObject(1,java.time.OffsetDateTime.class);return at==null?null:at.toInstant();}).optional().orElse(null);
+  }
+  Optional<Snapshot> snapshot(Lease l){
+    return db.sql("""
+      select generation,epoch,publication_ref,state,applied_page,snapshot_id,snapshot_at,cursor,resume_cursor,recovery
+      from ouf_ingestion.api_snapshot where scope_id=:s and state in ('READING','VALIDATED')
+      """).param("s",l.scope).query((rs,n)->new Snapshot(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),
+        rs.getLong(5),rs.getString(6),rs.getString(7),rs.getString(8),rs.getString(9),rs.getBoolean(10))).optional();
+  }
+  enum RecoveryAction { KEEP_PAUSED,RECOVER_SNAPSHOT,BOOTSTRAP_CURSOR,CONFIRM_MANIFEST }
+  record RecoveryDecision(long expectedVersion,RecoveryAction action,String reason,String epoch,
+      String epochPolicy,String continuityRef,Long snapshotGeneration,String manifestSha256,String snapshotAt,
+      Long activeCount,Long missingCount) {}
+  String recoverySource(UUID run,String tenant){
+    return db.sql("select source_id from ouf_ingestion.ing_run where run_id=:r and tenant_id=:t")
+      .param("r",run).param("t",tenant).query(String.class).optional().orElseThrow(NoSuchElementException::new);
+  }
+  Map<String,Object> recoveryEvidence(UUID run,String tenant){
+    return db.sql("""
+      select c.decision_version,c.collection,c.epoch,c.blocked_epoch,c.block_code,
+        'api-position:'||c.scope_id||'/'||c.confirmed_page as checkpoint_ref,
+        x.generation as snapshot_generation,x.snapshot_at,x.manifest_sha256,x.active_count,x.missing_count
+      from ouf_ingestion.ing_run r join ouf_ingestion.api_cursor c on c.tenant_id=r.tenant_id and c.source_id=r.source_id
+      left join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.state='VALIDATED'
+      where r.run_id=:r and r.tenant_id=:t
+      """).param("r",run).param("t",tenant).query().singleRow();
+  }
+  @Transactional public void recover(UUID run,TrustedAuthorizationContext.Context actor,ExecutionBundle bundle,RecoveryDecision decision){
+    if(!"HUMAN".equals(actor.actorType()) || actor.owner()==null || actor.decisionRef()==null || actor.decisionRef().isBlank())
+      throw new SecurityException("ING_DELTA_DECISION_NOT_AUTHORIZED");
+    var profile=VerticalSourceAdapter.profile(bundle);
+    if(decision.action==null || decision.reason==null || decision.reason.isBlank() || decision.reason.length()>1024)
+      throw new IllegalArgumentException("ING_DELTA_DECISION_INVALID");
+    var matches=db.sql("""
+      select c.scope_id,c.generation,c.decision_version,c.epoch,c.blocked_epoch,c.block_code,c.confirmed_page,c.last_page,c.confirmed_cursor,
+        c.writer_run is not null and c.lease_until>clock_timestamp() as leased
+      from ouf_ingestion.api_cursor c join ouf_ingestion.ing_run r on r.tenant_id=c.tenant_id and r.source_id=c.source_id
+      join ouf_ingestion.ing_schedule s using(schedule_id)
+      where r.run_id=:r and c.tenant_id=:t and c.collection=:collection and r.publication_id=s.publication_id
+        and s.publication_enabled and s.discovery_verified_at+interval '5 minutes'>clock_timestamp()
+      for update of c for share of r,s
+      """).param("r",run).param("t",actor.tenantId()).param("collection",profile.collection())
+      .query().listOfRows();
+    if(matches.size()!=1)throw lost();
+    var c=matches.getFirst();
+    UUID scope=(UUID)c.get("scope_id");
+    long generation=((Number)c.get("generation")).longValue();
+    if(((Number)c.get("decision_version")).longValue()!=decision.expectedVersion || Boolean.TRUE.equals(c.get("leased")))throw lost();
+    String block=(String)c.get("block_code"),epoch=(String)c.get("epoch");
+    if(decision.action==RecoveryAction.CONFIRM_MANIFEST){
+      if(!"MASS_DELETION_GUARD".equals(block))throw lost();
+      int approved=db.sql("""
+        update ouf_ingestion.api_snapshot set decision_ref=:d
+        where scope_id=:s and generation=:g and state='VALIDATED' and decision_ref is null
+          and manifest_sha256=:h and snapshot_at=:at and active_count=:a and missing_count=:m
+        """).param("d",actor.decisionRef()).param("s",scope).param("g",decision.snapshotGeneration)
+          .param("h",decision.manifestSha256).param("at",decision.snapshotAt)
+          .param("a",decision.activeCount).param("m",decision.missingCount).update();
+      if(approved!=1)throw lost();
+    }else{
+      if(!"POSITION_LOST".equals(block) && !"SOURCE_EPOCH_CHANGED".equals(block))throw lost();
+      if(decision.action!=RecoveryAction.KEEP_PAUSED){
+        if("SOURCE_EPOCH_CHANGED".equals(block)){
+          if((c.get("blocked_epoch")!=null && !Objects.equals(c.get("blocked_epoch"),decision.epoch))
+              || Objects.equals(c.get("epoch"),decision.epoch) || !profile.epoch().equals(decision.epoch)
+              || !Set.of("SAME_HISTORY","NEW_HISTORY").contains(Objects.toString(decision.epochPolicy,"")))
+            throw new IllegalArgumentException("ING_DELTA_EPOCH_DECISION_INVALID");
+          if("SAME_HISTORY".equals(decision.epochPolicy)){
+            var sync=PublishedActivation.map(PublishedActivation.map(bundle.configuration(),"extractionProfile"),"sync");
+            if(decision.continuityRef==null || decision.continuityRef.isBlank()
+                || !decision.continuityRef.equals(sync.get("epochContinuityRef")))
+              throw new IllegalArgumentException("ING_DELTA_EPOCH_CONTINUITY_UNPROVEN");
+          }
+          epoch=decision.epoch;
+        }
+        if(decision.action==RecoveryAction.RECOVER_SNAPSHOT && !profile.snapshot()
+            || decision.action==RecoveryAction.BOOTSTRAP_CURSOR && (profile.snapshot() || !"CURSOR".equals(profile.mode())))
+          throw new IllegalArgumentException("ING_DELTA_RECOVERY_UNAVAILABLE");
+        boolean pending=db.sql("""
+          select exists(select 1 from ouf_ingestion.api_page where scope_id=:s and page_no>:n and not cancelled)
+          """).param("s",scope).param("n",c.get("confirmed_page")).query(Boolean.class).single();
+        if(pending){
+          // Unvalidated snapshot bytes have had no effects and may be cancelled. Other pages require reconciliation.
+          if(db.sql("""
+            update ouf_ingestion.api_snapshot set state='CANCELLED' where scope_id=:s and state='READING'
+            """).param("s",scope).update()!=1)throw lost();
+          db.sql("""
+            update ouf_ingestion.api_page set cancelled=true where scope_id=:s and page_no>:n
+            """).param("s",scope).param("n",c.get("confirmed_page")).update();
+        }
+      }
+    }
+    long fence=generation+1;
+    db.sql("""
+      insert into ouf_ingestion.api_position_decision(scope_id,generation,decision_ref,actor_subject,reason,action,evidence)
+      values(:s,:g,:d,:actor,:reason,:action,cast(:proof as jsonb))
+      """).param("s",scope).param("g",fence).param("d",actor.decisionRef()).param("actor",actor.subject())
+      .param("reason",decision.reason).param("action",decision.action.name()).param("proof",encode(decision)).update();
+    if(decision.action==RecoveryAction.RECOVER_SNAPSHOT || decision.action==RecoveryAction.BOOTSTRAP_CURSOR){
+      db.sql("""
+        insert into ouf_ingestion.api_position_gap(scope_id,generation,cause,previous_epoch,previous_page,previous_cursor,next_epoch)
+        values(:s,:g,:cause,:old,:page,:cursor,:next)
+        """).param("s",scope).param("g",fence).param("cause",block).param("old",c.get("epoch"))
+        .param("page",c.get("confirmed_page")).param("cursor",c.get("confirmed_cursor")).param("next",epoch).update();
+    }
+    boolean bootstrap=decision.action==RecoveryAction.BOOTSTRAP_CURSOR;
+    boolean snapshot=decision.action==RecoveryAction.RECOVER_SNAPSHOT;
+    db.sql("""
+      update ouf_ingestion.api_cursor set generation=:g,writer_run=null,lease_until=null,delta_rev4=true,
+        block_code=case when :keep then block_code end,epoch=:epoch,
+        bootstrap_pending=bootstrap_pending or :bootstrap,decision_version=decision_version+1,
+        resume_override=resume_override or :bootstrap or :snapshot,recovery_snapshot=recovery_snapshot or :snapshot
+      where scope_id=:s and generation=:expected
+      """).param("s",scope).param("g",fence).param("expected",generation).param("epoch",epoch)
+      .param("keep",decision.action==RecoveryAction.KEEP_PAUSED).param("bootstrap",bootstrap).param("snapshot",snapshot).update();
+  }
+  boolean snapshotCompletedThisRun(Lease l){
+    return db.sql("""
+      select exists(select 1 from ouf_ingestion.api_snapshot x join ouf_ingestion.ing_run r on r.run_id=:r
+        where x.scope_id=:s and x.state='COMPLETE' and exists(
+          select 1 from ouf_ingestion.api_cursor c where c.scope_id=x.scope_id and c.snapshot_completed_at>=r.created_at))
+      """).param("s",l.scope).param("r",l.claim.runId()).query(Boolean.class).single();
+  }
+  long inFlight(Lease l){
+    return db.sql("""
+      select count(*) from ouf_ingestion.api_page p join ouf_ingestion.api_cursor c using(scope_id)
+      where p.scope_id=:s and p.page_no>c.confirmed_page and not p.cancelled
+      """).param("s",l.scope).query(Long.class).single();
+  }
+  boolean snapshotDue(Lease l,VerticalSourceAdapter.Profile profile){
+    if(!profile.snapshotBootstrap())return false;
+    return db.sql("""
+      select recovery_snapshot or snapshot_completed_at is null or :period=0 or (:period>0 and snapshot_completed_at+greatest(:period,0)*interval '1 second'<=clock_timestamp())
+      from ouf_ingestion.api_cursor where scope_id=:s
+      """).param("s",l.scope).param("period","SNAPSHOT".equals(profile.mode())?0:
+        profile.reconcileEvery()==null?-1:RetryPolicy.seconds(profile.reconcileEvery()))
+      .query(Boolean.class).single();
+  }
+  @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
+    fence(l);
+    var state=state(l);
+    if(inFlight(l)!=0 || state.block!=null || snapshot(l).isPresent())throw lost();
+    requireRev4(l);
+    long generation=db.sql("""
+      update ouf_ingestion.api_cursor set snapshot_generation=snapshot_generation+1 where scope_id=:s returning snapshot_generation
+      """).param("s",l.scope).query(Long.class).single();
+    db.sql("""
+      insert into ouf_ingestion.api_snapshot(scope_id,generation,epoch,publication_ref,state,base_page,applied_page,delta_mode,recovery)
+      select :s,:g,:epoch,:p,'READING',:n,:last,:mode,recovery_snapshot from ouf_ingestion.api_cursor where scope_id=:s
+      """).param("s",l.scope).param("g",generation).param("epoch",profile.epoch()).param("p",publication)
+      .param("n",state.confirmed).param("last",state.last).param("mode",profile.mode()).update();
+    db.sql("""
+      insert into ouf_ingestion.api_snapshot_base(scope_id,generation,source_object_id,last_revision)
+      select :s,:g,source_object_id,revision from (
+        select distinct on (source_object_id) source_object_id,revision,outcome from (
+          select e.source_object_id,e.revision,coalesce(e.rev4_outcome,e.outcome) as outcome,
+            e.observation_epoch,d.sequence_no,
+            first_value(e.observation_epoch) over(partition by e.source_object_id order by d.sequence_no desc) latest_epoch
+          from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
+          join ouf_ingestion.api_page p on p.scope_id=e.scope_id and p.page_no=d.sequence_no/1024
+          where e.scope_id=:s and p.confirmed_at is not null and p.page_no<=:n and not p.cancelled
+            and coalesce(e.rev4_outcome,e.outcome) in ('APPLIED','REACTIVATED','RETIRED','REVISION_ADVANCED')
+        ) ranked where observation_epoch=latest_epoch
+        order by source_object_id,revision desc,sequence_no desc
+      ) current where outcome in ('APPLIED','REACTIVATED')
+      """).param("s",l.scope).param("g",generation).param("n",state.confirmed).update();
+  }
+  @Transactional public boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile,List<String> seen){
+    fence(l);
+    Snapshot current=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
+    if(!snapshot.equals(current) || !"READING".equals(snapshot.state))throw lost();
+    var body=page.body();
+    String id=VerticalSourceAdapter.required(body,"snapshotId"),at=VerticalSourceAdapter.required(body,"snapshotAt");
+    java.time.OffsetDateTime.parse(at);
+    String next=pageCursor(body,"SNAPSHOT",snapshot.cursor,profile.pageSize());
+    if(!body.path("snapshotComplete").isBoolean() || body.path("snapshotComplete").booleanValue()!=(next==null)
+        || snapshot.id!=null && (!snapshot.id.equals(id) || !snapshot.at.equals(at)))
+      throw VerticalSourceAdapter.badPage();
+    if(next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
+    if(!readSucceeded(l))return false;
+    var s=state(l);
+    insertPage(l,s.last+1,snapshot.cursor,next,page,snapshot.publication,"SNAPSHOT",snapshot.generation);
+    for(String value:seen){
+      int inserted=db.sql("""
+        insert into ouf_ingestion.api_snapshot_seen(scope_id,generation,source_object_id)
+        values(:s,:g,:id) on conflict do nothing
+        """).param("s",l.scope).param("g",snapshot.generation).param("id",value).update();
+      if(inserted!=1)throw VerticalSourceAdapter.badPage();
+    }
+    db.sql("update ouf_ingestion.api_snapshot set snapshot_id=:id,snapshot_at=:at,cursor=:c where scope_id=:s and generation=:g")
+      .param("s",l.scope).param("g",snapshot.generation).param("id",id).param("at",at).param("c",next).update();
+    if(next==null)validateSnapshot(l,snapshot,page,profile,id,at);
+    return true;
+  }
+  private void validateSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile,String id,String at){
+    var resume=page.body().path("resume");
+    if(!at.equals(VerticalSourceAdapter.required(resume,"snapshotAt")))throw VerticalSourceAdapter.badPage();
+    String cursor="CURSOR".equals(profile.mode())?VerticalSourceAdapter.required(resume,"cursor"):null;
+    String watermark="WATERMARK".equals(profile.mode())?VerticalSourceAdapter.required(resume.path("watermark"),"changedSince"):null;
+    if(watermark!=null)java.time.OffsetDateTime.parse(watermark);
+    var missing=db.sql("""
+      select b.source_object_id,b.last_revision from ouf_ingestion.api_snapshot_base b
+      where b.scope_id=:s and b.generation=:g and not exists(
+        select 1 from ouf_ingestion.api_snapshot_seen v
+        where v.scope_id=b.scope_id and v.generation=b.generation and v.source_object_id=b.source_object_id)
+      order by b.source_object_id collate "C"
+      """).param("s",l.scope).param("g",snapshot.generation)
+      .query((rs,n)->List.of(rs.getString(1),Long.toString(rs.getLong(2)))).list();
+    long active=db.sql("select count(*) from ouf_ingestion.api_snapshot_base where scope_id=:s and generation=:g")
+      .param("s",l.scope).param("g",snapshot.generation).query(Long.class).single();
+    String manifest=VerticalCanonicalJson.hash(json.valueToTree(List.of(snapshot.epoch,snapshot.generation,id,at,active,missing)));
+    db.sql("""
+      update ouf_ingestion.api_snapshot set state='VALIDATED',resume_cursor=:c,resume_watermark=cast(:w as timestamptz),
+        manifest_sha256=:h,active_count=:a,missing_count=:m where scope_id=:s and generation=:g
+      """).param("s",l.scope).param("g",snapshot.generation).param("c",cursor).param("w",watermark)
+      .param("h",manifest).param("a",active).param("m",missing.size()).update();
+    long number=state(l).last;
+    for(int i=0;i<missing.size();i+=profile.pageSize()){
+      var proofPage=json.createObjectNode();
+      var items=proofPage.putArray("items");
+      for(var object:missing.subList(i,Math.min(i+profile.pageSize(),missing.size())))items.addObject()
+        .put("schema","ouf.absence-proof.v1").put("sourceObjectId",object.getFirst()).put("lastRevision",object.getLast())
+        .put("snapshotId",id).put("generation",snapshot.generation).put("snapshotAt",at)
+        .put("manifestSha256",manifest).put("op","ABSENCE");
+      proofPage.put("hasMore",i+profile.pageSize()<missing.size());
+      insertPage(l,++number,null,null,new VerticalSourceAdapter.Page(proofPage,page.version(),page.fields(),page.epoch(),null),
+        snapshot.publication,"ABSENCE",snapshot.generation);
+    }
+    if(!missing.isEmpty() && (snapshot.recovery || 100L*missing.size()>=profile.massDeletionGuard()*active))
+      block(l,"MASS_DELETION_GUARD");
+  }
+  @Transactional public void cancelSnapshot(Lease l){
+    fence(l);
+    var current=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
+    if(!"READING".equals(current.state))throw lost();
+    db.sql("update ouf_ingestion.api_snapshot set state='CANCELLED' where scope_id=:s and generation=:g")
+      .param("s",l.scope).param("g",current.generation).update();
+    db.sql("update ouf_ingestion.api_page set cancelled=true where scope_id=:s and snapshot_generation=:g")
+      .param("s",l.scope).param("g",current.generation).update();
+    db.sql("update ouf_ingestion.api_cursor set resume_override=true where scope_id=:s")
+      .param("s",l.scope).update();
+  }
+  @Transactional public void advanceSnapshot(Lease l){
+    fence(l);
+    advance(l);
+  }
+  private void advanceSnapshot(Lease l,State s,Snapshot snapshot){
+    long done=snapshot.applied;
+    while(done<s.last && confirmPage(l,done+1))done++;
+    if(done==snapshot.applied)return;
+    db.sql("""
+      update ouf_ingestion.api_snapshot set applied_page=:n,state=case when :complete then 'COMPLETE' else state end
+      where scope_id=:s and generation=:g
+      """).param("s",l.scope).param("g",snapshot.generation).param("n",done).param("complete",done==s.last).update();
+    if(done!=s.last)return;
+    db.sql("""
+      update ouf_ingestion.api_cursor c set confirmed_page=:n,confirmed_cursor=x.resume_cursor,resume_override=true,
+        watermark_floor=x.resume_watermark,watermark_at=null,watermark_id=null,snapshot_completed_at=clock_timestamp(),
+        recovery_snapshot=false
+      from ouf_ingestion.api_snapshot x where x.scope_id=c.scope_id and c.scope_id=:s and x.generation=:g
+      """).param("s",l.scope).param("g",snapshot.generation).param("n",done).update();
+    if(snapshot.recovery)db.sql("""
+      update ouf_ingestion.api_position_gap set snapshot_at=:at
+      where scope_id=:s and generation=(select max(generation) from ouf_ingestion.api_position_gap where scope_id=:s)
+        and snapshot_at is null
+      """).param("s",l.scope).param("at",snapshot.at).update();
+    resolveNotice(l,done);
   }
   @Transactional public void observe(Lease l,ExecutionBundle b,VerticalSourceAdapter.Page page,JsonNode fields){
     fence(l);if(!readSucceeded(l))return;
