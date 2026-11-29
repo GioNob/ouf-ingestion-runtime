@@ -96,17 +96,23 @@ final class VerticalSourceAdapter implements AdapterSpi {
   private static String text(Map<String,Object> map,String key){return PublishedActivation.text(map,key);}
   static IllegalArgumentException invalid(){return new IllegalArgumentException("ING_EXECUTION_PROFILE_INVALID");}
 
-  record Schema(JsonNode fields,JsonNode geometry) {}
-  record Page(JsonNode body,String version,String fields,String epoch,Schema schema) {
+  record Schema(JsonNode fields,JsonNode geometry,JsonNode key) {
+    Schema(JsonNode fields,JsonNode geometry){this(fields,geometry,null);}
+  }
+  record Page(JsonNode body,String version,String fields,String epoch,Schema schema,RuntimePorts.GatewayFailure verificationFailure) {
+    Page(JsonNode body,String version,String fields,String epoch,Schema schema){this(body,version,fields,epoch,schema,null);}
     boolean approved(Profile p){return p.version.equals(version) && p.fields.equals(fields);}
   }
   Page fetch(ExecutionBundle b,Profile p,String cursor,String correlation){
     return fetch(b,p,p.mode,cursor,null,correlation);
   }
   Page fetch(ExecutionBundle b,Profile p,String mode,String cursor,Instant changedSince,String correlation){
+    return fetch(b,p,mode,cursor,changedSince,correlation,p.pageSize,false);
+  }
+  Page fetch(ExecutionBundle b,Profile p,String mode,String cursor,Instant changedSince,String correlation,int limit,boolean schemaChange){
     var parameters=new LinkedHashMap<String,Object>();
     parameters.put("resource","ITEMS");parameters.put("collection",p.collection);
-    parameters.put("mode",mode);parameters.put("limit",p.pageSize);
+    parameters.put("mode",mode);parameters.put("limit",limit);
     if(cursor!=null)parameters.put("cursor",cursor);
     else if("WATERMARK".equals(mode)){
       if(changedSince==null)throw badPage();
@@ -114,12 +120,18 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
     var response=gateway.fetchPage(b.bindingRef(),parameters,correlation,p.timeout);
     var page=parse(response.body());
-    String version=required(page,"schemaVersion"),epoch=required(page,"epoch");
+    String epoch=required(page,"epoch");
     if(!p.collection.equals(required(page,"collection")) || !mode.equals(required(page,"mode"))
-        || response.schemaVersion()!=null && !version.equals(response.schemaVersion())
         || response.epoch()!=null && !epoch.equals(response.epoch()))throw badPage();
+    String version=page.path("schemaVersion").textValue();
+    if(schemaChange){
+      if(version==null || !version.matches("[A-Za-z0-9._:-]{1,128}"))return new Page(page,"unverified",null,epoch,null);
+      if(response.schemaVersion()!=null && !version.equals(response.schemaVersion())
+          || page.hasNonNull("fieldsSha256") && !page.path("fieldsSha256").isTextual())return new Page(page,version,null,epoch,null);
+    }else if(version==null || version.isEmpty() || response.schemaVersion()!=null && !version.equals(response.schemaVersion()))throw badPage();
     String fields=page.path("fieldsSha256").textValue();
     if(!epoch.equals(p.epoch))return new Page(page,version,fields,epoch,null);
+    if(schemaChange)return verifyPageSchema(b,p,new Page(page,version,fields,epoch,null),correlation);
     Schema schema=null;
     if(fields==null){
       var metadata=gateway.fetchPage(b.bindingRef(),Map.of("resource","SCHEMA","collection",p.collection),correlation,p.timeout);
@@ -139,6 +151,22 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
     return new Page(page,version,fields,epoch,schema);
   }
+  private Page verifyPageSchema(ExecutionBundle b,Profile p,Page page,String correlation){
+    if(page.fields!=null && !page.fields.matches("[0-9a-f]{64}"))
+      return new Page(page.body,page.version,null,page.epoch,null);
+    if(page.fields!=null && page.approved(p) && page.body.path("items").isArray() && page.body.path("items").isEmpty())return page;
+    if(page.fields!=null && !page.approved(p))return page;
+    try{
+      var schema=readSchema(b,p,page,correlation,true);
+      if(schema==null)return new Page(page.body,page.version,null,page.epoch,null);
+      return new Page(page.body,page.version,VerticalCanonicalJson.hash(schema.fields),page.epoch,schema);
+    }catch(RuntimePorts.GatewayFailure unavailable){
+      if(page.fields!=null)throw unavailable;
+      return new Page(page.body,page.version,null,page.epoch,null,unavailable);
+    }catch(IllegalArgumentException unavailable){
+      return new Page(page.body,page.version,null,page.epoch,null);
+    }
+  }
   JsonNode parse(byte[] bytes){
     try{var node=json.readTree(bytes);if(node==null || !node.isObject())throw badPage();return node;}
     catch(IOException invalid){throw badPage();}
@@ -157,18 +185,26 @@ final class VerticalSourceAdapter implements AdapterSpi {
     if(!p.epoch.equals(selected.get("epoch").textValue()))return "SOURCE_EPOCH_CHANGED";
     return selected.get("retainedFrom").isNull()?null:"POSITION_LOST";
   }
-  /** Read metadata only. Never attach the fields of a later rendering to the frozen notice. */
-  JsonNode noticeFields(ExecutionBundle b,Profile p,Page page,String correlation){
-    var schema=readSchema(b,p,page,correlation);
-    return schema==null?null:schema.fields();
-  }
   private Schema readSchema(ExecutionBundle b,Profile p,Page page,String correlation){
+    return readSchema(b,p,page,correlation,false);
+  }
+  Schema readSchema(ExecutionBundle b,Profile p,Page page,String correlation,boolean requireAttribution){
     var response=gateway.fetchPage(b.bindingRef(),Map.of("resource","SCHEMA","collection",p.collection),correlation,p.timeout);
     var schema=parse(response.body());
+    String bodyEpoch=schema.path("epoch").textValue();
     if(!p.collection.equals(required(schema,"collection")) || !page.version.equals(required(schema,"schemaVersion"))
         || response.schemaVersion()!=null && !page.version.equals(response.schemaVersion())
-        || response.epoch()!=null && !page.epoch.equals(response.epoch()))return null;
-    return verifiedSchema(schema,page.fields);
+        || response.epoch()!=null && !page.epoch.equals(response.epoch())
+        || bodyEpoch!=null && !page.epoch.equals(bodyEpoch)
+        || requireAttribution && page.fields==null && bodyEpoch==null && response.epoch()==null)return null;
+    String digest=required(schema,"fieldsSha256");
+    var verified=verifiedSchema(schema,page.fields==null && requireAttribution?digest:page.fields);
+    if(verified!=null && requireAttribution && page.fields==null){
+      if(!verified.key.isArray() || verified.key.isEmpty() || !schema.has("geometry"))return null;
+      var versionInput=json.createArrayNode().add(verified.fields).add(verified.key).add(verified.geometry);
+      if(!page.version.equals(VerticalCanonicalJson.hash(versionInput)))return null;
+    }
+    return verified;
   }
   private Schema verifiedSchema(JsonNode schema,String fingerprint){
     var fields=schema.path("fields");
@@ -180,7 +216,8 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
     var sorted=json.createArrayNode();ordered.values().forEach(sorted::add);
     var digest=VerticalCanonicalJson.hash(sorted);
-    return digest.equals(fingerprint) && digest.equals(required(schema,"fieldsSha256"))?new Schema(fields,schema.get("geometry")):null;
+    return digest.equals(fingerprint) && digest.equals(required(schema,"fieldsSha256"))
+      ?new Schema(sorted,schema.get("geometry"),schema.path("key")):null;
   }
   static String required(JsonNode node,String key){
     String value=node.path(key).textValue();

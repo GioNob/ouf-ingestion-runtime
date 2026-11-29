@@ -151,12 +151,41 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
       report,65536,201,Duration.ofSeconds(10),false);
     try{
-      var receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
+      var receipt=noticeReceipt(response.body());
+      if(response.statusCode()==200 && ownerNoticeId(receipt)!=null)return;
       String key=receipt.path("incidentKey").asText(receipt.path("detail").path("incidentKey").textValue());
       if(!(body.get("incidentKey") instanceof String incident) || !incident.equals(key))throw new IOException();
     }catch(IOException invalid){
       throw failure("ING_SCHEMA_NOTICE_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
     }
+  }
+  String schemaNoticeV4(String source,Map<String,Object> body){
+    var signal=new LinkedHashMap<String,Object>();
+    for(String key:List.of("incidentKey","state","expectedSchemaRef","observedSchema","differences","frozenCheckpointRef",
+        "observationPolls","observedAt","collection","publicationRef","parentVersionId","unitProfileRef","observedSchemaRef",
+        "positionExpiresAt","positionState","gapFromCheckpointRef","previousFingerprint","observedFingerprint","classification","reason")){
+      if(body.get(key)!=null)signal.put(key,body.get(key));
+    }
+    if(!"RESOLVED".equals(signal.get("state")))signal.remove("reason");
+    var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
+      signal,65536,200,Duration.ofSeconds(10),false);
+    try{
+      String id=ownerNoticeId(noticeReceipt(response.body()));
+      if(id==null)throw new IOException();
+      return id;
+    }catch(IOException invalid){
+      throw failure("ING_SCHEMA_NOTICE_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
+  }
+  private com.fasterxml.jackson.databind.JsonNode noticeReceipt(byte[] body)throws IOException{
+    var receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+      .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readTree(body);
+    if(receipt==null || !receipt.isObject())throw new IOException();
+    return receipt;
+  }
+  private static String ownerNoticeId(com.fasterxml.jackson.databind.JsonNode receipt){
+    String id=receipt.path("noticeId").textValue();
+    return receipt.size()==1 && id!=null && id.matches("[A-Za-z0-9._:-]{1,200}")?id:null;
   }
   private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source){
     boolean lake=LAKE_PATH.equals(path);

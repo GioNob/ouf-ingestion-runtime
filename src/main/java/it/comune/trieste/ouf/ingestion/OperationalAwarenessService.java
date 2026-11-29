@@ -110,6 +110,8 @@ public class OperationalAwarenessService {
       select c.source_id source_ref,c.collection,s.publication_id,s.publication_enabled,c.block_code,
         'api-position:'||c.scope_id||'/'||c.confirmed_page "confirmedCheckpointRef",
         n.incident_key "incidentKey", n.payload->>'observedSchemaRef' "observedSchemaRef",
+        n.payload->>'frozenCheckpointRef' "frozenCheckpointRef",n.payload->>'configurationHash' "configurationHash",
+        n.payload->>'publicationRef' "publicationRef",n.owner_notice_id "noticeId",n.suspended_mode is not null "schemaChangeV4",
         n.payload->>'positionExpiresAt' "positionExpiresAt",n.payload->>'parentVersionId' "parentVersionId",
         n.payload#>>'{unitProfileRef,profileId}' profile_id,
         n.payload#>>'{unitProfileRef,profileVersion}' profile_version,
@@ -129,6 +131,7 @@ public class OperationalAwarenessService {
         boolean enabled=Boolean.TRUE.equals(row.remove("publication_enabled"));
         boolean definitive=Boolean.TRUE.equals(row.remove("definitive"));
         boolean hasNotice=row.remove("resume_page")!=null;
+        boolean schemaChangeV4=Boolean.TRUE.equals(row.remove("schemaChangeV4"));
         Object profile=row.remove("profile_id"), version=row.remove("profile_version");
         Object unit=row.remove("unit_ref"), hash=row.remove("schema_hash");
         if(profile!=null && version instanceof String v && v.matches("[0-9]{1,9}") && unit!=null && hash!=null)
@@ -142,8 +145,13 @@ public class OperationalAwarenessService {
         }else if("SCHEMA_CHANGED".equals(block)){
           row.put("blockCode",block);
           decision(row,"CALL_TOOL","NEW_PUBLICATION_REQUIRED");
+          if(schemaChangeV4)row.put("workflowState","SCHEMA_CHANGED");
         }else if(block instanceof String code){
-          decision(row,"BLOCKED",code);
+          row.put("blockCode",code);
+          decision(row,"BLOCKED",schemaChangeV4 && "SOURCE_EPOCH_CHANGED".equals(code)?"POSITION_LOST":code);
+        }else if(schemaChangeV4){
+          decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
+          row.put("workflowState","RESUME_RUNNING");
         }else if(!hasNotice && definitive && ("SUCCEEDED".equals(state)||"COMPLETED_WITH_WARNINGS".equals(state))){
           decision(row,"DONE","SOURCE_API_DELTA_COMPLETE");
         }else if("PAUSED".equals(state)||"FAILED".equals(state)||"ABORTED".equals(state)){

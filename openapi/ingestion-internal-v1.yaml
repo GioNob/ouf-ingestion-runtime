@@ -108,12 +108,19 @@ components:
               source_ref: {type: string}
               collection: {type: string}
               publicationId: {type: string, format: uuid}
+              publicationRef: {type: [string, 'null']}
               confirmedCheckpointRef: {type: string}
+              frozenCheckpointRef: {type: [string, 'null']}
+              blockCode: {type: string}
+              workflowState: {type: string}
               reasonCode: {type: string}
               nextAction: {type: string, enum: [POLL, DONE, BLOCKED, CALL_TOOL]}
               incidentKey: {type: [string, 'null']}
+              noticeId: {type: [string, 'null']}
               observedSchemaRef: {type: [string, 'null']}
               positionExpiresAt: {type: [string, 'null'], format: date-time}
+              positionState: {type: [string, 'null']}
+              gapFromCheckpointRef: {type: [string, 'null']}
         partial: {type: boolean}
         authorization: {type: string, enum: [AUTHORIZED, REDACTED]}
     IngestionOperationalRead:

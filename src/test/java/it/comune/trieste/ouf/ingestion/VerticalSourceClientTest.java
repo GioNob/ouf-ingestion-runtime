@@ -17,12 +17,41 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 
 /** HTTP boundary of vertical-source-v1: §14 outcome read, §2.2 typed fetch errors, RFC 8785 vectors and closed wiring. */
 class VerticalSourceClientTest {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"VERIFIED","MISSING_EPOCH","OTHER_EPOCH","MUTABLE_VERSION","BAD_FIELDS_HASH"})
+  void digestlessEnvelopeRequiresTheSameEpochAndContentAddressedSchema(String evidence)throws Exception{
+    var descriptors=json.createArrayNode();
+    descriptors.addObject().put("name","id").put("type","string").put("description","Key").put("nullable",false);
+    var key=json.createArrayNode().add("id");
+    var schema=json.createObjectNode().put("collection","places");
+    String digest=VerticalCanonicalJson.hash(descriptors);
+    String version=VerticalCanonicalJson.hash(json.createArrayNode().add(descriptors).add(key).addNull());
+    if("MUTABLE_VERSION".equals(evidence))version="approved";
+    schema.put("schemaVersion",version).put("fieldsSha256","BAD_FIELDS_HASH".equals(evidence)?"0".repeat(64):digest);
+    schema.set("fields",descriptors);schema.set("key",key);schema.putNull("geometry");
+    if(!"MISSING_EPOCH".equals(evidence))schema.put("epoch","OTHER_EPOCH".equals(evidence)?"other":"epoch");
+    var body=json.createObjectNode().put("collection","places").put("mode","CURSOR").put("epoch","epoch").put("schemaVersion",version);
+    body.putArray("items");
+    var gateway=mock(RuntimePorts.GatewaySourcePort.class);
+    var b=new ExecutionBundle("bundle","1","fixture","source",VerticalSourceAdapter.MODE,"gateway://sources/fixture",Map.of());
+    var p=new VerticalSourceAdapter.Profile("places",version,digest,"epoch",10,4,Duration.ofDays(1),Duration.ofSeconds(5),
+      false,"CURSOR",false,false,true,Duration.ZERO,20,null);
+    when(gateway.fetchPage(eq(b.bindingRef()),argThat(m->"ITEMS".equals(m.get("resource"))),eq("corr"),eq(p.timeout())))
+      .thenReturn(new RuntimePorts.SourcePage(json.writeValueAsBytes(body),null,null));
+    when(gateway.fetchPage(eq(b.bindingRef()),eq(Map.of("resource","SCHEMA","collection","places")),eq("corr"),eq(p.timeout())))
+      .thenReturn(new RuntimePorts.SourcePage(json.writeValueAsBytes(schema),null,null));
+    var adapter=new VerticalSourceAdapter(gateway,json,null);
+    var page=adapter.fetch(b,p,"CURSOR",null,null,"corr",10,true);
+    assertThat(page.approved(p)).isEqualTo("VERIFIED".equals(evidence));
+    assertThat(page.epoch()).isEqualTo("epoch");
+  }
   @TempDir Path directory;
   private final ObjectMapper json=new ObjectMapper();
   private HttpServer server;
   private ExecutionGatewayClient client;
   private final List<String> requests=new CopyOnWriteArrayList<>();
   private final List<String> conflictBodies=new CopyOnWriteArrayList<>(),conflictKeys=new CopyOnWriteArrayList<>();
+  private final List<String> noticeBodies=new CopyOnWriteArrayList<>(),noticeKeys=new CopyOnWriteArrayList<>();
   private final AtomicReference<Reply> reply=new AtomicReference<>();
   private record Reply(int status,String body,Map<String,String> headers){}
   private static final String HANDOFF="api:"+"a".repeat(64);
@@ -37,6 +66,10 @@ class VerticalSourceClientTest {
         if(exchange.getRequestURI().getRawPath().endsWith("/conflicts")){
           conflictBodies.add(new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8));
           conflictKeys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+        }
+        if(exchange.getRequestURI().getRawPath().endsWith("/schema-surveillance")){
+          noticeBodies.add(new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8));
+          noticeKeys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
         }
         var r=reply.get();
         r.headers().forEach((k,v)->exchange.getResponseHeaders().add(k,v));
@@ -60,6 +93,25 @@ class VerticalSourceClientTest {
     var row=new LinkedHashMap<String,Object>(Map.of("handoff_id",HANDOFF,"source_id","src","ingestion_run_id",run.toString(),"state","PROCESSED"));
     if(outcome!=null)row.put("outcome",outcome);
     return row;
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"OPEN","UPDATE","RESOLVED"})
+  void schemaNoticeUsesSharedWireAndAStableIdempotencyKey(String state)throws Exception{
+    var body=Map.<String,Object>of("incidentKey","ingestion:tenant:src:fixture","state",state,
+      "reason","SCHEMA_RETURNED","observationPolls",2,"frozenCheckpointRef","api-position:fixture/1");
+    answer(200,Map.of("noticeId","owner-notice"),Map.of());
+    assertThat(client.schemaNoticeV4("src",body)).isEqualTo("owner-notice");
+    assertThat(client.schemaNoticeV4("src",body)).isEqualTo("owner-notice");
+    assertThat(noticeBodies).hasSize(2).containsOnly(noticeBodies.getFirst());
+    var wire=json.readTree(noticeBodies.getFirst());
+    assertThat(wire.path("state").textValue()).isEqualTo(state);
+    assertThat(wire.has("detail")).isFalse();
+    assertThat(wire.has("reason")).isEqualTo("RESOLVED".equals(state));
+    assertThat(noticeKeys).hasSize(2).containsOnly(noticeKeys.getFirst());
+    assertThat(requests).hasSize(2).containsOnly("POST /api/onboarding/v1/sources/src/schema-surveillance");
+    answer(201,Map.of("noticeId","owner-notice"),Map.of());
+    assertThatThrownBy(()->client.schemaNoticeV4("src",body)).hasMessage("ING_EXECUTION_GATEWAY_201");
   }
 
   @Test void outcomeIsReadOnlyWhenDefinitiveAndFromTheExactRow()throws Exception{

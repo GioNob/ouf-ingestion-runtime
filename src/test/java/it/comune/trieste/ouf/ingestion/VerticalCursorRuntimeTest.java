@@ -37,7 +37,9 @@ class VerticalCursorRuntimeTest {
       Map.of("name","name","type","string","nullable",false,"description","Name"));
   private Map<String,Object> schemaGeometry;
   private String fields;
+  private String approvedFields,tokenlessNext;
   private String retainedFrom;
+  private Map<String,Object> provenanceMappings;
   private String mode="CURSOR",snapshotId="fixture-snapshot";
   private String configuredEpoch="journal-A";
   private boolean cursorSnapshot;
@@ -81,6 +83,7 @@ class VerticalCursorRuntimeTest {
       """).param("i",schedule).param("t",tenant).param("s",source).param("p",publication).update();
   }
   @AfterEach void stopFixture(){
+    org.springframework.test.util.ReflectionTestUtils.setField(cursors,"schemaChangeEnabled",false);
     db.sql("update ouf_ingestion.ing_schedule set state='DISABLED',publication_enabled=false where schedule_id=:s").param("s",schedule).update();
     db.sql("update ouf_ingestion.ing_run set state='PAUSED' where source_id=:s and state in ('RUNNING','DRAINING')")
       .param("s",source).update();
@@ -102,7 +105,8 @@ class VerticalCursorRuntimeTest {
     }
     var c=new HashMap<String,Object>();
     c.put("extractionProfile",Map.of("sync",extract));c.put("syncProfile",sync);
-    c.put("readParameters",Map.of("api",Map.of("collection","places","schemaVersion",version,"fieldsSha256",fields,
+    c.put("readParameters",Map.of("api",Map.of("collection","places","schemaVersion",version,"fieldsSha256",
+        approvedFields==null?fields:approvedFields,
         "deltaMode",mode,"pageSize",10)));
     c.put("adapterId",VerticalSourceAdapter.ID);c.put("adapterProfileRef","adapter://vertical-source/1");
     c.put("identityFields",List.of("id"));c.put("expectedFieldNames",List.of("id","name"));
@@ -111,6 +115,7 @@ class VerticalCursorRuntimeTest {
     c.put("sourceSchemaVersion","1");c.put("semanticPublicationSetRef","set:1");c.put("observationPolicy","PROVENANCE_OBSERVED_AT");
     c.put("changeRepresentationProfile",Map.of("mode","FULL_SNAPSHOT"));c.put("adapterRuntimeVersion","1.0.0");
     c.put("propertyMappings",List.of(Map.of("sourceField","name","targetPropertyIri","urn:name","transform","IDENTITY")));
+    if(provenanceMappings!=null)c.put("publishedBundle",Map.of("provenanceMappings",provenanceMappings));
     return new ExecutionBundle("bundle",version,"sha256:fixture",source,VerticalSourceAdapter.MODE,"gateway://sources/fixture",c);
   }
   private RunExecutionRepository.Claim newRun(){
@@ -138,13 +143,15 @@ class VerticalCursorRuntimeTest {
     if("ITEMS".equals(parameters.get("resource")))itemRequests++;
     if(fault!=null)throw fault;
     assertThat(binding).isEqualTo("gateway://sources/fixture");
+    String collection=(String)parameters.getOrDefault("collection","places");
     if("COLLECTIONS".equals(parameters.get("resource"))){
       var entry=new HashMap<>(Map.of("collection","places","epoch",epoch));
       entry.put("retainedFrom",retainedFrom);
-      return new RuntimePorts.SourcePage(toBytes(Map.of("collections",List.of(entry))),null,null);
+      var independent=new HashMap<>(entry);independent.put("collection","works");
+      return new RuntimePorts.SourcePage(toBytes(Map.of("collections",List.of(entry,independent))),null,null);
     }
     if("SCHEMA".equals(parameters.get("resource"))){
-      var metadata=new HashMap<>(Map.of("collection","places","schemaVersion",observed,"fieldsSha256",fields,"fields",schemaFields));
+      var metadata=new HashMap<>(Map.of("collection",collection,"schemaVersion",observed,"fieldsSha256",fields,"fields",schemaFields));
       metadata.put("geometry",schemaGeometry);
       return new RuntimePorts.SourcePage(toBytes(metadata),observed,epoch);
     }
@@ -171,13 +178,14 @@ class VerticalCursorRuntimeTest {
       watermarkRequests.add(new LinkedHashMap<>(parameters));
       return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
     }
-    assertThat(parameters).containsEntry("resource","ITEMS").containsEntry("collection","places").containsEntry("mode","CURSOR");
+    assertThat(parameters).containsEntry("resource","ITEMS").containsEntry("collection",collection).containsEntry("mode","CURSOR");
     String token=(String)parameters.get("cursor");
     int position=token==null?0:Integer.parseInt(token.substring(1));
     requests.add(token);fetches++;
     boolean available=position<journal.size();
-    Map<String,Object> page=Map.of("collection","places","mode","CURSOR","epoch",epoch,"schemaVersion",observed,
-      "fieldsSha256",fields,"items",available?journal.get(position):List.of(),"next","c"+(available?position+1:position),
+    Map<String,Object> page=Map.of("collection",collection,"mode","CURSOR","epoch",epoch,"schemaVersion",observed,
+      "fieldsSha256",fields,"items",available?journal.get(position):List.of(),"next",
+      token==null && tokenlessNext!=null?tokenlessNext:"c"+(available?position+1:position),
       "hasMore",position+1<journal.size());
     return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
   }
@@ -318,7 +326,7 @@ class VerticalCursorRuntimeTest {
     runs.completeDrained();
   }
   private Map<String,Object> state(){
-    return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s").param("s",source).query().singleRow();
+    return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s and collection='places'").param("s",source).query().singleRow();
   }
   private void makeReadDue(){
     db.sql("update ouf_ingestion.api_cursor set retry_at=clock_timestamp() where source_id=:s")
@@ -760,7 +768,154 @@ class VerticalCursorRuntimeTest {
         .containsExactlyInAnyOrder("before","after");
   }
 
-  @Test void newPublicationResumesOnlyAfterMatchingPageCommits()throws Exception{
+  @Test void v4ResumesFromFrozenCursorAndRequiresAllOutcomesOfTheSuspendedPage()throws Exception{
+    enableSchemaChange();
+    journal.add(List.of(event("prefix",1,"UPSERT")));
+    journal.add(List.of(event("first",1,"UPSERT"),event("last",1,"UPSERT")));
+    var run=newRun();poll(run);
+    observed="changed";poll(leasePartition(run.runId()));
+    var notice=state().get("notice_id");
+    workerInstance=UUID.randomUUID();
+    deliver(false);poll();
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_page",0L).containsEntry("block_code","SCHEMA_CHANGED");
+    assertThat(occurrences()).isOne();
+    assertThat(db.sql("select frozen_page,suspended_cursor from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query().singleRow()).containsEntry("frozen_page",0L).containsEntry("suspended_cursor","c1");
+
+    observed=version;tokenlessNext="rotated-prefix";
+    var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c1");
+    poll(leasePartition(resume.runId()));
+    deliver(false);poll();deliver(false);
+    String wire=accepted.entrySet().stream().filter(e->"last".equals(e.getValue().at("/sourceIdentity/sourceObjectId").asText()))
+      .map(Map.Entry::getKey).findFirst().orElseThrow();
+    var finalOutcome=udp.remove(wire);
+    poll();
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c1");
+    udp.put(wire,finalOutcome);poll();
+    assertThat(state()).containsEntry("notice_id",null).containsEntry("confirmed_cursor","c2");
+    assertThat(db.sql("select payload->>'reason' from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query(String.class).single()).isEqualTo("SCHEMA_RETURNED");
+  }
+
+  @Test void v4FreezesEvenWhenTheOnlyDifferenceIsAnAddedField()throws Exception{
+    enableSchemaChange();journal.add(List.of(event("original",1,"UPSERT")));poll();deliver(false);poll();
+    approvedFields=fields;
+    var descriptors=new ArrayList<>(schemaFields);
+    descriptors.add(Map.of("name","zAdded","type","string","description","Optional","nullable",true));
+    schemaFields=descriptors;fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    journal.add(List.of(event("not-admitted",1,"UPSERT")));poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","c1");
+    assertThat(occurrences()).isOne();
+    assertThat(db.sql("select payload#>>'{differences,0,change}' from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",state().get("notice_id")).query(String.class).single()).isEqualTo("ADDED");
+  }
+
+  @Test void v4LeavesAnotherCollectionInTheSameTenantAndSourceIndependent(){
+    enableSchemaChange();observed="changed";poll();
+    var notice=state().get("notice_id");
+    observed=version;journal.add(List.of(event("independent",1,"UPSERT")));
+    var b=bundle();
+    var config=new HashMap<>(b.configuration());
+    var read=new HashMap<>(PublishedActivation.map(PublishedActivation.map(config,"readParameters"),"api"));
+    read.put("collection","works");config.put("readParameters",Map.of("api",read));
+    var independent=new ExecutionBundle(b.bundleId(),b.bundleVersion(),b.checksum(),b.sourceId(),b.acquisitionMode(),b.bindingRef(),config);
+    var claim=newRun();var adapter=runtime();
+    adapter.worker.poll(adapter,independent,claim,claim.runId().toString());
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("last_page",0L);
+    assertThat(db.sql("""
+      select e.source_object_id from ouf_ingestion.api_event e join ouf_ingestion.api_cursor c using(scope_id)
+      where c.source_id=:s and c.collection='works'
+      """).param("s",source).query(String.class).single()).isEqualTo("independent");
+  }
+
+  @Test void v4CanConfirmTheSuspendedPositionWithinAReplayedPage()throws Exception{
+    enableSchemaChange();
+    var prefix=event("prefix",1,"UPSERT");var first=event("first",1,"UPSERT");
+    journal.add(List.of(prefix));journal.add(List.of(first));
+    var run=newRun();poll(run);observed="changed";poll(leasePartition(run.runId()));
+    var notice=state().get("notice_id");
+    deliver(false);poll();
+    observed=version;tokenlessNext="c2";journal.set(0,List.of(prefix,first));
+    var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_page",0L);
+    assertThat(db.sql("select target_page from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query(Long.class).single()).isEqualTo(2L);
+    deliver(false);poll();
+    assertThat(state()).containsEntry("notice_id",null).containsEntry("confirmed_cursor","c2");
+    assertThat(accepted).hasSize(2);
+  }
+
+  @Test void v4ConfirmsAnEmptySuspendedPageOnlyWhenItsNextIsDurable(){
+    enableSchemaChange();poll();
+    observed="changed";poll();
+    var notice=state().get("notice_id");
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","c0");
+    observed=version;
+    var resume=newRun();poll(resume);
+    assertThat(state()).containsEntry("notice_id",notice);
+    poll(leasePartition(resume.runId()));
+    assertThat(state()).containsEntry("notice_id",null).containsEntry("confirmed_cursor","c0");
+    assertThat(db.sql("select payload->>'state' from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query(String.class).single()).isEqualTo("RESOLVED");
+  }
+
+  @Test void v4CancelsSnapshotAndCountsTheFirstConfirmedPageOfTheNewGeneration(){
+    enableSchemaChange();mode="SNAPSHOT";
+    snapshotPages=List.of(List.of(event("staged",1,"UPSERT")),List.of());
+    var run=newRun();poll(run);
+    observed="changed";poll(leasePartition(run.runId()));
+    var notice=state().get("notice_id");
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_page",0L);
+    assertThat(occurrences()).isZero();
+    assertThat(db.sql("select state from ouf_ingestion.api_snapshot where scope_id=:scope and generation=1")
+      .param("scope",state().get("scope_id")).query(String.class).single()).isEqualTo("CANCELLED");
+    observed=version;workerInstance=UUID.randomUUID();snapshotId="replacement";snapshotPages=List.of(List.of());
+    var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));
+    assertThat(state()).containsEntry("notice_id",notice);
+    poll(leasePartition(resume.runId()));
+    assertThat(state()).containsEntry("notice_id",null);
+    assertThat(db.sql("select frozen_generation,target_generation from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query().singleRow()).containsEntry("frozen_generation",1L).containsEntry("target_generation",2L);
+    assertThat(occurrences()).isZero();
+  }
+
+  private void enableSchemaChange(){
+    org.springframework.test.util.ReflectionTestUtils.setField(cursors,"schemaChangeEnabled",true);
+  }
+
+  @Test void v4KeepsOriginalHandoffAndBindsNewRowProvenanceToTheApprovedPublication()throws Exception{
+    enableSchemaChange();
+    var descriptors=new ArrayList<>(schemaFields);
+    descriptors.add(Map.of("name","zDate","type","date","nullable",false,"description","Consulted day"));
+    schemaFields=descriptors;
+    fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    var original=event("old",1,"UPSERT");
+    original.put("properties",Map.of("id","old","name","value-1","zDate","2026-11-10"));
+    journal.add(List.of(original));poll();deliver(false);poll();
+    var originalWire=accepted.keySet().iterator().next();
+    var first=accepted.get(originalWire);
+    observed="revised";
+    var newEvent=event("new",1,"UPSERT");
+    newEvent.put("properties",Map.of("id","new","name","value-1","zDate","2026-11-30"));
+    journal.add(List.of(newEvent));poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","c1");
+    version=observed;publication=UUID.randomUUID();
+    provenanceMappings=Map.of("version",1,"mappings",List.of(Map.of("sourceField","zDate","type","CONSULTED_ON","target","ROW")));
+    db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
+    var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));deliver(false);poll();
+    var latest=accepted.values().stream().filter(e->"new".equals(e.at("/sourceIdentity/sourceObjectId").textValue())).findFirst().orElseThrow();
+    assertThat(latest.at("/propertyProvenance/row/consultedOn/value").textValue()).isEqualTo("2026-11-30");
+    assertThat(latest.path("publicationRef")).isEqualTo(latest.at("/contractRefs/bundleRef")).isNotEqualTo(first.path("publicationRef"));
+    assertThat(first.has("propertyProvenance")).isFalse();
+    String stored=db.sql("select first_envelope::text from ouf_ingestion.api_event where handoff_id=:id")
+      .param("id",originalWire).query(String.class).single();
+    assertThat(json.readTree(stored)).isEqualTo(first);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void newPublicationResumesOnlyAfterMatchingPageCommits(boolean v4)throws Exception{
+    if(v4)enableSchemaChange();
     observed="new";journal.add(List.of(event("a",1,"UPSERT")));poll();
     var notice=state().get("notice_id");assertThat(notice).isNotNull();
     assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","NEW_PUBLICATION_REQUIRED")
@@ -1066,17 +1221,21 @@ class VerticalCursorRuntimeTest {
       new byte[0],AdapterSpi.ErrorClass.DATA,null);poll();
     assertThat(state()).containsEntry("block_code","POSITION_LOST").containsEntry("confirmed_cursor","c0");
   }
-  @Test void lostNoticeAckReplaysOpeningAndExpiredPositionKeepsTheNoticeOpen(){
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void lostNoticeAckReplaysOpeningAndExpiredPositionKeepsTheNoticeOpen(boolean v4){
+    if(v4)enableSchemaChange();
     poll();observed="new";poll();
     var notice=state().get("notice_id");
     var sent=new ArrayList<Map<String,Object>>();
     var gateway=mock(ExecutionGatewayClient.class);
-    doAnswer(call->{
+    org.mockito.stubbing.Answer<String> answer=call->{
       Map<String,Object> body=call.getArgument(1);
       sent.add(Map.copyOf(body));
       if(sent.size()==1)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-      return null;
-    }).when(gateway).schemaNotice(eq(source),anyMap());
+      return "owner-notice";
+    };
+    if(v4)when(gateway.schemaNoticeV4(eq(source),anyMap())).thenAnswer(answer);
+    else doAnswer(call->{answer.answer(call);return null;}).when(gateway).schemaNotice(eq(source),anyMap());
     var dispatcher=new VerticalNoticeDispatcher(db,gateway,json);dispatcher.dispatch();
     poll();
     db.sql("update ouf_ingestion.api_schema_notice set retry_at=clock_timestamp() where notice_id=:n")
@@ -1093,6 +1252,38 @@ class VerticalCursorRuntimeTest {
       .containsEntry("nextActor","HUMAN_THS").containsKey("gapFromCheckpointRef");
     assertThat(sent.stream().map(m->m.get("incidentKey")).distinct()).hasSize(1);
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c0");
+    if(v4)assertThat(db.sql("select owner_notice_id from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query(String.class).single()).isEqualTo("owner-notice");
+  }
+
+  @Test void v4ExpiredNoticeDeliveryBudgetStaysStoppedAcrossDispatchers(){
+    enableSchemaChange();observed="changed";poll();
+    var notice=state().get("notice_id");
+    db.sql("""
+      update ouf_ingestion.api_schema_notice set started_at=clock_timestamp()-interval '25 hours',
+        retry_at=clock_timestamp(),attempts=2 where notice_id=:id
+      """).param("id",notice).update();
+    var gateway=mock(ExecutionGatewayClient.class);
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    verifyNoInteractions(gateway);
+    assertThat(db.sql("select stopped,attempts from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query().singleRow()).containsEntry("stopped",true).containsEntry("attempts",2);
+    assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
+    assertThat(db.sql("select count(*) from ouf_ingestion.runtime_issue where source_id=:source and issue_code='ING_SCHEMA_NOTICE_DELIVERY_STOPPED'")
+      .param("source",source).query(Integer.class).single()).isOne();
+  }
+
+  @Test void v4StopsWhenTheOwnerChangesNoticeIdentity(){
+    enableSchemaChange();observed="changed";poll();
+    var gateway=mock(ExecutionGatewayClient.class);
+    when(gateway.schemaNoticeV4(eq(source),anyMap())).thenReturn("owner-notice","different-notice");
+    var dispatcher=new VerticalNoticeDispatcher(db,gateway,json);
+    dispatcher.dispatch();poll();dispatcher.dispatch();dispatcher.dispatch();
+    verify(gateway,times(2)).schemaNoticeV4(eq(source),anyMap());
+    assertThat(db.sql("select owner_notice_id,stopped,delivered_version from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",state().get("notice_id")).query().singleRow()).containsEntry("owner_notice_id","owner-notice")
+      .containsEntry("stopped",true).containsEntry("delivered_version",1L);
   }
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})

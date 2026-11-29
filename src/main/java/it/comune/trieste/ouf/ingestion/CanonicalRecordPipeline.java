@@ -22,8 +22,10 @@ public final class CanonicalRecordPipeline {
     Config cfg=configuration(c.bundle());Instant acquired=clock.instant();
     String observed=observedAt(c.record(),cfg,acquired),rawRef=sourceRef(c.record());
     RecordMetadata metadata=metadata(c.record());
+    var provenance=rowProvenance(c,metadata);
     Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
     Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
+    if(!provenance.isEmpty())envelope.put("propertyProvenance",provenance);
     contracts.validate(ENVELOPE,envelope);
     String rawHash=hash(bytes(c.record().payload())),normalizedHash=hash(bytes(envelope));
     Map<String,Object> curated=metadata.operation()==Operation.UPSERT?mapped:tombstoneEvidence(c,metadata);
@@ -31,7 +33,12 @@ public final class CanonicalRecordPipeline {
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();
     Map<String,Object> refs=contractRefs(c.bundle(),cfg);
     contracts.validate(LINEAGE,lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs));
-    contracts.validate(HANDOFF,handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,mapped));
+    var payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,mapped);
+    if(!provenance.isEmpty()){
+      payload.put("publicationRef",refs.get("bundleRef"));
+      payload.put("propertyProvenance",provenance);
+    }
+    contracts.validate(HANDOFF,payload);
   }
 
   public Result process(Command c){
@@ -41,13 +48,16 @@ public final class CanonicalRecordPipeline {
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();String rawRef=sourceRef(c.record());
     try{
       Config cfg=configuration(c.bundle());
+      RecordMetadata metadata=metadata(c.record());
+      var provenance=rowProvenance(c,metadata);
       Instant acquired=c.claim()==null?clock.instant():durable.acquiredAt(c.claim(),c.sequenceNo(),clock.instant());
       String observed=admission==null?observedAt(c.record(),cfg,acquired):(String)c.record().provenance().get("observedAt");
       byte[] raw=admission!=null && "ABSENCE".equals(admission.event().kind())
           ?VerticalCanonicalJson.bytes(admission.item()):bytes(admission==null?c.record().payload():admission.item());String rawHash=hash(raw);
       RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw",admission);rawRef=rawReceipt.objectRef();
-      RecordMetadata metadata=metadata(c.record());Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
+      Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
       Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
+      if(!provenance.isEmpty())envelope.put("propertyProvenance",provenance);
       contracts.validate(ENVELOPE,envelope);byte[] normalized=c.claim()==null?bytes(envelope):stableBytes(envelope);String normalizedHash=hash(normalized);
       persist(RuntimePorts.DataLakePort.Zone.NORMALIZED,c,normalized,normalizedHash,"normalized",admission);
       Map<String,Object> candidate=Collections.unmodifiableMap(new LinkedHashMap<>(mapped));Map<String,Object> curatedValue=metadata.operation()==Operation.UPSERT?candidate:tombstoneEvidence(c,metadata);
@@ -56,6 +66,9 @@ public final class CanonicalRecordPipeline {
       Map<String,Object> refs=contractRefs(c.bundle(),cfg);
       Map<String,Object> evidence=lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs);
       Map<String,Object> payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,candidate);
+      if(!provenance.isEmpty())payload.put("propertyProvenance",provenance);
+      if(!provenance.isEmpty() || admission!=null && admission.repository().schemaChangeEnabled())
+        payload.put("publicationRef",refs.get("bundleRef"));
       String key=idempotency(c,"handoff");
       if(admission!=null){
         key=admission.event().wireId();
@@ -78,6 +91,10 @@ public final class CanonicalRecordPipeline {
       boolean blocking=!nonBlocking(c.bundle(),code);UUID quarantineId=quarantine.quarantine(c.runId(),failed,c.record().sourceObjectId(),code,rawRef,evidenceRef,c.correlationId(),blocking);
       return new Result(failed,null,null,quarantineId,blocking);
     }
+  }
+  private static Map<String,Object> rowProvenance(Command c,RecordMetadata metadata){
+    return metadata.operation()==Operation.UPSERT && VerticalSourceAdapter.MODE.equals(c.bundle().acquisitionMode())
+      ?RowProvenance.render(c.bundle(),c.record().payload()):Map.of();
   }
 
   public Result reject(Command c,String reasonCode){

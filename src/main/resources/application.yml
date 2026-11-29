@@ -43,4 +43,5 @@ ouf.ingestion.recovery:
 # vertical-source-v1 (ouf.delta-position.v1). Off until UDP serves definitive outcomes (§14) and the Gateway
 # admits fetch, the outcome read and the schema notice for the Ingestion workload. Values come from the installation profile.
 ouf.ingestion.vertical:
+  schema-change-enabled: ${OUF_INGESTION_VERTICAL_SCHEMA_CHANGE_ENABLED:false}
   enabled: ${OUF_ING_VERTICAL_ENABLED:false}

@@ -85,7 +85,8 @@ public class VerticalPollWorker {
     if(outcomeBlock(cursors.state(l).block()))return cursors.completeOutcomeRead(l)?Slice.WAIT:Slice.BLOCKED;
     if(cursors.draining(l))return cursors.completeRead(l)?Slice.END:Slice.BLOCKED;
     var snapshot=cursors.snapshot(l);
-    if(cursors.state(l).block()==null && (snapshot.isPresent() || cursors.snapshotDue(l,p)
+    boolean restartSnapshot=cursors.schemaSuspension(l).filter(s->"SNAPSHOT".equals(s.mode())).isPresent();
+    if(cursors.state(l).block()==null && (snapshot.isPresent() || (restartSnapshot || cursors.snapshotDue(l,p))
         && cursors.inFlight(l)==0 && !cursors.hasOpenOccurrences(l)
         && !snapshotCompletedThisRun(l))){
       if(snapshot.isEmpty()){
@@ -159,14 +160,22 @@ public class VerticalPollWorker {
       if(!last.more() && last.run().equals(claim.runId()))return cursors.completeRead(l)?finish(l):Slice.BLOCKED;
     }
     boolean observing="SCHEMA_CHANGED".equals(state.block());
+    var suspension=cursors.schemaSuspension(l).orElse(null);
+    if(!observing && suspension!=null && "SNAPSHOT".equals(suspension.mode()))return Slice.WAIT;
     if(!observing && cursors.inFlight(l)>=p.maxPages())
       return !cursors.completeRead(l)?Slice.BLOCKED:cursors.governedInitialization(l)?Slice.WAIT:Slice.END;
-    String from=observing?state.cursor():state.tail();
+    String mode=suspension==null?p.mode():suspension.mode();
+    String from=observing?("SNAPSHOT".equals(mode)?null:state.cursor()):state.tail();
+    int limit=suspension==null?p.pageSize():suspension.limit();
+    var since="WATERMARK".equals(mode)?suspension!=null && suspension.changedSince()!=null?suspension.changedSince()
+        :cursors.changedSince(l,p.lookback()):null;
     VerticalSourceAdapter.Page page;
     try{
-      String mode="SNAPSHOT".equals(p.mode())?"SNAPSHOT":p.mode();
-      page="CURSOR".equals(mode)?adapter.fetch(b,p,from,correlation)
-        :adapter.fetch(b,p,mode,from,"WATERMARK".equals(mode)?cursors.changedSince(l,p.lookback()):null,correlation);
+      page=adapter.fetch(b,p,mode,from,since,correlation,limit,cursors.schemaChangeEnabled() || suspension!=null);
+      if(observing && suspension!=null && !"SNAPSHOT".equals(mode) && page.approved(p)
+          && state.epoch().equals(page.epoch()) && !Objects.equals(from,suspension.cursor())){
+        page=adapter.fetch(b,p,mode,suspension.cursor(),since,correlation,limit,true);
+      }
     }catch(RuntimePorts.SourceFailure f){
       if(f.status==410 && f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED){
         if("EPOCH_CHANGED".equals(f.reason) || f.epoch!=null && !state.epoch().equals(f.epoch)){
@@ -182,22 +191,15 @@ public class VerticalPollWorker {
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
     if(!state.epoch().equals(page.epoch()))return epochChanged(l,page.epoch());
     if(!page.approved(p)){
-      // Freeze the scope even if the metadata read races another schema change or fails.
-      com.fasterxml.jackson.databind.JsonNode fields=null;
-      if(page.fields()!=null && cursors.needsSchemaEvidence(state.notice(),page)){
-        try{fields=adapter.noticeFields(b,p,page,correlation);}
-        catch(RuntimePorts.GatewayFailure|IllegalArgumentException unavailable){/* The page itself proves drift. */}
-      }
-      cursors.observe(l,b,page,fields);return Slice.BLOCKED;
+      return observe(adapter,b,p,l,page,new VerticalCursorRepository.SchemaSuspension(mode,from,limit,since),correlation,null);
     }
-    if(observing)return cursors.schemaReturned(l,publication)?Slice.MORE:Slice.BLOCKED;
+    if(observing)return cursors.schemaReturned(l,publication,p)?Slice.MORE:Slice.BLOCKED;
     try{
       if(from==null && "CURSOR".equals(p.mode())){
         String failure=adapter.bootstrapBlock(b,p,correlation);
         if(failure!=null)return block(l,state.resumeOverride() && "API_BOOTSTRAP_UNPROVEN".equals(failure)?"POSITION_LOST":failure);
       }
-      if(!("CURSOR".equals(p.mode())?cursors.savePage(l,from,page,publication,p.pageSize()):
-          cursors.savePage(l,from,page,publication,p.pageSize(),p.mode())))return Slice.BLOCKED;
+      if(!cursors.savePage(l,from,page,publication,limit,mode))return Slice.BLOCKED;
     }
     catch(RuntimePorts.GatewayFailure failure){return sourceFailure(l,failure);}
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
@@ -233,12 +235,11 @@ public class VerticalPollWorker {
       return processPage(adapter,b,p,l,page,correlation,deadline,s);
     }
     try{
-      var page=adapter.fetch(b,p,"SNAPSHOT",s.cursor(),null,correlation);
+      var page=adapter.fetch(b,p,"SNAPSHOT",s.cursor(),null,correlation,p.pageSize(),
+        cursors.schemaChangeEnabled() || cursors.schemaSuspension(l).isPresent());
       if(!s.epoch().equals(page.epoch())){cursors.blockEpoch(l,page.epoch());return Slice.BLOCKED;}
       if(!page.approved(p)){
-        cursors.cancelSnapshot(l);
-        cursors.observe(l,b,page,null);
-        return Slice.BLOCKED;
+        return observe(adapter,b,p,l,page,new VerticalCursorRepository.SchemaSuspension("SNAPSHOT",s.cursor(),p.pageSize(),null),correlation,s);
       }
       var items=page.body().path("items");
       if(!items.isArray() || items.size()>p.pageSize())throw VerticalSourceAdapter.badPage();
@@ -258,6 +259,25 @@ public class VerticalPollWorker {
       return sourceFailure(l,f);
     }catch(RuntimePorts.GatewayFailure f){return sourceFailure(l,f);}
     catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){return block(l,"API_RESPONSE_INVALID");}
+  }
+  private Slice observe(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
+      VerticalCursorRepository.Lease l,VerticalSourceAdapter.Page page,VerticalCursorRepository.SchemaSuspension suspension,String correlation,
+      VerticalCursorRepository.Snapshot snapshot){
+    var notice=cursors.state(l).notice();
+    boolean v4=notice==null?cursors.schemaChangeEnabled():cursors.schemaSuspension(l).isPresent();
+    var schema=page.schema();
+    if(schema==null && page.fields()!=null && cursors.needsSchemaEvidence(notice,page)){
+      try{schema=adapter.readSchema(b,p,page,correlation,v4);}
+      catch(RuntimePorts.GatewayFailure|IllegalArgumentException unavailable){/* Persist the block with the evidence available. */}
+    }
+    if(v4)cursors.observe(l,b,page,schema,suspension,snapshot);
+    else{
+      if(snapshot!=null)cursors.cancelSnapshot(l);
+      cursors.observe(l,b,page,schema==null?null:schema.fields());
+    }
+    if(v4 && page.verificationFailure()!=null && "SCHEMA_CHANGED".equals(cursors.state(l).block()))
+      return sourceFailure(l,page.verificationFailure());
+    return Slice.BLOCKED;
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
     if(f.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)return block(l,f.safeCode().replaceFirst("^ING_",""));
