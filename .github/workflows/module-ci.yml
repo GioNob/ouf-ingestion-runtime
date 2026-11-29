@@ -1,6 +1,16 @@
 name: Ingestion Runtime module CI
 on: [push, pull_request, workflow_dispatch]
 permissions: {contents: read}
+env:
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=60000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=60000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   java21-postgresql17:
     runs-on: ubuntu-24.04
@@ -35,7 +45,9 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -Dtest=OpenApiReleaseGateTest test
       - name: Build non-root container
-        run: docker build -t ouf-ingestion:${{ github.sha }} . && test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
+        run: |
+          docker build --build-arg MAVEN_ARGS --build-context maven-repository="$HOME/.m2/repository" -t ouf-ingestion:${{ github.sha }} .
+          test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
       - name: Verify SQLite and XLSX inside the non-root runtime image
         run: |
           mkdir -p target/runtime-image-libs
@@ -95,7 +107,7 @@ jobs:
       - name: Validate SBOM
         run: test -s target/classes/META-INF/sbom/application.cdx.json && python3 -c "import json; b=json.load(open('target/classes/META-INF/sbom/application.cdx.json')); assert b['bomFormat']=='CycloneDX' and b.get('components')"
       - name: Build deployable image
-        run: docker build -t ouf-ingestion:${{ github.sha }} .
+        run: docker build --build-arg MAVEN_ARGS --build-context maven-repository="$HOME/.m2/repository" -t ouf-ingestion:${{ github.sha }} .
       - name: Scan image and enforce vulnerability policy
         uses: aquasecurity/trivy-action@v0.36.0
         with: {image-ref: 'ouf-ingestion:${{ github.sha }}', format: json, output: target/trivy-image.json, severity: 'HIGH,CRITICAL', ignore-unfixed: false, exit-code: '1'}

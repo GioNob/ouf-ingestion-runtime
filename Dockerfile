@@ -1,5 +1,9 @@
+FROM scratch AS maven-repository
+
 FROM maven:3.9.11-eclipse-temurin-21 AS build
+ARG MAVEN_ARGS
 WORKDIR /build
+COPY --from=maven-repository / /root/.m2/repository/
 COPY pom.xml .
 COPY src src
 COPY contracts contracts
