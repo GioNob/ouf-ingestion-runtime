@@ -978,14 +978,14 @@ class VerticalCursorRuntimeTest {
       var approval=schemaChangeActivation;
       schemaChangeActivation=null;
       checksum="sha256:unrelated";publication=UUID.randomUUID();
-      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).update();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
       poll();
       assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
       assertThat(occurrences()).isZero();
 
       schemaChangeActivation=approval;
       checksum="sha256:fixture";publication=approvedPublication;
-      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).update();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
       poll(leasePartition(run.runId()));
     }
     poll(leasePartition(run.runId()));

@@ -187,8 +187,9 @@ try {
   await start('old', true);
   assert.deepEqual(await history('new'), upgradedHistory, 'Flyway history changed on return');
   const retried = await record(second, 'ACKED');
+  // APISIX returns 502 when the Lake fixture closes the upstream connection before sending the receipt.
   assert.equal(await sql(`select count(*) from lake_write_evidence where run_id='${retried.run_id}'
-    and cause_code='ING_LAKE_TRANSPORT_UNCONFIRMED' and receipt_ref is not null`), '1');
+    and effect='normalized' and cause_code='ING_EXECUTION_GATEWAY_502' and receipt_ref is not null`), '1');
   verifyAck(retried, 2, 'Station');
   verifyCandidateValues(retried, fixture.deliveryBodies[2]);
   assert.equal(fixture.deliveryBodies[2], fixture.deliveryBodies[1], 'HTTP handoff changed on predecessor redelivery');
