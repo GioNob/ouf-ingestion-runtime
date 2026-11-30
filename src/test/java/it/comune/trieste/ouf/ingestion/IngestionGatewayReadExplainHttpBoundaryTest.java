@@ -12,6 +12,8 @@ import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -22,8 +24,11 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.*;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
@@ -31,7 +36,9 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
  * Task-60n (contract C-EX): the real {@link OperationalAwarenessApi#explain} behind the Gateway owner receipt.
  * Same receipt format as status/history; path, capability and scope are those of explain only.
  */
-@SpringBootTest(classes=IngestionGatewayReadExplainHttpBoundaryTest.App.class,properties={"ouf.ingestion.iam.enabled=false","ouf.ingestion.gateway-read.enabled=true"})
+@SpringBootTest(classes=IngestionGatewayReadExplainHttpBoundaryTest.App.class, properties={
+    "ouf.ingestion.iam.enabled=true", "ouf.ingestion.iam.issuer="+IngestionIamHttpBoundaryTest.ISSUER,
+    "ouf.ingestion.iam.audience=expected-audience", "ouf.ingestion.gateway-read.enabled=true"})
 @AutoConfigureMockMvc
 class IngestionGatewayReadExplainHttpBoundaryTest {
   @Autowired MockMvc http;
@@ -39,6 +46,7 @@ class IngestionGatewayReadExplainHttpBoundaryTest {
   static final UUID INCIDENT=UUID.fromString(GatewayReadReceiptVerifierTest.EXPLAIN_INCIDENT),RUN=UUID.fromString("5d0c7e1a-3b4f-4a62-9c18-7f2e6a1b9d34"),
       QUARANTINE=UUID.fromString("8a6b2c4d-1e3f-4a5b-8c7d-9e0f1a2b3c4d");
   @Autowired RuntimeIssueService issues;
+  @MockitoBean(name="ingestionJwtDecoder") JwtDecoder decoder;
   @TempDir static Path fixtureDirectory;
   @BeforeAll static void writeFixtureKey() throws Exception {
     Files.write(fixtureDirectory.resolve("fixture-key"), GatewayReadReceiptVerifierTest.KEY);
@@ -50,7 +58,7 @@ class IngestionGatewayReadExplainHttpBoundaryTest {
   @Configuration(proxyBeanMethods=false)
   @EnableAutoConfiguration(exclude={org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration.class,
     org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration.class,AuthorizationAutoConfiguration.class})
-  @Import({IngestionGatewayReadSecurityConfiguration.class,IngestionIamDisabledConfiguration.class})
+  @Import({IngestionGatewayReadSecurityConfiguration.class,IngestionIamSecurityConfiguration.class,IngestionIamDisabledConfiguration.class})
   static class App {
     @Bean @Primary GatewayReadReceiptVerifier clockedReceiptVerifier(){return GatewayReadReceiptVerifierTest.verifier();}
     @Bean org.springframework.boot.health.contributor.HealthIndicator ingestionReadiness(){return ()->org.springframework.boot.health.contributor.Health.up().build();}
@@ -83,6 +91,21 @@ class IngestionGatewayReadExplainHttpBoundaryTest {
   static MockHttpServletRequestBuilder explain(String proof,byte[] body){return explain(PATH,proof,body);}
   static String explainProof()throws Exception{return GatewayReadReceiptVerifierTest.sign(GatewayReadReceiptVerifierTest.explainReceipt());}
   void ownerNeverReadAnIssue(){verify(issues,never()).get(any(),any());verify(issues,never()).explain(any(),any());}
+
+  @Test void authorizedIamBearerCanExplainWithoutGatewayReceipt() throws Exception {
+    var key = IngestionIamHttpBoundaryTest.KEY;
+    var issuer = IngestionIamHttpBoundaryTest.ISSUER;
+    var jwt = NimbusJwtDecoder.withPublicKey((RSAPublicKey) key.getPublic()).build();
+    jwt.setJwtValidator(IngestionIamSecurityConfiguration.validators(issuer, "expected-audience"));
+    String token = IngestionIamHttpBoundaryTest.token(key, issuer, "expected-audience", "tenant-a", "HUMAN",
+        GatewayReadReceiptVerifier.EXPLAIN_SCOPE, Instant.now().plusSeconds(300), Map.of("sub", "human-a"));
+    when(decoder.decode(token)).thenAnswer(call -> jwt.decode(token));
+
+    http.perform(post(PATH).contentType("application/json").content(GatewayReadReceiptVerifierTest.EXPLAIN_BODY)
+        .header("Authorization", "Bearer " + token))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.issueId").value(INCIDENT.toString()));
+  }
 
   @Test @DisplayName("ING-60n-06 valid explain receipt reaches the real endpoint and returns only the explanation")
   void validExplainReceiptReturnsTheExplanationOfAVisibleIncident()throws Exception{
