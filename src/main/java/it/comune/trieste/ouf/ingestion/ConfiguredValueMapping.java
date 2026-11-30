@@ -22,9 +22,15 @@ final class ConfiguredValueMapping {
   private final Set<String> transformations = new LinkedHashSet<>();
   private final Collection<?> included;
   private final ValuePins pins;
+  private final Collection<String> evidenceFields;
 
   ConfiguredValueMapping(Map<String,Object> config, ValuePins pins) {
+    this(config, pins, List.of());
+  }
+
+  ConfiguredValueMapping(Map<String,Object> config, ValuePins pins, Collection<String> evidenceFields) {
     this.pins = pins;
+    this.evidenceFields = evidenceFields;
     included = list(config.getOrDefault("expectedFieldNames", List.of()));
     var seen = new HashSet<String>();
     for (Object raw : list(config.getOrDefault("propertyMappings", List.of()))) {
@@ -72,6 +78,7 @@ final class ConfiguredValueMapping {
   }
 
   private Expression field(String name, String id, Map<?,?> params, boolean composition) {
+    if (evidenceFields.contains(name)) throw new IllegalArgumentException("ING_PROVENANCE_MAPPING_INVALID");
     if ((composition || !included.isEmpty()) && !included.contains(name))
       throw new IllegalArgumentException("ING_MAPPING_SOURCE_FIELD_MISSING");
     var reader = ConfiguredValueTransform.resolve(id).bind(params,pins);

@@ -11,6 +11,10 @@ export const geometryProperty = 'https://example.test/geometry';
 export const conceptProperty = 'https://example.test/place-type';
 export const coordinates = ['13.77012345678901234567', '45.65012345678901234567'];
 export const concept = 'https://example.test/concept/station';
+export const rowEvidence = {
+  sourceUrl: { value: 'https://example.test/fonti/stazione', sourceField: 'fonte_struttura' },
+  consultedOn: { value: '2026-11-26', sourceField: 'data_consultazione' },
+};
 const tenant = 'tenant-a';
 const scope = 'ingestion.operations.read';
 const semantic = { semanticId: 'core', semanticVersion: '1', revisionId: randomUUID(), publicationSetId: randomUUID() };
@@ -27,7 +31,7 @@ const map = {
 };
 map.valueMapRef = map.semanticId + '@' + map.publicationSetId;
 
-function publication(sequence, value, latitude) {
+function publication(sequence, value, latitude, row) {
   const columns = ['id', 'name'];
   const cells = [sequence, value];
   const mappings = [{ sourceField: 'name', targetPropertyIri: property, transform: 'IDENTITY' }];
@@ -41,6 +45,10 @@ function publication(sequence, value, latitude) {
     mappings.push({ sourceField: 'placeTypeCode', targetPropertyIri: conceptProperty, transform: 'VALUE_MAP_V1',
       transformParams: { valueMapRef: map.valueMapRef } });
     bindings.push(map);
+  }
+  if (row) {
+    columns.push(row.sourceUrl.sourceField, row.consultedOn.sourceField);
+    cells.push(row.sourceUrl.value, row.consultedOn.value);
   }
   const csv = Buffer.from(`${columns.join(';')}\n${cells.join(';')}\n`);
   const ref = `object://files/approved-${sequence}.csv`;
@@ -63,6 +71,10 @@ function publication(sequence, value, latitude) {
     changeRepresentationProfile: { mode: 'FULL_SNAPSHOT' },
     dataAccessPolicies: mappings.map(m => ({ target: m.targetPropertyIri, label: 'OPEN', scope: 'PROPERTY' })),
   };
+  if (row) bundle.provenanceMappings = [
+    { sourceField: row.sourceUrl.sourceField, type: 'SOURCE_URL', target: 'ROW' },
+    { sourceField: row.consultedOn.sourceField, type: 'CONSULTED_ON', target: 'ROW' },
+  ];
   // PublishedActivation hashes sorted map keys, preserving array order.
   bundle.checksum = 'sha256:' + digest(JSON.stringify(bundle, sorted));
   return { csv, ref, envelope: { publicationId: randomUUID(), publicationSequence: sequence, tenantId: tenant,
@@ -88,8 +100,9 @@ export async function startFixture(dir) {
   let current;
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
-    publish(sequence, value, latitude) {
-      current = publication(sequence, value, latitude);
+    normalizedObjects: new Map(), acceptedHandoffs: new Map(),
+    publish(sequence, value, latitude, row) {
+      current = publication(sequence, value, latitude, row);
       return current.envelope.publicationId;
     },
   };
@@ -148,11 +161,17 @@ export async function startFixture(dir) {
           }
           const objectRef = 'lake:' + body.idempotencyKey;
           if (body.zone === 'RAW') fixture.rawObjects.set(objectRef, JSON.parse(content));
+          if (body.zone === 'NORMALIZED') fixture.normalizedObjects.set(body.runId, JSON.parse(content));
           return reply(201, { durable: true, contentHash: hash, objectRef });
         }
         if (url.pathname === '/api/internal/v1/handoffs') {
           fixture.deliveries.push(body);
           fixture.deliveryBodies.push(bodyText);
+          if (!fixture.holdAck || body.propertyProvenance) {
+            const accepted = fixture.acceptedHandoffs.get(body.handoffId);
+            if (accepted) assert.equal(bodyText, accepted);
+            else fixture.acceptedHandoffs.set(body.handoffId, bodyText);
+          }
           if (fixture.holdAck) {
             res.setHeader('Retry-After', '30');
             return reply(503, {});

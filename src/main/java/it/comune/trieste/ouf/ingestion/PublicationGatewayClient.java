@@ -151,7 +151,9 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      return decoded;
     }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){throw new ReferenceBatch.InvalidReply();}
    }
-   var decoded=json.readValue(response.body(),Map.class);
+   Map<String,Object> decoded=json.readerFor(Map.class)
+       .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+       .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(response.body());
    if(decoded==null)throw new IllegalArgumentException("ING_PUBLICATION_RESPONSE_INVALID");
    return decoded;
   }catch(InterruptedException e){Thread.currentThread().interrupt();throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);}catch(IOException e){throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_IO_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}

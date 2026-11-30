@@ -95,13 +95,21 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   }
 
   private List<SourceRecord> xlsx(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,String sheetName){
-    try(Workbook workbook=new XSSFWorkbook(new ByteArrayInputStream(bytes))){
+    var evidence=RowProvenance.compile(b.configuration()).fields();
+    String consultedOn=evidence.get(RowProvenance.Kind.CONSULTED_ON);
+    try(var workbook=new XSSFWorkbook(new ByteArrayInputStream(bytes))){
       Sheet sheet=workbook.getSheet(sheetName); if(sheet==null)throw error("ING_MANAGED_SHEET_MISSING",ErrorClass.CONFIGURATION);
       Iterator<Row> it=sheet.rowIterator(); if(!it.hasNext())return List.of();
       List<String> headers=headers(it.next(),limits); List<SourceRecord> out=new ArrayList<>(); Set<String> ids=new HashSet<>();
       while(it.hasNext()){
         Row r=it.next(); Map<String,Object> row=new LinkedHashMap<>();
-        for(int i=0;i<headers.size();i++)row.put(headers.get(i),cell(r.getCell(i,Row.MissingCellPolicy.RETURN_BLANK_AS_NULL),limits));
+        for(int i=0;i<headers.size();i++){
+          String field=headers.get(i);
+          Cell value=r.getCell(i,Row.MissingCellPolicy.RETURN_BLANK_AS_NULL);
+          row.put(field,evidence.containsValue(field)
+              ? evidenceCell(value,limits,field.equals(consultedOn),workbook.isDate1904())
+              : cell(value,limits));
+        }
         append(b,out,ids,row,sheetName,r.getRowNum(),keys,limits);
       } return List.copyOf(out);
     }catch(AdapterException e){throw e;}catch(IOException|RuntimeException e){throw error("ING_MANAGED_XLSX_INVALID",ErrorClass.DATA);}
@@ -115,6 +123,19 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   private static Object cell(Cell c,Limits limits){
     if(c==null)return null; if(c.getCellType()==CellType.FORMULA)throw error("ING_MANAGED_FORMULA_FORBIDDEN",ErrorClass.DATA);
     return switch(c.getCellType()){case STRING->checked(c.getStringCellValue(),limits);case NUMERIC->c.getNumericCellValue();case BOOLEAN->c.getBooleanCellValue();case BLANK->null;case ERROR->throw error("ING_MANAGED_CELL_ERROR",ErrorClass.DATA);default->checked(c.toString(),limits);};
+  }
+  private static Object evidenceCell(Cell cell,Limits limits,boolean date,boolean date1904){
+    if(cell==null)return null;
+    // Le formule non si leggono né si valutano. Il record conserva il riferimento al file originale.
+    if(cell.getCellType()==CellType.FORMULA || cell.getCellType()==CellType.ERROR)
+      return Map.of("cellType",cell.getCellType().name());
+    if(date && cell.getCellType()==CellType.NUMERIC && DateUtil.isCellDateFormatted(cell)){
+      double serial=cell.getNumericCellValue();
+      // Il giorno fittizio di Excel del 1900 e i valori con ora restano invalidi.
+      if(serial==Math.floor(serial) && (date1904 || serial!=60) && serial<=2_958_465)
+        return DateUtil.getLocalDateTime(serial,date1904).toLocalDate().toString();
+    }
+    return cell(cell,limits);
   }
   private static String checked(String v,Limits l){if(v.length()>l.cellChars)throw error("ING_MANAGED_CELL_TOO_LARGE",ErrorClass.DATA);return v;}
   private static void append(ExecutionBundle b,List<SourceRecord> out,Set<String> ids,Map<String,Object> row,String sheet,long ordinal,List<String> keys,Limits limits){

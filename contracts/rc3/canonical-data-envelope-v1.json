@@ -112,6 +112,9 @@
         "null"
       ]
     },
+    "propertyProvenance": {
+      "$ref": "../common/property-provenance-v1.json"
+    },
     "sourceDataRef": {
       "type": [
         "string",

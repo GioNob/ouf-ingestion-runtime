@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { concept, conceptProperty, coordinates, geometryProperty, latitudeProperty, property, source, startFixture } from './predecessor-fixture.mjs';
+import { concept, conceptProperty, coordinates, geometryProperty, latitudeProperty, property, rowEvidence, source, startFixture } from './predecessor-fixture.mjs';
 
 const exec = promisify(execFile);
 const [scratch, name] = process.argv.slice(2);
@@ -45,6 +45,7 @@ async function start(role, restart = false, futureMigrations = 0) {
       '-e', 'OUF_ING_DB_USER=' + PGUSER, '-e', 'OUF_ING_DB_PASSWORD=' + PGPASSWORD, image,
       '--server.address=127.0.0.1', '--server.port=18133', '--spring.flyway.enabled=true',
       '--spring.flyway.ignore-migration-patterns=*:future',
+      ...(role === 'new' ? ['--ouf.ingestion.provenance.row.enabled=true'] : []),
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
       ...fixture.args);
   }
@@ -143,19 +144,26 @@ try {
   const first = fixture.publish(1, 'Library');
   const baseline = await record(first, 'ACKED');
   verifyAck(baseline, 1, 'Library');
+  assert.equal(Object.hasOwn(baseline.payload_json, 'propertyProvenance'), false);
   await docker('stop', '-t', '35', running);
 
   await start('new');
   const upgradedHistory = await history('new');
-  assert.deepEqual(upgradedHistory, oldHistory, 'task-51b must preserve the deployed V23 schema');
+  assert.deepEqual(upgradedHistory, oldHistory, 'D-080 richiede la stessa cronologia Flyway per il taglio ROW');
   assert.equal(oldHistory.at(-1).version, '23');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.holdAck = true;
   fixture.dropLakeReceipt = true;
-  const second = fixture.publish(2, 'Station', '45.6501234567890123450');
+  const second = fixture.publish(2, 'Station', '45.6501234567890123450', rowEvidence);
   const pending = await record(second, 'FAILED_RETRYABLE');
   verifyCandidateValues(pending, fixture.deliveryBodies[1]);
+  const provenance = { version: 1, row: rowEvidence };
+  assert.deepEqual(pending.payload_json.propertyProvenance, provenance);
+  assert.equal(pending.payload_json.publicationRef, pending.payload_json.contractRefs.bundleRef);
+  for (const evidence of Object.values(rowEvidence))
+    assert.equal(Object.hasOwn(pending.payload_json.canonicalPayload, evidence.sourceField), false);
+  assert.deepEqual(fixture.normalizedObjects.get(pending.run_id)?.propertyProvenance, provenance);
   const raw = fixture.rawObjects.get(pending.payload_json.rawObjectRef);
   assert.equal(raw?.placeTypeCode, 'ST');
   assert.equal(raw?.geometry, `POINT (${coordinates.join(' ')})`);
@@ -183,6 +191,8 @@ try {
   verifyCandidateValues(retried, fixture.deliveryBodies[2]);
   assert.equal(fixture.deliveryBodies[2], fixture.deliveryBodies[1], 'HTTP handoff changed on predecessor redelivery');
   assert.deepEqual(retried.payload_json, pending.payload_json);
+  assert.deepEqual(retried.payload_json.propertyProvenance, provenance);
+  assert.equal(retried.payload_json.publicationRef, pending.payload_json.publicationRef);
   assert.equal(retried.idempotency_key, pending.idempotency_key);
   await verifyRead('status', [[second, retried]]);
   await verifyRead('history', [[second, retried], [first, baseline]]);
@@ -190,6 +200,8 @@ try {
   const third = fixture.publish(3, 'Museum');
   const afterReturn = await record(third, 'ACKED');
   verifyAck(afterReturn, 1, 'Museum');
+  assert.equal(Object.hasOwn(afterReturn.payload_json, 'propertyProvenance'), false);
+  assert.equal(fixture.acceptedHandoffs.size, 3, 'Tre effetti per tre handoff, incluso quello riconsegnato');
   await verifyRead('history', [[third, afterReturn], [second, retried], [first, baseline]]);
   assert.deepEqual(fixture.deliveries, [baseline.payload_json, pending.payload_json, pending.payload_json, afterReturn.payload_json]);
   assert.equal(await sql(`select (select count(*) from ing_run), (select count(*) from ing_partition),
@@ -231,8 +243,8 @@ try {
   await docker('stop', '-t', '35', running);
   console.log('PASS: predecessor pause on V23 has a stable decision deadline in status and history.');
 
-  const nextVersion = upgradedHistory.at(-1).version + '.1';
-  assert.match(nextVersion, /^\d+(?:\.\d+)+$/);
+  const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
+  assert.match(nextVersion, /^\d+$/);
   const probe = 'V' + nextVersion + '__ci_predecessor_return_probe.sql';
   await mkdir(fixtureDir + '/next-migration');
   await writeFile(fixtureDir + '/next-migration/' + probe,

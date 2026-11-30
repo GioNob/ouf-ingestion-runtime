@@ -18,6 +18,8 @@ public final class PublishedExecutionMapper {
     var config=new LinkedHashMap<String,Object>(execution);
     config.putAll(snapshot.configuration());
     config.put("typeCode",typeCode);
+    config.remove(RowProvenance.MAPPINGS);
+    if(published.containsKey(RowProvenance.MAPPINGS))config.put(RowProvenance.MAPPINGS,published.get(RowProvenance.MAPPINGS));
     config.put("propertyMappings",semantic.getOrDefault("propertyMappings",List.of()));
     Object compositions=semantic.getOrDefault("compositions",List.of());
     if(!(compositions instanceof List<?> builders))throw invalid();
@@ -57,6 +59,7 @@ public final class PublishedExecutionMapper {
       }
       if(keys.equals(List.of("$managedRowOrdinal")))config.put("identityFields",List.of());
     }else if(!Set.of("REST_JSON","WFS").contains(mode))throw invalid();
+    RowProvenance.compile(config);
     if(config.get("changeRepresentationProfile")==null)throw new IllegalArgumentException("ING_CHANGE_PROFILE_REQUIRED");
     return new ExecutionBundle(snapshot.bundleId(),snapshot.bundleVersion(),snapshot.checksum(),snapshot.sourceId(),mode,binding,config);
   }
