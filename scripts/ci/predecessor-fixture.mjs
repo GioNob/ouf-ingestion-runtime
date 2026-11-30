@@ -1,6 +1,6 @@
 // Local peers for the managed CSV scenario in ManagedRepeatabilityRuntimeTest.
 import assert from 'node:assert/strict';
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 
@@ -16,6 +16,7 @@ const scope = 'ingestion.operations.read';
 const semantic = { semanticId: 'core', semanticVersion: '1', revisionId: randomUUID(), publicationSetId: randomUUID() };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const issuer = 'https://auth.test/realms/ouf';
+const noticeScope = 'ouf.source.api.schema-notice.report';
 const sorted = (_, v) => v && typeof v === 'object' && !Array.isArray(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v;
 const verticalFields = ['id', 'name'].map(name => ({ name, type: 'string', nullable: false, description: name }));
@@ -74,7 +75,10 @@ function publication(sequence, value, latitude) {
 }
 
 export async function startFixture(dir) {
-  const token = randomBytes(32).toString('hex');
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'fixture', alg: 'RS256', use: 'sig' };
+  const noticeScopes = [noticeScope, ...['ci-vertical', 'ci-vertical-cantieri'].map(s => noticeScope + ':' + tenant + ':' + s)];
+  let token;
   const key = randomBytes(32).toString('hex');
   const policy = JSON.stringify({
     bundleId: 'fixture', version: 1, publishedAt: new Date().toISOString(),
@@ -86,13 +90,14 @@ export async function startFixture(dir) {
         allowedDetailLevels: ['TENANT_OPERATIONAL'] } })),
   });
   await mkdir(dir);
-  for (const [file, data] of Object.entries({ token, key, policy })) {
+  for (const [file, data] of Object.entries({ key, policy })) {
     await writeFile(`${dir}/${file}`, data, { mode: 0o444 });
   }
   let current;
   const vertical = new Map();
   const apiHandoffs = new Map();
-  const cursorTokens = ['after-library', 'after-delta', 'after-return', 'after-legacy-recovery'];
+  const cursorTokens = ['after-library', 'after-delta', 'after-return'];
+  const noticeIds = new Map();
   function activeVertical(collection) {
     const lane = vertical.get(collection);
     assert.ok(lane);
@@ -153,12 +158,13 @@ export async function startFixture(dir) {
         { id: 'suspended', revision: 1, op: 'UPSERT', changedAt, properties: { id: 'suspended', name: 'Revised', zone: null } },
       ]);
     },
-    reviseVertical() {
+    reviseVertical({ incidentKey, observedSchemaRef }) {
       const lane = activeVertical('edicole');
       const previous = lane.envelope;
       const b = structuredClone(previous.bundle);
       b.bundleVersion = String(previous.publicationSequence + 1);
       b.createdFromOnboardingVersion = randomUUID();
+      b.schemaChangeActivation = { incidentKey, observedSchemaRef, parentVersionId: previous.onboardingVersionId };
       Object.assign(b.extractionProfile.runtime.execution.readParameters.api,
         { schemaVersion: lane.schemaVersion, fieldsSha256: fieldsDigest(lane.fields) });
       delete b.checksum;
@@ -178,14 +184,6 @@ export async function startFixture(dir) {
       lane.journal.push([lane.journal[1].at(-1), { id: 'return', revision: 1, op: 'UPSERT',
         changedAt: '2026-11-24T10:02:00Z', properties: { id: 'return', name: 'After return' } }]);
     },
-    changeCantieriSchemaAfterReturn() {
-      const lane = activeVertical('cantieri');
-      lane.schemaVersion = 'v2';
-      lane.journal.push([]);
-    },
-    restoreCantieriSchema() {
-      activeVertical('cantieri').schemaVersion = 'v1';
-    },
   };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -194,7 +192,22 @@ export async function startFixture(dir) {
       res.end(Buffer.isBuffer(data) ? data : JSON.stringify(data));
     }
     try {
-      if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
+      if (url.pathname === '/.well-known/openid-configuration') {
+        return reply(200, { issuer: fixture.noticeIssuer, jwks_uri: fixture.noticeIssuer + '/jwks',
+          token_endpoint: fixture.noticeIssuer + '/token', authorization_endpoint: fixture.noticeIssuer + '/auth',
+          id_token_signing_alg_values_supported: ['RS256'] });
+      }
+      if (url.pathname === '/jwks') return reply(200, { keys: [jwk] });
+      const noticeSource = req.method === 'POST'
+        && url.pathname.match(/^\/api\/onboarding\/v1\/sources\/(ci-vertical(?:-cantieri)?)\/schema-surveillance$/)?.[1];
+      if (noticeSource) {
+        if (req.headers.authorization || req.headers['x-ouf-gateway-verified'] !== 'true'
+            || req.headers['x-ouf-service-principal'] !== 'workload' || req.headers['x-ouf-tenant-id'] !== tenant
+            || req.headers['x-ouf-actor-type'] !== 'SERVICE'
+            || !req.headers['x-ouf-granted-scopes']?.split(' ').includes(noticeScope + ':' + tenant + ':' + noticeSource)) {
+          return reply(403, {});
+        }
+      } else if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
         const envelopes = Array.from(vertical.values(), lane => lane.envelope);
@@ -243,36 +256,17 @@ export async function startFixture(dir) {
             fieldsSha256: fieldsDigest(fields), next: journal[page] ? cursorTokens[page] : p.cursor,
             hasMore: page + 1 < journal.length, items: journal[page] ?? [] });
         }
-        const noticeSource = url.pathname.match(/^\/api\/onboarding\/v1\/sources\/(ci-vertical(?:-cantieri)?)\/schema-surveillance$/)?.[1];
         if (noticeSource) {
-          const legacy = !Object.hasOwn(body, 'detail');
-          const detail = legacy ? body : body.detail;
-          assert.match(detail.incidentKey, new RegExp(`^ingestion:${tenant}:${noticeSource}:[0-9a-f-]{36}$`));
-          assert.ok(['OPEN', 'UPDATE', 'RESOLVED'].includes(detail.state));
-          let { observedSchemaRef, previousFingerprint, observedFingerprint, classification } = body;
-          // Match the V25 fallback in Gateway's admit_source_api_notice.lua for every notice state.
-          if (legacy && observedSchemaRef === undefined && observedFingerprint === undefined && classification === undefined) {
-            const { schemaVersion, fieldsSha256 } = detail.observedSchema ?? {};
-            const position = detail.frozenCheckpointRef?.match(/^api-position:([A-Za-z0-9_-]{1,128})\/[0-9]+$/);
-            if (!position || typeof schemaVersion !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(schemaVersion)
-                || (fieldsSha256 != null && (typeof fieldsSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(fieldsSha256)))) {
-              return reply(400, { code: 'SOURCE_REQUEST_INVALID' });
-            }
-            const evidenceHash = digest(JSON.stringify([schemaVersion, fieldsSha256 ?? null]));
-            observedSchemaRef = `api-schema:${position[1]}/${evidenceHash}`;
-            observedFingerprint = fieldsSha256 ?? `unverified:${evidenceHash}`;
-            classification = 'UNKNOWN';
-          }
-          if (!observedSchemaRef || !observedFingerprint || !['UNCHANGED', 'ADDITIVE', 'BREAKING', 'UNKNOWN'].includes(classification)) {
-            return reply(400, { code: 'SOURCE_REQUEST_INVALID' });
-          }
-          const report = legacy ? { observedSchemaRef, previousFingerprint, observedFingerprint, classification, detail } : body;
-          const key = req.headers['idempotency-key'];
-          if (legacy) assert.equal(key, undefined);
-          else assert.equal(key, 'schema-notice:sha256:' + digest(bodyText));
+          assert.equal(Object.hasOwn(body, 'detail'), false);
+          assert.match(body.incidentKey, new RegExp('^ingestion:' + tenant + ':' + noticeSource + ':[0-9a-f-]{36}$'));
           const status = fixture.holdSchemaNotice ? 503 : 200;
-          fixture.schemaNotices.push({ legacy, status, report });
-          return reply(status, { detail: { incidentKey: report.detail.incidentKey } });
+          if (status === 200 && !noticeIds.has(body.incidentKey)) {
+            assert.equal(body.state, 'OPEN');
+            noticeIds.set(body.incidentKey, randomUUID());
+          }
+          const receipt = status === 200 ? { noticeId: noticeIds.get(body.incidentKey) } : {};
+          fixture.schemaNotices.push({ status, signal: body, receipt });
+          return reply(status, receipt);
         }
         if (url.pathname === '/api/semantic/v1/references:resolve-batch') {
           const pins = current.envelope.bundle.semanticReferenceBindings;
@@ -325,10 +319,20 @@ export async function startFixture(dir) {
     }
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  fixture.port = server.address().port;
+  fixture.noticeIssuer = 'http://127.0.0.1:' + fixture.port;
+  fixture.noticeScope = noticeScope;
+  const base64url = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const iat = Math.floor(Date.now() / 1000);
+  const unsigned = base64url({ alg: 'RS256', kid: jwk.kid }) + '.' + base64url({
+    iss: fixture.noticeIssuer, aud: 'gateway', sub: 'fixture-ingestion', azp: 'workload', acr: '1',
+    iat, exp: iat + 3600, ouf_actor_type: 'SERVICE', tenant_id: tenant, scope: noticeScopes.join(' '),
+  });
+  token = unsigned + '.' + sign('RSA-SHA256', Buffer.from(unsigned), privateKey).toString('base64url');
+  await writeFile(dir + '/token', token, { mode: 0o444 });
   fixture.close = () => server.close();
   fixture.args = [
     '--ouf.ingestion.activation.enabled=true', '--ouf.ingestion.execution.enabled=true',
-    '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + server.address().port,
     '--ouf.ingestion.activation.token-file=/fixture/token', '--ouf.ingestion.activation.tenant-id=' + tenant,
     '--ouf.ingestion.activation.poll-ms=500', '--ouf.ingestion.execution.poll-delay-ms=500',
     '--ouf.ingestion.gateway-read.enabled=true', '--ouf.ingestion.gateway-read.issuer=' + issuer,

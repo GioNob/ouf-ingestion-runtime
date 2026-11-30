@@ -40,6 +40,8 @@ class VerticalCursorRuntimeTest {
   private String approvedFields,tokenlessNext;
   private String retainedFrom;
   private Map<String,Object> provenanceMappings;
+  private Map<String,Object> schemaChangeActivation;
+  private UUID onboardingVersion;
   private String mode="CURSOR",snapshotId="fixture-snapshot";
   private String configuredEpoch="journal-A";
   private boolean cursorSnapshot;
@@ -48,6 +50,7 @@ class VerticalCursorRuntimeTest {
   private final Instant snapshotCut=Instant.ofEpochSecond(60);
   private final UUID schedule=UUID.randomUUID();
   private UUID publication=UUID.randomUUID();
+  private String checksum="sha256:fixture";
   private String version="approved",observed="approved",epoch="journal-A";
   private int fetches,itemRequests;
   private boolean revokeAfterRaw;
@@ -115,16 +118,20 @@ class VerticalCursorRuntimeTest {
     c.put("sourceSchemaVersion","1");c.put("semanticPublicationSetRef","set:1");c.put("observationPolicy","PROVENANCE_OBSERVED_AT");
     c.put("changeRepresentationProfile",Map.of("mode","FULL_SNAPSHOT"));c.put("adapterRuntimeVersion","1.0.0");
     c.put("propertyMappings",List.of(Map.of("sourceField","name","targetPropertyIri","urn:name","transform","IDENTITY")));
-    if(provenanceMappings!=null)c.put("publishedBundle",Map.of("provenanceMappings",provenanceMappings));
-    return new ExecutionBundle("bundle",version,"sha256:fixture",source,VerticalSourceAdapter.MODE,"gateway://sources/fixture",c);
+    var published=new HashMap<String,Object>();
+    if(onboardingVersion!=null)published.put("createdFromOnboardingVersion",onboardingVersion.toString());
+    if(provenanceMappings!=null)published.put("provenanceMappings",provenanceMappings);
+    if(schemaChangeActivation!=null)published.put("schemaChangeActivation",schemaChangeActivation);
+    if(!published.isEmpty())c.put("publishedBundle",published);
+    return new ExecutionBundle("bundle",version,checksum,source,VerticalSourceAdapter.MODE,"gateway://sources/fixture",c);
   }
   private RunExecutionRepository.Claim newRun(){
     UUID run=UUID.randomUUID();
     db.sql("""
       insert into ouf_ingestion.ing_run(run_id,source_id,tenant_id,bundle_id,bundle_version,bundle_checksum,mode,phase,state,
-        correlation_id,schedule_id,publication_id) values(:r,:s,:t,'bundle',:v,'sha256:fixture','FULL_SNAPSHOT',
+        correlation_id,schedule_id,publication_id) values(:r,:s,:t,'bundle',:v,:hash,'FULL_SNAPSHOT',
         'FULL_SNAPSHOT','RUNNING',:corr,:schedule,:pub)
-      """).param("r",run).param("s",source).param("t",tenant).param("v",version).param("corr",run.toString())
+      """).param("r",run).param("s",source).param("t",tenant).param("v",version).param("hash",checksum).param("corr",run.toString())
         .param("schedule",schedule).param("pub",publication).update();
     return leasePartition(run);
   }
@@ -817,6 +824,21 @@ class VerticalCursorRuntimeTest {
       .param("id",state().get("notice_id")).query(String.class).single()).isEqualTo("ADDED");
   }
 
+  @Test void v4ReportsAnAddedFieldBeforeAnyApprovedPageHasBeenSaved(){
+    enableSchemaChange();approvedFields=fields;
+    var descriptors=new ArrayList<>(schemaFields);
+    descriptors.add(Map.of("name","zAdded","type","string","description","Optional","nullable",true));
+    schemaFields=descriptors;fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    journal.add(List.of(event("not-admitted",1,"UPSERT")));poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("last_page",0L);
+    assertThat(occurrences()).isZero();
+    assertThat(db.sql("""
+      select payload->>'classification' classification,payload#>>'{differences,0,change}' change,
+        payload#>>'{differences,0,field}' field from ouf_ingestion.api_schema_notice where notice_id=:id
+      """).param("id",state().get("notice_id")).query().singleRow())
+      .containsEntry("classification","ADDITIVE").containsEntry("change","ADDED").containsEntry("field","zAdded");
+  }
+
   @Test void v4LeavesAnotherCollectionInTheSameTenantAndSourceIndependent(){
     enableSchemaChange();observed="changed";poll();
     var notice=state().get("notice_id");
@@ -892,6 +914,7 @@ class VerticalCursorRuntimeTest {
 
   @Test void v4KeepsOriginalHandoffAndBindsNewRowProvenanceToTheApprovedPublication()throws Exception{
     enableSchemaChange();
+    onboardingVersion=UUID.randomUUID();
     var descriptors=new ArrayList<>(schemaFields);
     descriptors.add(Map.of("name","zDate","type","date","nullable",false,"description","Consulted day"));
     schemaFields=descriptors;
@@ -906,6 +929,7 @@ class VerticalCursorRuntimeTest {
     newEvent.put("properties",Map.of("id","new","name","value-1","zDate","2026-11-30"));
     journal.add(List.of(newEvent));poll();
     assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","c1");
+    schemaChangeActivation=approvalForOpenNotice();
     version=observed;publication=UUID.randomUUID();
     provenanceMappings=Map.of("version",1,"mappings",List.of(Map.of("sourceField","zDate","type","CONSULTED_ON","target","ROW")));
     db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
@@ -921,7 +945,7 @@ class VerticalCursorRuntimeTest {
 
   @ParameterizedTest @ValueSource(booleans={false,true})
   void newPublicationResumesOnlyAfterMatchingPageCommits(boolean v4)throws Exception{
-    if(v4)enableSchemaChange();
+    if(v4){enableSchemaChange();onboardingVersion=UUID.randomUUID();}
     observed="new";journal.add(List.of(event("a",1,"UPSERT")));poll();
     var notice=state().get("notice_id");assertThat(notice).isNotNull();
     assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","NEW_PUBLICATION_REQUIRED")
@@ -929,13 +953,55 @@ class VerticalCursorRuntimeTest {
     assertThat(occurrences()).isZero();
     version=observed;publication=UUID.randomUUID();
     db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
-    var run=newRun();poll(run);poll(leasePartition(run.runId()));
+    if(v4){
+      poll();
+      assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED")
+        .containsEntry("confirmed_page",0L);
+      assertThat(occurrences()).isZero();
+
+      var approval=approvalForOpenNotice();
+      schemaChangeActivation=new HashMap<>(approval);
+      schemaChangeActivation.put("observedSchemaRef","api-schema:other");
+      publication=UUID.randomUUID();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
+      poll();
+      assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
+      assertThat(occurrences()).isZero();
+
+      schemaChangeActivation=approval;
+      publication=UUID.randomUUID();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).param("s",schedule).update();
+    }
+    var run=newRun();poll(run);
+    if(v4){
+      var approvedPublication=publication;
+      var approval=schemaChangeActivation;
+      schemaChangeActivation=null;
+      checksum="sha256:unrelated";publication=UUID.randomUUID();
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).update();
+      poll();
+      assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
+      assertThat(occurrences()).isZero();
+
+      schemaChangeActivation=approval;
+      checksum="sha256:fixture";publication=approvedPublication;
+      db.sql("update ouf_ingestion.ing_schedule set publication_id=:p where schedule_id=:s").param("p",publication).update();
+      poll(leasePartition(run.runId()));
+    }
+    poll(leasePartition(run.runId()));
     assertThat(state().get("notice_id")).isEqualTo(notice);
     assertThat(awareness.delta(source,human()).getFirst()).containsEntry("reasonCode","SOURCE_API_DELTA_RUNNING");
     deliver(false);poll();
     assertThat(state().get("notice_id")).isNull();
     assertThat(db.sql("select payload->>'reason' from ouf_ingestion.api_schema_notice where notice_id=:n")
         .param("n",notice).query(String.class).single()).isEqualTo("REVISION_ACTIVATED");
+  }
+
+  private Map<String,Object> approvalForOpenNotice(){
+    return db.sql("""
+      select incident_key "incidentKey",payload->>'observedSchemaRef' "observedSchemaRef",payload->>'parentVersionId' "parentVersionId"
+      from ouf_ingestion.api_schema_notice where notice_id=:id
+      """).param("id",state().get("notice_id")).query().singleRow();
   }
 
   @Test void newerRenderingUpdatesComparisonOnTheSameOpenIncident(){

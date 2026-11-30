@@ -8,6 +8,7 @@ import { concept, conceptProperty, coordinates, geometryProperty, latitudeProper
 const exec = promisify(execFile);
 const [scratch, name] = process.argv.slice(2);
 const base = 'http://127.0.0.1:18133';
+const gatewayPort = 18134;
 const fixtureDir = scratch + '/fixture';
 const read = async file => (await readFile(scratch + '/' + file, 'utf8')).trim();
 const docker = async (...args) => (await exec('docker', args, { timeout: 50000 })).stdout.trim();
@@ -46,7 +47,8 @@ async function start(role, restart = false, futureMigrations = 0) {
       '--server.address=127.0.0.1', '--server.port=18133', '--spring.flyway.enabled=true',
       '--spring.flyway.ignore-migration-patterns=*:future',
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
-      '--ouf.ingestion.vertical.enabled=true', ...fixture.args);
+      '--ouf.ingestion.vertical.enabled=true', '--ouf.ingestion.vertical.schema-change-enabled=true',
+      '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + gatewayPort, ...fixture.args);
   }
   assert.equal(await docker('inspect', '-f', '{{.Image}}', running), image);
   await waitFor(`Readiness of ${role}${restart ? ' after return' : ''}`, async () => {
@@ -138,6 +140,13 @@ function verifyCandidateValues(row, body) {
 }
 
 try {
+  const gatewayRoot = process.env.OUF_CI_GATEWAY_ROOT;
+  assert.ok(gatewayRoot, 'OUF_CI_GATEWAY_ROOT must point to the pinned Gateway checkout');
+  await exec('python3', ['scripts/ci/predecessor-gateway.py', gatewayRoot, fixtureDir, String(fixture.port),
+    String(gatewayPort), fixture.noticeIssuer, fixture.noticeScope]);
+  await docker('run', '-d', '--name', name + '-gateway', '--network', 'host',
+    '-v', fixtureDir + '/config.yaml:/usr/local/apisix/conf/config.yaml:ro',
+    '-v', fixtureDir + '/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro', 'apache/apisix:3.18.0-debian');
   await start('old');
   const oldHistory = await history('old');
   const first = fixture.publish(1, 'Library');
@@ -147,9 +156,9 @@ try {
 
   await start('new');
   const upgradedHistory = await history('new');
-  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V25 prefix');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27', '28']);
-  assert.equal(oldHistory.at(-1).version, '25');
+  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the V27 prefix');
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['28']);
+  assert.equal(oldHistory.at(-1).version, '27');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.holdAck = true;
@@ -204,7 +213,7 @@ try {
   // Advance only the CI fixture's existing timer. The predecessor must detect exhaustion and write the pause itself.
   await sql(`update handoff_outbox set delivery_started_at=clock_timestamp()-interval '25 hours'
     where run_id='${held.run_id}' and state='FAILED_RETRYABLE'`, false);
-  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted handoff on V25', async () => {
+  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted handoff on V27', async () => {
     return await sql(`select floor(extract(epoch from r.paused_at+interval '24 hours')*1000)::bigint
       from ing_run r join handoff_outbox h using(run_id)
       where r.run_id='${held.run_id}' and r.state='PAUSED' and r.failure_code='ING_HANDOFF_BLOCKED'
@@ -229,7 +238,7 @@ try {
     firstDeadline ??= row.decisionDeadline;
     assert.equal(row.decisionDeadline, firstDeadline);
   }
-  console.log('PASS: predecessor pause on V25 has a stable decision deadline in status and history.');
+  console.log('PASS: predecessor pause on V27 has a stable decision deadline in status and history.');
 
   const vertical = fixture.publishVertical();
   const cantieri = fixture.publishVertical('cantieri');
@@ -268,23 +277,34 @@ try {
     where c.source_id='ci-vertical-cantieri'`), 'library:1:APPLIED,library:2:APPLIED,new:1:APPLIED,new:2:RETIRED,new:3:REVISION_ADVANCED');
   assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
     where c.source_id='ci-vertical' and e.source_object_id='suspended'`), '0');
-  fixture.reviseVertical();
+  await waitFor('Candidate delivers OPEN and UPDATE with the same owner notice ID', async () => {
+    const notices = fixture.schemaNotices.filter(n => n.status === 200 && n.signal.incidentKey === blocked.incidentKey);
+    return notices.some(n => n.signal.state === 'OPEN') && notices.some(n => n.signal.state === 'UPDATE')
+      && new Set(notices.map(n => n.receipt.noticeId)).size === 1;
+  });
+  fixture.reviseVertical(blocked);
   await waitFor('The approved revision resumes and closes only on the definitive outcome', async () =>
     (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
       where c.source_id='ci-vertical' and c.confirmed_cursor='after-delta' and c.notice_id is null
         and n.incident_key='${blocked.incidentKey}' and n.payload->>'state'='RESOLVED' and n.delivered_version=n.version
-        and exists(select 1 from api_page p where p.scope_id=c.scope_id and p.page_no=n.resume_page
+        and exists(select 1 from api_page p where p.scope_id=c.scope_id and p.page_no=n.target_page
           and p.from_cursor='after-library' and p.confirmed_at is not null)`)) === '1');
   assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
     where c.source_id='ci-vertical' and e.source_object_id='suspended' and e.outcome='APPLIED'`), '1');
   assert.equal((await firstRun('ci-vertical', vertical)).runId, edicoleRun);
+  const lifecycle = fixture.schemaNotices.filter(n => n.status === 200 && n.signal.incidentKey === blocked.incidentKey);
+  assert.deepEqual(new Set(lifecycle.map(n => n.signal.state)), new Set(['OPEN', 'UPDATE', 'RESOLVED']));
+  assert.equal(new Set(lifecycle.map(n => n.receipt.noticeId)).size, 1);
+  assert.equal(lifecycle.at(-1).signal.reason, 'REVISION_ACTIVATED');
+  assert.equal(await sql(`select owner_notice_id from api_schema_notice where incident_key='${blocked.incidentKey}'`),
+    lifecycle[0].receipt.noticeId);
   const pendingVertical = fixture.publishVertical('pending');
   fixture.holdSchemaNotice = true;
   fixture.changeEdicoleSchemaBeforeReturn();
   const retryingNotice = await waitFor('Candidate persists a retryable notice while both confirmed collections stay active', async () => {
-    const failed = fixture.schemaNotices.find(n => !n.legacy && n.status === 503 && n.report.detail.state === 'OPEN');
+    const failed = fixture.schemaNotices.find(n => n.status === 503 && n.signal.state === 'OPEN');
     if (!failed) return false;
-    const { incidentKey } = failed.report.detail;
+    const { incidentKey } = failed.signal;
     return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
       where n.incident_key='${incidentKey}' and n.delivered_version=0 and n.attempts>0 and not n.stopped
         and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
@@ -315,71 +335,31 @@ try {
       and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
   fixture.appendCantieriDeltaAfterReturn();
-  const returnedNotice = await waitFor('Predecessor delivers the pending notice and processes the independent collection', async () => {
-    const incident = retryingNotice.report.detail.incidentKey;
-    const delivered = fixture.schemaNotices.find(n => n.legacy && n.status === 200 && n.report.detail.incidentKey === incident);
+  const returnedNotice = await waitFor('V27 rejects the shared 200 receipt while the independent collection progresses', async () => {
+    const incident = retryingNotice.signal.incidentKey;
+    const delivered = fixture.schemaNotices.find(n => n.status === 200 && n.signal.incidentKey === incident);
     if (!delivered) return false;
     return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
-      where n.incident_key='${incident}' and n.delivered_version>0 and not n.stopped
+      where n.incident_key='${incident}' and n.delivered_version=0 and n.stopped
         and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
         and exists(select 1 from api_cursor b join api_event e using(scope_id)
           where b.source_id='ci-vertical-cantieri' and b.confirmed_cursor='after-return'
             and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
   });
-  assert.deepEqual(returnedNotice.report, retryingNotice.report, 'predecessor changed the pending opening');
+  assert.deepEqual(returnedNotice.signal, retryingNotice.signal, 'predecessor changed the pending opening');
+  assert.deepEqual(Object.keys(returnedNotice.receipt), ['noticeId']);
   assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
     join api_occurrence o on o.original_handoff=e.handoff_id
     join api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
     where c.source_id='ci-vertical-cantieri' and e.source_object_id='new' and e.revision=3
       and e.outcome='RETIRED' and e.rev4_outcome='REVISION_ADVANCED' and p.next_cursor='after-return'`), '1');
 
-  function cantieriNotice(state, incident) {
-    return fixture.schemaNotices.find(n => n.legacy && n.status === 200 && n.report.detail.state === state
-      && (incident ? n.report.detail.incidentKey === incident
-        : n.report.detail.incidentKey.startsWith('ingestion:tenant-a:ci-vertical-cantieri:')));
-  }
-  fixture.changeCantieriSchemaAfterReturn();
-  const legacyOpening = await waitFor('V25 opens a new Cantieri incident in its original wire format', async () => {
-    const opened = cantieriNotice('OPEN');
-    if (!opened) return false;
-    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
-      where n.incident_key='${opened.report.detail.incidentKey}' and n.delivered_version>0 and not n.stopped
-        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-return'`) === '1' && opened;
-  });
-  const legacyIncident = legacyOpening.report.detail.incidentKey;
-  const legacyUpdate = await waitFor('V25 delivers UPDATE without advancing the frozen checkpoint', async () => {
-    const updated = cantieriNotice('UPDATE', legacyIncident);
-    if (!updated) return false;
-    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
-      where n.incident_key='${legacyIncident}' and n.delivered_version>1 and not n.stopped
-        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-return'`) === '1' && updated;
-  });
-  fixture.restoreCantieriSchema();
-  const legacyResolution = await waitFor('V25 delivers RESOLVED after confirming the recovered page', async () => {
-    const resolved = cantieriNotice('RESOLVED', legacyIncident);
-    if (!resolved) return false;
-    return await sql(`select count(*) from api_schema_notice n join api_cursor c using(scope_id)
-      join api_page p on p.scope_id=n.scope_id and p.page_no=n.resume_page
-      where n.incident_key='${legacyIncident}' and n.payload->>'state'='RESOLVED'
-        and n.delivered_version=n.version and not n.stopped and c.notice_id is null
-        and c.confirmed_cursor='after-legacy-recovery' and p.from_cursor='after-return'
-        and p.confirmed_at is not null`) === '1' && resolved;
-  });
-  const { detail: openingDetail, ...openingMetadata } = legacyOpening.report;
-  for (const { report: { detail, ...metadata } } of [legacyOpening, legacyUpdate, legacyResolution]) {
-    for (const field of ['observedSchemaRef', 'observedFingerprint', 'classification']) {
-      assert.equal(Object.hasOwn(detail, field), false, `V25 unexpectedly sent ${field}`);
-    }
-    assert.deepEqual(metadata, openingMetadata);
-    assert.equal(detail.frozenCheckpointRef, openingDetail.frozenCheckpointRef);
-  }
-  assert.equal(legacyResolution.report.detail.reason, 'SCHEMA_RETURNED');
   for (const [table, condition] of Object.entries(evidence)) {
     const after = new Set(JSON.parse(await evidenceRows(table, condition)).map(row => JSON.stringify(row)));
     for (const row of beforeReturn.get(table)) assert.ok(after.has(row), 'predecessor changed retained ' + table + ' evidence');
   }
   await docker('stop', '-t', '35', running);
-  console.log('PASS: predecessor redelivers the pending notice, delivers the V25 notice lifecycle and preserves the admission gate.');
+  console.log('D-080: V27 cannot deliver notices with V4 enabled. V4 remains disabled by default.');
 
   const nextVersion = upgradedHistory.at(-1).version + '.1';
   assert.match(nextVersion, /^\d+(?:\.\d+)+$/);

@@ -193,7 +193,7 @@ public class VerticalPollWorker {
     if(!page.approved(p)){
       return observe(adapter,b,p,l,page,new VerticalCursorRepository.SchemaSuspension(mode,from,limit,since),correlation,null);
     }
-    if(observing)return cursors.schemaReturned(l,publication,p)?Slice.MORE:Slice.BLOCKED;
+    if(observing)return cursors.schemaReturned(l,b,publication,p)?Slice.MORE:Slice.BLOCKED;
     try{
       if(from==null && "CURSOR".equals(p.mode())){
         String failure=adapter.bootstrapBlock(b,p,correlation);

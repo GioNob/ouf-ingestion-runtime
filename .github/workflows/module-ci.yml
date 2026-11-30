@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       predecessor:
-        description: 'Supported predecessor commit SHA (defaults to the deployed revision)'
+        description: 'Predecessor commit SHA (defaults to the V27 revision declared by V28)'
         type: string
         required: false
 permissions: {contents: read}
@@ -23,15 +23,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
-      - name: Verify predecessor return and restart the candidate after a synthetic migration
+      - uses: actions/checkout@v4
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: d5d58b09d207d9984e48346b5121eb3af2c28d31
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Test V27 return, V4 receipt incompatibility, and candidate migration restart
         env:
-          PREDECESSOR: ${{ inputs.predecessor || '04f9cf6b409a0f46b63d101b355015836b2cf562' }}
+          PREDECESSOR: ${{ inputs.predecessor || '4668b1b0b73243b88a9a7fb01c163915fcfbbeaf' }}
+          OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           PGDATABASE: ouf_ingestion
           PGUSER: ouf_ingestion
           PGPASSWORD: ci-only-password
-        run: bash scripts/ci/predecessor-return.sh "$PREDECESSOR"
+        run: |
+          docker pull apache/apisix:3.18.0-debian
+          bash scripts/ci/predecessor-return.sh "$PREDECESSOR"
   java21-postgresql17:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
 /** The only source of provenance rules is the immutable publication. */
 final class RowProvenance {
   private static final Pattern CREDENTIAL=Pattern.compile(
-    "(?i)(?:^|[^a-z0-9])(?:[a-z0-9_-]*(?:token|secret|password|credential|signature)"
+    "(?i)(?:^|[^a-z0-9])(?:[a-z0-9_-]*(?:token|secret|password|passwd|credential|signature)"
       +"|authorization|bearer|api[_-]?key|sig)(?:[=/:\\s]|$)"
       +"|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
   private RowProvenance() {}

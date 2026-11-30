@@ -62,7 +62,10 @@ public class VerticalCursorRepository {
         .param("e",p.epoch()).param("b",b.bindingRef()).update();
     return db.sql("""
       update ouf_ingestion.api_cursor set generation=generation+1,writer_run=:r,lease_until=
-        (select lease_until from ouf_ingestion.ing_partition where run_id=:r and partition_key=:pk)
+        (select lease_until from ouf_ingestion.ing_partition where run_id=:r and partition_key=:pk),
+        block_code=case when block_code is null and exists(select 1 from ouf_ingestion.api_schema_notice n
+          where n.notice_id=api_cursor.notice_id and n.suspended_mode is not null and jsonb_exists(n.payload,'reason')
+            and n.payload->>'resumePublicationRef' is distinct from :publication) then 'SCHEMA_CHANGED' else block_code end
       where tenant_id=:t and source_id=:s and collection=:c
         and (recovery_session is null or exists(select 1 from ouf_ingestion.run_recovery_session g
           where g.session_id=api_cursor.recovery_session and g.run_id=:r and g.state='ACTIVE' and g.deadline_at>clock_timestamp()))
@@ -71,6 +74,7 @@ public class VerticalCursorRepository {
         and (writer_run is null or lease_until<=clock_timestamp())
       returning scope_id,generation
       """).param("r",claim.runId()).param("pk",claim.partitionKey()).param("t",tenant).param("s",b.sourceId()).param("c",p.collection())
+        .param("publication",CanonicalRecordPipeline.bundleRef(b))
         .query((rs,n)->new Lease(rs.getObject(1,UUID.class),tenant,rs.getLong(2),claim)).optional();
   }
   private void fence(Lease l){
@@ -1267,10 +1271,15 @@ public class VerticalCursorRepository {
       """).param("s",l.scope).param("pub",publication).query((rs,n)->
         new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(1)),decodeSchema(rs.getString(2)))).optional():Optional.<VerticalSourceAdapter.Schema>empty();
     if(baseline.isEmpty()){
-      if(b.configuration().get("expectedFieldNames") instanceof List<?> projected)
-        for(Object name:projected)if(name instanceof String field && !current.containsKey(field))
-          differences.add(Map.of("field",field,"change","REMOVED"));
-      return differences;
+      if(!(b.configuration().get("expectedFieldNames") instanceof List<?> projected))return differences;
+      var expected=new LinkedHashSet<String>();
+      for(Object name:projected)if(name instanceof String field)expected.add(field);
+      expected.stream().filter(field->!current.containsKey(field))
+        .forEach(field->differences.add(Map.of("field",field,"change","REMOVED")));
+      if(v4 && !expected.isEmpty() && expected.size()==projected.size())
+        current.keySet().stream().filter(field->!expected.contains(field))
+          .forEach(field->differences.add(Map.of("field",field,"change","ADDED")));
+      return v4?differences.stream().limit(100).toList():differences;
     }
     var previous=new TreeMap<String,JsonNode>();
     baseline.get().fields().forEach(field->previous.put(field.path("name").textValue(),field));
@@ -1300,24 +1309,52 @@ public class VerticalCursorRepository {
       from ouf_ingestion.api_schema_notice where notice_id=:id
       """).param("id",notice).param("version",page.version()).param("fields",page.fields()).query(Boolean.class).single();
   }
-  @Transactional public boolean schemaReturned(Lease l,String publication,VerticalSourceAdapter.Profile profile){
+  @Transactional public boolean schemaReturned(Lease l,ExecutionBundle b,String publication,VerticalSourceAdapter.Profile profile){
     fence(l);if(!readSucceeded(l))return false;
+    boolean reread=schemaSuspension(l).isPresent();
+    String reason=null;
+    if(reread || schemaChangeEnabled){
+      reason=schemaResumeReason(l,b,publication,profile);
+      if(reason==null)return false;
+    }
     db.sql("""
       update ouf_ingestion.api_schema_notice n set payload=n.payload||jsonb_build_object('reason',
-        case when n.publication_ref=:pub or n.suspended_mode is not null
-          and n.payload->>'expectedSchemaVersion'=:schema and n.payload->>'previousFingerprint'=:digest
-          then 'SCHEMA_RETURNED' else 'REVISION_ACTIVATED' end,
+        coalesce(cast(:reason as text),case when n.publication_ref=:pub then 'SCHEMA_RETURNED' else 'REVISION_ACTIVATED' end),
         'state','UPDATE','observationPolls',n.observation_polls+case when n.suspended_mode is not null then 1 else 0 end,
-        'observedAt',clock_timestamp()), observation_polls=observation_polls+case when suspended_mode is not null then 1 else 0 end,
+        'observedAt',clock_timestamp()) || case when n.suspended_mode is not null
+          then jsonb_build_object('resumePublicationRef',cast(:pub as text)) else '{}'::jsonb end,
+        target_page=null,target_generation=null,
+        observation_polls=observation_polls+case when suspended_mode is not null then 1 else 0 end,
         version=version+case when suspended_mode is not null then 1 else 0 end
       from ouf_ingestion.api_cursor c where c.scope_id=:s and n.notice_id=c.notice_id
-      """).param("s",l.scope).param("pub",publication).param("schema",profile.version()).param("digest",profile.fields()).update();
-    boolean reread=schemaSuspension(l).isPresent();
+      """).param("s",l.scope).param("pub",publication).param("reason",reason).update();
     if(reread)cancelUnconfirmedDelta(l);
     db.sql("update ouf_ingestion.api_cursor set block_code=null,resume_override=resume_override or :replay where scope_id=:s and block_code='SCHEMA_CHANGED'")
       .param("s",l.scope).param("replay",reread).update();
     if(!reread)advance(l);
     return true;
+  }
+  private String schemaResumeReason(Lease l,ExecutionBundle b,String publication,VerticalSourceAdapter.Profile profile){
+    var notice=db.sql("""
+      select n.payload::text from ouf_ingestion.api_cursor c join ouf_ingestion.api_schema_notice n using(notice_id)
+      where c.scope_id=:s
+      """).param("s",l.scope).query(String.class).single();
+    var evidence=decodeSchema(notice);
+    if(publication.equals(evidence.path("publicationRef").textValue())){
+      return (!evidence.has("expectedSchemaVersion") || profile.version().equals(evidence.path("expectedSchemaVersion").textValue()))
+          && profile.fields().equals(evidence.path("previousFingerprint").textValue())?"SCHEMA_RETURNED":null;
+    }
+    // The verified publication must bind the corrective activation to this comparison.
+    if(!(b.configuration().get("publishedBundle") instanceof Map<?,?> published)
+        || !(published.get("schemaChangeActivation") instanceof Map<?,?> approval))return null;
+    for(String field:List.of("incidentKey","parentVersionId","observedSchemaRef")){
+      String expected=evidence.path(field).textValue();
+      if(expected==null || !expected.equals(approval.get(field)))return null;
+    }
+    var observed=evidence.path("observedSchema");
+    return profile.version().equals(observed.path("schemaVersion").textValue())
+        && profile.fields().equals(observed.path("fieldsSha256").textValue())
+        && profile.epoch().equals(observed.path("epoch").textValue())?"REVISION_ACTIVATED":null;
   }
   private void cancelUnconfirmedDelta(Lease l){
     db.sql("""

@@ -35,6 +35,14 @@ class RowProvenanceTest {
       .hasMessage("ING_PROPERTY_PROVENANCE_INVALID");
   }
 
+  @ParameterizedTest @ValueSource(strings={"?passwd=fixture","?%70aSsWd=fixture","#passwd=fixture"})
+  void passwordAliasesAreRejectedBeforeProvenanceIsRendered(String suffix){
+    var mapping=Map.of("version",1,"mappings",List.of(Map.of("sourceField","citation","target","ROW","type","SOURCE_URL")));
+    var bundle=bundle(Map.of("publishedBundle",Map.of("provenanceMappings",mapping)));
+    assertThatThrownBy(()->RowProvenance.render(bundle,Map.of("citation","https://fixture.invalid/catalogue"+suffix)))
+      .hasMessage("ING_PROPERTY_PROVENANCE_INVALID");
+  }
+
   private static ExecutionBundle bundle(Map<String,Object> config){
     return new ExecutionBundle("bundle","1","fixture","source",VerticalSourceAdapter.MODE,null,config);
   }
