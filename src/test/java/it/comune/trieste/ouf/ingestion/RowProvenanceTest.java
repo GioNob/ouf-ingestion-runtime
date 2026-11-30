@@ -114,7 +114,10 @@ class RowProvenanceTest {
       "https://example.test/p?%2561ccess%255Ftoken%253Dsegnaposto",
       "https://example.test/p#%70assword%3Dsegnaposto", "https://example.test/token/segnaposto",
       "https://example.test/p?next=https%3A%2F%2Feditor%40example.test",
-      "https://example.test/p#Bearer%20segnaposto"
+      "https://example.test/p#Bearer%20segnaposto",
+      "https://example.test/p?code=segnaposto",
+      "https://example.test/p#%2563ode%253Dsegnaposto",
+      "https://example.test/p?code_verifier=segnaposto"
   })
   void urlInvalidoScartaLaRigaConSoloCodiceSicuro(String url) {
     verifyInvalidRow(url,DAY,"ING_PROVENANCE_URL_INVALID");
@@ -124,6 +127,58 @@ class RowProvenanceTest {
   @ValueSource(strings = {"2026-02-29","2026-11-31","2026-1-01","2026-01-01T00:00:00Z","26/11/2026","0000-01-01"})
   void dataInvalidaScartaLaRigaConSoloCodiceSicuro(String date) {
     verifyInvalidRow(URL,date,"ING_PROVENANCE_DATE_INVALID");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false,true})
+  void limiteCellaRowNonImpedisceDiElaborareLaRigaSeguente(boolean xlsx) throws Exception {
+    String oversized = "https://example.test/" + "x".repeat(128);
+    var rows = List.of(List.of("id","nome","tipo",URL_FIELD,DATE_FIELD),
+        List.of("1","Biblioteca","Cultura",oversized,DAY),
+        List.of("2","Biblioteca","Cultura",URL,DAY));
+    byte[] bytes;
+    if (xlsx) {
+      try (var wb = new XSSFWorkbook(); var out = new ByteArrayOutputStream()) {
+        var sheet = wb.createSheet("oggetti");
+        for (int i=0;i<rows.size();i++) {
+          var row = sheet.createRow(i);
+          for (int j=0;j<rows.get(i).size();j++) row.createCell(j).setCellValue(rows.get(i).get(j));
+        }
+        wb.write(out);
+        bytes = out.toByteArray();
+      }
+    } else {
+      bytes = String.join("\n", rows.stream().map(row -> String.join(";",row)).toList())
+          .getBytes(StandardCharsets.UTF_8);
+    }
+    var mapped = PublishedExecutionMapper.map(snapshot("1",bytes,true));
+    var cfg = new LinkedHashMap<>(mapped.configuration());
+    cfg.put("maxCellChars",128);
+    cfg.put("sheet","oggetti");
+    cfg.put("nonBlockingQuarantineReasonCodes",List.of("ING_PROVENANCE_URL_INVALID"));
+    var bundle = new ExecutionBundle(mapped.bundleId(),mapped.bundleVersion(),mapped.checksum(),mapped.sourceId(),
+        xlsx ? "INTERNAL_MANAGED_XLSX" : "INTERNAL_MANAGED_CSV",mapped.bindingRef(),cfg);
+    var pipeline = new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock,true);
+    UUID runId = UUID.randomUUID();
+    try (var cursor = adapter(bytes).open(bundle,new AdapterSpi.Checkpoint(Map.of()))) {
+      var invalid = cursor.next().orElseThrow();
+      var rejected = pipeline.process(new CanonicalRecordPipeline.Command(runId,"tabella",invalid.ordinal(),1,
+          "managed-tabular-v1",bundle,invalid,"correlazione",cursor.checkpoint().value(),Map.of()));
+      assertThat(rejected.succeeded()).isFalse();
+      assertThat(rejected.blockingFailure()).isFalse();
+      assertThat(lakeBodies).containsOnlyKeys(RuntimePorts.DataLakePort.Zone.RAW);
+      assertThat(json.readTree(lakeBodies.get(RuntimePorts.DataLakePort.Zone.RAW)).path(URL_FIELD).isObject()).isTrue();
+      verify(durable).recordFailure(eq(runId),eq(invalid.sourceObjectId()),eq(1),eq("managed-tabular-v1"),eq("1"),
+          eq("ING_PROVENANCE_URL_INVALID"));
+
+      var valid = cursor.next().orElseThrow();
+      var accepted = pipeline.process(new CanonicalRecordPipeline.Command(runId,"tabella",valid.ordinal(),1,
+          "managed-tabular-v1",bundle,valid,"correlazione",cursor.checkpoint().value(),Map.of()));
+      assertThat(accepted.succeeded()).isTrue();
+      assertThat(staged.payload().get("propertyProvenance")).isEqualTo(Map.of("version",1,"row",Map.of(
+          "sourceUrl",evidence(URL,URL_FIELD),"consultedOn",evidence(DAY,DATE_FIELD))));
+      assertThat(cursor.next()).isEmpty();
+    }
   }
 
   @ParameterizedTest
@@ -214,6 +269,7 @@ class RowProvenanceTest {
         p -> p.withObject("/row/sourceUrl").put("value",exact + "a"),
         p -> p.withObject("/row/sourceUrl").put("value",""),
         p -> p.withObject("/row/sourceUrl").put("value","https://example.test/?token=segnaposto"),
+        p -> p.withObject("/row/sourceUrl").put("value","https://example.test/?code=segnaposto"),
         p -> p.withObject("/row/consultedOn").put("value","2026-02-29"),
         p -> p.withObject("/row/consultedOn").put("value","2026-02-28Z")
     ).map(Arguments::of);

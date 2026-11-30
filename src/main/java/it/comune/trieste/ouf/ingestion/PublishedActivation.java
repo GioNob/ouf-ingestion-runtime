@@ -7,6 +7,8 @@ import java.util.*;
 
 /** Verifies the publisher's immutable bytes/identity before adapting its runtime shape. */
 public record PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution) {
+  static final String MANAGED_ROW_V1 = "MANAGED_ROW_V1";
+
   public static PublishedActivation decode(Map<String,Object> envelope,String tenant,ObjectMapper json){
     try{
       Map<String,Object> b=map(envelope,"bundle");String source=text(envelope,"sourceId");Map<String,Object> sourceConfig=map(b,"source");
@@ -16,6 +18,9 @@ public record PublishedActivation(UUID publicationId,long sequence,String source
       String status=text(envelope,"sourceStatus");if(!Set.of("REGISTERED","ENABLED","DISABLED").contains(status))throw invalid();
       String acquisition=text(sourceConfig,"acquisitionMode");boolean once="MANAGED".equals(acquisition);if(!once&&!"PULL".equals(acquisition))throw invalid();
       Map<String,Object> sync=map(b,"syncProfile"),extraction=map(b,"extractionProfile");String runtimeMode=once?"MANAGED":"PULL";
+      // Persist a mode the predecessor rejects before opening a ROW acquisition.
+      if(once && b.containsKey(RowProvenance.MAPPINGS) && !List.of().equals(b.get(RowProvenance.MAPPINGS)))
+        runtimeMode=MANAGED_ROW_V1;
       int interval=0;
       if(once){
         if(sync.containsKey("operationalPolicy")){

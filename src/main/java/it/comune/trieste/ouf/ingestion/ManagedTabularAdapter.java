@@ -37,18 +37,19 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   // Validate every input row before yielding any record, preserving the prior
   // all-file admission behavior without retaining the full table in the heap.
   private RecordCursor csvCursor(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,long resume){
+    var evidenceFields=Set.copyOf(RowProvenance.compile(b.configuration()).fields().values());
     long count=0;Set<String> ids=new HashSet<>();
     try(CSVParser parser=csvParser(b,bytes,limits)){
       int headers=parser.getHeaderNames().size();
       for(CSVRecord record:parser){
         if(count>=limits.rows)throw error("ING_MANAGED_TOO_MANY_ROWS",ErrorClass.DATA);
-        SourceRecord row=csvRecord(b,record,headers,keys,limits);
+        SourceRecord row=csvRecord(b,record,headers,keys,limits,evidenceFields);
         if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         count++;
       }
     }catch(AdapterException e){throw e;}catch(IOException|RuntimeException e){throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);}
     if(resume>count)throw error("ING_CHECKPOINT_OUT_OF_RANGE",ErrorClass.CONFIGURATION);
-    return new CsvCursor(b,bytes,keys,limits,resume);
+    return new CsvCursor(b,bytes,keys,limits,evidenceFields,resume);
   }
 
   private static CSVParser csvParser(ExecutionBundle b,byte[] bytes,Limits limits){
@@ -67,9 +68,10 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     }catch(AdapterException e){throw e;}catch(IOException|IllegalArgumentException e){throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);}
   }
 
-  private static SourceRecord csvRecord(ExecutionBundle b,CSVRecord record,int headers,List<String> keys,Limits limits){
+  private static SourceRecord csvRecord(ExecutionBundle b,CSVRecord record,int headers,List<String> keys,Limits limits,Set<String> evidenceFields){
     if(record.size()>headers||record.size()>limits.columns)throw error("ING_MANAGED_TOO_MANY_COLUMNS",ErrorClass.DATA);
-    Map<String,Object> row=new LinkedHashMap<>();record.toMap().forEach((k,v)->row.put(k,checked(v,limits)));
+    Map<String,Object> row=new LinkedHashMap<>();
+    record.toMap().forEach((k,v)->row.put(k,evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
     long ordinal=record.getRecordNumber();
     String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys);
     return new SourceRecord(id,ordinal,row,Map.of("managedObjectRef",b.bindingRef(),"sheet","csv","rowOrdinal",ordinal));
@@ -78,16 +80,18 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   private static final class CsvCursor implements RecordCursor{
     private final CSVParser parser;private final Iterator<CSVRecord> records;
     private final ExecutionBundle bundle;private final List<String> keys;private final Limits limits;
+    private final Set<String> evidenceFields;
     private final int headers;private long position;private boolean closed;
-    CsvCursor(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,long resume){
+    CsvCursor(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,Set<String> evidenceFields,long resume){
       bundle=b;this.keys=keys;this.limits=limits;parser=csvParser(b,bytes,limits);
+      this.evidenceFields=evidenceFields;
       records=parser.iterator();headers=parser.getHeaderNames().size();
       while(position<resume){records.next();position++;}
     }
     public Optional<SourceRecord> next(){
       if(closed)return Optional.empty();
       if(!records.hasNext())return Optional.empty();
-      SourceRecord row=csvRecord(bundle,records.next(),headers,keys,limits);position++;
+      SourceRecord row=csvRecord(bundle,records.next(),headers,keys,limits,evidenceFields);position++;
       return Optional.of(row);
     }
     public Checkpoint checkpoint(){return new Checkpoint(Map.of("ordinal",(int)position));}
@@ -129,6 +133,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     // Le formule non si leggono né si valutano. Il record conserva il riferimento al file originale.
     if(cell.getCellType()==CellType.FORMULA || cell.getCellType()==CellType.ERROR)
       return Map.of("cellType",cell.getCellType().name());
+    if(cell.getCellType()==CellType.STRING)return evidenceText(cell.getStringCellValue(),limits);
     if(date && cell.getCellType()==CellType.NUMERIC && DateUtil.isCellDateFormatted(cell)){
       double serial=cell.getNumericCellValue();
       // Il giorno fittizio di Excel del 1900 e i valori con ora restano invalidi.
@@ -136,6 +141,10 @@ public final class ManagedTabularAdapter implements AdapterSpi {
         return DateUtil.getLocalDateTime(serial,date1904).toLocalDate().toString();
     }
     return cell(cell,limits);
+  }
+  private static Object evidenceText(String value,Limits limits){
+    // La validazione ROW scarta il valore. Il riferimento al file originale resta disponibile.
+    return value.length()>limits.cellChars?Map.of("cellType","OVERSIZED_TEXT"):value;
   }
   private static String checked(String v,Limits l){if(v.length()>l.cellChars)throw error("ING_MANAGED_CELL_TOO_LARGE",ErrorClass.DATA);return v;}
   private static void append(ExecutionBundle b,List<SourceRecord> out,Set<String> ids,Map<String,Object> row,String sheet,long ordinal,List<String> keys,Limits limits){

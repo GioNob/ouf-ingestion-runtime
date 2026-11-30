@@ -31,7 +31,7 @@ const map = {
 };
 map.valueMapRef = map.semanticId + '@' + map.publicationSetId;
 
-function publication(sequence, value, latitude, row) {
+function publication(sequence, value, latitude, row, sourceId) {
   const columns = ['id', 'name'];
   const cells = [sequence, value];
   const mappings = [{ sourceField: 'name', targetPropertyIri: property, transform: 'IDENTITY' }];
@@ -59,13 +59,13 @@ function publication(sequence, value, latitude, row) {
     expectedSize: csv.length, maxRows: 100, maxColumns: 20, maxCellChars: 1000,
   };
   const bundle = {
-    bundleId: 'bundle-' + source, bundleVersion: String(sequence), status: 'ACTIVE',
-    source: { sourceId: source, sourceKind: 'INTERNAL_MANAGED', acquisitionMode: 'MANAGED' },
+    bundleId: 'bundle-' + sourceId, bundleVersion: String(sequence), status: 'ACTIVE',
+    source: { sourceId, sourceKind: 'INTERNAL_MANAGED', acquisitionMode: 'MANAGED' },
     createdFromOnboardingVersion: randomUUID(), syncProfile: {},
     semanticRefs: bindings.map(pin => pin.semanticId + '@' + pin.semanticVersion), semanticReferenceBindings: bindings,
     extractionProfile: { runtime: { execution, stagingRef: ref, contentHash: 'sha256:' + digest(csv), csvDelimiter: ';' },
       projection: { PLACE: columns } },
-    semanticMapping: { sourceType: { sourceId: source, typeCode: 'PLACE' },
+    semanticMapping: { sourceType: { sourceId, typeCode: 'PLACE' },
       propertyMappings: mappings },
     sourceObjectIdentityPolicy: { strategy: 'NATIVE_KEY', sourceFields: ['id'] },
     changeRepresentationProfile: { mode: 'FULL_SNAPSHOT' },
@@ -78,7 +78,7 @@ function publication(sequence, value, latitude, row) {
   // PublishedActivation hashes sorted map keys, preserving array order.
   bundle.checksum = 'sha256:' + digest(JSON.stringify(bundle, sorted));
   return { csv, ref, envelope: { publicationId: randomUUID(), publicationSequence: sequence, tenantId: tenant,
-    sourceId: source, sourceStatus: 'ENABLED', onboardingVersionId: bundle.createdFromOnboardingVersion,
+    sourceId, sourceStatus: 'ENABLED', onboardingVersionId: bundle.createdFromOnboardingVersion,
     checksum: bundle.checksum, bundle } };
 }
 
@@ -100,9 +100,9 @@ export async function startFixture(dir) {
   let current;
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
-    normalizedObjects: new Map(), acceptedHandoffs: new Map(),
-    publish(sequence, value, latitude, row) {
-      current = publication(sequence, value, latitude, row);
+    normalizedObjects: new Map(), acceptedHandoffs: new Map(), holdObjectRead: false, objectReads: 0,
+    publish(sequence, value, latitude, row, sourceId = source) {
+      current = publication(sequence, value, latitude, row, sourceId);
       return current.envelope.publicationId;
     },
   };
@@ -117,7 +117,8 @@ export async function startFixture(dir) {
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
         if (url.pathname === publications) return reply(200, { items: current ? [current.envelope] : [], nextAfter: '' });
-        if (current && url.pathname === publications + '/' + source + '/active') return reply(200, current.envelope);
+        if (current && url.pathname === publications + '/' + current.envelope.sourceId + '/active')
+          return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));
           assert.ok(pin);
@@ -127,8 +128,14 @@ export async function startFixture(dir) {
               artifact_type: 'VALUE_MAP', definition: pin.definition, definitionSha256: pin.definitionSha256,
             }) });
         }
-        if (current && url.pathname === '/internal/object-storage/v1/content' && url.searchParams.get('ref') === current.ref)
+        if (current && url.pathname === '/internal/object-storage/v1/content' && url.searchParams.get('ref') === current.ref) {
+          fixture.objectReads++;
+          if (fixture.holdObjectRead) {
+            res.setHeader('Retry-After', '30');
+            return reply(503, {});
+          }
           return reply(200, current.csv);
+        }
       }
       if (req.method === 'POST') {
         const chunks = [];

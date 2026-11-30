@@ -45,7 +45,7 @@ public final class PublishedExecutionMapper {
     if(!(config.get("identityFields") instanceof List<?> keys)||keys.isEmpty())throw new IllegalArgumentException("ING_IDENTITY_POLICY_REQUIRED");
     String mode=PublishedActivation.text(execution,"acquisitionMode");
     String binding=snapshot.bindingRef();
-    if("MANAGED".equals(snapshot.acquisitionMode())){
+    if("MANAGED".equals(snapshot.acquisitionMode()) || PublishedActivation.MANAGED_ROW_V1.equals(snapshot.acquisitionMode())){
       if("INTERNAL_MANAGED_GEOPACKAGE".equals(mode)){
         if(!"managed-geopackage-v1".equals(config.get("adapterId"))||keys.equals(List.of("$managedRowOrdinal")))throw invalid();
         for(String key:List.of("layer","sourceCrs","geometryColumn")){String approved=PublishedActivation.text(runtime,key);if(!approved.equals(config.get(key)))throw invalid();}

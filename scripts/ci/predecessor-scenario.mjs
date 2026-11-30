@@ -240,8 +240,44 @@ try {
     firstDeadline ??= row.decisionDeadline;
     assert.equal(row.decisionDeadline, firstDeadline);
   }
-  await docker('stop', '-t', '35', running);
   console.log('PASS: predecessor pause on V23 has a stable decision deadline in status and history.');
+
+  // Pause a different source before any lake/outbox effect, then give its retry to the predecessor.
+  fixture.holdAck = false;
+  fixture.holdObjectRead = true;
+  const fifth = fixture.publish(5, 'Theatre', undefined, rowEvidence, 'source-row-retry');
+  const acquisition = async () => {
+    const row = await sql(`select row_to_json(attempt) from (
+      select r.state, r.failure_code, r.phase, p.checkpoint_json, p.lease_generation, p.retry_code,
+        (select count(*) from handoff_outbox h where h.run_id=r.run_id) as handoffs,
+        (select count(*) from lake_write_evidence e where e.run_id=r.run_id) as lake_writes
+      from ing_run r join ing_partition p using(run_id) where r.publication_id='${fifth}'
+    ) attempt`);
+    return row ? JSON.parse(row) : {};
+  };
+  const waiting = await waitFor('Candidate durably defers ROW acquisition before staging a handoff', async () => {
+    const row = await acquisition();
+    return row.state === 'RUNNING' && row.retry_code === 'ING_EXECUTION_GATEWAY_503' && row;
+  });
+  assert.equal(waiting.phase, 'MANAGED_ONCE');
+  assert.equal(waiting.handoffs, 0);
+  assert.equal(waiting.lake_writes, 0);
+  await docker('stop', '-t', '35', running);
+
+  fixture.holdObjectRead = false;
+  const objectReads = fixture.objectReads;
+  await start('old', true);
+  const fenced = await waitFor('Predecessor claims the ROW retry and pauses before acquisition', async () => {
+    const row = await acquisition();
+    assert.equal(row.handoffs ?? 0, 0);
+    assert.equal(row.lake_writes ?? 0, 0);
+    return row.state === 'PAUSED' && row;
+  });
+  assert.equal(fenced.failure_code, 'ING_EXECUTION_PROFILE_INVALID');
+  assert.ok(fenced.lease_generation > waiting.lease_generation);
+  assert.deepEqual(fenced.checkpoint_json, waiting.checkpoint_json);
+  assert.equal(fixture.objectReads, objectReads);
+  await docker('stop', '-t', '35', running);
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);
