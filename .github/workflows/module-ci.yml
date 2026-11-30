@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
       - name: Verify predecessor return and restart the candidate after a synthetic migration
         env:
           PREDECESSOR: ${{ inputs.predecessor || 'c91d215202dcfb15ba6688bad912f1e37fb91d0a' }}

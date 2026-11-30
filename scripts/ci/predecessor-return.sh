@@ -18,8 +18,21 @@ trap cleanup EXIT
 
 build() {
   local role=$1 revision=$2 id label
-  git archive --format=tar "$revision" | docker build --iidfile "$scratch/$role.id" \
-    --label "org.opencontainers.image.revision=$revision" -
+  local archive="$scratch/$role.tar" source="$scratch/$role" package="$scratch/$role-package"
+  mkdir -p "$source" "$package/build/target"
+  git archive --format=tar --output="$archive" "$revision"
+  tar -xf "$archive" -C "$source"
+  (
+    cd "$source"
+    bash scripts/install-authorization-sdk.sh
+    mvn -B -ntp -DskipTests package
+  )
+  ln -- "$source"/target/ingestion-runtime-*.jar "$package/build/target/"
+  # The two Dockerfile layouts copy the JAR from different stages and paths.
+  docker build --iidfile "$scratch/$role.id" \
+    --build-context "build=$package" \
+    --build-context "application-package=$package/build/target" \
+    --label "org.opencontainers.image.revision=$revision" - < "$archive"
   id=$(cat "$scratch/$role.id")
   label=$(docker image inspect "$id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
   [[ "$label" == "$revision" ]] || { echo "$role image revision mismatch" >&2; return 1; }
