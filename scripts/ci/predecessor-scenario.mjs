@@ -60,7 +60,7 @@ async function start(role, restart = false, futureMigrations = 0) {
     assert.equal(response.status, 200);
     const health = await response.json();
     if (health.status !== 'UP') return false;
-    if (role === 'new') {
+    if (role === 'new' || restart) {
       const details = health.components.ingestionReadiness.details;
       assert.equal(details.schemaCompatibility, futureMigrations ? 'FUTURE_MIGRATIONS_PRESENT' : 'EXACT');
       assert.equal(details.futureMigrations, futureMigrations);
