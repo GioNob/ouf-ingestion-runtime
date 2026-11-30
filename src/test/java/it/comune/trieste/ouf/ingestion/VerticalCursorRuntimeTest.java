@@ -786,12 +786,18 @@ class VerticalCursorRuntimeTest {
     var resume=newRun();poll(resume);poll(leasePartition(resume.runId()));
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c1");
     poll(leasePartition(resume.runId()));
-    deliver(false);poll();deliver(false);
+    deliver(false);
     String wire=accepted.entrySet().stream().filter(e->"last".equals(e.getValue().at("/sourceIdentity/sourceObjectId").asText()))
       .map(Map.Entry::getKey).findFirst().orElseThrow();
+    // Withhold the definitive outcome before any poll can persist it.
     var finalOutcome=udp.remove(wire);
+    assertThat(finalOutcome).isEqualTo(RuntimePorts.UdpOutcomePort.Outcome.APPLIED);
     poll();
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","c1");
+    assertThat(db.sql("""
+      select e.outcome from ouf_ingestion.api_event e join ouf_ingestion.api_cursor c using(scope_id)
+      where c.source_id=:s and e.source_object_id='first'
+      """).param("s",source).query(String.class).single()).isEqualTo("APPLIED");
     udp.put(wire,finalOutcome);poll();
     assertThat(state()).containsEntry("notice_id",null).containsEntry("confirmed_cursor","c2");
     assertThat(db.sql("select payload->>'reason' from ouf_ingestion.api_schema_notice where notice_id=:id")

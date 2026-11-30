@@ -148,7 +148,7 @@ try {
   await start('new');
   const upgradedHistory = await history('new');
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the deployed V25 prefix');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27']);
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27', '28']);
   assert.equal(oldHistory.at(-1).version, '25');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
