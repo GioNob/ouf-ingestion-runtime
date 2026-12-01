@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.security.MessageDigest;
 import java.time.*;
 import java.util.*;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +38,66 @@ import org.springframework.transaction.PlatformTransactionManager;
     Map<String,Object> health=sql.sql("select status,consecutive_failures,last_error_code,retry_not_before>transaction_timestamp()+interval '3 minutes' as retry_honored from ouf_ingestion.source_health where source_id=:s").param("s",source).query().singleRow();
     assertThat(health).containsEntry("status","DEGRADED").containsEntry("consecutive_failures",1).containsEntry("last_error_code","ING_GATEWAY_429").containsEntry("retry_honored",true);
   }
+
+  @Test void interruptedGeoPackageReadPersistsRetryAndResumesFromCheckpoint() throws Exception {
+    byte[] bytes;
+    try (var input = getClass().getResourceAsStream("/geopackage/cameras.gpkg")) {
+      bytes = input.readAllBytes();
+    }
+    String source = "gpkg-retry-" + UUID.randomUUID();
+    Map<String,Object> config = new LinkedHashMap<>(bundle(source).configuration());
+    config.putAll(Map.of(
+        "adapterId", "managed-geopackage-v1",
+        "expectedSize", bytes.length,
+        "expectedHash", "sha256:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),
+        "layer", "cameras", "sourceCrs", "EPSG:4326", "geometryColumn", "geom",
+        "maxRows", 100, "maxCellChars", 1000, "identityFields", List.of("code")));
+    config.put("expectedFieldNames", List.of("fid", "code", "cabinet", "geom"));
+    config.put("propertyMappings", List.of(Map.of(
+        "sourceField", "code", "targetPropertyIri", "https://example.test/name", "transform", "IDENTITY")));
+    var snapshot = new ExecutionBundle("bundle", "1", "sha256:bundle", source,
+        "INTERNAL_MANAGED_GEOPACKAGE", "object://fixture", config);
+    UUID run = start(snapshot, "corr-gpkg-retry", "1800-01-01T00:00:00Z");
+    sql.sql("update ouf_ingestion.ing_partition set checkpoint_json='{\"ordinal\":1}' where run_id=:r")
+        .param("r", run).update();
+
+    var pipeline = new CanonicalRecordPipeline(json, validator, durable, quarantine, new RecordingLake(), Clock.systemUTC());
+    var interrupted = new ManagedGeoPackageAdapter((ref, size, hash) -> {
+      Thread.currentThread().interrupt();
+      return bytes;
+    });
+    try {
+      var worker = new RunExecutionWorker(execution, b -> interrupted, pipeline, schemas, state);
+      assertThat(worker.executeOne("gpkg-interrupted")).contains(run);
+    } finally {
+      Thread.interrupted();
+    }
+
+    assertThat(state.run(run)).containsEntry("state", "RUNNING");
+    var retry = sql.sql("""
+        select retry_code, retry_attempts, retry_started_at, retry_at > retry_started_at as retry_scheduled,
+               lease_owner is null and lease_until is null as lease_released, checkpoint_json->>'ordinal' as ordinal
+        from ouf_ingestion.ing_partition where run_id=:r
+        """).param("r", run).query().singleRow();
+    assertThat(retry).containsEntry("retry_code", "ING_GPKG_CANCELLED").containsEntry("retry_attempts", 1)
+        .containsEntry("retry_scheduled", true).containsEntry("lease_released", true).containsEntry("ordinal", "1");
+    assertThat(sql.sql("select count(*) from ouf_ingestion.handoff_outbox where run_id=:r")
+        .param("r", run).query(Long.class).single()).isZero();
+
+    sql.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r").param("r", run).update();
+    sql.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp() where source_id=:s")
+        .param("s", source).update();
+    var recovered = new ManagedGeoPackageAdapter((ref, size, hash) -> bytes);
+    var nextWorker = new RunExecutionWorker(execution, b -> recovered, pipeline, schemas, state);
+    assertThat(nextWorker.executeOne("gpkg-recovered")).contains(run);
+    assertThat(state.run(run)).containsEntry("state", "DRAINING");
+    assertThat(sql.sql("select retry_attempts, retry_started_at, checkpoint_json->>'ordinal' as ordinal from ouf_ingestion.ing_partition where run_id=:r")
+        .param("r", run).query().singleRow()).containsEntry("retry_attempts", 2)
+        .containsEntry("retry_started_at", retry.get("retry_started_at")).containsEntry("ordinal", "2");
+    assertThat(sql.sql("select sequence_no from ouf_ingestion.handoff_outbox where run_id=:r")
+        .param("r", run).query(Long.class).list()).containsExactly(2L);
+  }
+
   @Test void explicitNonBlockingQuarantineCompletesWithWarningsOnlyAfterDrain(){
     String source="source-"+UUID.randomUUID();ExecutionBundle base=bundle(source);Map<String,Object> cfg=new LinkedHashMap<>(base.configuration());cfg.put("propertyMappings",List.of(Map.of("sourceField","missing","targetPropertyIri","https://example.test/name","transform","IDENTITY")));cfg.put("nonBlockingQuarantineReasonCodes",List.of("ING_MAPPING_SOURCE_FIELD_MISSING"));ExecutionBundle bundle=new ExecutionBundle(base.bundleId(),base.bundleVersion(),base.checksum(),source,base.acquisitionMode(),base.bindingRef(),cfg);UUID run=state.createPreflightRun(new RunStateRepository.ScheduleClaim(UUID.randomUUID(),"tenant-1",source,300,"scheduler"),bundle,"corr-warning");state.preflightSucceeded(run);sql.sql("update ouf_ingestion.ing_run set created_at='1980-01-01T00:00:00Z' where run_id=:r").param("r",run).update();CanonicalRecordPipeline pipeline=new CanonicalRecordPipeline(json,validator,durable,quarantine,new RecordingLake(),Clock.systemUTC());RunExecutionWorker worker=new RunExecutionWorker(execution,b->new OneRecordAdapter(),pipeline,schemas,state);worker.executeOne("worker-warning");assertThat(state.run(run).get("state")).isEqualTo("COMPLETED_WITH_WARNINGS");assertThat(sql.sql("select blocking from ouf_ingestion.ing_quarantine where run_id=:r").param("r",run).query(Boolean.class).single()).isFalse();assertThat(sql.sql("select severity from ouf_ingestion.runtime_issue where run_id=:r and quarantine_id is not null").param("r",run).query(String.class).single()).isEqualTo("WARNING");assertThat(sql.sql("select committed_watermark_json->>'ordinal' from ouf_ingestion.ing_partition where run_id=:r").param("r",run).query(String.class).single()).isEqualTo("1");assertThat(sql.sql("select count(*) from ouf_ingestion.handoff_outbox where run_id=:r").param("r",run).query(Long.class).single()).isZero();
   }

@@ -24,7 +24,7 @@ public final class ManagedGeoPackageAdapter implements AdapterSpi {
     if(bytes.length!=size||!hash.equals("sha256:"+digest(bytes)))throw error("ING_MANAGED_INTEGRITY_MISMATCH",ErrorClass.DATA);
     List<SourceRecord> records=new ArrayList<>();
     try(var reader=new GeoPackageReader(bytes)){
-      var layer=reader.layers().stream().filter(l->l.name().equals(layerName)).findFirst().orElseThrow(()->error("ING_GPKG_LAYER_MISSING",ErrorClass.CONFIGURATION));
+      var layer=reader.layer(layerName).orElseThrow(()->error("ING_GPKG_LAYER_MISSING",ErrorClass.CONFIGURATION));
       if(!layer.crs().equals(text(c,"sourceCrs"))||!layer.geometryColumn().equals(text(c,"geometryColumn")))throw error("ING_GPKG_PROFILE_MISMATCH",ErrorClass.CONFIGURATION);
       if(keys.contains(layer.geometryColumn())||!layer.columns().stream().map(GeoPackageReader.Column::name).toList().containsAll(keys))throw error("ING_GPKG_IDENTITY_INVALID",ErrorClass.CONFIGURATION);
       var ids=new HashSet<String>();
@@ -33,7 +33,12 @@ public final class ManagedGeoPackageAdapter implements AdapterSpi {
         if(!ids.add(id))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         records.add(new SourceRecord(id,records.size()+1,row,Map.of("managedObjectRef",bundle.bindingRef(),"contentHash",hash,"layer",layerName,"featureId",row.get(layer.primaryKey()),"geometryColumn",layer.geometryColumn(),"sourceCrs",layer.crs(),"srsId",layer.srsId())));
       }
-    }catch(IllegalArgumentException e){throw error("ING_GPKG_INVALID_OR_UNSUPPORTED",ErrorClass.DATA);}
+    }catch(GeoPackageReader.ReadFailure e){
+      if("GPKG_CANCELLED".equals(e.code()))throw error("ING_GPKG_CANCELLED",ErrorClass.TRANSIENT_SOURCE);
+      if(e.isClassificationFailure())throw error("ING_MANAGED_GPKG_"+e.code(),ErrorClass.DATA);
+      if("concurrentReads".equals(e.exceededLimit()))throw error("ING_GPKG_CONCURRENCY_LIMIT",ErrorClass.TRANSIENT_SOURCE);
+      throw error("ING_GPKG_INVALID_OR_UNSUPPORTED",ErrorClass.DATA);
+    }
     long ordinal=checkpoint==null||checkpoint.value().isEmpty()?0:number(checkpoint.value(),"ordinal",0,records.size());
     return new RecordCursor(){int position=(int)ordinal;public Optional<SourceRecord> next(){return position<records.size()?Optional.of(records.get(position++)):Optional.empty();}public Checkpoint checkpoint(){return new Checkpoint(Map.of("ordinal",position));}public void close(){records.clear();}};
   }
