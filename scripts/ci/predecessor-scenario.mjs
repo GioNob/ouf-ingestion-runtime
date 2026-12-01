@@ -379,7 +379,8 @@ try {
   await mkdir(fixtureDir + '/next-migration');
   await writeFile(fixtureDir + '/next-migration/' + probe,
     'CREATE TABLE ouf_ingestion.ci_predecessor_return_probe (id integer PRIMARY KEY);\n');
-  await start('next');
+  // The added Flyway location applies the probe, while readiness still uses the candidate's migration manifest.
+  await start('next', false, 1);
   const nextHistory = await history('new', [probe]);
   assert.deepEqual(nextHistory.slice(0, -1), upgradedHistory, 'synthetic release changed the candidate prefix');
   assert.equal(nextHistory.at(-1).version, nextVersion);
