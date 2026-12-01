@@ -1,6 +1,6 @@
 # Ritorno al predecessore di Ingestion (D-080)
 
-Il predecessore del treno V è il main precedente al merge, `38f80648a4da181d48d26c1bc6babf4a92b6ed27`. Include #66 e #67 (ROW) e i lettori #57 e #63. Lo schema del predecessore termina a V25. Il candidato aggiunge V26–V30 per i task 61g, 73d, 75a e 76a. [Workflow del modulo](../.github/workflows/module-ci.yml)
+Il predecessore del treno V è il ponte Ingestion `4c9d3c49076f73ab2c0458bc685bb38daa452c57`, con schema V25. Il candidato aggiunge V26–V30 per i task 61g, 73d, 75a e 76a. Prima di applicare V30, il ponte deve essere distribuito e in esercizio come predecessore effettivo. [Workflow del modulo](../.github/workflows/module-ci.yml)
 
 ## Regola per le migrazioni
 
@@ -40,6 +40,6 @@ La prova del 61g fotografa tutte le righe di `api_cursor`, `api_page`, `api_even
 
 Il candidato esercita la geometria di pagina V27, la conferma iniziale V28, gli esiti delta rev4 V29 e il ciclo dell'avviso V30 attraverso APISIX. Il flag di schema change è abilitato nella fixture.
 
-La migrazione V30 memorizza i run verticali in drenaggio come `VERTICAL_DRAINING`. V25 li esclude dal conteggio globale. V30 continua a contarli e a esporli come `DRAINING`. I trigger impediscono il completamento del run e della partizione finché una consegna verticale è priva di ricevuta. La fixture fa rispondere UDP con HTTP 503 e `Retry-After`, imposta il limite al numero di sorgenti attive calcolato da V30 e verifica che V25 completi il CSV mentre il run verticale e il retry persistito restano invariati. Al riavvio il candidato riconsegna lo stesso handoff con gli stessi byte, completa il run e conferma la pagina dopo l'esito UDP. Riprende anche l'apertura sospesa dell'avviso Edicole con il payload salvato.
+La migrazione V30 memorizza i run verticali in drenaggio come `VERTICAL_DRAINING`. Il ponte V25 li esclude dal conteggio globale e li proietta come `DRAINING` nelle letture operative. V30 continua a contarli e a esporli come `DRAINING`. I trigger impediscono il completamento del run e della partizione finché una consegna verticale è priva di ricevuta. La fixture fa rispondere UDP con HTTP 503 e `Retry-After` e satura il limite globale calcolato da V30. Con la ricevuta ancora pendente, il ponte completa il CSV indipendente. Le letture `status` e `history`, senza filtro per sorgente, devono mostrare in ciascuna pagina autorizzata sia il run verticale in `DRAINING` sia il CSV in `SUCCEEDED`. Durante il ritorno il run verticale e il retry persistito restano invariati. Al riavvio il candidato riconsegna lo stesso handoff con gli stessi byte, completa il run e conferma la pagina dopo l'esito UDP. Riprende anche l'apertura sospesa dell'avviso Edicole con il payload salvato.
 
 V30 rappresenta gli slot verticali attivi con lo stato `VERTICAL_ACTIVE`. La riscoperta V25 conserva questa rappresentazione e la data di pianificazione. La prova lascia maturare uno slot già confermato durante il ritorno, verifica che V25 completi il CSV senza prendere quello slot e controlla che il candidato crei un solo run per la data salvata.

@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 
 export const source = 'source-a';
+export const verticalReturnCsvSource = 'source-vertical-return-control';
 export const property = 'https://example.test/name';
 export const latitudeProperty = 'https://example.test/latitude';
 export const geometryProperty = 'https://example.test/geometry';
@@ -93,10 +94,14 @@ export async function startFixture(dir) {
   const noticeScopes = [noticeScope, ...['ci-vertical', 'ci-vertical-cantieri'].map(s => noticeScope + ':' + tenant + ':' + s)];
   let token;
   const key = randomBytes(32).toString('hex');
+  // Mixed operational pages keep source-scoped grants for every publication in the scenario.
+  const readableSources = [source, 'source-row-invalid', 'source-legacy-during-return', 'source-legacy-retry',
+    'source-row-retry', 'source-row-first-seen-on-rollback', verticalReturnCsvSource,
+    'ci-vertical', 'ci-vertical-cantieri', 'ci-vertical-pending', 'ci-vertical-slot'];
   const policy = JSON.stringify({
     bundleId: 'fixture', version: 1, publishedAt: new Date().toISOString(),
     capabilities: [{ capabilityId: scope, operation: 'EXECUTE', requiredScope: scope, allowedActors: ['HUMAN'] }],
-    grants: [source, 'ci-vertical', 'ci-vertical-cantieri'].map(sourceRef => ({
+    grants: readableSources.map(sourceRef => ({
       grantId: 'grant:read:' + sourceRef, capabilityId: scope, subjectId: 'reader', tenantId: tenant,
       validFrom: new Date(Date.now() - 60000).toISOString(), validUntil: new Date(Date.now() + 3600000).toISOString(),
       constraints: { resourceType: 'operational', resourceAttributes: { sourceRef },

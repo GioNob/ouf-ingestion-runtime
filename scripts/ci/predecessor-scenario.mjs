@@ -3,7 +3,8 @@ import { execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { concept, conceptProperty, coordinates, geometryProperty, latitudeProperty, property, rowEvidence, source, startFixture } from './predecessor-fixture.mjs';
+import { concept, conceptProperty, coordinates, geometryProperty, latitudeProperty, property, rowEvidence, source,
+  startFixture, verticalReturnCsvSource } from './predecessor-fixture.mjs';
 
 const exec = promisify(execFile);
 const [scratch, name] = process.argv.slice(2);
@@ -557,8 +558,19 @@ try {
   assert.equal(capacity.global_running_limit, saturatedLimit);
   assert.ok(capacity.candidate >= saturatedLimit, 'draining vertical sources must saturate the candidate limit');
   assert.ok(capacity.predecessor < saturatedLimit, 'V25 must have capacity with the vertical drain isolated');
-  const duringVerticalReturn = fixture.publish(10, 'Theatre', undefined, undefined, 'source-vertical-return-control');
-  verifyAck(await record(duringVerticalReturn, 'ACKED', 1), 1, 'Theatre');
+  const duringVerticalReturn = fixture.publish(10, 'Theatre', undefined, undefined, verticalReturnCsvSource);
+  const bridgeCsv = await record(duringVerticalReturn, 'ACKED', 1);
+  verifyAck(bridgeCsv, 1, 'Theatre');
+  assert.ok((await admission()).candidate >= saturatedLimit, 'the candidate limit must still be saturated after the CSV completes');
+  for (const operation of ['status', 'history']) {
+    const items = await fixture.read(base, operation, { limit: 50 });
+    const draining = items.find(row => row.source_ref === 'ci-vertical-cantieri' && row.job_ref === drainingRun);
+    const csv = items.find(row => row.source_ref === verticalReturnCsvSource && row.job_ref === bridgeCsv.run_id);
+    assert.equal(draining?.run_state, 'DRAINING', operation + ': Cantieri persisted drain projection');
+    assert.equal(draining.runState, 'DRAINING', operation + ': Cantieri operational drain projection');
+    assert.equal(csv?.run_state, 'SUCCEEDED', operation + ': independent CSV completion');
+    assert.equal(csv.udpHandoffConfirmed, true, operation + ': independent CSV receipt');
+  }
   await docker('stop', '-t', '35', running);
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '1',
@@ -609,7 +621,7 @@ try {
 
   await docker('stop', '-t', '35', running);
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
-  console.log('PASS: V25 admitted an independent CSV at the global limit with vertical drains, and V30 resumed with the saved identities.');
+  console.log('PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V30 resumed the saved handoff.');
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);

@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       predecessor:
-        description: 'Predecessor commit SHA (defaults to pre-train main, schema V25)'
+        description: 'Predecessor commit SHA (defaults to the Ingestion V25 bridge)'
         type: string
         required: false
 permissions: {contents: read}
@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Verify V25 return, vertical isolation, and candidate migration restart
         env:
-          PREDECESSOR: ${{ inputs.predecessor || '38f80648a4da181d48d26c1bc6babf4a92b6ed27' }}
+          PREDECESSOR: ${{ inputs.predecessor || '4c9d3c49076f73ab2c0458bc685bb38daa452c57' }}
           OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
