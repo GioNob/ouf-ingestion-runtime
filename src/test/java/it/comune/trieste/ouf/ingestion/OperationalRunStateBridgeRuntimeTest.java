@@ -49,7 +49,15 @@ class OperationalRunStateBridgeRuntimeTest {
     var active = verticalSchedule("vertical-active",90);
     var csv = schedule("csv","DISABLED",60);
     var future = schedule("future","ACTIVE",60);
-    UUID drainingRun = run(drain,"VERTICAL_DRAINING");
+    UUID drainingRun = run(drain,"RUNNING");
+    sql.sql("""
+      insert into ouf_ingestion.runtime_configuration_snapshot
+        (snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json)
+      select gen_random_uuid(),:run,'bundle','1','checksum',discovered_bundle || '{"acquisitionMode":"PULL"}'::jsonb
+      from ouf_ingestion.ing_schedule where schedule_id=:schedule
+      """).param("run",drainingRun).param("schedule",drain.id()).update();
+    sql.sql("update ouf_ingestion.ing_run set state='DRAINING' where run_id=:run")
+      .param("run",drainingRun).update();
     UUID activeRun = run(active,"RUNNING");
     UUID csvRun = run(csv,"SUCCEEDED");
     UUID unknownRun = run(future,"FUTURE_RUN_STATE");

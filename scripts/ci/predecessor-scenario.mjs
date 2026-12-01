@@ -318,6 +318,7 @@ try {
   fixture.holdAck = true;
   const fourth = fixture.publish(6, 'Archive');
   const held = await record(fourth, 'FAILED_RETRYABLE');
+  assert.equal(held.last_error_code, 'ING_EXECUTION_GATEWAY_503');
   assert.match(held.run_id, /^[0-9a-f-]{36}$/);
   // Advance only the CI fixture's existing timer. The predecessor must detect exhaustion and write the pause itself.
   await sql(`update handoff_outbox set delivery_started_at=clock_timestamp()-interval '25 hours'
@@ -486,7 +487,7 @@ try {
   const pendingDelivery = await waitFor('UDP declines the new Cantieri handoff', () =>
     fixture.verticalReturnAttempts.find(attempt => attempt.status === 503));
   const cantieriDelivery = async () => JSON.parse(await sql(`select row_to_json(saved) from (
-    select d.owner_run, d.attempts, d.started_at, d.receipt_ref, d.lease_id, d.stop_code,
+    select d.owner_run, d.attempts, d.started_at, d.retry_at, d.receipt_ref, d.lease_id, d.stop_code,
            r.state as run_state, p.state as partition_state
     from api_delivery d join ing_run r on r.run_id=d.owner_run join ing_partition p on p.run_id=r.run_id
     where d.handoff_id='${pendingDelivery.handoffId}') saved`));
@@ -494,6 +495,7 @@ try {
     const saved = await cantieriDelivery();
     return saved.run_state === 'VERTICAL_DRAINING' && saved.partition_state === 'DRAINING'
       && saved.attempts > 0 && saved.receipt_ref === null && saved.lease_id === null && saved.stop_code === null
+      && Date.parse(saved.retry_at) - Date.parse(saved.started_at) >= 15000
       && saved.owner_run;
   });
   const drainingHistory = (await fixture.read(base, 'history', { sourceId: 'ci-vertical-cantieri' }))
@@ -650,7 +652,13 @@ try {
   for (const query of [
     'select version, success from flyway_schema_history where version is not null order by installed_rank desc limit 1',
     'select state, failure_code from ing_run order by created_at limit 10',
-    'select state, attempts, last_error_code from handoff_outbox order by created_at limit 10',
+    'select state, attempts, last_error_code, delivery_stop_reason from handoff_outbox order by created_at limit 10',
+    `select r.state, p.state, s.snapshot_json->>'acquisitionMode' as snapshot_mode,
+       s.snapshot_json#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}' as execution_mode,
+       d.attempts, d.retry_at, d.lease_id is not null as leased, d.stop_code, d.receipt_ref is not null as received
+     from api_delivery d join ing_run r on r.run_id=d.owner_run join ing_partition p on p.run_id=r.run_id
+     join runtime_configuration_snapshot s on s.run_id=r.run_id
+     where r.source_id='ci-vertical-cantieri' order by d.sequence_no desc limit 5`,
   ]) {
     const facts = await sql(query).catch(() => 'unavailable');
     console.error(query + '\n' + facts);

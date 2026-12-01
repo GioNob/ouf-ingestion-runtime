@@ -46,10 +46,18 @@ ALTER TABLE ouf_ingestion.ing_run ADD CONSTRAINT ing_run_state_check
   CHECK (state IN ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING',
     'SUCCEEDED','COMPLETED_WITH_WARNINGS','FAILED','PAUSED','ABORTED'));
 
+-- Published runs pin the PULL bundle before the worker maps it to its execution mode.
+CREATE FUNCTION ouf_ingestion.is_vertical_execution_snapshot(snapshot jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT snapshot->>'acquisitionMode' = 'VERTICAL_SOURCE_V1'
+    OR (snapshot->>'acquisitionMode' = 'PULL' AND
+      snapshot#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}' = 'VERTICAL_SOURCE_V1')
+$$;
+
 CREATE FUNCTION ouf_ingestion.isolate_vertical_run_drain() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF EXISTS (SELECT 1 FROM ouf_ingestion.runtime_configuration_snapshot
-    WHERE run_id = NEW.run_id AND snapshot_json->>'acquisitionMode' = 'VERTICAL_SOURCE_V1')
+    WHERE run_id = NEW.run_id AND ouf_ingestion.is_vertical_execution_snapshot(snapshot_json))
   THEN
     NEW.state := 'VERTICAL_DRAINING';
   END IF;
@@ -83,7 +91,7 @@ $$;
 
 UPDATE ouf_ingestion.ing_run r SET state = 'VERTICAL_DRAINING'
 FROM ouf_ingestion.runtime_configuration_snapshot s
-WHERE r.run_id = s.run_id AND r.state = 'DRAINING' AND s.snapshot_json->>'acquisitionMode' = 'VERTICAL_SOURCE_V1';
+WHERE r.run_id = s.run_id AND r.state = 'DRAINING' AND ouf_ingestion.is_vertical_execution_snapshot(s.snapshot_json);
 
 -- Keep the existing pause and partition resume state for both delivery lanes.
 CREATE OR REPLACE FUNCTION ouf_ingestion.block_handoff(target uuid) RETURNS void LANGUAGE plpgsql AS $$
