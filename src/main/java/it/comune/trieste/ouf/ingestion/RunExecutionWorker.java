@@ -28,6 +28,7 @@ public final class RunExecutionWorker {
       ExecutionBundle snapshot=runs.bundle(claim.runId());
       if(claim.publicationRetry())verifyRetry.accept(snapshot);
       ExecutionBundle bundle=PublishedExecutionMapper.map(snapshot);
+      if(bundle.configuration().containsKey(RowProvenance.MAPPINGS))pipeline.validateConfiguration(bundle);
       AdapterSpi adapter=adapters.resolve(bundle);
       verifyAdapter(adapter,bundle);
       boolean exhausted=false;

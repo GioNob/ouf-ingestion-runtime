@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ouf.trieste.it/contracts/common/property-provenance-v1.json",
+  "title": "propertyProvenance v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "row"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "row": { "$ref": "#/$defs/evidence" }
+  },
+  "$defs": {
+    "sourceField": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "evidence": {
+      "type": "object",
+      "description": "Ambito ROW. Il riferimento alla risorsa e la data civile di consultazione sono metadati distinti per una futura proiezione DCAT-AP_IT con provenienza PROV.",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "sourceUrl": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "sourceField"],
+          "properties": {
+            "value": { "type": "string", "minLength": 1, "maxLength": 2048, "format": "ouf-source-url" },
+            "sourceField": { "$ref": "#/$defs/sourceField" }
+          }
+        },
+        "consultedOn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value", "sourceField"],
+          "properties": {
+            "value": {
+              "type": "string",
+              "format": "date",
+              "minLength": 10,
+              "maxLength": 10,
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "sourceField": { "$ref": "#/$defs/sourceField" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -59,19 +59,25 @@ public class DurablePipelineRepository {
   /** Claim transaction ends before the remote call. SKIP LOCKED supports competing workers. */
   @Transactional
   public Optional<ClaimedHandoff> claim(String worker,Duration lease){
+    return claim(worker,lease,false);
+  }
+
+  @Transactional
+  public Optional<ClaimedHandoff> claim(String worker,Duration lease,boolean rowDeliveryEnabled){
     var rows=sql.sql("""
       select h.handoff_id,h.run_id,h.delivery_session_id,
              %s as superseded,
              %s as expired
       from ouf_ingestion.handoff_outbox h join ouf_ingestion.ing_run r using(run_id)
-      join ouf_ingestion.handoff_budget b using(handoff_id)
+      join ouf_ingestion.handoff_delivery_budget b using(handoff_id)
       where %s
+        and (:rowEnabled or not jsonb_exists(h.payload_json, 'propertyProvenance'))
         and ((h.state in ('READY','FAILED_RETRYABLE') and (h.next_attempt_at<=clock_timestamp() or b.deadline<=clock_timestamp()))
           or (h.state='DELIVERING' and h.lease_until<=clock_timestamp()))
         and %s
       order by h.next_attempt_at,h.created_at,h.handoff_id limit 1 for update of r,h skip locked
       """.formatted(RecoveryPredicates.DELIVERY_SUPERSEDED,RecoveryPredicates.DELIVERY_EXPIRED,
-        RecoveryPredicates.DELIVERY_LANE,RecoveryPredicates.DELIVERY_HEAD)).query().listOfRows();
+        RecoveryPredicates.DELIVERY_LANE,RecoveryPredicates.DELIVERY_HEAD)).param("rowEnabled",rowDeliveryEnabled).query().listOfRows();
     if(rows.isEmpty())return Optional.empty();
     var row=rows.getFirst(); UUID id=(UUID)row.get("handoff_id");
     UUID session=(UUID)row.get("delivery_session_id");
@@ -92,7 +98,7 @@ public class DurablePipelineRepository {
       update ouf_ingestion.handoff_outbox set state='DELIVERING',lease_owner=:w,
         delivery_started_at=coalesce(delivery_started_at,clock_timestamp()),
         lease_until=least(clock_timestamp()+(:ms * interval '1 millisecond'),
-                          coalesce((select deadline from ouf_ingestion.handoff_budget where handoff_id=:h),clock_timestamp()+interval '24 hours')),
+                          coalesce((select deadline from ouf_ingestion.handoff_delivery_budget where handoff_id=:h),clock_timestamp()+interval '24 hours')),
         attempts=attempts+1 where handoff_id=:h returning handoff_id,payload_json::text,idempotency_key,attempts
       """).param("h",id).param("w",worker).param("ms",lease.toMillis())
       .query((rs,n)->new ClaimedHandoff(rs.getObject(1,UUID.class),decode(rs.getString(2)),rs.getString(3),rs.getInt(4))).optional();
@@ -152,7 +158,7 @@ public class DurablePipelineRepository {
             then 'ING_HANDOFF_BUDGET_EXHAUSTED' end,
         last_error_code=:c,next_attempt_at=case when :ms>3155760000000 then 'infinity'::timestamptz else clock_timestamp()+(:ms * interval '1 millisecond') end,
         lease_owner=null,lease_until=null
-      from ouf_ingestion.handoff_budget b where b.handoff_id=:h and handoff_outbox.handoff_id=b.handoff_id
+      from ouf_ingestion.handoff_delivery_budget b where b.handoff_id=:h and handoff_outbox.handoff_id=b.handoff_id
         and state='DELIVERING' and lease_owner=:w and lease_until>clock_timestamp()
       returning run_id,state
       """).param("terminal",terminal).param("c",safeCode).param("ms",delay.getSeconds()>3155760000L?3155760000001L:delay.toMillis())

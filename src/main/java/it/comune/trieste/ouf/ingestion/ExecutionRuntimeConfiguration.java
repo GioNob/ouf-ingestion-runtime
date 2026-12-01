@@ -1,6 +1,8 @@
 package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.*;
 
@@ -16,7 +18,9 @@ public class ExecutionRuntimeConfiguration {
       default -> throw new IllegalArgumentException("ING_ADAPTER_MODE_UNSUPPORTED");
     };
   }
-  @Bean CanonicalRecordPipeline executionPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,ExecutionGatewayClient gateway){return new CanonicalRecordPipeline(json,contracts,durable,quarantine,gateway);}
+  @Bean CanonicalRecordPipeline executionPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,ExecutionGatewayClient gateway){
+    return new CanonicalRecordPipeline(json,contracts,durable,quarantine,gateway,Clock.systemUTC());
+  }
   @Bean RunExecutionWorker executionWorker(RunExecutionRepository runs,RuntimePorts.AdapterResolver adapters,CanonicalRecordPipeline pipeline,SchemaSurveillanceService schemas,RunStateRepository health,
       org.springframework.beans.factory.ObjectProvider<PublicationGatewayClient> publications){
     return new RunExecutionWorker(runs,adapters,pipeline,schemas,health,snapshot->{
@@ -25,5 +29,8 @@ public class ExecutionRuntimeConfiguration {
       gateway.verifyForRetry(snapshot);
     });
   }
-  @Bean OutboxDispatcher executionDispatcher(DurablePipelineRepository repository,ExecutionGatewayClient gateway,IngestionMetrics metrics){return new OutboxDispatcher(repository,gateway,metrics);}
+  @Bean OutboxDispatcher executionDispatcher(DurablePipelineRepository repository,ExecutionGatewayClient gateway,IngestionMetrics metrics,
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
+    return new OutboxDispatcher(repository,gateway,metrics,rowDeliveryEnabled);
+  }
 }

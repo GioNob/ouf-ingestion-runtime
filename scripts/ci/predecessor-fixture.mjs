@@ -11,6 +11,11 @@ export const geometryProperty = 'https://example.test/geometry';
 export const conceptProperty = 'https://example.test/place-type';
 export const coordinates = ['13.77012345678901234567', '45.65012345678901234567'];
 export const concept = 'https://example.test/concept/station';
+export const rowEvidence = {
+  sourceUrl: { value: 'https://example.test/fonti/stazione', sourceField: 'fonte_struttura' },
+  consultedOn: { value: '2026-11-26', sourceField: 'data_consultazione' },
+};
+const rowPath = '/rc3/row/v1/handoff';
 const tenant = 'tenant-a';
 const scope = 'ingestion.operations.read';
 const semantic = { semanticId: 'core', semanticVersion: '1', revisionId: randomUUID(), publicationSetId: randomUUID() };
@@ -27,7 +32,7 @@ const map = {
 };
 map.valueMapRef = map.semanticId + '@' + map.publicationSetId;
 
-function publication(sequence, value, latitude) {
+function publication(sequence, value, latitude, row, sourceId) {
   const columns = ['id', 'name'];
   const cells = [sequence, value];
   const mappings = [{ sourceField: 'name', targetPropertyIri: property, transform: 'IDENTITY' }];
@@ -42,6 +47,10 @@ function publication(sequence, value, latitude) {
       transformParams: { valueMapRef: map.valueMapRef } });
     bindings.push(map);
   }
+  if (row) {
+    columns.push(row.sourceUrl.sourceField, row.consultedOn.sourceField);
+    cells.push(row.sourceUrl.value, row.consultedOn.value);
+  }
   const csv = Buffer.from(`${columns.join(';')}\n${cells.join(';')}\n`);
   const ref = `object://files/approved-${sequence}.csv`;
   const execution = {
@@ -51,22 +60,26 @@ function publication(sequence, value, latitude) {
     expectedSize: csv.length, maxRows: 100, maxColumns: 20, maxCellChars: 1000,
   };
   const bundle = {
-    bundleId: 'bundle-' + source, bundleVersion: String(sequence), status: 'ACTIVE',
-    source: { sourceId: source, sourceKind: 'INTERNAL_MANAGED', acquisitionMode: 'MANAGED' },
+    bundleId: 'bundle-' + sourceId, bundleVersion: String(sequence), status: 'ACTIVE',
+    source: { sourceId, sourceKind: 'INTERNAL_MANAGED', acquisitionMode: 'MANAGED' },
     createdFromOnboardingVersion: randomUUID(), syncProfile: {},
     semanticRefs: bindings.map(pin => pin.semanticId + '@' + pin.semanticVersion), semanticReferenceBindings: bindings,
     extractionProfile: { runtime: { execution, stagingRef: ref, contentHash: 'sha256:' + digest(csv), csvDelimiter: ';' },
       projection: { PLACE: columns } },
-    semanticMapping: { sourceType: { sourceId: source, typeCode: 'PLACE' },
+    semanticMapping: { sourceType: { sourceId, typeCode: 'PLACE' },
       propertyMappings: mappings },
     sourceObjectIdentityPolicy: { strategy: 'NATIVE_KEY', sourceFields: ['id'] },
     changeRepresentationProfile: { mode: 'FULL_SNAPSHOT' },
     dataAccessPolicies: mappings.map(m => ({ target: m.targetPropertyIri, label: 'OPEN', scope: 'PROPERTY' })),
   };
+  if (row) bundle.provenanceMappings = [
+    { sourceField: row.sourceUrl.sourceField, type: 'SOURCE_URL', target: 'ROW' },
+    { sourceField: row.consultedOn.sourceField, type: 'CONSULTED_ON', target: 'ROW' },
+  ];
   // PublishedActivation hashes sorted map keys, preserving array order.
   bundle.checksum = 'sha256:' + digest(JSON.stringify(bundle, sorted));
   return { csv, ref, envelope: { publicationId: randomUUID(), publicationSequence: sequence, tenantId: tenant,
-    sourceId: source, sourceStatus: 'ENABLED', onboardingVersionId: bundle.createdFromOnboardingVersion,
+    sourceId, sourceStatus: 'ENABLED', onboardingVersionId: bundle.createdFromOnboardingVersion,
     checksum: bundle.checksum, bundle } };
 }
 
@@ -88,8 +101,10 @@ export async function startFixture(dir) {
   let current;
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
-    publish(sequence, value, latitude) {
-      current = publication(sequence, value, latitude);
+    normalizedObjects: new Map(), acceptedHandoffs: new Map(), holdObjectRead: false, objectReads: 0,
+    rowRoute: 'compatible', rowAttempts: [], dropRowReceipt: false,
+    publish(sequence, value, latitude, row, sourceId = source) {
+      current = publication(sequence, value, latitude, row, sourceId);
       return current.envelope.publicationId;
     },
   };
@@ -101,10 +116,13 @@ export async function startFixture(dir) {
     }
     try {
       if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
+      if (req.method === 'OPTIONS' && url.pathname === rowPath)
+        return reply(fixture.rowRoute === 'compatible' ? 200 : 503, {});
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
         if (url.pathname === publications) return reply(200, { items: current ? [current.envelope] : [], nextAfter: '' });
-        if (current && url.pathname === publications + '/' + source + '/active') return reply(200, current.envelope);
+        if (current && url.pathname === publications + '/' + current.envelope.sourceId + '/active')
+          return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));
           assert.ok(pin);
@@ -114,8 +132,14 @@ export async function startFixture(dir) {
               artifact_type: 'VALUE_MAP', definition: pin.definition, definitionSha256: pin.definitionSha256,
             }) });
         }
-        if (current && url.pathname === '/internal/object-storage/v1/content' && url.searchParams.get('ref') === current.ref)
+        if (current && url.pathname === '/internal/object-storage/v1/content' && url.searchParams.get('ref') === current.ref) {
+          fixture.objectReads++;
+          if (fixture.holdObjectRead) {
+            res.setHeader('Retry-After', '30');
+            return reply(503, {});
+          }
           return reply(200, current.csv);
+        }
       }
       if (req.method === 'POST') {
         const chunks = [];
@@ -148,16 +172,45 @@ export async function startFixture(dir) {
           }
           const objectRef = 'lake:' + body.idempotencyKey;
           if (body.zone === 'RAW') fixture.rawObjects.set(objectRef, JSON.parse(content));
+          if (body.zone === 'NORMALIZED') fixture.normalizedObjects.set(body.runId, JSON.parse(content));
           return reply(201, { durable: true, contentHash: hash, objectRef });
         }
         if (url.pathname === '/api/internal/v1/handoffs') {
+          assert.equal(Object.hasOwn(body, 'propertyProvenance'), false, 'ROW reached legacy intake');
           fixture.deliveries.push(body);
           fixture.deliveryBodies.push(bodyText);
+          if (!fixture.holdAck) {
+            const accepted = fixture.acceptedHandoffs.get(body.handoffId);
+            if (accepted) assert.equal(bodyText, accepted);
+            else fixture.acceptedHandoffs.set(body.handoffId, bodyText);
+          }
           if (fixture.holdAck) {
             res.setHeader('Retry-After', '30');
             return reply(503, {});
           }
           return reply(201, { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId });
+        }
+        if (url.pathname === rowPath) {
+          assert.equal(body.propertyProvenance?.version, 1);
+          assert.ok(body.propertyProvenance.row);
+          assert.ok(req.headers['idempotency-key']);
+          fixture.rowAttempts.push({ handoffId: body.handoffId, bodyText,
+            key: req.headers['idempotency-key'], route: fixture.rowRoute });
+          if (fixture.rowRoute !== 'compatible') {
+            res.setHeader('Retry-After', '15');
+            return reply(fixture.rowRoute === 'missing' ? 404 : 503, {});
+          }
+          const accepted = fixture.acceptedHandoffs.get(body.handoffId);
+          if (accepted) assert.equal(bodyText, accepted);
+          else fixture.acceptedHandoffs.set(body.handoffId, bodyText);
+          const receipt = { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId };
+          if (fixture.dropRowReceipt) {
+            fixture.dropRowReceipt = false;
+            const encoded = JSON.stringify(receipt);
+            res.writeHead(201, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(encoded) });
+            return res.write(encoded.slice(0, 1), () => res.destroy());
+          }
+          return reply(201, receipt);
         }
       }
       reply(404, {});
@@ -167,10 +220,18 @@ export async function startFixture(dir) {
     }
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
   fixture.close = () => server.close();
+  fixture.verifyRowCapability = async () => {
+    const response = await fetch(origin + rowPath, {
+      method: 'OPTIONS', headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+    });
+    await response.arrayBuffer();
+    return response.ok;
+  };
   fixture.args = [
     '--ouf.ingestion.activation.enabled=true', '--ouf.ingestion.execution.enabled=true',
-    '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + server.address().port,
+    '--ouf.ingestion.activation.gateway-url=' + origin,
     '--ouf.ingestion.activation.token-file=/fixture/token', '--ouf.ingestion.activation.tenant-id=' + tenant,
     '--ouf.ingestion.activation.poll-ms=500', '--ouf.ingestion.execution.poll-delay-ms=500',
     '--ouf.ingestion.gateway-read.enabled=true', '--ouf.ingestion.gateway-read.issuer=' + issuer,
