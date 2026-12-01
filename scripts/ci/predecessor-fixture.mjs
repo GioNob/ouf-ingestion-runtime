@@ -131,7 +131,7 @@ export async function startFixture(dir) {
       current = publication(sequence, value, latitude, row, sourceId);
       return current.envelope.publicationId;
     },
-    publishVertical(collection = 'edicole') {
+    publishVertical(collection = 'edicole', pollInterval = 'PT1M') {
       const sourceId = collection === 'edicole' ? 'ci-vertical' : 'ci-vertical-' + collection;
       const envelope = publication(5, 'Library').envelope;
       const b = envelope.bundle;
@@ -139,7 +139,7 @@ export async function startFixture(dir) {
       envelope.sourceId = b.source.sourceId = b.semanticMapping.sourceType.sourceId = sourceId;
       Object.assign(b.source, { sourceKind: 'EXTERNAL_API', acquisitionMode: 'PULL' });
       b.bindingRef = 'gateway://sources/ci';
-      b.syncProfile = { pollInterval: 'PT1M', bootstrap: 'FULL_SNAPSHOT', incremental: 'CHANGE_TOKEN', pageSize: 10,
+      b.syncProfile = { pollInterval, bootstrap: 'FULL_SNAPSHOT', incremental: 'CHANGE_TOKEN', pageSize: 10,
         retryBackoffSeconds: 5, operationalPolicy: { timeZone: 'UTC', misfireToleranceSeconds: 60, sourceTimeoutSeconds: 20,
           maxRetryAttempts: 10, maxRetryElapsedSeconds: 3600, incidentDedupWindowSeconds: 300, operationalRetentionDays: 30,
           operationalVisibilityClass: 'TENANT_OPERATIONAL' } };

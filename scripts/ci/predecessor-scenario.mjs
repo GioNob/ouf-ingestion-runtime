@@ -409,7 +409,14 @@ try {
     '-v', fixtureDir + '/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro', 'apache/apisix:3.18.0-debian');
   await start('vertical');
   const vertical = fixture.publishVertical();
-  const cantieri = fixture.publishVertical('cantieri');
+  // Drive Cantieri's later slots explicitly. Status shows the latest run of the current publication.
+  const cantieri = fixture.publishVertical('cantieri', 'PT1H');
+  const makeVerticalSlotDue = async publication => {
+    assert.equal(await sql(`update ing_schedule set next_run_at=clock_timestamp()
+      where publication_id='${publication}' and state='VERTICAL_ACTIVE' and publication_enabled
+        and lease_owner is null and isfinite(next_run_at) and next_run_at>clock_timestamp()
+      returning 'due'`, false), 'due');
+  };
   await waitFor('Both publications are scheduled as disabled before THS confirmation', async () =>
     await sql("select count(*) from ing_schedule where source_id like 'ci-vertical%' and state='DISABLED'") === '2');
   assert.equal(await sql("select count(*) from ing_run where source_id like 'ci-vertical%'"), '0');
@@ -431,6 +438,7 @@ try {
   await waitFor('Cantieri confirms its own first run', async () =>
     (await firstRun('ci-vertical-cantieri', cantieri)).reasonCode === 'SOURCE_API_TIME_ZERO_COMPLETE');
   fixture.verticalDelta();
+  await makeVerticalSlotDue(cantieri);
   await waitFor('Cantieri keeps advancing while Edicole freezes before its changed page', async () =>
     (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
       where c.source_id='ci-vertical' and c.confirmed_cursor='after-library' and c.block_code='SCHEMA_CHANGED'
@@ -466,12 +474,21 @@ try {
   assert.equal(lifecycle.at(-1).signal.reason, 'REVISION_ACTIVATED');
   assert.equal(await sql(`select owner_notice_id from api_schema_notice where incident_key='${blocked.incidentKey}'`),
     lifecycle[0].receipt.noticeId);
+  // Discover the separate slot before injecting the return faults, but admit its
+  // first run only once Cantieri is draining. Keep the following slot in the future.
+  const dueVertical = fixture.publishVertical('slot', 'PT1H');
+  await waitFor('The separate publication is discovered before its confirmation', async () =>
+    await sql(`select count(*) from ing_schedule where publication_id='${dueVertical}'
+      and state='DISABLED' and not publication_enabled`) === '1');
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '0');
+
   const pendingVertical = fixture.publishVertical('pending');
   fixture.holdSchemaNotice = true;
   fixture.changeEdicoleSchemaBeforeReturn();
   fixture.holdVerticalAck = true;
   fixture.cantieriSchemaChanged = true;
   fixture.appendCantieriReturnDelta();
+  await makeVerticalSlotDue(cantieri);
   const retryingNotice = await waitFor('Candidate persists a retryable notice while both confirmed collections stay active', async () => {
     const failed = fixture.schemaNotices.find(n => n.status === 503 && n.signal.state === 'OPEN'
       && n.signal.incidentKey.includes(':ci-vertical:'));
@@ -503,9 +520,8 @@ try {
   assert.equal(drainingHistory?.run_state, 'DRAINING');
   assert.equal(drainingHistory?.runState, 'DRAINING');
 
-  const dueVertical = fixture.publishVertical('slot');
   fixture.confirmVertical('slot');
-  await waitFor('A separate publication completes its confirmed first run', async () =>
+  await waitFor('A separate publication completes its confirmed first run while Cantieri drains', async () =>
     await sql(`select z.run_id from api_time_zero z join ing_run r using(run_id)
       where z.publication_id='${dueVertical}' and z.receipt_id is not null and z.completed_at is not null and r.state='SUCCEEDED'`));
   await docker('stop', '-t', '35', running);
@@ -520,6 +536,8 @@ try {
     select count(*) from completed;
     rollback`, false);
   assert.deepEqual(guardedCompletions.split(/\r?\n/), ['0', '0'], 'V30 must protect both the partition and the run without a receipt');
+  // Set a due time with the candidate stopped. Both images still have to honor the saved slot.
+  await makeVerticalSlotDue(dueVertical);
   const dueSlot = async () => JSON.parse(await sql(`select row_to_json(slot) from (
     select next_run_at, last_dispatched_at, lease_owner, lease_until, state, publication_enabled
     from ing_schedule where publication_id='${dueVertical}') slot`));
@@ -557,7 +575,7 @@ try {
   await waitFor('V25 rediscovers the upstream publication without admitting it', async () =>
     await sql(`select count(*) from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED'
       and not publication_enabled and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
-  await waitFor('The confirmed vertical slot becomes due under V25 with fresh discovery', async () =>
+  await waitFor('V25 rediscovers the due confirmed vertical slot', async () =>
     await sql(`select count(*) from ing_schedule where publication_id='${dueVertical}'
       and '${savedSlot.next_run_at}'::timestamptz<=clock_timestamp()
       and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
@@ -606,6 +624,8 @@ try {
   assert.ok(resumedDelivery.attempts > savedDelivery.attempts);
   const accepted = fixture.verticalReturnAttempts.find(attempt => attempt.status === 201);
   assert.deepEqual(accepted, { ...pendingDelivery, status: 201 }, 'the resumed handoff changed its bytes or identity');
+  // Now let a fresh Cantieri run reconcile the accepted outcome and confirm the page.
+  await makeVerticalSlotDue(cantieri);
   const returnedNotice = await waitFor('Candidate resumes the saved notice and the independent collection advances', async () => {
     const incident = retryingNotice.signal.incidentKey;
     const delivered = fixture.schemaNotices.find(n => n.status === 200 && n.signal.incidentKey === incident);
@@ -652,7 +672,15 @@ try {
   for (const query of [
     'select version, success from flyway_schema_history where version is not null order by installed_rank desc limit 1',
     'select state, failure_code from ing_run order by created_at limit 10',
-    'select state, attempts, last_error_code, delivery_stop_reason from handoff_outbox order by created_at limit 10',
+    `select r.source_id, h.state, h.attempts, h.last_error_code, h.delivery_stop_reason
+      from handoff_outbox h join ing_run r using(run_id) order by h.created_at limit 10`,
+    `select s.source_id, s.state, s.publication_enabled, s.lease_owner is not null as leased,
+        s.next_run_at<=clock_timestamp() as due, z.receipt_id is not null as confirmed, z.completed_at is not null as completed,
+        r.state as run_state, r.failure_code, c.block_code
+      from ing_schedule s left join api_time_zero z using(tenant_id,source_id,publication_id)
+      left join ing_run r on r.run_id=z.run_id
+      left join api_cursor c on c.tenant_id=s.tenant_id and c.source_id=s.source_id
+      where s.source_id='ci-vertical-slot'`,
     `select r.state, p.state, s.snapshot_json->>'acquisitionMode' as snapshot_mode,
        s.snapshot_json#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}' as execution_mode,
        d.attempts, d.retry_at, d.lease_id is not null as leased, d.stop_code, d.receipt_ref is not null as received
