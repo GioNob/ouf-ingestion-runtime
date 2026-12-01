@@ -38,4 +38,8 @@ Le scritture passano dai worker di attivazione, acquisizione e consegna dell'imm
 
 La prova del 61g fotografa tutte le righe di `api_cursor`, `api_page`, `api_event`, `api_delivery`, `api_occurrence` e `api_schema_notice`, introdotte in V26, e di `api_time_zero`, introdotta in V28. V25 riscopre una pubblicazione senza conferma THS che resta disabilitata e completa una pubblicazione CSV indipendente. La CI confronta le fotografie e i contatori di chiamate verticali.
 
-Il candidato esercita la geometria di pagina V27, la conferma iniziale V28, gli esiti delta rev4 V29 e il ciclo dell'avviso V30 attraverso APISIX. Al riavvio consegna l'apertura sospesa con lo stesso payload ed esegue il delta della collezione indipendente dalla posizione salvata. Il flag di schema change è abilitato nella fixture. Le migrazioni rinumerate conservano i byte originali, compresi i commenti storici della pila.
+Il candidato esercita la geometria di pagina V27, la conferma iniziale V28, gli esiti delta rev4 V29 e il ciclo dell'avviso V30 attraverso APISIX. Il flag di schema change è abilitato nella fixture.
+
+La migrazione V30 conserva in `DRAINING` il run e la partizione finché una sua consegna verticale è priva di ricevuta. La fixture fa rispondere UDP con HTTP 503 e `Retry-After` e verifica che durante il ritorno restino invariati il run e il retry persistito. Al riavvio il candidato riconsegna lo stesso handoff con gli stessi byte, completa il run e conferma la pagina dopo l'esito UDP. Riprende anche l'apertura sospesa dell'avviso Edicole con il payload salvato.
+
+V30 rappresenta gli slot verticali attivi con lo stato `VERTICAL_ACTIVE`. La riscoperta V25 conserva questa rappresentazione e la data di pianificazione. La prova lascia maturare uno slot già confermato durante il ritorno, verifica che V25 completi il CSV senza prendere quello slot e controlla che il candidato crei un solo run per la data salvata.

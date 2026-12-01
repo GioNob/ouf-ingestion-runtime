@@ -109,7 +109,7 @@ export async function startFixture(dir) {
   let current;
   const vertical = new Map();
   const apiHandoffs = new Map();
-  const cursorTokens = ['after-library', 'after-delta', 'after-return'];
+  const cursorTokens = ['after-library', 'after-delta', 'after-return', 'after-probe'];
   const noticeIds = new Map();
   function activeVertical(collection) {
     const lane = vertical.get(collection);
@@ -119,6 +119,7 @@ export async function startFixture(dir) {
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
     holdSchemaNotice: false, schemaNotices: [], verticalFetches: 0,
+    holdVerticalAck: false, cantieriSchemaChanged: false, verticalReturnAttempts: [],
     normalizedObjects: new Map(), acceptedHandoffs: new Map(), holdObjectRead: false, objectReads: 0,
     rowRoute: 'compatible', rowAttempts: [], dropRowReceipt: false,
     publish(sequence, value, latitude, row, sourceId = source) {
@@ -194,10 +195,11 @@ export async function startFixture(dir) {
       lane.schemaVersion = 'v3';
       lane.journal.push([]);
     },
-    appendCantieriDeltaAfterReturn() {
+    appendCantieriReturnDelta() {
       const lane = activeVertical('cantieri');
       lane.journal.push([lane.journal[1].at(-1), { id: 'return', revision: 1, op: 'UPSERT',
         changedAt: '2026-11-24T10:02:00Z', properties: { id: 'return', name: 'After return' } }]);
+      lane.journal.push([]);
     },
   };
   const server = createServer(async (req, res) => {
@@ -231,11 +233,14 @@ export async function startFixture(dir) {
         if (url.pathname === publications) return reply(200, { items: [current?.envelope, ...envelopes].filter(Boolean), nextAfter: '' });
         const envelope = envelopes.find(row => url.pathname === publications + '/' + row.sourceId + '/active');
         if (envelope) return reply(200, envelope);
-        const handoff = url.pathname.startsWith('/api/internal/v1/handoffs/') && apiHandoffs.get(url.pathname.split('/').at(-1));
-        if (handoff) return reply(200, { handoff_id: handoff.handoffId, source_id: handoff.sourceIdentity.sourceId,
-          ingestion_run_id: handoff.ingestionRunId, outcome: handoff.operation === 'TOMBSTONE'
-            ? (handoff.sourceIdentity.sourceObjectId === 'new' && String(handoff.sourceIdentity.sourceRevision) === '3'
-              ? 'REVISION_ADVANCED' : 'RETIRED') : 'APPLIED' });
+        if (url.pathname.startsWith('/api/internal/v1/handoffs/api:')) {
+          const handoff = apiHandoffs.get(url.pathname.split('/').at(-1));
+          if (!handoff) return reply(404, { code: 'UDP_HANDOFF_NOT_FOUND' });
+          return reply(200, { handoff_id: handoff.handoffId, source_id: handoff.sourceIdentity.sourceId,
+            ingestion_run_id: handoff.ingestionRunId, outcome: handoff.operation === 'TOMBSTONE'
+              ? (handoff.sourceIdentity.sourceObjectId === 'new' && String(handoff.sourceIdentity.sourceRevision) === '3'
+                ? 'REVISION_ADVANCED' : 'RETIRED') : 'APPLIED' });
+        }
         if (current && url.pathname === publications + '/' + current.envelope.sourceId + '/active') return reply(200, current.envelope);
         if (url.pathname === '/api/semantic/v1/references:resolve') {
           const pin = current?.envelope.bundle.semanticReferenceBindings.find(p => p.semanticId === url.searchParams.get('semanticId'));
@@ -269,7 +274,15 @@ export async function startFixture(dir) {
           const lane = activeVertical(p.collection);
           assert.equal(body.bindingRef, lane.envelope.bundle.bindingRef);
           assert.notEqual(p.collection, 'pending', 'an unconfirmed publication reached the origin');
-          const { schemaVersion, fields, journal } = lane;
+          const { journal } = lane;
+          // The next page changes rendering after the held handoff has been admitted.
+          if (p.collection === 'cantieri' && fixture.cantieriSchemaChanged
+              && p.resource === 'ITEMS' && p.cursor === 'after-return') {
+            lane.returnSchemaObserved = true;
+          }
+          const changed = fixture.cantieriSchemaChanged && lane.returnSchemaObserved;
+          const schemaVersion = changed ? 'v2' : lane.schemaVersion;
+          const fields = changed ? changedFields : lane.fields;
           if (p.resource === 'SCHEMA') return reply(200, { collection: p.collection, schemaVersion,
             fieldsSha256: fieldsDigest(fields), fields });
           assert.equal(p.resource, 'ITEMS');
@@ -329,6 +342,15 @@ export async function startFixture(dir) {
         if (url.pathname === '/api/internal/v1/handoffs') {
           if (body.apiObservation) {
             assert.ok(Array.from(vertical.values()).some(lane => lane.envelope.sourceId === body.sourceIdentity.sourceId));
+            if (body.sourceIdentity.sourceId === 'ci-vertical-cantieri' && body.sourceIdentity.sourceObjectId === 'return') {
+              const status = fixture.holdVerticalAck ? 503 : 201;
+              assert.match(body.handoffId, /^api:[a-f0-9]{64}$/);
+              fixture.verticalReturnAttempts.push({ handoffId: body.handoffId, bodyText, status });
+              if (status === 503) {
+                res.setHeader('Retry-After', '15');
+                return reply(status, {});
+              }
+            }
             if (apiHandoffs.has(body.handoffId)) assert.deepEqual(body, apiHandoffs.get(body.handoffId));
             apiHandoffs.set(body.handoffId, body);
             return reply(201, { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId });

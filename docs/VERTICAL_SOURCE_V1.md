@@ -36,4 +36,4 @@ Il run che rileva un blocco terminale si mette in pausa con il codice. Gli slot 
 `ouf.ingestion.vertical.enabled=true` (registro della configurazione) solo con UDP compatibile (task-61i) e con le rotte Gateway del workload dell'Ingestion per `fetch` (task-61f), lettura degli esiti e avviso di schema.
 
 ## D-080
-V26 introduce le tabelle verticali. Il predecessore in esercizio ha schema V25 e rifiuta il profilo verticale al mapper. `predecessor-return` popola le tabelle verticali, torna al predecessore e confronta le righe prima di riavviare il candidato.
+V26 introduce le tabelle verticali. Il predecessore in esercizio ha schema V25. V30 esclude gli slot verticali dalla selezione V25 e mantiene in drenaggio run e partizioni con consegne verticali pendenti. `predecessor-return` verifica la ripresa della consegna e dello slot salvati dopo il ritorno. [Prova di ritorno](PREDECESSOR_RETURN.md)
