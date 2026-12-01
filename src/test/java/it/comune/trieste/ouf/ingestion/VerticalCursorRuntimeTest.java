@@ -450,6 +450,18 @@ class VerticalCursorRuntimeTest {
       .param("s",source).query(Integer.class).single()).isOne();
   }
 
+  @Test void activeVerticalScheduleProjectsBlockingIncidentForHumanReview(){
+    activations.reconcile(activation(UUID.randomUUID()));
+    UUID run=scheduleRun();
+    db.sql("select ouf_ingestion.block_handoff(:r)").param("r",run).query().singleRow();
+    var started=db.sql("select paused_at from ouf_ingestion.ing_run where run_id=:r")
+      .param("r",run).query(java.sql.Timestamp.class).single().toInstant();
+    assertThat(firstStatus()).containsEntry("schedule_state","VERTICAL_ACTIVE")
+      .containsEntry("scheduleRecoveryAction","HUMAN_SCHEDULE_REVIEW")
+      .containsEntry("scheduleDecisionDeadline",started.plus(Duration.ofHours(24)).toString())
+      .doesNotContainKey("scheduleRetryAt");
+  }
+
   private Map<String,Object> firstStatus(){
     return awareness.timeZero(source,publication,human()).getFirst();
   }

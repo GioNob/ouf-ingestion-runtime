@@ -54,7 +54,7 @@ final class OperationalRecovery {
     left join lateral (%s where r.state='PAUSED') f on true
     left join lateral (
       select min(coalesce(blocked.paused_at,blocked.created_at)) started_at
-      %s and s.state='ACTIVE'
+      %s and %s
     ) incident on true
     left join lateral (
       select least(
@@ -106,7 +106,7 @@ final class OperationalRecovery {
         and h.acked_at is not null) confirmed
       from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
     ) ack on true
-    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
+    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
       DELIVERY_HEAD, DELIVERY_SUPERSEDED,
       ACQUISITION_RETRY_AT, PENDING_LAKE_WRITE, SESSION_CAN_ATTEMPT, ACQUISITION_LANE,
       PENDING_LAKE_WRITE, BLOCKED_LAKE_WRITE, PARTITION_EXHAUSTED, ACQUISITION_RETRY_AT, PARTITION_DEADLINE,
@@ -240,7 +240,7 @@ final class OperationalRecovery {
         yield RecoveryAction.flag(row,"schedule_blocked") && row.get("publication_id") != null
           ? RecoveryAction.NEW_PUBLICATION_REQUIRED : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
       }
-      case "ACTIVE" -> {
+      case "ACTIVE", "VERTICAL_ACTIVE" -> {
         if (row.get("schedule_incident_at") != null) yield RecoveryAction.HUMAN_SCHEDULE_REVIEW;
         yield row.get("schedule_retry_at") != null ? RecoveryAction.AUTOMATIC_RETRY : RecoveryAction.NONE;
       }

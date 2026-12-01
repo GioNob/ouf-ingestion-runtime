@@ -81,7 +81,8 @@ final class RecoveryPredicates {
       select 1 from ouf_ingestion.ing_schedule s where %s)
     """.formatted(CURRENT_PUBLICATION);
 
-  static final String SCHEDULE_ACTIVE = "s.state in ('ACTIVE','VERTICAL_ACTIVE') and (not s.trigger_once or s.discovered_bundle is not null)";
+  static final String SCHEDULE_ACTIVE_STATE = "s.state in ('ACTIVE','VERTICAL_ACTIVE')";
+  static final String SCHEDULE_ACTIVE = SCHEDULE_ACTIVE_STATE + " and (not s.trigger_once or s.discovered_bundle is not null)";
   static final String SCHEDULE_NO_ACTIVE_RUN = """
     not exists(select 1 from ouf_ingestion.ing_run r where r.source_id=s.source_id
       and (r.state in ('READY','RUNNING') or (r.state in ('DRAINING','VERTICAL_DRAINING') and not exists(
