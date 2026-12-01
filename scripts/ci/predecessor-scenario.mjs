@@ -151,9 +151,10 @@ try {
 
   await start('new');
   const upgradedHistory = await history('new');
-  assert.deepEqual(upgradedHistory.slice(0, -1), oldHistory, 'candidate changed the predecessor migrations');
+  const rollbackMigrations = upgradedHistory.length - oldHistory.length;
+  assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the predecessor migrations');
   assert.equal(oldHistory.at(-1).version, '23');
-  assert.equal(upgradedHistory.at(-1).version, '24');
+  assert.equal(upgradedHistory.at(-1).version, '25');
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.dropLakeReceipt = true;
@@ -248,7 +249,7 @@ try {
   await docker('stop', '-t', '35', running);
 
   fixture.rowRoute = 'incompatible';
-  await start('old', true, 1);
+  await start('old', true, rollbackMigrations);
   assert.deepEqual(await history('new'), upgradedHistory, 'Flyway history changed on return');
   const third = fixture.publish(4, 'Museum', undefined, undefined, 'source-legacy-during-return');
   const afterReturn = await record(third, 'ACKED', 1);
@@ -301,7 +302,7 @@ try {
   console.log('PASS ING-03/04/05: dedicated retry, predecessor isolation, same payload after lost ACK, and new publication.');
 
   await docker('stop', '-t', '35', running);
-  await start('old', true, 1);
+  await start('old', true, rollbackMigrations);
   fixture.holdAck = true;
   const fourth = fixture.publish(6, 'Archive');
   const held = await record(fourth, 'FAILED_RETRYABLE');
@@ -309,7 +310,7 @@ try {
   // Advance only the CI fixture's existing timer. The predecessor must detect exhaustion and write the pause itself.
   await sql(`update handoff_outbox set delivery_started_at=clock_timestamp()-interval '25 hours'
     where run_id='${held.run_id}' and state='FAILED_RETRYABLE'`, false);
-  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted legacy handoff on V24', async () => {
+  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted legacy handoff on the upgraded schema', async () => {
     return await sql(`select floor(extract(epoch from r.paused_at+interval '24 hours')*1000)::bigint
       from ing_run r join handoff_outbox h using(run_id)
       where r.run_id='${held.run_id}' and r.state='PAUSED' and r.failure_code='ING_HANDOFF_BLOCKED'
@@ -334,23 +335,23 @@ try {
     firstDeadline ??= row.decisionDeadline;
     assert.equal(row.decisionDeadline, firstDeadline);
   }
-  console.log('PASS: predecessor pause on V24 has a stable decision deadline in status and history.');
+  console.log('PASS: predecessor pause has a stable decision deadline in status and history.');
 
   // Pause a different source before any lake/outbox effect, then give its retry to the predecessor.
   fixture.holdAck = false;
   fixture.holdObjectRead = true;
   const fifth = fixture.publish(7, 'Theatre', undefined, rowEvidence, 'source-row-retry');
-  const acquisition = async () => {
+  const acquisition = async publication => {
     const row = await sql(`select row_to_json(attempt) from (
       select r.state, r.failure_code, r.phase, p.checkpoint_json, p.lease_generation, p.retry_code,
         (select count(*) from handoff_outbox h where h.run_id=r.run_id) as handoffs,
         (select count(*) from lake_write_evidence e where e.run_id=r.run_id) as lake_writes
-      from ing_run r join ing_partition p using(run_id) where r.publication_id='${fifth}'
+      from ing_run r join ing_partition p using(run_id) where r.publication_id='${publication}'
     ) attempt`);
     return row ? JSON.parse(row) : {};
   };
   const waiting = await waitFor('Candidate durably defers ROW acquisition before staging a handoff', async () => {
-    const row = await acquisition();
+    const row = await acquisition(fifth);
     return row.state === 'RUNNING' && row.retry_code === 'ING_EXECUTION_GATEWAY_503' && row;
   });
   assert.equal(waiting.phase, 'MANAGED_ONCE');
@@ -360,9 +361,9 @@ try {
 
   fixture.holdObjectRead = false;
   const objectReads = fixture.objectReads;
-  await start('old', true, 1);
+  await start('old', true, rollbackMigrations);
   const fenced = await waitFor('Predecessor claims the ROW retry and pauses before acquisition', async () => {
-    const row = await acquisition();
+    const row = await acquisition(fifth);
     assert.equal(row.handoffs ?? 0, 0);
     assert.equal(row.lake_writes ?? 0, 0);
     return row.state === 'PAUSED' && row;
@@ -371,6 +372,21 @@ try {
   assert.ok(fenced.lease_generation > waiting.lease_generation);
   assert.deepEqual(fenced.checkpoint_json, waiting.checkpoint_json);
   assert.equal(fixture.objectReads, objectReads);
+
+  const legacyPosts = fixture.deliveries.length;
+  const rowPosts = fixture.rowAttempts.length;
+  const duringRollback = fixture.publish(8, 'Gallery', undefined, rowEvidence, 'source-row-first-seen-on-rollback');
+  const freshFence = await waitFor('Predecessor pauses a newly discovered ROW publication before acquisition', async () => {
+    const row = await acquisition(duringRollback);
+    assert.equal(fixture.objectReads, objectReads);
+    assert.equal(row.handoffs ?? 0, 0);
+    assert.equal(row.lake_writes ?? 0, 0);
+    return row.state === 'PAUSED' && row;
+  });
+  assert.equal(freshFence.failure_code, 'ING_EXECUTION_PROFILE_INVALID');
+  assert.equal(freshFence.phase, 'MANAGED_ONCE');
+  assert.equal(fixture.deliveries.length, legacyPosts);
+  assert.equal(fixture.rowAttempts.length, rowPosts);
   await docker('stop', '-t', '35', running);
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);

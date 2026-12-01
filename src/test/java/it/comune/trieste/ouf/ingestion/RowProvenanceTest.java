@@ -119,6 +119,9 @@ class RowProvenanceTest {
       "https://example.test/p#%2563ode%253Dsegnaposto",
       "https://example.test/p?code_verifier=segnaposto",
       "https://example.test/p?authorization_code=segnaposto",
+      "https://example.test/p?authorization_code[0]=segnaposto",
+      "https://example.test/p?authorization_code%5B0%5D=segnaposto",
+      "https://example.test/p?authorization_code%255B0%255D=segnaposto",
       "https://example.test/p#%2561uthorization%255Fcode%253Dsegnaposto",
       "https://example.test/p?authorization_code=%ZZ"
   })

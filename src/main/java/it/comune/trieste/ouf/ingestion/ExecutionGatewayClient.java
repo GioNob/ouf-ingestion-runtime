@@ -149,6 +149,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     try{response=pending.get(12,TimeUnit.SECONDS);}
     catch(InterruptedException interrupted){
       pending.cancel(true);Thread.currentThread().interrupt();
+      if(row)throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       throw failure("ING_EXECUTION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);
     }catch(TimeoutException|ExecutionException e){
       pending.cancel(true);

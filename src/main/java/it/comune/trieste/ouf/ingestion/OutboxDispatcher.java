@@ -27,7 +27,13 @@ public class OutboxDispatcher {
       var cause=RunCoordinator.classify(failure);
       boolean retry=cause.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
       String code=cause.code();
-      repository.retry(h.handoffId(),owner,code,Duration.ofSeconds(RetryPolicy.delay(h.attempts(),0,cause.retryAfter())),!retry);
+      // Let the durable retry update acquire a database connection before restoring the worker's interrupt.
+      boolean interrupted="ING_ROW_ACK_UNCONFIRMED".equals(code)&&Thread.interrupted();
+      try {
+        repository.retry(h.handoffId(),owner,code,Duration.ofSeconds(RetryPolicy.delay(h.attempts(),0,cause.retryAfter())),!retry);
+      } finally {
+        if(interrupted)Thread.currentThread().interrupt();
+      }
       metrics.handoff(retry?"retry":"blocked");safeLog(h.handoffId(),code);return true;
     }
     repository.acknowledge(h.handoffId(),owner,receipt.reference());metrics.handoff("acked");return true;

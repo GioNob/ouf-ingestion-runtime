@@ -6,8 +6,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -120,6 +125,73 @@ class ExecutionGatewayClientTest {
       assertThat(requests).containsExactly("/rc3/row/v1/handoff");
       assertThat(keys).containsExactly(key);
     } finally {server.stop(0);}
+  }
+
+  @Test void interruptedRowAckIsRetriedWithTheSameRequest() throws Exception {
+    Path token=directory.resolve("token");
+    Files.writeString(token,"fixture-token");
+    var json=new ObjectMapper();
+    UUID handoff=UUID.randomUUID();
+    var payload=rowPayload(handoff);
+    String key="fixture-"+handoff;
+    String receiptRef="udp://handoffs/"+handoff;
+    var accepted=new CountDownLatch(1);
+    var release=new CountDownLatch(1);
+    record Request(String path,String key,String body) {}
+    var requests=Collections.synchronizedList(new ArrayList<Request>());
+    var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+    server.createContext("/",exchange->{
+      try {
+        String body=new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8);
+        requests.add(new Request(exchange.getRequestURI().getPath(),
+            exchange.getRequestHeaders().getFirst("Idempotency-Key"),body));
+        if(requests.size()==1){
+          accepted.countDown();
+          release.await(10,TimeUnit.SECONDS);
+        }else{
+          byte[] response=json.writeValueAsBytes(Map.of("durable",true,"receiptRef",receiptRef));
+          exchange.sendResponseHeaders(201,response.length);
+          exchange.getResponseBody().write(response);
+        }
+      }catch(InterruptedException stopped){
+        Thread.currentThread().interrupt();
+      }finally{exchange.close();}
+    });
+    var repository=mock(DurablePipelineRepository.class);
+    when(repository.claim(anyString(),any(),eq(true)))
+        .thenReturn(Optional.of(new DurablePipelineRepository.ClaimedHandoff(handoff,payload,key,1)))
+        .thenReturn(Optional.of(new DurablePipelineRepository.ClaimedHandoff(handoff,payload,key,2)));
+    doAnswer(call->{
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+      return null;
+    }).when(repository).retry(eq(handoff),anyString(),eq("ING_ROW_ACK_UNCONFIRMED"),any(),eq(false));
+    var client=new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),
+        "http://127.0.0.1:"+server.getAddress().getPort(),token.toString(),new GatewayPacing(k->null),true);
+    var outbox=new OutboxDispatcher(repository,client,mock(IngestionMetrics.class),true);
+    var dispatch=new FutureTask<>(()->{
+      assertThat(outbox.dispatchOne("first")).isTrue();
+      return Thread.currentThread().isInterrupted();
+    });
+    server.start();
+    Thread worker=Thread.ofVirtual().start(dispatch);
+    try {
+      assertThat(accepted.await(5,TimeUnit.SECONDS)).isTrue();
+      worker.interrupt();
+      assertThat(dispatch.get(5,TimeUnit.SECONDS)).isTrue();
+      verify(repository).retry(eq(handoff),startsWith("first:"),eq("ING_ROW_ACK_UNCONFIRMED"),
+          argThat(delay->delay.compareTo(Duration.ZERO)>0),eq(false));
+      verify(repository,never()).acknowledge(any(),anyString(),anyString());
+
+      release.countDown();
+      assertThat(outbox.dispatchOne("retry")).isTrue();
+      verify(repository).acknowledge(eq(handoff),startsWith("retry:"),eq(receiptRef));
+      var first=new Request("/rc3/row/v1/handoff",key,json.writeValueAsString(payload));
+      assertThat(requests).containsExactly(first,first);
+    }finally{
+      worker.interrupt();
+      release.countDown();
+      server.stop(0);
+    }
   }
 
   private static Map<String,Object> rowPayload(UUID handoff){

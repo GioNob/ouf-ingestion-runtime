@@ -20,13 +20,14 @@ record RowProvenance(Map<Kind, String> fields) {
   private static final Pattern LITERAL_PERCENT = Pattern.compile("%(?![0-9A-Fa-f]{2})");
   private static final int MAX_DECODING_PASSES = 8;
   private static final Pattern DATE = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
+  private static final String PARAMETER_INDEX = "(?:\\[[^\\[\\]&#=]*\\])*";
   private static final Pattern CREDENTIAL_LABEL = Pattern.compile(
       "(?i)(?:^|[^\\p{Alnum}])(?:user(?:[_.-]?name)?|pass(?:wd|word)?|pwd|"
           + "(?:(?:access|refresh|id|auth|oauth|bearer|session|security|csrf|private|api)[_.-]?)?token|"
           + "(?:api[_.-]?)?key|client[_.-]?secret|secret|credential(?:s)?|authorization(?:[_.-]?code)?|auth|oauth|"
           + "signature|sig|session(?:[_.-]?id)?|x[-_]amz[-_][a-z0-9_-]+|x[-_]goog[-_][a-z0-9_-]+|"
           + "(?:oauth|device|user)[_.-]?code|code[_.-]?verifier|client[_.-]?assertion)"
-          + "(?:\\s*[:=]|/[^/]|$)|(?:^|[?&#;/\\s])code\\s*[:=]");
+          + PARAMETER_INDEX + "(?:\\s*[:=]|/[^/]|$)|(?:^|[?&#;/\\s])code" + PARAMETER_INDEX + "\\s*[:=]");
   private static final Pattern CREDENTIAL_VALUE = Pattern.compile(
       "(?i)(?:\\b(?:basic|bearer)\\s+\\S|\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|"
           + "\\b(?:gh[pousr]_|github_pat_|sk_(?:live|test)_|sk-|xox[baprs]-)[A-Za-z0-9_-]+|"
