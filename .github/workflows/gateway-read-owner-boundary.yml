@@ -67,8 +67,8 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          # Deployed Ingestion baseline before the Gateway explain receipt change.
-          ref: c91d215202dcfb15ba6688bad912f1e37fb91d0a
+          # Compare a PR to its exact base. The legacy hotfix push uses its deployed baseline.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c91d215202dcfb15ba6688bad912f1e37fb91d0a' }}
           path: .pairwise/ingestion-base
           persist-credentials: false
       - uses: actions/setup-java@v4
