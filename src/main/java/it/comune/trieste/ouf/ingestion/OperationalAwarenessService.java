@@ -72,30 +72,33 @@ public class OperationalAwarenessService {
     var result=envelope("operations.status.read",incidents(null,source,since,limit,actor),actor);
     @SuppressWarnings("unchecked") var items=(List<Map<String,Object>>)result.get("items");long open=items.stream().filter(x->"OPEN".equals(x.get("lifecycle_state"))).count();
     var out=new LinkedHashMap<>(result);out.put("module","INGESTION");boolean partial=Boolean.TRUE.equals(out.get("partial"));boolean degraded=open>0;
-    boolean unknownRunState=false;
+    boolean unknownState=false;
     if(!partial && !degraded){
       var unhealthy=sql.sql("""
-        select source_ref,job_ref,degraded,unknown_run_state from (
+        select source_ref,job_ref,degraded,unknown_run_state,unknown_schedule_state from (
           select source_ref,job_ref,
             (health_state in ('DEGRADED','PAUSED') or run_state in ('RETRY_WAIT','BLOCKED','PAUSED')) degraded,
-            job_ref is not null and run_state not in (:knownRunStates) unknown_run_state
+            job_ref is not null and run_state not in (:knownRunStates) unknown_run_state,
+            schedule_state is not null and schedule_state not in (:knownScheduleStates) unknown_schedule_state
           from ouf_ingestion.current_source_status
           where tenant_id=:t and (cast(:s as text) is null or source_ref=:s)
         ) status
-        where degraded or unknown_run_state
+        where degraded or unknown_run_state or unknown_schedule_state
         order by degraded desc,source_ref limit 1
         """).param("t",actor.tenantId()).param("s",source).param("knownRunStates",RunStateProjection.STATUS_STATES)
+        .param("knownScheduleStates",OperationalRecovery.KNOWN_SCHEDULE_STATES)
         .query().listOfRows();
       if(!unhealthy.isEmpty()){
         var row=unhealthy.getFirst();
         if(visible("operations.status.read",row,actor)){
-          unknownRunState=Boolean.TRUE.equals(row.get("unknown_run_state"));
+          boolean unknownRunState=Boolean.TRUE.equals(row.get("unknown_run_state"));
+          unknownState=unknownRunState || Boolean.TRUE.equals(row.get("unknown_schedule_state"));
           degraded=Boolean.TRUE.equals(row.get("degraded"));
           if(unknownRunState)RunStateProjection.warnUnknown(row.get("job_ref"));
         }else{partial=true;out.put("partial",true);out.put("authorization","REDACTED");}
       }
     }
-    out.put("status",partial?"UNKNOWN":degraded?"DEGRADED":unknownRunState?"UNKNOWN":"HEALTHY");out.put("openIncidents",open);return out;
+    out.put("status",partial?"UNKNOWN":degraded?"DEGRADED":unknownState?"UNKNOWN":"HEALTHY");out.put("openIncidents",open);return out;
   }
   public Map<String,Object> envelope(String capability,List<Map<String,Object>> rows,TrustedAuthorizationContext.Context actor){
     var visible=new ArrayList<Map<String,Object>>();boolean partial=false;

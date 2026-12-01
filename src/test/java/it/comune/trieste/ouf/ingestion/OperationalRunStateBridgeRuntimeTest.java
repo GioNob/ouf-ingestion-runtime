@@ -71,12 +71,10 @@ class OperationalRunStateBridgeRuntimeTest {
     assertThat(row(status,unknownRun)).containsEntry("health_state","UNKNOWN");
     assertThat(output.getAll()).contains("ING_RUN_STATE_UNKNOWN runId=" + unknownRun);
 
-    var owner = mock(OwnerAuthorization.class);
-    when(owner.decide(eq("operations.status.read"),any()))
-      .thenReturn(new AuthorizationDecision(true,"ALLOW","decision:fixture","fixture",1,"TENANT_OPERATIONAL",Map.of()));
-    var reader = new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of("operations.status.read"),"decision:fixture",owner);
+    var reader = summaryReader();
     assertThat(operations.summary(future.source(),null,10,reader))
       .containsEntry("status","UNKNOWN").containsEntry("partial",false);
+    assertThat(operations.summary(active.source(),null,10,reader)).containsEntry("status","HEALTHY");
 
     var lifecycle = new RunLifecycleService(sql,json,refs -> {},transactions);
     for (var expected : Map.of(drainingRun,"DRAINING",activeRun,"RUNNING",unknownRun,"BLOCKED").entrySet()) {
@@ -88,15 +86,52 @@ class OperationalRunStateBridgeRuntimeTest {
     assertThat(persistedRunState(unknownRun)).isEqualTo("FUTURE_RUN_STATE");
   }
 
+  @Test void summaryReportsUnknownScheduleWithOrWithoutRun() {
+    var withRun = schedule("future-with-run","FUTURE_SCHEDULE_STATE",60);
+    UUID completed = run(withRun,"SUCCEEDED");
+    var withoutRun = schedule("future-without-run","FUTURE_SCHEDULE_STATE",60);
+
+    assertThat(operations.status(withRun.source(),10,actor)).singleElement().satisfies(row ->
+      assertThat(row).containsEntry("schedule_state","UNKNOWN").containsEntry("run_state","SUCCEEDED")
+        .containsEntry("job_ref",completed));
+    assertThat(operations.status(withoutRun.source(),10,actor)).singleElement().satisfies(row ->
+      assertThat(row).containsEntry("schedule_state","UNKNOWN").containsEntry("job_ref",null));
+
+    var reader = summaryReader();
+    for (var schedule : List.of(withRun,withoutRun)) {
+      assertThat(operations.summary(schedule.source(),null,10,reader))
+        .containsEntry("status","UNKNOWN").containsEntry("partial",false);
+    }
+    assertThat(operations.summary(null,null,1,reader)).containsEntry("status","UNKNOWN");
+  }
+
   @Test void schedulerKeepsVerticalSlotsAndRunsOutsideLegacyAdmission() {
     // Scheduler admission is global. The fixture and its constraints roll back together.
     sql.sql("truncate ouf_ingestion.ing_schedule,ouf_ingestion.ing_run cascade").update();
     sql.sql("update ouf_ingestion.runtime_pressure_policy set state='NORMAL',global_running_limit=1 where policy_key='GLOBAL'").update();
     var drain = schedule("vertical-drain","VERTICAL_ACTIVE",180);
     var active = schedule("vertical-active","VERTICAL_ACTIVE",120);
+    var leased = schedule("vertical-leased","VERTICAL_ACTIVE",110);
+    sql.sql("""
+      update ouf_ingestion.ing_schedule set lease_owner='vertical-worker',lease_until=transaction_timestamp()+interval '5 minutes'
+      where schedule_id=:id
+      """).param("id",leased.id()).update();
+    var typed = schedule("vertical-typed","ACTIVE",100);
+    sql.sql("""
+      update ouf_ingestion.ing_schedule set discovered_bundle=
+        '{"configuration":{"publishedBundle":{"extractionProfile":{"runtime":{"execution":{"acquisitionMode":"VERTICAL_SOURCE_V1"}}}}}}'
+      where schedule_id=:id
+      """).param("id",typed.id()).update();
     var csv = schedule("csv","ACTIVE",60);
+    schedule("csv-waiting","ACTIVE",45);
     UUID drainingRun = run(drain,"VERTICAL_DRAINING");
     UUID activeRun = run(active,"VERTICAL_ACTIVE");
+    UUID runningRun = run(schedule("vertical-running","DISABLED",60),"RUNNING");
+    sql.sql("""
+      insert into ouf_ingestion.runtime_configuration_snapshot
+        (snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json)
+      values (:id,:run,'bundle','1','checksum','{"acquisitionMode":"VERTICAL_SOURCE_V1"}')
+      """).param("id",UUID.randomUUID()).param("run",runningRun).update();
     UUID legacyRun = run(schedule("already-admitted","DISABLED",60),"DRAINING");
 
     Duration lease = Duration.ofMinutes(1);
@@ -110,8 +145,19 @@ class OperationalRunStateBridgeRuntimeTest {
         .param("id",vertical.id()).query().singleRow())
         .containsEntry("state","VERTICAL_ACTIVE").containsEntry("lease_owner",null);
     }
+    assertThat(sql.sql("select state,lease_owner from ouf_ingestion.ing_schedule where schedule_id=:id")
+      .param("id",leased.id()).query().singleRow())
+      .containsEntry("state","VERTICAL_ACTIVE").containsEntry("lease_owner","vertical-worker");
     assertThat(persistedRunState(drainingRun)).isEqualTo("VERTICAL_DRAINING");
     assertThat(persistedRunState(activeRun)).isEqualTo("VERTICAL_ACTIVE");
+    assertThat(persistedRunState(runningRun)).isEqualTo("RUNNING");
+  }
+
+  private TrustedAuthorizationContext.Context summaryReader() {
+    var owner = mock(OwnerAuthorization.class);
+    when(owner.decide(eq("operations.status.read"),any()))
+      .thenReturn(new AuthorizationDecision(true,"ALLOW","decision:fixture","fixture",1,"TENANT_OPERATIONAL",Map.of()));
+    return new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of("operations.status.read"),"decision:fixture",owner);
   }
 
   private record Schedule(UUID id, String source, UUID publication) {}

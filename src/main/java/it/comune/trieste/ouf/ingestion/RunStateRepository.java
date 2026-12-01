@@ -12,9 +12,15 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 @Repository
 public class RunStateRepository {
   private static final int CIRCUIT_THRESHOLD=5;
+  private static final String NON_VERTICAL_SCHEDULE = """
+    s.state<>'VERTICAL_ACTIVE'
+    and (s.discovered_bundle#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}')
+      is distinct from :verticalMode
+    """;
   private final JdbcClient sql;private final ObjectMapper json;
   public RunStateRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
 
+  // Classify existing runs by their pinned acquisition mode across publication changes.
   @Transactional public Optional<ScheduleClaim> claimDue(String worker,Duration lease){
     sql.sql("select pg_advisory_xact_lock(hashtextextended('ouf-ingestion-admission',0))").query().singleRow();
     String pressure=refreshPressure();
@@ -23,13 +29,15 @@ public class RunStateRepository {
         select global_running_limit from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'
       ), admitted as (
         select count(distinct source_id) total from (
-          select source_id from ouf_ingestion.ing_run where state in ('READY','PREFLIGHT','RUNNING','DRAINING')
-          union all select source_id from ouf_ingestion.ing_schedule where lease_until>transaction_timestamp()
+          select r.source_id from ouf_ingestion.ing_run r where r.state in ('READY','PREFLIGHT','RUNNING','DRAINING')
+            and not exists(select 1 from ouf_ingestion.runtime_configuration_snapshot snapshot
+              where snapshot.run_id=r.run_id and snapshot.snapshot_json->>'acquisitionMode'=:verticalMode)
+          union all select s.source_id from ouf_ingestion.ing_schedule s where s.lease_until>transaction_timestamp() and %s
         ) active
       ), tenant_head as (
         select distinct on(tenant_id) schedule_id,tenant_id,next_run_at,last_dispatched_at,workload_class
         from ouf_ingestion.ing_schedule s
-        where %s
+        where %s and %s
           and (publication_id is null or discovery_verified_at>transaction_timestamp()-interval '5 minutes')
           and next_run_at<=clock_timestamp() and (lease_until is null or lease_until<transaction_timestamp())
           and (:pressure not in ('HARD_PRESSURE','RECOVERY') or workload_class<>'BOOTSTRAP')
@@ -50,7 +58,8 @@ public class RunStateRepository {
       update ouf_ingestion.ing_schedule s set lease_owner=:w,lease_until=transaction_timestamp()+(:ms*interval '1 millisecond'),
         last_dispatched_at=transaction_timestamp(),lock_version=lock_version+1 from candidate c where s.schedule_id=c.schedule_id
       returning s.schedule_id,s.tenant_id,s.source_id,s.interval_seconds,s.publication_id,s.publication_checksum,s.next_run_at,s.lock_version
-      """.formatted(SCHEDULE_ACTIVE,SCHEDULE_INCIDENT,SCHEDULE_NO_ACTIVE_RUN))
+      """.formatted(NON_VERTICAL_SCHEDULE,SCHEDULE_ACTIVE,NON_VERTICAL_SCHEDULE,SCHEDULE_INCIDENT,SCHEDULE_NO_ACTIVE_RUN))
+      .param("verticalMode","VERTICAL_SOURCE_V1")
       .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new ScheduleClaim(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),worker,rs.getObject(5,UUID.class),rs.getString(6),rs.getObject(7,OffsetDateTime.class),rs.getLong(8))).optional();
     claimed.ifPresent(c->sql.sql("update ouf_ingestion.source_health set recovery_probe_owner=:w,recovery_probe_until=transaction_timestamp()+(:ms*interval '1 millisecond') where source_id=:s and status='PAUSED' and circuit_open_until<=transaction_timestamp() and (recovery_probe_until is null or recovery_probe_until<=transaction_timestamp())").param("w",worker).param("ms",lease.toMillis()).param("s",c.sourceId()).update());
     return claimed;

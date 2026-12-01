@@ -13,6 +13,10 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 /** Read-only recovery projection over a bounded page of tenant-filtered runs or schedules. */
 final class OperationalRecovery {
   private static final Logger LOG = LoggerFactory.getLogger(OperationalRecovery.class);
+  private static final Map<String,String> SCHEDULE_STATES = Map.of(
+    "ACTIVE","ACTIVE", "PAUSED","PAUSED", "DISABLED","DISABLED", "VERTICAL_ACTIVE","ACTIVE");
+  static final List<String> KNOWN_SCHEDULE_STATES = List.copyOf(SCHEDULE_STATES.keySet());
+
   static final String SELECT = """
     select page.*, l.lake_cause_code, coalesce(l.lake_next_action,'NONE') lake_next_action,
       (ref.detail_json->>'index')::int reference_index, ref.detail_json->>'semanticId' reference_semantic_id,
@@ -248,14 +252,10 @@ final class OperationalRecovery {
 
   private static String scheduleState(String stored) {
     if (stored == null) return null;
-    return switch (stored) {
-      case "ACTIVE", "PAUSED", "DISABLED" -> stored;
-      case "VERTICAL_ACTIVE" -> "ACTIVE";
-      default -> {
-        LOG.warn("ING_SCHEDULE_STATE_UNKNOWN");
-        yield "UNKNOWN";
-      }
-    };
+    String projected = SCHEDULE_STATES.get(stored);
+    if (projected != null) return projected;
+    LOG.warn("ING_SCHEDULE_STATE_UNKNOWN");
+    return "UNKNOWN";
   }
 
   private static RecoveryAction scheduleAction(String schedule, RecoveryAction.RunState state, RecoveryAction run, Map<String,Object> row) {
