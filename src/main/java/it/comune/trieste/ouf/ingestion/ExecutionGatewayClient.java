@@ -23,7 +23,7 @@ import org.springframework.stereotype.Component;
 /** Authenticated Gateway-only execution transport with bounded complete exchanges. */
 @Component @Primary
 @ConditionalOnProperty(name="ouf.ingestion.execution.enabled",havingValue="true")
-public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,RuntimePorts.GatewaySourcePort,RuntimePorts.DataLakePort,RuntimePorts.DurableHandoffPort {
+public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,RuntimePorts.GatewaySourcePort,RuntimePorts.DataLakePort,RuntimePorts.DurableHandoffPort,RuntimePorts.UdpOutcomePort {
   private static final String LEGACY_HANDOFF_PATH="/api/internal/v1/handoffs";
   private static final String ROW_HANDOFF_PATH="/rc3/row/v1/handoff";
   private static final String HANDOFF_CONTRACT="/contracts/rc3/handoff-payload-v1.json";
@@ -31,6 +31,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   private final GatewayPacing pacing;
   private final boolean rowDeliveryEnabled;
   private final FrozenContractValidator contracts;
+  private final HttpClient sourceHttp=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
   ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token){
     this(json,runs,url,token,new GatewayPacing(key->null));
   }
@@ -53,6 +54,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   public byte[] fetch(String binding,Map<String,Object> parameters,String correlation){
     if(binding==null||!binding.startsWith("gateway://"))throw new IllegalArgumentException("ING_GATEWAY_BINDING_REQUIRED");
     return exchange("/internal/sources/v1/fetch",Map.of("bindingRef",binding,"parameters",parameters,"correlationId",correlation),50_000_000,200);
+  }
+  @Override public RuntimePorts.SourcePage fetchPage(String binding,Map<String,Object> parameters,String correlation,Duration timeout){
+    if(binding==null || !binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"))
+      throw failure("ING_GATEWAY_BINDING_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
+    var response=exchangeResponse("/internal/sources/v1/fetch",Map.of("bindingRef",binding,
+        "parameters",parameters,"correlationId",correlation),50_000_000,200,timeout,true);
+    return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
+        response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
   public RuntimePorts.DataLakePort.Receipt persist(RuntimePorts.DataLakePort.Zone zone,UUID run,String object,byte[] content,String hash,String key){
     Map<String,Object> body;
@@ -79,9 +88,11 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return new RuntimePorts.DataLakePort.Receipt(ref,true);
   }
   public RuntimePorts.DurableHandoffPort.Receipt deliver(UUID handoff,Map<String,Object> payload,String key){
-    if(!handoff.toString().equals(payload.get("handoffId")))throw new IllegalArgumentException("ING_HANDOFF_ID_MISMATCH");
-    String expected="udp://handoffs/"+handoff;
-    if(payload.containsKey(RowProvenance.FIELD)){
+    boolean vertical=payload.containsKey("apiObservation");
+    String wireId=vertical && key!=null && key.matches("api:[a-f0-9]{64}")?key:handoff.toString();
+    if((vertical && wireId.equals(handoff.toString())) || !wireId.equals(payload.get("handoffId")))throw new IllegalArgumentException("ING_HANDOFF_ID_MISMATCH");
+    String expected="udp://handoffs/"+wireId;
+    if(!vertical && payload.containsKey(RowProvenance.FIELD)){
       if(!rowDeliveryEnabled)throw failure("ING_PROVENANCE_ROW_DISABLED",AdapterSpi.ErrorClass.CONFIGURATION);
       contracts.validate(HANDOFF_CONTRACT,payload);
       if(key==null||key.isBlank())throw failure("ING_HANDOFF_KEY_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
@@ -111,27 +122,135 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
   }
 
+  /** ouf.delta-position.v1 §14. The original envelope fixes source and run; a different owner row is never accepted. */
+  @Override public Optional<RuntimePorts.UdpOutcomePort.Outcome> read(String tenant,String sourceId,UUID originalRun,String handoffId){
+    return status(tenant,sourceId,originalRun,handoffId).outcome();
+  }
+  @Override public void reportConflict(String sourceId,UUID originalRun,String handoffId,ConflictEvidence evidence){
+    if(!handoffId.matches("api:[a-f0-9]{64}") || !evidence.itemSha256().matches("[a-f0-9]{64}")
+        || !evidence.occurrenceRef().matches("api-page:[a-f0-9-]{36}/[0-9]+/[0-9]+"))
+      throw failure("ING_UDP_CONFLICT_EVIDENCE_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    var payload=Map.of("sourceId",sourceId,"ingestionRunId",originalRun.toString(),"handoffId",handoffId,
+      "occurrenceRef",evidence.occurrenceRef(),"itemSha256",evidence.itemSha256());
+    byte[] response=exchange(LEGACY_HANDOFF_PATH+"/"+handoffId+"/conflicts",payload,65536,201);
+    com.fasterxml.jackson.databind.JsonNode receipt;
+    try{receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readTree(response);}
+    catch(IOException malformed){throw failure("ING_UDP_CONFLICT_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    if(receipt==null || !receipt.path("durable").booleanValue() || !handoffId.equals(receipt.path("handoffId").textValue())
+        || !evidence.occurrenceRef().equals(receipt.path("occurrenceRef").textValue())
+        || !evidence.itemSha256().equals(receipt.path("itemSha256").textValue()))
+      throw failure("ING_UDP_CONFLICT_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+  }
+  @Override public RuntimePorts.UdpOutcomePort.Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
+    if(handoffId==null || !handoffId.matches("api:[a-f0-9]{64}") || tenant==null || tenant.isBlank() || sourceId==null || originalRun==null)
+      throw failure("ING_API_OUTCOME_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    byte[] body=exchange("/api/internal/v1/handoffs/"+handoffId,null,65536,200);
+    Map<?,?> row;
+    try{row=json.readerFor(Map.class).with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(body);}
+    catch(IOException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    if(row==null)throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    if(!handoffId.equals(row.get("handoff_id")) || !sourceId.equals(row.get("source_id"))
+        || !originalRun.toString().equals(row.get("ingestion_run_id")))
+      throw failure("ING_API_OUTCOME_MISMATCH",AdapterSpi.ErrorClass.CONFIGURATION);
+    try{
+      var outcome=row.containsKey("outcome")
+          ?Optional.of(RuntimePorts.UdpOutcomePort.Outcome.valueOf((String)row.get("outcome"))):Optional.<RuntimePorts.UdpOutcomePort.Outcome>empty();
+      var conclusions=new ArrayList<RuntimePorts.UdpOutcomePort.Conclusion>();
+      if(row.containsKey("conclusions")){
+        if(!(row.get("conclusions") instanceof List<?> list))throw new IllegalArgumentException();
+        for(var entry:list){
+          if(!(entry instanceof Map<?,?> conclusion))throw new IllegalArgumentException();
+          String decision=(String)conclusion.get("decisionRef"),disposition=(String)conclusion.get("disposition");
+          String occurrence=(String)conclusion.get("occurrenceRef"),digest=(String)conclusion.get("itemSha256");
+          if(decision==null || decision.isBlank() || decision.length()>512
+              || !Set.of("TERMINAL_DISCARD","RETRY_AUTHORIZED","APPLIED").contains(disposition)
+              || (occurrence==null)!=(digest==null) || digest!=null && !digest.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException();
+          conclusions.add(new RuntimePorts.UdpOutcomePort.Conclusion(decision,disposition,occurrence,digest));
+        }
+      }
+      return new RuntimePorts.UdpOutcomePort.Status(outcome,(String)row.get("state"),(String)row.get("failure_code"),List.copyOf(conclusions));
+    }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+  }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
   }
   private byte[] exchange(String path,Object body,int limit,int expected,String idempotencyKey){
+    return exchangeResponse(path,body,limit,expected,Duration.ofSeconds(10),false,idempotencyKey).body();
+  }
+  void schemaNotice(String source,Map<String,Object> body){
+    var report=new LinkedHashMap<String,Object>();
+    var observed=body.get("observedSchema") instanceof Map<?,?> schema?schema:Map.of();
+    report.put("observedSchemaRef",body.getOrDefault("observedSchemaRef",body.get("frozenCheckpointRef")));
+    report.put("previousFingerprint",body.get("previousFingerprint"));
+    report.put("observedFingerprint",body.getOrDefault("observedFingerprint",
+      observed.get("fieldsSha256") instanceof String hash?hash:"unverified"));
+    report.put("classification",body.getOrDefault("classification","UNKNOWN"));
+    report.put("detail",body);
+    var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
+      report,65536,201,Duration.ofSeconds(10),false);
+    try{
+      var receipt=noticeReceipt(response.body());
+      if(response.statusCode()==200 && ownerNoticeId(receipt)!=null)return;
+      String key=receipt.path("incidentKey").asText(receipt.path("detail").path("incidentKey").textValue());
+      if(!(body.get("incidentKey") instanceof String incident) || !incident.equals(key))throw new IOException();
+    }catch(IOException invalid){
+      throw failure("ING_SCHEMA_NOTICE_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
+  }
+  String schemaNoticeV4(String source,Map<String,Object> body){
+    var signal=new LinkedHashMap<String,Object>();
+    for(String key:List.of("incidentKey","state","expectedSchemaRef","observedSchema","differences","frozenCheckpointRef",
+        "observationPolls","observedAt","collection","publicationRef","parentVersionId","unitProfileRef","observedSchemaRef",
+        "positionExpiresAt","positionState","gapFromCheckpointRef","previousFingerprint","observedFingerprint","classification","reason")){
+      if(body.get(key)!=null)signal.put(key,body.get(key));
+    }
+    if(!"RESOLVED".equals(signal.get("state")))signal.remove("reason");
+    var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
+      signal,65536,200,Duration.ofSeconds(10),false);
+    try{
+      String id=ownerNoticeId(noticeReceipt(response.body()));
+      if(id==null)throw new IOException();
+      return id;
+    }catch(IOException invalid){
+      throw failure("ING_SCHEMA_NOTICE_RECEIPT_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
+  }
+  private com.fasterxml.jackson.databind.JsonNode noticeReceipt(byte[] body)throws IOException{
+    var receipt=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+      .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readTree(body);
+    if(receipt==null || !receipt.isObject())throw new IOException();
+    return receipt;
+  }
+  private static String ownerNoticeId(com.fasterxml.jackson.databind.JsonNode receipt){
+    String id=receipt.path("noticeId").textValue();
+    return receipt.size()==1 && id!=null && id.matches("[A-Za-z0-9._:-]{1,200}")?id:null;
+  }
+  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source){
+    return exchangeResponse(path,body,limit,expected,timeout,source,null);
+  }
+  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,String idempotencyKey){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
-    GatewayPacing.Lane lane=switch(path){
-      case LAKE_PATH -> pacing.lake;
-      case LEGACY_HANDOFF_PATH -> pacing.handoff;
-      case ROW_HANDOFF_PATH -> pacing.rowHandoff;
-      default -> null;
-    };
+    boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
+    boolean notice=path.endsWith("/schema-surveillance");
+    boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
+    GatewayPacing.Lane lane=lake?pacing.lake:row?pacing.rowHandoff:
+      (LEGACY_HANDOFF_PATH.equals(path)||conflictReport)?pacing.handoff:null;
     HttpRequest request;
     try {
-      var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(10))
+      var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(timeout)
           .header("X-Correlation-ID",UUID.randomUUID().toString());
       if(body==null)builder.GET();
       else {
         byte[] encoded=json.writeValueAsBytes(body);
         if(encoded.length>10_485_760)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
+        if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
+        if(conflictReport && body instanceof Map<?,?> proof)
+          builder.header("Idempotency-Key",(String)proof.get("occurrenceRef"));
         builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(encoded));
       }
       if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
@@ -142,11 +261,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=http.sendAsync(request,info->info.statusCode()==expected || (lake && info.statusCode()>=500)
-          ?new BoundedBody(limit):HttpResponse.BodySubscribers.replacing(new byte[0]));
+      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
+          ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
+          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     HttpResponse<byte[]> response;
-    try{response=pending.get(12,TimeUnit.SECONDS);}
+    try{response=pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
     catch(InterruptedException interrupted){
       pending.cancel(true);Thread.currentThread().interrupt();
       if(row)throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -175,14 +295,67 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean retry=((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
-    if(status!=expected){
+    if(status!=expected && !((notice||conflictReport) && status==200)){
+      if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
+      if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
       var type=retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:status==401||status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION;
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
       throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,type,wait);
     }
-    return response.body();
+    return response;
+  }
+
+  private boolean unknownHandoff(byte[] body){
+    try{
+      var row=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body);
+      return row!=null && List.of("code","message","detail").stream()
+          .anyMatch(key->"UDP_HANDOFF_NOT_FOUND".equals(row.path(key).textValue()));
+    }catch(IOException malformed){return false;}
+  }
+
+  /** ouf.source-api.v1 §2.2: typed source errors keep code, reason, schema, epoch and retryAfter. */
+  private RuntimePorts.GatewayFailure sourceError(HttpResponse<byte[]> response){
+    int status=response.statusCode();
+    var permanent=status==401||status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION;
+    // An untyped 429/502/503/504 comes from the Gateway itself: transient, never a durable block.
+    boolean gatewayTransient=Set.of(429,502,503,504).contains(status);
+    String header=response.headers().firstValue("Retry-After").orElse("").strip();
+    long headerSeconds;
+    try{
+      headerSeconds=header.matches("[0-9]+")?unsignedSeconds(header):
+          RetryPolicy.seconds(Duration.between(java.time.Instant.now(),java.time.ZonedDateTime.parse(header,
+              java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()));
+    }catch(java.time.DateTimeException invalid){headerSeconds=0;}
+    RuntimePorts.SourceCode code;
+    com.fasterxml.jackson.databind.JsonNode node=null;
+    try{
+      node=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
+      code=RuntimePorts.SourceCode.valueOf(node.path("code").asText());
+    }catch(IOException|RuntimeException untyped){
+      if(gatewayTransient)return new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
+          headerSeconds>0?Duration.ofSeconds(headerSeconds):null);
+      return failure("ING_EXECUTION_GATEWAY_"+status,permanent);
+    }
+    boolean transientError=(status==429 && code==RuntimePorts.SourceCode.SOURCE_RATE_LIMITED)
+        || (status==503 && code==RuntimePorts.SourceCode.SOURCE_UNAVAILABLE);
+    Duration wait=null;
+    if(transientError){
+      var declared=node.path("retryAfter");
+      String text=declared.isIntegralNumber()?declared.asText():declared.isTextual()?declared.textValue():"";
+      long seconds=Math.max(headerSeconds,text.matches("[0-9]+")?unsignedSeconds(text):0);
+      if(seconds>0)wait=Duration.ofSeconds(seconds);
+    }
+    return new RuntimePorts.SourceFailure(status,code,node.path("reason").textValue(),
+        node.path("schemaVersion").asText(response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null)),
+        node.path("epoch").asText(response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null)),response.body(),
+        transientError?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:permanent,wait);
+  }
+
+  private static long unsignedSeconds(String digits){
+    try{return Long.parseLong(digits);}
+    catch(NumberFormatException overflow){return Long.MAX_VALUE;}
   }
 
   private boolean duplicateNotUsable(byte[] body){

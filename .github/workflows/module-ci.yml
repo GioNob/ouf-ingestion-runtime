@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       predecessor:
-        description: 'Supported predecessor commit SHA (defaults to the deployed revision)'
+        description: 'Predecessor commit SHA (defaults to pre-train main, schema V25)'
         type: string
         required: false
 permissions: {contents: read}
@@ -25,15 +25,24 @@ jobs:
         with: {fetch-depth: 0, persist-credentials: false}
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '21', cache: maven}
-      - name: Verify predecessor return and restart the candidate after a synthetic migration
+      - uses: actions/checkout@v4
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: d5d58b09d207d9984e48346b5121eb3af2c28d31
+          path: .pairwise/gateway
+          persist-credentials: false
+      - name: Verify V25 return, vertical isolation, and candidate migration restart
         env:
-          PREDECESSOR: ${{ inputs.predecessor || 'c91d215202dcfb15ba6688bad912f1e37fb91d0a' }}
+          PREDECESSOR: ${{ inputs.predecessor || '38f80648a4da181d48d26c1bc6babf4a92b6ed27' }}
+          OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           PGDATABASE: ouf_ingestion
           PGUSER: ouf_ingestion
           PGPASSWORD: ci-only-password
-        run: bash scripts/ci/predecessor-return.sh "$PREDECESSOR"
+        run: |
+          docker pull apache/apisix:3.18.0-debian
+          bash scripts/ci/predecessor-return.sh "$PREDECESSOR"
   java21-postgresql17:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -78,7 +87,17 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -Dtest=OpenApiReleaseGateTest test
       - name: Build non-root container
-        run: docker build --build-context application-package=./target --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime -t ouf-ingestion:${{ github.sha }} . && test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
+        run: |
+          set -euo pipefail
+          image="ouf-ingestion:$GITHUB_SHA"
+          docker build --build-context application-package=./target \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime \
+            -t "$image" - < Dockerfile
+          test "$(docker image inspect "$image" --format '{{.Config.User}}')" = "10002:10002"
+          jar_digest="$(sha256sum target/ingestion-runtime-*.jar | cut -d ' ' -f 1)"
+          image_digest="$(docker run --rm --network none --entrypoint sha256sum "$image" /app/app.jar | cut -d ' ' -f 1)"
+          test -n "$jar_digest" && test "$image_digest" = "$jar_digest"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
         env:
@@ -179,9 +198,9 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
       - name: Validate SBOM
-        run: test -s target/classes/META-INF/sbom/application.cdx.json && python3 -c "import json; b=json.load(open('target/classes/META-INF/sbom/application.cdx.json')); assert b['bomFormat']=='CycloneDX' and b.get('components')"
+        run: test -s target/bom.json && python3 -c "import json; b=json.load(open('target/bom.json')); assert b['bomFormat']=='CycloneDX' and b.get('components')"
       - name: Build deployable image
-        run: docker build --build-context application-package=./target -t ouf-ingestion:${{ github.sha }} .
+        run: docker build --build-context application-package=./target -t "ouf-ingestion:$GITHUB_SHA" - < Dockerfile
       - name: Scan image and enforce vulnerability policy
         uses: aquasecurity/trivy-action@v0.36.0
         with: {image-ref: 'ouf-ingestion:${{ github.sha }}', format: json, output: target/trivy-image.json, severity: 'HIGH,CRITICAL', ignore-unfixed: false, exit-code: '1'}
@@ -194,7 +213,7 @@ jobs:
         if: always()
         run: |
           mkdir -p target/release-evidence/openapi target/release-evidence/schemas
-          cp target/classes/META-INF/sbom/application.cdx.json target/release-evidence/cyclonedx-sbom.json 2>/dev/null || true
+          cp target/bom.json target/release-evidence/cyclonedx-sbom.json 2>/dev/null || true
           cp target/trivy-image.json target/release-evidence/trivy-image.json 2>/dev/null || true
           cp target/rendered-deployment.yaml target/release-evidence/rendered-deployment.yaml 2>/dev/null || true
           cp openapi/*.yaml target/release-evidence/openapi/

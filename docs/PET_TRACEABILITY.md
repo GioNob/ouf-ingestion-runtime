@@ -82,3 +82,17 @@ Ingestion Runtime 1.3 sections 7.3, 14, 15, 20.1 and 21 cover the cursor, conten
 | PET-ingestion-015 / ING-E15 (workload file read) | `ExecutionGatewayClientTest.incompleteTokenStopsBeforePostAndRotationRecovers` |
 
 Candidate qualification uses the module CI suite with PostgreSQL 17 and the predecessor-return job pinned to `8be19a36`.
+
+## Sprint 03 task 61g — `vertical-source-v1` (`ouf.delta-position.v1`, `CURSOR` con cancellazioni `EXPLICIT`)
+
+| PET matrix ID | Candidate regression | Stato |
+|---|---|---|
+| PET-ingestion-062 / E2E-01 (solo `CURSOR_FROM_START`) | `VerticalCursorRuntimeTest.fiftyPollsMatchArrivalLedgerAndImmutableHandoffs` (I1, I2, I4, I5 su 50 cicli contro il registro atteso), `emptyPageIsConfirmedAtOnce` | PARTIAL: snapshot, `WATERMARK` e assenze sono il task-61h; la prova attraverso Gateway e Onboarding richiede 61f e 61j |
+| PET-ingestion-063 / E2E-02 | `VerticalCursorRuntimeTest.restartBetweenPollsNeitherRereadsNorSkips`, `crashAfterPageSaveAndBetweenAdmissionsResumesTheStoredPage`, `unknownHandoffIsRedeliveredWithTheFirstEnvelope`, `twoWritersNeverShareTheScope` | IMPLEMENTED dietro `ouf.ingestion.vertical.enabled` |
+| PET-ingestion-051 / ING-O06, PET-ingestion-052 / ING-O07 | `VerticalCursorRuntimeTest.retryAfterAndExhaustionSurviveNewRuns`, `unavailableSourceWaitsForRetryAfterWithoutMovingThePosition`; `VerticalSourceClientTest.fetchKeepsBodyHeadersAndTypedErrors` | IMPLEMENTED |
+| PET-ingestion-155 / ING-A04 | Blocco per (`tenant`, `sourceId`, `collection`) con posizione ferma: `conflictingOlderEventFreezesPrefixAndKeepsBothProofs`, `epochAndExpiredCursorKeepLastConfirmedPosition`, `expiredCursorNeverResets`, `newPublicationResumesOnlyAfterMatchingPageCommits` | IMPLEMENTED; la ripresa §5.3 è del task-61h |
+| PET-ingestion-169 / OA-ING-01 | `unavailableSourceWaitsForRetryAfterWithoutMovingThePosition` (incidente e `retry_at` persistiti, risolti alla lettura riuscita) | IMPLEMENTED |
+
+Per PET-ingestion-063, `pageAndOutcomeCommitsSurviveRollbackAndReplay`, `lossOfEachLakeReceiptReusesTheOriginalEffect` e `outOfOrderOutcomesAndEmptyPagesCannotPassTheFirstPendingPage` coprono rollback, chiavi Lake e barriera sul prefisso. Per 051/052/169, `onlyTheGrantedRunCanResumeAnExhaustedRead` copre il rinnovo e l’identità dell’incidente. Per 155, `schemaChangeOnSecondPageDrainsOnlyPreviouslyAdmittedItems` e `lostNoticeAckReplaysOpeningAndExpiredPositionKeepsTheNoticeOpen` coprono il blocco e l’avviso. Queste prove richiedono PostgreSQL 17.
+
+Lo scenario D-080 fa scrivere al candidato le sei tabelle verticali introdotte in V26 e confronta i dati dopo il ritorno al predecessore V25. [Procedura e pin del predecessore](PREDECESSOR_RETURN.md)

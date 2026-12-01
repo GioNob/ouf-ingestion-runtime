@@ -74,6 +74,38 @@ record RowProvenance(Map<Kind, String> fields) {
     return new RowProvenance(Map.copyOf(fields));
   }
 
+  static Map<String, Object> render(ExecutionBundle bundle, Map<String, Object> cells) {
+    if (!(bundle.configuration().get("publishedBundle") instanceof Map<?, ?> publication)
+        || !publication.containsKey(MAPPINGS)) return Map.of();
+    if (!(publication.get(MAPPINGS) instanceof Map<?, ?> rules)
+        || !rules.keySet().equals(Set.of("version", "mappings")) || !Integer.valueOf(1).equals(rules.get("version"))
+        || !(rules.get("mappings") instanceof List<?> mappings) || mappings.size() > Kind.values().length)
+      throw invalidVertical();
+    var fields = new EnumMap<Kind, String>(Kind.class);
+    for (Object mapping : mappings) {
+      if (!(mapping instanceof Map<?, ?> rule) || !rule.keySet().equals(Set.of("sourceField", "type", "target"))
+          || !"ROW".equals(rule.get("target")) || !(rule.get("type") instanceof String type)
+          || !(rule.get("sourceField") instanceof String field) || field.isBlank() || field.length() > 256
+          || field.chars().anyMatch(Character::isISOControl)) throw invalidVertical();
+      Kind kind;
+      try {
+        kind = Kind.valueOf(type);
+      } catch (IllegalArgumentException e) {
+        throw invalidVertical();
+      }
+      if (fields.putIfAbsent(kind, field) != null) throw invalidVertical();
+    }
+    try {
+      return new RowProvenance(fields).extract(cells);
+    } catch (IllegalArgumentException e) {
+      throw invalidVertical();
+    }
+  }
+
+  private static IllegalArgumentException invalidVertical() {
+    return new IllegalArgumentException("ING_PROPERTY_PROVENANCE_INVALID");
+  }
+
   Map<String, Object> extract(Map<String, Object> cells) {
     var row = new LinkedHashMap<String, Object>();
     for (Kind kind : Kind.values()) {

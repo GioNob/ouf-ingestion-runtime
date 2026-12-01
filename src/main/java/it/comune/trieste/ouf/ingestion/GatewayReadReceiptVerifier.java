@@ -24,6 +24,7 @@ public final class GatewayReadReceiptVerifier {
   private static final Map<String, Operation> OPERATIONS = Map.of(
       PREFIX + "status", new Operation("ouf.ingestion.status", SCOPE),
       PREFIX + "history", new Operation("ouf.ingestion.history", SCOPE),
+      PREFIX + "delta", new Operation("ouf.ingestion.delta.read", SCOPE),
       EXPLAIN_PATH, new Operation("ouf.operations.explain", EXPLAIN_SCOPE));
   private final ObjectMapper json;
   private final byte[] key;

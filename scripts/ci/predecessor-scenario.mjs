@@ -8,6 +8,7 @@ import { concept, conceptProperty, coordinates, geometryProperty, latitudeProper
 const exec = promisify(execFile);
 const [scratch, name] = process.argv.slice(2);
 const base = 'http://127.0.0.1:18133';
+const gatewayPort = 18134;
 const fixtureDir = scratch + '/fixture';
 const read = async file => (await readFile(scratch + '/' + file, 'utf8')).trim();
 const docker = async (...args) => (await exec('docker', args, { timeout: 50000 })).stdout.trim();
@@ -36,6 +37,7 @@ async function waitFor(label, condition) {
 async function start(role, restart = false, futureMigrations = 0) {
   running = name + '-' + role;
   const image = await read((role === 'old' ? 'old' : 'new') + '.id');
+  const verticalRuntime = role === 'vertical' || role === 'next';
   if (restart) {
     await docker('start', running);
   } else {
@@ -48,6 +50,8 @@ async function start(role, restart = false, futureMigrations = 0) {
       ...(role === 'off' ? ['--ouf.ingestion.provenance.row.enabled=false'] : []),
       ...(role === 'enabled' ? ['--ouf.ingestion.provenance.row.enabled=true'] : []),
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
+      '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + (verticalRuntime ? gatewayPort : fixture.port),
+      ...(verticalRuntime ? ['--ouf.ingestion.vertical.enabled=true', '--ouf.ingestion.vertical.schema-change-enabled=true'] : []),
       ...fixture.args);
   }
   assert.equal(await docker('inspect', '-f', '{{.Image}}', running), image);
@@ -62,11 +66,10 @@ async function start(role, restart = false, futureMigrations = 0) {
     assert.equal(response.status, 200);
     const health = await response.json();
     if (health.status !== 'UP') return false;
-    if (role !== 'old' || restart) {
-      const details = health.components.ingestionReadiness.details;
-      assert.equal(details.schemaCompatibility, futureMigrations ? 'FUTURE_MIGRATIONS_PRESENT' : 'EXACT');
-      assert.equal(details.futureMigrations, futureMigrations);
-    }
+    const details = health.components.ingestionReadiness.details;
+    assert.equal(details.schemaVersion, role === 'old' ? '25' : '30');
+    assert.equal(details.schemaCompatibility, futureMigrations ? 'FUTURE_MIGRATIONS_PRESENT' : 'EXACT');
+    assert.equal(details.futureMigrations, futureMigrations);
     return true;
   });
 }
@@ -79,6 +82,14 @@ async function history(role, extraScripts = []) {
   assert.deepEqual(scripts, expected, role + ' migration history');
   console.log(`${role} schema V${rows.at(-1).version}, ${scripts.length} SQL migrations`);
   return rows;
+}
+
+async function verticalEvidence() {
+  const result = {};
+  for (const table of ['api_cursor', 'api_page', 'api_event', 'api_delivery', 'api_occurrence', 'api_schema_notice', 'api_time_zero']) {
+    result[table] = JSON.parse(await sql(`select coalesce(jsonb_agg(to_jsonb(t) order by to_jsonb(t)), '[]') from ${table} t`));
+  }
+  return result;
 }
 
 async function record(publication, expected, attempts) {
@@ -153,8 +164,8 @@ try {
   const upgradedHistory = await history('new');
   const rollbackMigrations = upgradedHistory.length - oldHistory.length;
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the predecessor migrations');
-  assert.equal(oldHistory.at(-1).version, '23');
-  assert.equal(upgradedHistory.at(-1).version, '25');
+  assert.equal(oldHistory.at(-1).version, '25');
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27', '28', '29', '30']);
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.dropLakeReceipt = true;
@@ -337,57 +348,180 @@ try {
   }
   console.log('PASS: predecessor pause has a stable decision deadline in status and history.');
 
-  // Pause a different source before any lake/outbox effect, then give its retry to the predecessor.
+  // A candidate legacy handoff must be replayable by the deployed image with exactly the same bytes and key.
+  fixture.reconciledWrite = false;
+  fixture.dropLakeReceipt = true;
+  const legacy = fixture.publish(7, 'Station', '45.6501234567890123450', undefined, 'source-legacy-retry');
+  const legacyPending = await record(legacy, 'FAILED_RETRYABLE', 1);
+  const firstLegacyBody = fixture.deliveryBodies.at(-1);
+  verifyCandidateValues(legacyPending, firstLegacyBody);
+  assert.equal(legacyPending.last_error_code, 'ING_EXECUTION_GATEWAY_503');
+  assert.equal(fixture.reconciledWrite, true);
+  await docker('stop', '-t', '35', running);
   fixture.holdAck = false;
+  await start('old', true, rollbackMigrations);
+  const legacyAck = await record(legacy, 'ACKED', 2);
+  verifyAck(legacyAck, 2, 'Station');
+  assert.deepEqual(legacyAck.payload_json, legacyPending.payload_json);
+  assert.equal(legacyAck.idempotency_key, legacyPending.idempotency_key);
+  assert.equal(fixture.deliveryBodies.at(-1), firstLegacyBody);
+  assert.equal(await sql(`select count(*) from lake_write_evidence where run_id='${legacyAck.run_id}'
+    and effect='normalized' and cause_code='ING_LAKE_TRANSPORT_UNCONFIRMED' and receipt_ref is not null`), '1');
+  await docker('stop', '-t', '35', running);
+
+  // V25 supports ROW acquisition with emission disabled. The saved retry must remain isolated from legacy delivery.
+  await start('new', true);
   fixture.holdObjectRead = true;
-  const fifth = fixture.publish(7, 'Theatre', undefined, rowEvidence, 'source-row-retry');
-  const acquisition = async publication => {
-    const row = await sql(`select row_to_json(attempt) from (
-      select r.state, r.failure_code, r.phase, p.checkpoint_json, p.lease_generation, p.retry_code,
-        (select count(*) from handoff_outbox h where h.run_id=r.run_id) as handoffs,
-        (select count(*) from lake_write_evidence e where e.run_id=r.run_id) as lake_writes
-      from ing_run r join ing_partition p using(run_id) where r.publication_id='${publication}'
-    ) attempt`);
-    return row ? JSON.parse(row) : {};
-  };
-  const waiting = await waitFor('Candidate durably defers ROW acquisition before staging a handoff', async () => {
-    const row = await acquisition(fifth);
-    return row.state === 'RUNNING' && row.retry_code === 'ING_EXECUTION_GATEWAY_503' && row;
-  });
-  assert.equal(waiting.phase, 'MANAGED_ONCE');
-  assert.equal(waiting.handoffs, 0);
-  assert.equal(waiting.lake_writes, 0);
+  const rowRetry = fixture.publish(8, 'Gallery', undefined, rowEvidence, 'source-row-retry');
+  const waiting = await waitFor('Candidate durably defers ROW acquisition before staging a handoff', async () =>
+    await sql(`select r.run_id from ing_run r join ing_partition p using(run_id)
+      where r.publication_id='${rowRetry}' and r.state='RUNNING' and p.retry_code='ING_EXECUTION_GATEWAY_503'
+      and not exists(select 1 from handoff_outbox h where h.run_id=r.run_id)
+      and not exists(select 1 from lake_write_evidence e where e.run_id=r.run_id)`));
   await docker('stop', '-t', '35', running);
 
   fixture.holdObjectRead = false;
-  const objectReads = fixture.objectReads;
-  await start('old', true, rollbackMigrations);
-  const fenced = await waitFor('Predecessor claims the ROW retry and pauses before acquisition', async () => {
-    const row = await acquisition(fifth);
-    assert.equal(row.handoffs ?? 0, 0);
-    assert.equal(row.lake_writes ?? 0, 0);
-    return row.state === 'PAUSED' && row;
-  });
-  assert.equal(fenced.failure_code, 'ING_EXECUTION_PROFILE_INVALID');
-  assert.ok(fenced.lease_generation > waiting.lease_generation);
-  assert.deepEqual(fenced.checkpoint_json, waiting.checkpoint_json);
-  assert.equal(fixture.objectReads, objectReads);
-
   const legacyPosts = fixture.deliveries.length;
   const rowPosts = fixture.rowAttempts.length;
-  const duringRollback = fixture.publish(8, 'Gallery', undefined, rowEvidence, 'source-row-first-seen-on-rollback');
-  const freshFence = await waitFor('Predecessor pauses a newly discovered ROW publication before acquisition', async () => {
-    const row = await acquisition(duringRollback);
-    assert.equal(fixture.objectReads, objectReads);
-    assert.equal(row.handoffs ?? 0, 0);
-    assert.equal(row.lake_writes ?? 0, 0);
-    return row.state === 'PAUSED' && row;
-  });
-  assert.equal(freshFence.failure_code, 'ING_EXECUTION_PROFILE_INVALID');
-  assert.equal(freshFence.phase, 'MANAGED_ONCE');
+  const objectReads = fixture.objectReads;
+  await start('old', true, rollbackMigrations);
+  const savedRow = await record(rowRetry, 'READY', 0);
+  assert.equal(savedRow.run_id, waiting);
+  assert.ok(fixture.objectReads > objectReads);
+  assert.deepEqual(savedRow.payload_json.propertyProvenance, { version: 1, row: rowEvidence });
+  assert.equal(savedRow.delivery_started_at, null);
+  const newRow = fixture.publish(9, 'Archive', undefined, rowEvidence, 'source-row-first-seen-on-rollback');
+  const stagedByPredecessor = await record(newRow, 'READY', 0);
+  assert.deepEqual(stagedByPredecessor.payload_json.propertyProvenance, savedRow.payload_json.propertyProvenance);
+  assert.equal(stagedByPredecessor.delivery_started_at, null);
   assert.equal(fixture.deliveries.length, legacyPosts);
   assert.equal(fixture.rowAttempts.length, rowPosts);
   await docker('stop', '-t', '35', running);
+
+  const gatewayRoot = process.env.OUF_CI_GATEWAY_ROOT;
+  assert.ok(gatewayRoot, 'OUF_CI_GATEWAY_ROOT must point to the pinned Gateway checkout');
+  await exec('python3', ['scripts/ci/predecessor-gateway.py', gatewayRoot, fixtureDir, String(fixture.port),
+    String(gatewayPort), fixture.noticeIssuer, fixture.noticeScope]);
+  await docker('run', '-d', '--name', name + '-gateway', '--network', 'host',
+    '-v', fixtureDir + '/config.yaml:/usr/local/apisix/conf/config.yaml:ro',
+    '-v', fixtureDir + '/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro', 'apache/apisix:3.18.0-debian');
+  await start('vertical');
+  const vertical = fixture.publishVertical();
+  const cantieri = fixture.publishVertical('cantieri');
+  await waitFor('Both publications are scheduled as disabled before THS confirmation', async () =>
+    await sql("select count(*) from ing_schedule where source_id like 'ci-vertical%' and state='DISABLED'") === '2');
+  assert.equal(await sql("select count(*) from ing_run where source_id like 'ci-vertical%'"), '0');
+  const firstRun = async (sourceId, publicationId) => (await fixture.read(base, 'status', { sourceId, publicationId }))[0];
+  assert.equal((await firstRun('ci-vertical', vertical)).reasonCode, 'SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED');
+  assert.equal((await firstRun('ci-vertical-cantieri', cantieri)).reasonCode, 'SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED');
+  fixture.confirmVertical();
+  fixture.confirmVertical();
+  const edicoleRun = await waitFor('One first run confirms Edicole after a repeated receipt', async () =>
+    await sql(`select z.run_id from api_time_zero z join ing_run r using(run_id)
+       where z.publication_id='${vertical}' and z.completed_at is not null and r.state='SUCCEEDED'`));
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${vertical}'`), '1');
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${cantieri}'`), '0');
+  const edicoleStatus = await firstRun('ci-vertical', vertical);
+  assert.equal(edicoleStatus.runId, edicoleRun);
+  assert.equal(edicoleStatus.reasonCode, 'SOURCE_API_TIME_ZERO_COMPLETE');
+  assert.ok(edicoleStatus.confirmedCheckpointRef);
+  fixture.confirmVertical('cantieri');
+  await waitFor('Cantieri confirms its own first run', async () =>
+    (await firstRun('ci-vertical-cantieri', cantieri)).reasonCode === 'SOURCE_API_TIME_ZERO_COMPLETE');
+  fixture.verticalDelta();
+  await waitFor('Cantieri keeps advancing while Edicole freezes before its changed page', async () =>
+    (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
+      where c.source_id='ci-vertical' and c.confirmed_cursor='after-library' and c.block_code='SCHEMA_CHANGED'
+        and n.delivered_version=n.version
+        and exists(select 1 from api_cursor b where source_id='ci-vertical-cantieri' and confirmed_cursor='after-delta')`)) === '1');
+  const [blocked] = await fixture.read(base, 'delta', { sourceId: 'ci-vertical' });
+  assert.equal(blocked.reasonCode, 'NEW_PUBLICATION_REQUIRED');
+  assert.equal(blocked.blockCode, 'SCHEMA_CHANGED');
+  assert.ok(blocked.observedSchemaRef);
+  assert.equal(await sql(`select string_agg(e.source_object_id||':'||e.revision||':'||coalesce(e.rev4_outcome,e.outcome),',' order by e.source_object_id,e.revision)
+    from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical-cantieri'`), 'library:1:APPLIED,library:2:APPLIED,new:1:APPLIED,new:2:RETIRED,new:3:REVISION_ADVANCED');
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical' and e.source_object_id='suspended'`), '0');
+  await waitFor('Candidate delivers OPEN and UPDATE with the same owner notice ID', async () => {
+    const notices = fixture.schemaNotices.filter(n => n.status === 200 && n.signal.incidentKey === blocked.incidentKey);
+    return notices.some(n => n.signal.state === 'OPEN') && notices.some(n => n.signal.state === 'UPDATE')
+      && new Set(notices.map(n => n.receipt.noticeId)).size === 1;
+  });
+  fixture.reviseVertical(blocked);
+  await waitFor('The approved revision resumes and closes only on the definitive outcome', async () =>
+    (await sql(`select count(*) from api_cursor c join api_schema_notice n using(scope_id)
+      where c.source_id='ci-vertical' and c.confirmed_cursor='after-delta' and c.notice_id is null
+        and n.incident_key='${blocked.incidentKey}' and n.payload->>'state'='RESOLVED' and n.delivered_version=n.version
+        and exists(select 1 from api_page p where p.scope_id=c.scope_id and p.page_no=n.target_page
+          and p.from_cursor='after-library' and p.confirmed_at is not null)`)) === '1');
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical' and e.source_object_id='suspended' and e.outcome='APPLIED'`), '1');
+  assert.equal((await firstRun('ci-vertical', vertical)).runId, edicoleRun);
+  const lifecycle = fixture.schemaNotices.filter(n => n.status === 200 && n.signal.incidentKey === blocked.incidentKey);
+  assert.deepEqual(new Set(lifecycle.map(n => n.signal.state)), new Set(['OPEN', 'UPDATE', 'RESOLVED']));
+  assert.equal(new Set(lifecycle.map(n => n.receipt.noticeId)).size, 1);
+  assert.equal(lifecycle.at(-1).signal.reason, 'REVISION_ACTIVATED');
+  assert.equal(await sql(`select owner_notice_id from api_schema_notice where incident_key='${blocked.incidentKey}'`),
+    lifecycle[0].receipt.noticeId);
+  const pendingVertical = fixture.publishVertical('pending');
+  fixture.holdSchemaNotice = true;
+  fixture.changeEdicoleSchemaBeforeReturn();
+  const retryingNotice = await waitFor('Candidate persists a retryable notice while both confirmed collections stay active', async () => {
+    const failed = fixture.schemaNotices.find(n => n.status === 503 && n.signal.state === 'OPEN');
+    if (!failed) return false;
+    const { incidentKey } = failed.signal;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${incidentKey}' and n.delivered_version=0 and n.attempts>0 and not n.stopped
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
+        and (select count(*) from ing_schedule where source_id in ('ci-vertical','ci-vertical-cantieri')
+             and state='ACTIVE' and publication_enabled)=2
+        and exists(select 1 from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED')`) === '1' && failed;
+  });
+  await docker('stop', '-t', '35', running);
+  const beforeReturn = await verticalEvidence();
+  for (const [table, rows] of Object.entries(beforeReturn)) assert.ok(rows.length, table + ' has no candidate writes');
+  const priorNotices = fixture.schemaNotices.length;
+  const priorFetches = fixture.verticalFetches;
+  fixture.holdSchemaNotice = false;
+  fixture.appendCantieriDeltaAfterReturn();
+  const beforePredecessorDiscovery = await sql("select clock_timestamp()");
+  await start('old', true, rollbackMigrations);
+  assert.deepEqual(await history('new'), upgradedHistory);
+  await waitFor('V25 rediscovers the upstream publication without admitting it', async () =>
+    await sql(`select count(*) from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED'
+      and not publication_enabled and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
+  const duringVerticalReturn = fixture.publish(10, 'Theatre', undefined, undefined, 'source-vertical-return-control');
+  verifyAck(await record(duringVerticalReturn, 'ACKED', 1), 1, 'Theatre');
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
+  assert.equal(fixture.schemaNotices.length, priorNotices);
+  assert.equal(fixture.verticalFetches, priorFetches);
+  await docker('stop', '-t', '35', running);
+  assert.deepEqual(await verticalEvidence(), beforeReturn, 'V25 changed saved vertical state');
+
+  await start('vertical', true);
+  const returnedNotice = await waitFor('Candidate resumes the saved notice and the independent collection advances', async () => {
+    const incident = retryingNotice.signal.incidentKey;
+    const delivered = fixture.schemaNotices.find(n => n.status === 200 && n.signal.incidentKey === incident);
+    if (!delivered) return false;
+    return await sql(`select count(*) from api_schema_notice n join api_cursor c on c.notice_id=n.notice_id
+      where n.incident_key='${incident}' and n.delivered_version=n.version and not n.stopped
+        and n.owner_notice_id='${delivered.receipt.noticeId}'
+        and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
+        and exists(select 1 from api_cursor b join api_event e using(scope_id)
+          where b.source_id='ci-vertical-cantieri' and b.confirmed_cursor='after-return'
+            and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
+  });
+  assert.deepEqual(returnedNotice.signal, retryingNotice.signal, 'the saved opening changed on retry');
+  assert.deepEqual(Object.keys(returnedNotice.receipt), ['noticeId']);
+  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
+    join api_occurrence o on o.original_handoff=e.handoff_id
+    join api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
+    where c.source_id='ci-vertical-cantieri' and e.source_object_id='new' and e.revision=3
+      and e.outcome='RETIRED' and e.rev4_outcome='REVISION_ADVANCED' and p.next_cursor='after-return'`), '1');
+
+  await docker('stop', '-t', '35', running);
+  console.log('PASS: V25 preserved the vertical data and V30 resumed with the saved identities.');
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);
@@ -402,7 +536,7 @@ try {
   assert.equal(nextHistory.at(-1).version, nextVersion);
   assert.equal(await sql("select to_regclass('ouf_ingestion.ci_predecessor_return_probe') is not null"), 't');
   await docker('stop', '-t', '35', running);
-  await start('new', true, 1);
+  await start('vertical', true, 1);
   assert.deepEqual(await history('new', [probe]), nextHistory, 'history changed after candidate restart');
   console.log('PASS: candidate ready after next-release migration (FUTURE_MIGRATIONS_PRESENT, 1).');
 } catch (error) {

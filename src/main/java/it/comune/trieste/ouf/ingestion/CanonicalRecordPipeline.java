@@ -23,7 +23,7 @@ public final class CanonicalRecordPipeline {
     String observed=observedAt(c.record(),cfg,acquired),rawRef=sourceRef(c.record());
     RecordMetadata metadata=metadata(c.record());
     Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
-    Map<String,Object> propertyProvenance=cfg.provenance().extract(c.record().payload());
+    Map<String,Object> propertyProvenance=propertyProvenance(c,cfg,metadata);
     Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
     if(!propertyProvenance.isEmpty())envelope.put(RowProvenance.FIELD,propertyProvenance);
     contracts.validate(ENVELOPE,envelope);
@@ -37,36 +37,58 @@ public final class CanonicalRecordPipeline {
   }
 
   public Result process(Command c){
+    return process(c,null);
+  }
+  Result process(Command c,VerticalCursorRepository.Admission admission){
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();String rawRef=sourceRef(c.record());
     try{
       Config cfg=configuration(c.bundle());
-      Map<String,Object> propertyProvenance=cfg.provenance().extract(c.record().payload());
+      RecordMetadata metadata=metadata(c.record());
+      Map<String,Object> propertyProvenance=propertyProvenance(c,cfg,metadata);
       Instant acquired=c.claim()==null?clock.instant():durable.acquiredAt(c.claim(),c.sequenceNo(),clock.instant());
-      String observed=observedAt(c.record(),cfg,acquired);
-      byte[] raw=bytes(c.record().payload());String rawHash=hash(raw);
-      RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw");rawRef=rawReceipt.objectRef();
-      RecordMetadata metadata=metadata(c.record());Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
+      String observed=admission==null?observedAt(c.record(),cfg,acquired):(String)c.record().provenance().get("observedAt");
+      byte[] raw=admission!=null && "ABSENCE".equals(admission.event().kind())
+          ?VerticalCanonicalJson.bytes(admission.item()):bytes(admission==null?c.record().payload():admission.item());String rawHash=hash(raw);
+      RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw",admission);rawRef=rawReceipt.objectRef();
+      Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
       Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
       if(!propertyProvenance.isEmpty())envelope.put(RowProvenance.FIELD,propertyProvenance);
       contracts.validate(ENVELOPE,envelope);byte[] normalized=c.claim()==null?bytes(envelope):stableBytes(envelope);String normalizedHash=hash(normalized);
-      persist(RuntimePorts.DataLakePort.Zone.NORMALIZED,c,normalized,normalizedHash,"normalized");
+      persist(RuntimePorts.DataLakePort.Zone.NORMALIZED,c,normalized,normalizedHash,"normalized",admission);
       Map<String,Object> candidate=Collections.unmodifiableMap(new LinkedHashMap<>(mapped));Map<String,Object> curatedValue=metadata.operation()==Operation.UPSERT?candidate:tombstoneEvidence(c,metadata);
       byte[] curated=bytes(curatedValue);String outputHash=hash(curated);
-      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,outputHash,"curated");
+      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,outputHash,"curated",admission);
       Map<String,Object> refs=contractRefs(c.bundle(),cfg);
       Map<String,Object> evidence=lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs);
       Map<String,Object> payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,candidate,propertyProvenance);
+      if(admission!=null && admission.repository().schemaChangeEnabled())payload.put("publicationRef",refs.get("bundleRef"));
+      String key=idempotency(c,"handoff");
+      if(admission!=null){
+        key=admission.event().wireId();
+        evidence.put("handoffId",key);
+        payload.put("handoffId",key);
+        payload.put("apiObservation",c.record().provenance().get("apiObservation"));
+      }
       contracts.validate(LINEAGE,evidence);contracts.validate(HANDOFF,payload);
-      durable.stage(new DurablePipelineRepository.StageCommand(c.runId(),c.partitionKey(),c.sequenceNo(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),bundleRef(c.bundle()),idempotency(c,"handoff"),payload,evidence,c.restartCheckpoint(),c.candidateWatermark(),c.claim()),attempt,lineage,handoff);
+      var stage=new DurablePipelineRepository.StageCommand(c.runId(),c.partitionKey(),c.sequenceNo(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),bundleRef(c.bundle()),key,payload,evidence,c.restartCheckpoint(),c.candidateWatermark(),c.claim());
+      if(admission==null)durable.stage(stage,attempt,lineage,handoff);
+      else admission.repository().admit(admission,stage,attempt,lineage,handoff);
       return new Result(attempt,lineage,handoff,null);
     }catch(RuntimeException failure){
       if(controlFailure(failure))throw failure;
-      String code=safeCode(failure);UUID failed=durable.recordFailure(c.runId(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),code);
+      String code=safeCode(failure);
       String evidenceRef="contract-or-mapping:"+code;
       if(failure instanceof ConfiguredValueTransform.InvalidValue data)evidenceRef+=":row:"+data.rowOrdinal();
+      if(admission!=null)return admission.repository().rejectProcessing(admission,c,code,rawRef,evidenceRef);
+      UUID failed=durable.recordFailure(c.runId(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),code);
       boolean blocking=!nonBlocking(c.bundle(),code);UUID quarantineId=quarantine.quarantine(c.runId(),failed,c.record().sourceObjectId(),code,rawRef,evidenceRef,c.correlationId(),blocking);
       return new Result(failed,null,null,quarantineId,blocking);
     }
+  }
+  private static Map<String,Object> propertyProvenance(Command c,Config cfg,RecordMetadata metadata){
+    if(VerticalSourceAdapter.MODE.equals(c.bundle().acquisitionMode()))
+      return metadata.operation()==Operation.UPSERT?RowProvenance.render(c.bundle(),c.record().payload()):Map.of();
+    return cfg.provenance().extract(c.record().payload());
   }
 
   public Result reject(Command c,String reasonCode){
@@ -75,7 +97,7 @@ public final class CanonicalRecordPipeline {
     try{
       RowProvenance.compile(c.bundle().configuration()).extract(c.record().payload());
       byte[] raw=bytes(c.record().payload());String rawHash=hash(raw);
-      rawRef=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"rejected-raw").objectRef();
+      rawRef=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"rejected-raw",null).objectRef();
     }catch(RuntimeException ignored){if(controlFailure(ignored))throw ignored;}
     durable.requireRecoveryBudget(c.runId(),c.claim());
     UUID failed=durable.recordFailure(c.runId(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),code);UUID quarantineId=quarantine.quarantine(c.runId(),failed,c.record().sourceObjectId(),code,rawRef,"schema-surveillance:"+code,c.correlationId());return new Result(failed,null,null,quarantineId,true);
@@ -110,10 +132,11 @@ public final class CanonicalRecordPipeline {
   private static boolean controlFailure(RuntimeException e){
     return e instanceof RuntimePorts.GatewayFailure || e instanceof AdapterSpi.AdapterException
       || e instanceof org.springframework.dao.DataAccessException
-      || Set.of("ING_PARTITION_LEASE_LOST","ING_RECOVERY_BUDGET_EXHAUSTED","ING_RECOVERY_CLAIM_REQUIRED","ING_LAKE_EVIDENCE_CONFLICT","ING_LAKE_RECONCILE_REQUIRED").contains(String.valueOf(e.getMessage()));
+      || Set.of("ING_PARTITION_LEASE_LOST","ING_RECOVERY_BUDGET_EXHAUSTED","ING_RECOVERY_CLAIM_REQUIRED","ING_ACTIVE_PUBLICATION_CHANGED","ING_LAKE_EVIDENCE_CONFLICT","ING_LAKE_RECONCILE_REQUIRED").contains(String.valueOf(e.getMessage()));
   }
 
-  private RuntimePorts.DataLakePort.Receipt persist(RuntimePorts.DataLakePort.Zone zone,Command c,byte[] content,String hash,String suffix){
+  private RuntimePorts.DataLakePort.Receipt persist(RuntimePorts.DataLakePort.Zone zone,Command c,byte[] content,String hash,String suffix,
+      VerticalCursorRepository.Admission admission){
     durable.requireRecoveryBudget(c.runId(),c.claim());
     String key=idempotency(c,suffix);
     if(c.claim()==null){
@@ -121,7 +144,7 @@ public final class CanonicalRecordPipeline {
       if(!receipt.durable())throw failure("ING_DATALAKE_NOT_DURABLE");
       return receipt;
     }
-    var intent=durable.beginLakeWrite(c,suffix,hash);
+    var intent=admission==null?durable.beginLakeWrite(c,suffix,hash):admission.repository().beginLakeWrite(admission,c,suffix,hash);
     if(intent.blocked())throw new IllegalStateException("ING_LAKE_RECONCILE_REQUIRED");
     if(!hash.equals(intent.hash()))
       throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_CONTENT_DIVERGED",Disposition.ABORT,null);
@@ -212,7 +235,7 @@ public final class CanonicalRecordPipeline {
   private byte[] bytes(Object value){try{return json.writeValueAsBytes(value);}catch(JsonProcessingException e){throw failure("ING_JSON_INVALID");}}
   private static String hash(byte[] value){try{return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));}catch(Exception e){throw new IllegalStateException("ING_HASH_UNAVAILABLE",e);}}
   private static String idempotency(Command c,String suffix){return c.runId()+":"+c.partitionKey()+":"+c.sequenceNo()+":"+suffix;}
-  private static String bundleRef(ExecutionBundle b){return b.bundleId()+":"+b.bundleVersion()+":"+b.checksum();}
+  static String bundleRef(ExecutionBundle b){return b.bundleId()+":"+b.bundleVersion()+":"+b.checksum();}
   private static boolean nonBlocking(ExecutionBundle bundle,String code){Object value=bundle.configuration().get("nonBlockingQuarantineReasonCodes");return value instanceof Collection<?> codes&&codes.stream().map(String::valueOf).anyMatch(code::equals);}
   private static String sourceRef(AdapterSpi.SourceRecord r){Object ref=r.provenance().get("managedObjectRef");return ref==null?"source-object:"+r.sourceObjectId():String.valueOf(ref);}
   private static RecordMetadata metadata(AdapterSpi.SourceRecord r){Map<String,Object> p=r.provenance();Operation operation=parseOperation(p.get("operation"));String validFrom=instant(p,"validFrom"),validTo=instant(p,"validTo");if(validFrom!=null&&validTo!=null&&Instant.parse(validTo).isBefore(Instant.parse(validFrom)))throw failure("ING_VALID_TIME_INVALID");return new RecordMetadata(operation,optional(p,"sourceRevision"),validFrom,validTo,optional(p,"baseRevisionRef"),optional(p,"baseContentHash"),scalar(p,"eventSequence"),optional(p,"geometryHash"),optional(p,"relationshipsHash"),optional(p,"contractEvidenceHash"));}

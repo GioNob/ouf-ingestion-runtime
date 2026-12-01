@@ -19,7 +19,9 @@ public final class PublishedExecutionMapper {
     config.putAll(snapshot.configuration());
     config.put("typeCode",typeCode);
     config.remove(RowProvenance.MAPPINGS);
-    if(published.containsKey(RowProvenance.MAPPINGS))config.put(RowProvenance.MAPPINGS,published.get(RowProvenance.MAPPINGS));
+    if(published.containsKey(RowProvenance.MAPPINGS)
+        && !VerticalSourceAdapter.MODE.equals(execution.get("acquisitionMode")))
+      config.put(RowProvenance.MAPPINGS,published.get(RowProvenance.MAPPINGS));
     config.put("propertyMappings",semantic.getOrDefault("propertyMappings",List.of()));
     Object compositions=semantic.getOrDefault("compositions",List.of());
     if(!(compositions instanceof List<?> builders))throw invalid();
@@ -72,6 +74,13 @@ public final class PublishedExecutionMapper {
         config.put("csvDelimiter",delimiter);
       }
       if(keys.equals(List.of("$managedRowOrdinal")))config.put("identityFields",List.of());
+    }else if(VerticalSourceAdapter.MODE.equals(mode)){
+      // ouf.source-api.v1 §5: readParameters.api sits in runtime.execution; a copy in runtime must be identical.
+      if(!"PULL".equals(snapshot.acquisitionMode()) || !(execution.get("readParameters") instanceof Map<?,?>)
+          || runtime.containsKey("readParameters")
+          && !Objects.equals(runtime.get("readParameters"),execution.get("readParameters")))throw invalid();
+      config.put("readParameters",execution.get("readParameters"));
+      VerticalSourceAdapter.profile(new ExecutionBundle(snapshot.bundleId(),snapshot.bundleVersion(),snapshot.checksum(),snapshot.sourceId(),mode,binding,config));
     }else if(!Set.of("REST_JSON","WFS").contains(mode))throw invalid();
     RowProvenance.compile(config);
     if(config.get("changeRepresentationProfile")==null)throw new IllegalArgumentException("ING_CHANGE_PROFILE_REQUIRED");
