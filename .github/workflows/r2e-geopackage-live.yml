@@ -1,6 +1,16 @@
 name: R2e GeoPackage features and governed camera-cabinet relations
 on: [push, pull_request, workflow_dispatch]
 permissions: {contents: read}
+env:
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=60000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=60000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   source-to-serving:
     runs-on: ubuntu-24.04
@@ -51,7 +61,10 @@ jobs:
           ref: cfef6777ff14c218182c06682c6663840437d3d2
           path: .pairwise/semantic
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: r2e-geopackage
       - name: Start real object storage
         run: |
           docker run -d --name r2b-minio -p 9000:9000 -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" "$(bash scripts/ci/build-pinned-minio-image.sh)" server /data
@@ -61,7 +74,7 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -Dtest=GeoPackageDepthTest package
-          mvn -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           mvn -B -ntp -f .pairwise/udp/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           mvn -B -ntp -f .pairwise/semantic/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           if jar tf .pairwise/semantic/target/semantic-registry-*.jar | grep -q GovernedPublicationFixture; then exit 1; fi

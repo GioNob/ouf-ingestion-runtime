@@ -530,9 +530,15 @@ try {
     select global_running_limit, state as pressure, count(distinct source_id) as candidate,
       count(distinct source_id) filter (where v25) as predecessor
     from runtime_pressure_policy cross join (
-      select source_id, state<>'VERTICAL_DRAINING' as v25 from ing_run
-      where state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
-      union all select source_id, true from ing_schedule where lease_until>transaction_timestamp()
+      select r.source_id, r.state<>'VERTICAL_DRAINING' and not exists (
+        select 1 from runtime_configuration_snapshot snapshot where snapshot.run_id=r.run_id
+          and snapshot.snapshot_json->>'acquisitionMode'='VERTICAL_SOURCE_V1'
+      ) as v25 from ing_run r
+      where r.state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
+      union all select s.source_id, s.state<>'VERTICAL_ACTIVE'
+        and (s.discovered_bundle#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}')
+          is distinct from 'VERTICAL_SOURCE_V1'
+      from ing_schedule s where s.lease_until>transaction_timestamp()
     ) admitted where policy_key='GLOBAL' group by global_running_limit, state
   ) capacity`));
   const { global_running_limit: originalLimit, candidate: saturatedLimit } = await admission();

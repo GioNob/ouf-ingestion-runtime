@@ -1,0 +1,22 @@
+name: Maven dependency cache
+description: Reuse the runner Maven repository across POM revisions and CI jobs.
+inputs:
+  scope:
+    description: Stable cache namespace for the job that populates the repository.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: /home/runner/.m2/repository
+        # Separate save keys let jobs with different Maven goals warm their own caches.
+        key: ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ hashFiles('**/pom.xml', '.pairwise/**/pom.xml') }}
+        restore-keys: |
+          ingestion-verify-maven-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pom.xml') }}
+          setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('**/pom.xml') }}
+          setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('pom.xml', 'vendor/authorization-sdk/pom.xml') }}
+          ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-
+          ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+          ingestion-verify-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+          setup-java-${{ runner.os }}-x64-maven-

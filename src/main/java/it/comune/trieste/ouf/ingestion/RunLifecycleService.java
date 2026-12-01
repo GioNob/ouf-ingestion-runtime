@@ -166,7 +166,15 @@ public class RunLifecycleService {
           and c.block_code='API_DELIVERY_RECONCILIATION')
       """).param("actor",actor.subject()).param("decision",actor.decisionRef()).param("r",run).update();
     audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
-  public Map<String,Object> view(UUID run,TrustedAuthorizationContext.Context actor){List<Map<String,Object>> rows=sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,ouf_ingestion.logical_run_state(state) state,phase,failure_code,control_version,created_at,updated_at,lake_cause_code,lake_next_action from ouf_ingestion.ing_run join ouf_ingestion.run_lake_recovery using(run_id) where run_id=:r and tenant_id=:t").param("r",run).param("t",actor.tenantId()).query().listOfRows();if(rows.isEmpty())throw new NoSuchElementException("ING_RUN_NOT_FOUND");Map<String,Object> result=new LinkedHashMap<>(rows.getFirst());var budget=sql.sql("select session_id,epoch,profile_ref,state,max_attempts,attempts,max_elapsed_seconds,deadline_at,greatest(0,max_attempts-attempts) remaining_attempts,(select sum(attempts) from ouf_ingestion.run_recovery_session history where history.run_id=:r) cumulative_attempts from ouf_ingestion.run_recovery_session where run_id=:r order by epoch desc limit 1").param("r",run).query().listOfRows();if(!budget.isEmpty())result.put("recoveryBudget",budget.getFirst());return result;}
+  public Map<String,Object> view(UUID run,TrustedAuthorizationContext.Context actor){
+    List<Map<String,Object>> rows=sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,ouf_ingestion.logical_run_state(state) state,phase,failure_code,control_version,created_at,updated_at,lake_cause_code,lake_next_action from ouf_ingestion.ing_run join ouf_ingestion.run_lake_recovery using(run_id) where run_id=:r and tenant_id=:t").param("r",run).param("t",actor.tenantId()).query().listOfRows();
+    if(rows.isEmpty())throw new NoSuchElementException("ING_RUN_NOT_FOUND");
+    Map<String,Object> result=new LinkedHashMap<>(rows.getFirst());
+    result.put("state",RunStateProjection.label((String)result.get("state"),run));
+    var budget=sql.sql("select session_id,epoch,profile_ref,state,max_attempts,attempts,max_elapsed_seconds,deadline_at,greatest(0,max_attempts-attempts) remaining_attempts,(select sum(attempts) from ouf_ingestion.run_recovery_session history where history.run_id=:r) cumulative_attempts from ouf_ingestion.run_recovery_session where run_id=:r order by epoch desc limit 1").param("r",run).query().listOfRows();
+    if(!budget.isEmpty())result.put("recoveryBudget",budget.getFirst());
+    return result;
+  }
   private Map<String,Object> locked(UUID run,TrustedAuthorizationContext.Context actor){
     // Match discovery's schedule-before-run lock order for preflight controls.
     sql.sql("select s.schedule_id from ouf_ingestion.ing_schedule s join ouf_ingestion.ing_run r using(schedule_id) where r.run_id=:r and r.tenant_id=:t and r.admission_pending for update of s")

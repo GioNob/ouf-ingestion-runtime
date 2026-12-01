@@ -9,6 +9,17 @@ on:
         type: string
         required: false
 permissions: {contents: read}
+env:
+  # Allow Maven 3.9.11's full Retry-After window within the existing job deadlines.
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=300000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=300000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   predecessor-return:
     runs-on: ubuntu-24.04
@@ -24,7 +35,10 @@ jobs:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: module-predecessor
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-api-gateway
@@ -33,7 +47,7 @@ jobs:
           persist-credentials: false
       - name: Verify V25 return, vertical isolation, and candidate migration restart
         env:
-          PREDECESSOR: ${{ inputs.predecessor || '816f18a5b1f88d650822b20ccaf38f10cc0ea8a3' }}
+          PREDECESSOR: ${{ inputs.predecessor || '0fa4354dbc77d8198c79311bfe195eb0ab2fe06a' }}
           OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
@@ -77,7 +91,15 @@ jobs:
             src/main/java/it/comune/trieste/ouf/onboarding/application
           persist-credentials: false
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: module-verify
+      - name: Verify Maven 3.9.11 honors Retry-After up to 300 seconds
+        run: |
+          maven_image="$(awk '$3 == "AS" && $4 == "build" {print $2}' Dockerfile)"
+          docker run --rm --network none -v "$PWD/tests:/tests:ro" -e MAVEN_ARGS --entrypoint java "$maven_image" \
+            -cp '/usr/share/maven/lib/*' /tests/MavenRetryAfter.java
       - name: Verify and package
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -175,7 +197,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: module-disaster-recovery
       - name: Package recovery subject
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -192,7 +217,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: module-supply-chain
       - name: Package application and CycloneDX SBOM
         run: |
           bash scripts/install-authorization-sdk.sh
@@ -201,6 +229,12 @@ jobs:
         run: test -s target/classes/META-INF/sbom/application.cdx.json && python3 -c "import json; b=json.load(open('target/classes/META-INF/sbom/application.cdx.json')); assert b['bomFormat']=='CycloneDX' and b.get('components')"
       - name: Build deployable image
         run: docker build --build-context application-package=./target -t "ouf-ingestion:$GITHUB_SHA" - < Dockerfile
+      - name: Verify the image contains the exact runner-built JAR
+        run: |
+          set -euo pipefail
+          jar_digest="$(sha256sum target/ingestion-runtime-*.jar | cut -d ' ' -f 1)"
+          image_digest="$(docker run --rm --network none --entrypoint sha256sum ouf-ingestion:${{ github.sha }} /app/app.jar | cut -d ' ' -f 1)"
+          test -n "$jar_digest" && test "$image_digest" = "$jar_digest"
       - name: Scan image and enforce vulnerability policy
         uses: aquasecurity/trivy-action@v0.36.0
         with: {image-ref: 'ouf-ingestion:${{ github.sha }}', format: json, output: target/trivy-image.json, severity: 'HIGH,CRITICAL', ignore-unfixed: false, exit-code: '1'}

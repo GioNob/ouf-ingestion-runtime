@@ -5,11 +5,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 
 /** Read-only recovery projection over a bounded page of tenant-filtered runs or schedules. */
 final class OperationalRecovery {
+  private static final Logger LOG = LoggerFactory.getLogger(OperationalRecovery.class);
+  static final List<String> KNOWN_SCHEDULE_STATES = List.of("ACTIVE","VERTICAL_ACTIVE","PAUSED","DISABLED");
+
   static final String SELECT = """
     select page.*, l.lake_cause_code, coalesce(l.lake_next_action,'NONE') lake_next_action,
       (ref.detail_json->>'index')::int reference_index, ref.detail_json->>'semanticId' reference_semantic_id,
@@ -132,11 +137,22 @@ final class OperationalRecovery {
 
   Map<String,Object> project(Map<String,Object> row) {
     String stored = (String) row.get("persisted_state");
-    var state = stored == null ? null : RecoveryAction.RunState.valueOf(stored);
+    var state = RunStateProjection.read(stored,row.get("job_ref"));
+    boolean unknownRun = stored != null && state == null;
+    if (unknownRun) {
+      row.put("run_state",RunStateProjection.UNKNOWN_LABEL);
+      if ("HEALTHY".equals(row.get("health_state"))) row.put("health_state","UNKNOWN");
+    }
+
+    String storedSchedule = (String) row.get("projected_schedule_state");
+    String scheduleState = scheduleState(storedSchedule);
+    if (row.get("schedule_state") instanceof String displayedSchedule) {
+      row.put("schedule_state",displayedSchedule.equals(storedSchedule) ? scheduleState : scheduleState(displayedSchedule));
+    }
     var scheduleRetryAt = instant(row.get("schedule_retry_at"));
     var run = runRecovery(state,row,scheduleRetryAt);
-    var schedule = scheduleAction(state,run.action(),row);
-    var recovery = state == null ? new Decision(schedule,scheduleRetryAt) : run;
+    var schedule = unknownRun ? RecoveryAction.NONE : scheduleAction(scheduleState,state,run.action(),row);
+    var recovery = stored == null ? new Decision(schedule,scheduleRetryAt) : run;
     boolean confirmed = RecoveryAction.flag(row,"handoff_confirmed");
     Object typeCode = row.get("pinned_type");
     row.put("runState", state == RecoveryAction.RunState.SUCCEEDED && confirmed && typeCode != null
@@ -149,12 +165,12 @@ final class OperationalRecovery {
       Instant deadline = state == null ? scheduleDeadline : runDeadline(row,recovery.action());
       row.put("decisionDeadline",deadline.toString());
     }
-    if (row.get("projected_schedule_state") != null) {
+    if (scheduleState != null) {
       row.put("scheduleRecoveryAction",schedule.name());
       if (scheduleRetryAt != null && schedule == RecoveryAction.AUTOMATIC_RETRY) row.put("scheduleRetryAt",scheduleRetryAt.toString());
       if (scheduleDeadline != null) row.put("scheduleDecisionDeadline",scheduleDeadline.toString());
     }
-    if (state != null) row.put("udpHandoffConfirmed",confirmed);
+    if (stored != null) row.put("udpHandoffConfirmed",confirmed);
     if (confirmed && typeCode != null) row.put("typeCode",typeCode);
     // semanticMapping.targetClasses[].classIri of the run's pinned bundle (IRIs contain no whitespace).
     if (row.remove("canonical_types") instanceof String joined && !joined.isBlank()) {
@@ -230,8 +246,14 @@ final class OperationalRecovery {
     return reconciling ? RecoveryAction.AUTOMATIC_RECONCILIATION : RecoveryAction.AUTOMATIC_RETRY;
   }
 
-  private static RecoveryAction scheduleAction(RecoveryAction.RunState state, RecoveryAction run, Map<String,Object> row) {
-    String schedule = (String) row.get("projected_schedule_state");
+  private static String scheduleState(String stored) {
+    if (stored == null) return null;
+    if (KNOWN_SCHEDULE_STATES.contains(stored)) return stored;
+    LOG.warn("ING_SCHEDULE_STATE_UNKNOWN");
+    return "UNKNOWN";
+  }
+
+  private static RecoveryAction scheduleAction(String schedule, RecoveryAction.RunState state, RecoveryAction run, Map<String,Object> row) {
     if (schedule == null) return RecoveryAction.NONE;
     return switch (schedule) {
       case "DISABLED" -> RecoveryAction.TERMINAL;
@@ -244,7 +266,7 @@ final class OperationalRecovery {
         if (row.get("schedule_incident_at") != null) yield RecoveryAction.HUMAN_SCHEDULE_REVIEW;
         yield row.get("schedule_retry_at") != null ? RecoveryAction.AUTOMATIC_RETRY : RecoveryAction.NONE;
       }
-      default -> throw new IllegalStateException("ING_SCHEDULE_STATE_UNKNOWN");
+      default -> RecoveryAction.NONE;
     };
   }
 

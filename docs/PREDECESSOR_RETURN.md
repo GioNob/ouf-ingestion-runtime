@@ -1,6 +1,6 @@
 # Ritorno al predecessore di Ingestion (D-080)
 
-Il predecessore del treno V è il ponte Ingestion `816f18a5b1f88d650822b20ccaf38f10cc0ea8a3`, con schema V25. Il candidato aggiunge V26–V30 per i task 61g, 73d, 75a e 76a. Prima di applicare V30, il ponte deve essere distribuito e in esercizio come predecessore effettivo. [Workflow del modulo](../.github/workflows/module-ci.yml)
+Il predecessore del treno V è il merge del ponte Ingestion (#69) su `main`, `0fa4354dbc77d8198c79311bfe195eb0ab2fe06a`, con schema V25. Il candidato aggiunge V26–V30 per i task 61g, 73d, 75a e 76a. Prima di applicare V30, il ponte deve essere distribuito e in esercizio come predecessore effettivo. [Workflow del modulo](../.github/workflows/module-ci.yml)
 
 ## Regola per le migrazioni
 

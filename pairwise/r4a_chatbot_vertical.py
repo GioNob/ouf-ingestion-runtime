@@ -87,6 +87,10 @@ class Gateway(BaseHTTPRequestHandler):
     upstream='http://127.0.0.1:18133'+self.path
    elif path.path.startswith('/api/udp/v1/') or path.path.startswith('/api/internal/v1/'):
     upstream='http://127.0.0.1:18134'+self.path
+   elif self.command=='POST' and path.path=='/api/semantic/v1/references:resolve-batch' and auth=='Bearer '+token:
+    # The pinned Semantic owner exposes only the exact GET resolver. Advertise the
+    # missing batch route so Ingestion can negotiate its existing legacy contract.
+    self.send_error(404);return
    elif path.path.startswith('/api/semantic/v1/') or path.path.startswith('/api/trusted-human/v1/semantic-approval-challenges'):
     upstream='http://127.0.0.1:18135'+self.path
    elif path.path.startswith('/internal/capabilities/v1/execute/'):
