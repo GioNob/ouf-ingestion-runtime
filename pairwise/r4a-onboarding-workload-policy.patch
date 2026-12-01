@@ -1,0 +1,21 @@
+diff --git a/src/test/java/it/comune/trieste/ouf/pairwise/ChatbotVerticalPublisherFixture.java b/src/test/java/it/comune/trieste/ouf/pairwise/ChatbotVerticalPublisherFixture.java
+--- a/src/test/java/it/comune/trieste/ouf/pairwise/ChatbotVerticalPublisherFixture.java
++++ b/src/test/java/it/comune/trieste/ouf/pairwise/ChatbotVerticalPublisherFixture.java
+@@ -47,6 +47,17 @@
+         capabilities.add(new CapabilityDescriptor(cap,cap.endsWith(".read")?"READ":"COMMAND",cap,Set.of(PrincipalContext.ActorType.HUMAN)));
+         grants.add(new Grant("fixture:"+cap,cap,"tenant-a","fixture-human",null,null,now.minusSeconds(60),now.plusSeconds(3600)));
+       }
++      for(String source:List.of("r4a-baseline","r4a-incoming")){
++        var resource=new GrantConstraints("ALLOW",null,"published-configuration",source,
++            Map.of("module","ONBOARDING"),Set.of(),Set.of(),null,Set.of(),null);
++        for(String cap:List.of("ouf.onboarding.configuration.read","ouf.ingestion.configuration.attest"))
++          grants.add(new Grant("fixture:"+cap+":"+source,cap,"tenant-a",null,"fixture-ingestion",null,
++              now.minusSeconds(60),now.plusSeconds(3600),resource));
++      }
++      capabilities.add(new CapabilityDescriptor("ouf.onboarding.configuration.read","READ",
++          "ouf.onboarding.configuration.read",Set.of(PrincipalContext.ActorType.SERVICE)));
++      capabilities.add(new CapabilityDescriptor("ouf.ingestion.configuration.attest","COMMAND",
++          "ouf.ingestion.configuration.attest",Set.of(PrincipalContext.ActorType.SERVICE)));
+       registry.publishAndActivate(new PolicyBundle("vertical-owner-fixture",1,now,capabilities,grants),"fixture-bootstrap");
+       var assets=new LinkedHashMap<String,Object>();
+       for(String name:List.of("baseline","incoming")){

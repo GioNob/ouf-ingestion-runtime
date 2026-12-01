@@ -1,6 +1,16 @@
 name: R4a frozen configuration consumer probe
 on: [push, pull_request, workflow_dispatch]
 permissions: {contents: read}
+env:
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=60000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=60000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   consumer-contract:
     runs-on: ubuntu-24.04
@@ -8,7 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: r4a-frozen-compatibility
       - name: Verify the real consumer and read-only operator gate
         run: |
           bash scripts/install-authorization-sdk.sh

@@ -5,6 +5,16 @@ on:
   pull_request:
     paths: ['src/main/java/it/comune/trieste/ouf/ingestion/GatewayReadReceiptVerifier.java', 'src/main/java/it/comune/trieste/ouf/ingestion/IngestionGatewayReadSecurityConfiguration.java', 'src/test/java/it/comune/trieste/ouf/ingestion/*GatewayRead*', '.github/workflows/gateway-read-owner-boundary.yml']
 permissions: {contents: read}
+env:
+  MAVEN_ARGS: >-
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=5000
+    -Daether.connector.http.retryHandler.intervalMax=60000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+    -Daether.transport.http.retryHandler.count=5
+    -Daether.transport.http.retryHandler.interval=5000
+    -Daether.transport.http.retryHandler.intervalMax=60000
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
 jobs:
   lua-java-http-owner:
     runs-on: ubuntu-24.04
@@ -21,7 +31,10 @@ jobs:
           path: .pairwise/gateway
           persist-credentials: false
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: gateway-owner
       - name: Produce real Lua owner receipts with a public fixture key
         working-directory: .pairwise/gateway
         run: |
@@ -54,15 +67,28 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          # Deployed Ingestion baseline before the Gateway explain receipt change.
-          ref: c91d215202dcfb15ba6688bad912f1e37fb91d0a
+          # Compare a PR to its exact base. The legacy hotfix push uses its deployed baseline.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'c91d215202dcfb15ba6688bad912f1e37fb91d0a' }}
           path: .pairwise/ingestion-base
           persist-credentials: false
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - name: Restore runner Maven dependencies for the Docker build
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /home/runner/.m2/repository
+          key: setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('pom.xml', 'vendor/authorization-sdk/pom.xml') }}
+          restore-keys: |
+            ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-gateway-owner-
+            ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+            ingestion-verify-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-x64-maven-
       - name: Build immutable non-root candidate without starting it
         run: |
           set -euo pipefail
-          mkdir -p target/owner-read-candidate
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "ouf-ingestion-read:$GITHUB_SHA" .
+          mkdir -p target/owner-read-candidate "$HOME/.m2/repository"
+          docker build --build-arg MAVEN_ARGS --build-context maven-repository="$HOME/.m2/repository" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "ouf-ingestion-read:$GITHUB_SHA" .
           docker image inspect "ouf-ingestion-read:$GITHUB_SHA" > target/owner-read-image-inspect.json
           ouf_candidate_id="$(docker create "ouf-ingestion-read:$GITHUB_SHA")"
           trap 'docker rm "$ouf_candidate_id" >/dev/null 2>&1 || true' EXIT
