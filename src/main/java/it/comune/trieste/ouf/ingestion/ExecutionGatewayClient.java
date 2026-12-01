@@ -1,5 +1,8 @@
 package it.comune.trieste.ouf.ingestion;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.*;
 import java.net.*;
@@ -21,14 +24,24 @@ import org.springframework.stereotype.Component;
 @Component @Primary
 @ConditionalOnProperty(name="ouf.ingestion.execution.enabled",havingValue="true")
 public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,RuntimePorts.GatewaySourcePort,RuntimePorts.DataLakePort,RuntimePorts.DurableHandoffPort {
+  private static final String LEGACY_HANDOFF_PATH="/api/internal/v1/handoffs";
+  private static final String ROW_HANDOFF_PATH="/rc3/row/v1/handoff";
+  private static final String HANDOFF_CONTRACT="/contracts/rc3/handoff-payload-v1.json";
   private final ObjectMapper json;private final RunExecutionRepository runs;private final URI gateway;private final Path token;private final HttpClient http;
   private final GatewayPacing pacing;
+  private final boolean rowDeliveryEnabled;
+  private final FrozenContractValidator contracts;
   ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token){
     this(json,runs,url,token,new GatewayPacing(key->null));
   }
+  public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token,GatewayPacing pacing){
+    this(json,runs,url,token,pacing,false);
+  }
   @org.springframework.beans.factory.annotation.Autowired
-  public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,@Value("${ouf.ingestion.activation.gateway-url}") String url,@Value("${ouf.ingestion.activation.token-file}") String token,GatewayPacing pacing){
+  public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,@Value("${ouf.ingestion.activation.gateway-url}") String url,@Value("${ouf.ingestion.activation.token-file}") String token,GatewayPacing pacing,
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
     this.pacing=pacing;this.json=json;this.runs=runs;this.gateway=URI.create(url);this.token=Path.of(token);
+    this.rowDeliveryEnabled=rowDeliveryEnabled;this.contracts=new FrozenContractValidator(json);
     if(!Set.of("http","https").contains(gateway.getScheme())||gateway.getHost()==null||gateway.getUserInfo()!=null||gateway.getQuery()!=null||gateway.getFragment()!=null||!Set.of("","/").contains(gateway.getPath()))throw new IllegalArgumentException("ING_EXECUTION_GATEWAY_INVALID");
     http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
   }
@@ -67,15 +80,50 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   public RuntimePorts.DurableHandoffPort.Receipt deliver(UUID handoff,Map<String,Object> payload,String key){
     if(!handoff.toString().equals(payload.get("handoffId")))throw new IllegalArgumentException("ING_HANDOFF_ID_MISMATCH");
-    var receipt=decode(exchange("/api/internal/v1/handoffs",payload,65536,201));
     String expected="udp://handoffs/"+handoff;
+    if(payload.containsKey(RowProvenance.FIELD)){
+      if(!rowDeliveryEnabled)throw failure("ING_PROVENANCE_ROW_DISABLED",AdapterSpi.ErrorClass.CONFIGURATION);
+      contracts.validate(HANDOFF_CONTRACT,payload);
+      if(key==null||key.isBlank())throw failure("ING_HANDOFF_KEY_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
+      verifyRowReceipt(exchange(ROW_HANDOFF_PATH,payload,65536,201,key),expected);
+      return new RuntimePorts.DurableHandoffPort.Receipt(expected,true);
+    }
+    var receipt=decode(exchange(LEGACY_HANDOFF_PATH,payload,65536,201));
     if(!Boolean.TRUE.equals(receipt.get("durable"))||!expected.equals(receipt.get("receiptRef")))throw new IllegalArgumentException("ING_ACK_NOT_DURABLE");
     return new RuntimePorts.DurableHandoffPort.Receipt(expected,true);
   }
+
+  private void verifyRowReceipt(byte[] body,String expected){
+    JsonNode receipt;
+    try {
+      receipt=json.readerFor(JsonNode.class).with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .without(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION)
+          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(body);
+    }catch(IOException malformed){
+      throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }
+    if(receipt!=null){
+      var reference=receipt.path("receiptRef");
+      if(reference.isTextual()&&!reference.asText().isBlank()&&!expected.equals(reference.asText()))
+        throw failure("ING_HANDOFF_RECEIPT_MISMATCH",AdapterSpi.ErrorClass.CONFIGURATION);
+      if(receipt.path("durable").booleanValue()&&expected.equals(reference.asText()))return;
+    }
+    throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+  }
+
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
   private byte[] exchange(String path,Object body,int limit,int expected){
+    return exchange(path,body,limit,expected,null);
+  }
+  private byte[] exchange(String path,Object body,int limit,int expected,String idempotencyKey){
     boolean lake=LAKE_PATH.equals(path);
-    GatewayPacing.Lane lane=lake?pacing.lake:"/api/internal/v1/handoffs".equals(path)?pacing.handoff:null;
+    boolean row=ROW_HANDOFF_PATH.equals(path);
+    GatewayPacing.Lane lane=switch(path){
+      case LAKE_PATH -> pacing.lake;
+      case LEGACY_HANDOFF_PATH -> pacing.handoff;
+      case ROW_HANDOFF_PATH -> pacing.rowHandoff;
+      default -> null;
+    };
     HttpRequest request;
     try {
       var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(10))
@@ -86,6 +134,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         if(encoded.length>10_485_760)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
         builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(encoded));
       }
+      if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
       if(lane!=null)lane.acquire();
       request=builder.header("Authorization","Bearer "+WorkloadTokenFile.read(token)).build();
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -103,23 +152,27 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       throw failure("ING_EXECUTION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);
     }catch(TimeoutException|ExecutionException e){
       pending.cancel(true);
+      boolean transportFailure=false;
       for(Throwable cause=e;cause!=null;cause=cause.getCause()){
         if(cause instanceof HttpConnectTimeoutException || cause instanceof ConnectException || cause instanceof UnknownHostException)
           throw new RuntimePorts.GatewayFailure("ING_EXECUTION_CONNECT_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
         if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException)
           throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_RESPONSE_TIMEOUT":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
         if(cause instanceof IOException && "ING_RESPONSE_LIMIT".equals(cause.getMessage()))
-          throw failure("ING_RESPONSE_LIMIT",lake?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION);
+          throw failure(row?"ING_ROW_ACK_UNCONFIRMED":"ING_RESPONSE_LIMIT",(lake||row)?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION);
         if(cause instanceof javax.net.ssl.SSLHandshakeException)
           throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
+        transportFailure|=cause instanceof IOException;
       }
       if(lake && !(e.getCause() instanceof IOException))
         throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
+      if(row && !transportFailure)
+        throw failure("ING_HANDOFF_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_TRANSPORT_UNCONFIRMED":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
     }
     int status=response.statusCode();
-    boolean retry=(lake && status==408) || status==429 || status==502 || status==503 || status==504 ||
-      (status==202 && "/api/internal/v1/handoffs".equals(path));
+    boolean retry=((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
+        || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected){
       if(lake && status>=500 && duplicateNotUsable(response.body()))

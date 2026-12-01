@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.*;
 import java.util.*;
@@ -71,5 +72,68 @@ class ExecutionGatewayClientTest {
       assertThatThrownBy(()->client.read("object://file/asset",3,ExecutionGatewayClient.hash(new byte[]{1,2,3}))).hasMessage("ING_MANAGED_INTEGRITY_MISMATCH");
       Files.writeString(token,"rotated-token");assertThatThrownBy(()->client.deliver(handoff,Map.of("handoffId",handoff.toString()),"key")).hasMessage("ING_EXECUTION_GATEWAY_403");
     }finally{server.stop(0);Files.deleteIfExists(token);}
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints={404,405,422,307,201})
+  void rowDeliveryUsesOnlyDedicatedPathAndClassifiesResponse(int status)throws Exception{
+    Path token=directory.resolve("token");
+    Files.writeString(token,"fixture-token");
+    var json=new ObjectMapper();
+    var handoff=UUID.randomUUID();
+    var payload=rowPayload(handoff);
+    String key="fixture-"+handoff;
+    var requests=Collections.synchronizedList(new ArrayList<String>());
+    var keys=Collections.synchronizedList(new ArrayList<String>());
+    var server=HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(),0),0);
+    server.createContext("/",exchange->{
+      try{
+        requests.add(exchange.getRequestURI().getPath());
+        keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+        exchange.getRequestBody().readAllBytes();
+        exchange.getResponseHeaders().set("Location","/api/internal/v1/handoffs");
+        exchange.getResponseHeaders().set("Retry-After","30");
+        byte[] response=json.writeValueAsBytes(Map.of("durable",false,"receiptRef","udp://handoffs/"+handoff));
+        exchange.sendResponseHeaders(status,response.length);
+        exchange.getResponseBody().write(response);
+      }finally{exchange.close();}
+    });
+    server.start();
+    try {
+      String endpoint="http://localhost:"+server.getAddress().getPort();
+      var runs=mock(RunExecutionRepository.class);
+      var disabled=new ExecutionGatewayClient(json,runs,endpoint,token.toString());
+      assertThatThrownBy(()->disabled.deliver(handoff,payload,key)).hasMessage("ING_PROVENANCE_ROW_DISABLED");
+      var enabled=new ExecutionGatewayClient(json,runs,endpoint,token.toString(),new GatewayPacing(k->null),true);
+      var invalid=new LinkedHashMap<>(payload);
+      invalid.put(RowProvenance.FIELD,Map.of("version",2,"row",Map.of()));
+      assertThatThrownBy(()->enabled.deliver(handoff,invalid,key)).hasMessage("ING_CONTRACT_INVALID");
+      assertThat(requests).isEmpty();
+      assertThatThrownBy(()->enabled.deliver(handoff,payload,key))
+          .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,failure->{
+            assertThat(failure.safeCode()).isEqualTo(status==201?"ING_ROW_ACK_UNCONFIRMED":"ING_EXECUTION_GATEWAY_"+status);
+            assertThat(failure.errorClass()).isEqualTo(status==307||status==422
+                ?AdapterSpi.ErrorClass.CONFIGURATION:AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+            if(status==404||status==405)assertThat(failure.retryAfter()).hasValueSatisfying(
+                wait->assertThat(wait).isGreaterThanOrEqualTo(java.time.Duration.ofSeconds(30)));
+          });
+      assertThat(requests).containsExactly("/rc3/row/v1/handoff");
+      assertThat(keys).containsExactly(key);
+    } finally {server.stop(0);}
+  }
+
+  private static Map<String,Object> rowPayload(UUID handoff){
+    return Map.ofEntries(
+        Map.entry("handoffId",handoff.toString()), Map.entry("ingestionRunId",UUID.randomUUID().toString()),
+        Map.entry("ingestionId","fixture-ingestion"),Map.entry("lineageId",UUID.randomUUID().toString()),
+        Map.entry("sourceIdentity",Map.of("sourceId","fixture-source","typeCode","PLACE","sourceObjectId","row-1")),
+        Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of()),
+        Map.entry("contentHash","sha256:fixture"),Map.entry("acquiredAt","2026-11-26T15:30:00Z"),
+        Map.entry("contractRefs",Map.of("sourceSchemaRef","schema:1","bundleRef","bundle:1",
+            "semanticPublicationSetRef","semantic:1","adapterProfileRef","adapter:1")),
+        Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT")),
+        Map.entry("publicationRef","bundle:1"),
+        Map.entry(RowProvenance.FIELD,Map.of("version",1,"row",Map.of("consultedOn",
+            Map.of("value","2026-11-26","sourceField","data_consultazione")))));
   }
 }

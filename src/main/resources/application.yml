@@ -40,6 +40,6 @@ ouf.ingestion.gateway-read:
 ouf.ingestion.recovery:
   human-decision-window: ${OUF_ING_RECOVERY_HUMAN_DECISION_WINDOW:PT24H}
 
-# Attivare dopo la verifica di compatibilità del consumatore UDP.
+# Abilitare l'invio ROW solo dopo la ricevuta D-080 positiva del sito per immagini, configurazione e rotta effettive.
 ouf.ingestion.provenance.row:
   enabled: ${OUF_ING_PROVENANCE_ROW_ENABLED:false}

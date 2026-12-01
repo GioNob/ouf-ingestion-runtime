@@ -15,6 +15,7 @@ export const rowEvidence = {
   sourceUrl: { value: 'https://example.test/fonti/stazione', sourceField: 'fonte_struttura' },
   consultedOn: { value: '2026-11-26', sourceField: 'data_consultazione' },
 };
+const rowPath = '/rc3/row/v1/handoff';
 const tenant = 'tenant-a';
 const scope = 'ingestion.operations.read';
 const semantic = { semanticId: 'core', semanticVersion: '1', revisionId: randomUUID(), publicationSetId: randomUUID() };
@@ -101,6 +102,7 @@ export async function startFixture(dir) {
   const fixture = {
     referenceBatches: 0, deliveries: [], deliveryBodies: [], rawObjects: new Map(), holdAck: false, dropLakeReceipt: false, droppedWrite: null, reconciledWrite: false,
     normalizedObjects: new Map(), acceptedHandoffs: new Map(), holdObjectRead: false, objectReads: 0,
+    rowRoute: 'compatible', rowAttempts: [], dropRowReceipt: false,
     publish(sequence, value, latitude, row, sourceId = source) {
       current = publication(sequence, value, latitude, row, sourceId);
       return current.envelope.publicationId;
@@ -114,6 +116,8 @@ export async function startFixture(dir) {
     }
     try {
       if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
+      if (req.method === 'OPTIONS' && url.pathname === rowPath)
+        return reply(fixture.rowRoute === 'compatible' ? 200 : 503, {});
       if (req.method === 'GET') {
         const publications = '/api/onboarding/v1/runtime/publications';
         if (url.pathname === publications) return reply(200, { items: current ? [current.envelope] : [], nextAfter: '' });
@@ -172,9 +176,10 @@ export async function startFixture(dir) {
           return reply(201, { durable: true, contentHash: hash, objectRef });
         }
         if (url.pathname === '/api/internal/v1/handoffs') {
+          assert.equal(Object.hasOwn(body, 'propertyProvenance'), false, 'ROW reached legacy intake');
           fixture.deliveries.push(body);
           fixture.deliveryBodies.push(bodyText);
-          if (!fixture.holdAck || body.propertyProvenance) {
+          if (!fixture.holdAck) {
             const accepted = fixture.acceptedHandoffs.get(body.handoffId);
             if (accepted) assert.equal(bodyText, accepted);
             else fixture.acceptedHandoffs.set(body.handoffId, bodyText);
@@ -185,6 +190,28 @@ export async function startFixture(dir) {
           }
           return reply(201, { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId });
         }
+        if (url.pathname === rowPath) {
+          assert.equal(body.propertyProvenance?.version, 1);
+          assert.ok(body.propertyProvenance.row);
+          assert.ok(req.headers['idempotency-key']);
+          fixture.rowAttempts.push({ handoffId: body.handoffId, bodyText,
+            key: req.headers['idempotency-key'], route: fixture.rowRoute });
+          if (fixture.rowRoute !== 'compatible') {
+            res.setHeader('Retry-After', '15');
+            return reply(fixture.rowRoute === 'missing' ? 404 : 503, {});
+          }
+          const accepted = fixture.acceptedHandoffs.get(body.handoffId);
+          if (accepted) assert.equal(bodyText, accepted);
+          else fixture.acceptedHandoffs.set(body.handoffId, bodyText);
+          const receipt = { durable: true, receiptRef: 'udp://handoffs/' + body.handoffId };
+          if (fixture.dropRowReceipt) {
+            fixture.dropRowReceipt = false;
+            const encoded = JSON.stringify(receipt);
+            res.writeHead(201, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(encoded) });
+            return res.write(encoded.slice(0, 1), () => res.destroy());
+          }
+          return reply(201, receipt);
+        }
       }
       reply(404, {});
     } catch (error) {
@@ -193,10 +220,18 @@ export async function startFixture(dir) {
     }
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
   fixture.close = () => server.close();
+  fixture.verifyRowCapability = async () => {
+    const response = await fetch(origin + rowPath, {
+      method: 'OPTIONS', headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+    });
+    await response.arrayBuffer();
+    return response.ok;
+  };
   fixture.args = [
     '--ouf.ingestion.activation.enabled=true', '--ouf.ingestion.execution.enabled=true',
-    '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + server.address().port,
+    '--ouf.ingestion.activation.gateway-url=' + origin,
     '--ouf.ingestion.activation.token-file=/fixture/token', '--ouf.ingestion.activation.tenant-id=' + tenant,
     '--ouf.ingestion.activation.poll-ms=500', '--ouf.ingestion.execution.poll-delay-ms=500',
     '--ouf.ingestion.gateway-read.enabled=true', '--ouf.ingestion.gateway-read.issuer=' + issuer,

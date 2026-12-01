@@ -18,9 +18,8 @@ public class ExecutionRuntimeConfiguration {
       default -> throw new IllegalArgumentException("ING_ADAPTER_MODE_UNSUPPORTED");
     };
   }
-  @Bean CanonicalRecordPipeline executionPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,ExecutionGatewayClient gateway,
-      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowProvenanceEnabled){
-    return new CanonicalRecordPipeline(json,contracts,durable,quarantine,gateway,Clock.systemUTC(),rowProvenanceEnabled);
+  @Bean CanonicalRecordPipeline executionPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,ExecutionGatewayClient gateway){
+    return new CanonicalRecordPipeline(json,contracts,durable,quarantine,gateway,Clock.systemUTC());
   }
   @Bean RunExecutionWorker executionWorker(RunExecutionRepository runs,RuntimePorts.AdapterResolver adapters,CanonicalRecordPipeline pipeline,SchemaSurveillanceService schemas,RunStateRepository health,
       org.springframework.beans.factory.ObjectProvider<PublicationGatewayClient> publications){
@@ -30,5 +29,8 @@ public class ExecutionRuntimeConfiguration {
       gateway.verifyForRetry(snapshot);
     });
   }
-  @Bean OutboxDispatcher executionDispatcher(DurablePipelineRepository repository,ExecutionGatewayClient gateway,IngestionMetrics metrics){return new OutboxDispatcher(repository,gateway,metrics);}
+  @Bean OutboxDispatcher executionDispatcher(DurablePipelineRepository repository,ExecutionGatewayClient gateway,IngestionMetrics metrics,
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
+    return new OutboxDispatcher(repository,gateway,metrics,rowDeliveryEnabled);
+  }
 }

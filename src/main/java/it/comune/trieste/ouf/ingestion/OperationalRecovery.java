@@ -62,7 +62,7 @@ final class OperationalRecovery {
           where run_id=r.run_id and state='ACTIVE' and attempts<max_attempts),
         (select min(%s) from ouf_ingestion.ing_partition p
           where p.run_id=r.run_id and p.state='PAUSED' and %s and not f.handoff_recovery),
-        (select min(b.deadline) from ouf_ingestion.handoff_outbox h join ouf_ingestion.handoff_budget b using(handoff_id)
+        (select min(b.deadline) from ouf_ingestion.handoff_outbox h join ouf_ingestion.handoff_delivery_budget b using(handoff_id)
           where h.run_id=r.run_id and h.state in ('READY','DELIVERING','FAILED_RETRYABLE')
             and b.authorized and b.remaining>0 and %s and not (%s))
       ) deadline where r.state='PAUSED'
@@ -85,8 +85,9 @@ final class OperationalRecovery {
     left join lateral (
       select case when h.state='DELIVERING' then h.lease_until else h.next_attempt_at end retry_at,
         %s reconciling
-      from ouf_ingestion.handoff_outbox h join ouf_ingestion.handoff_budget b using(handoff_id)
+      from ouf_ingestion.handoff_outbox h join ouf_ingestion.handoff_delivery_budget b using(handoff_id)
       where h.run_id=r.run_id and %s and %s and not (%s) and (%s) is not true
+        and (:rowEnabled or not jsonb_exists(h.payload_json, 'propertyProvenance'))
         and (h.state='FAILED_RETRYABLE' and (b.deadline is null or h.next_attempt_at<b.deadline)
           or h.state='DELIVERING' and h.lease_until<=statement_timestamp())
       order by retry_at,h.handoff_id limit 1

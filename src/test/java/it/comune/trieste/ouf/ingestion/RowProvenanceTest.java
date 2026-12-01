@@ -77,7 +77,7 @@ class RowProvenanceTest {
         "version",1,"row",Map.of("consultedOn",evidence(DAY,DATE_FIELD))));
   }
 
-  @Test void mappingLocaleEstraneoIgnoratoEGateDisabilitatoPerDefault() {
+  @Test void mappingLocaleEstraneoIgnoratoEPreparazioneSempreDisponibile() {
     byte[] csv = csv(URL, DAY);
     var unpublished = snapshot("1",csv,false);
     var spoofed = new LinkedHashMap<>(unpublished.configuration());
@@ -86,8 +86,8 @@ class RowProvenanceTest {
         .doesNotContainKey("provenanceMappings");
 
     var published = PublishedExecutionMapper.map(snapshot("1",csv,true));
-    var disabled = new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock);
-    assertThatThrownBy(() -> disabled.validateConfiguration(published)).hasMessage("ING_PROVENANCE_ROW_DISABLED");
+    var pipeline = new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock);
+    assertThatCode(() -> pipeline.validateConfiguration(published)).doesNotThrowAnyException();
     verifyNoInteractions(durable,quarantine);
     assertThat(lakeBodies).isEmpty();
   }
@@ -117,7 +117,10 @@ class RowProvenanceTest {
       "https://example.test/p#Bearer%20segnaposto",
       "https://example.test/p?code=segnaposto",
       "https://example.test/p#%2563ode%253Dsegnaposto",
-      "https://example.test/p?code_verifier=segnaposto"
+      "https://example.test/p?code_verifier=segnaposto",
+      "https://example.test/p?authorization_code=segnaposto",
+      "https://example.test/p#%2561uthorization%255Fcode%253Dsegnaposto",
+      "https://example.test/p?authorization_code=%ZZ"
   })
   void urlInvalidoScartaLaRigaConSoloCodiceSicuro(String url) {
     verifyInvalidRow(url,DAY,"ING_PROVENANCE_URL_INVALID");
@@ -158,7 +161,7 @@ class RowProvenanceTest {
     cfg.put("nonBlockingQuarantineReasonCodes",List.of("ING_PROVENANCE_URL_INVALID"));
     var bundle = new ExecutionBundle(mapped.bundleId(),mapped.bundleVersion(),mapped.checksum(),mapped.sourceId(),
         xlsx ? "INTERNAL_MANAGED_XLSX" : "INTERNAL_MANAGED_CSV",mapped.bindingRef(),cfg);
-    var pipeline = new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock,true);
+    var pipeline = new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock);
     UUID runId = UUID.randomUUID();
     try (var cursor = adapter(bytes).open(bundle,new AdapterSpi.Checkpoint(Map.of()))) {
       var invalid = cursor.next().orElseThrow();
@@ -166,8 +169,7 @@ class RowProvenanceTest {
           "managed-tabular-v1",bundle,invalid,"correlazione",cursor.checkpoint().value(),Map.of()));
       assertThat(rejected.succeeded()).isFalse();
       assertThat(rejected.blockingFailure()).isFalse();
-      assertThat(lakeBodies).containsOnlyKeys(RuntimePorts.DataLakePort.Zone.RAW);
-      assertThat(json.readTree(lakeBodies.get(RuntimePorts.DataLakePort.Zone.RAW)).path(URL_FIELD).isObject()).isTrue();
+      assertThat(lakeBodies).isEmpty();
       verify(durable).recordFailure(eq(runId),eq(invalid.sourceObjectId()),eq(1),eq("managed-tabular-v1"),eq("1"),
           eq("ING_PROVENANCE_URL_INVALID"));
 
@@ -305,9 +307,9 @@ class RowProvenanceTest {
   private void verifyInvalidRow(String url,String date,String code) {
     var result = process("1",url,date);
     assertThat(result.succeeded()).isFalse();
-    assertThat(lakeBodies).containsOnlyKeys(RuntimePorts.DataLakePort.Zone.RAW);
+    assertThat(lakeBodies).isEmpty();
     verify(durable).recordFailure(any(),anyString(),eq(1),eq("managed-tabular-v1"),eq("1"),eq(code));
-    verify(quarantine).quarantine(any(),any(),anyString(),eq(code),startsWith("lake:"),
+    verify(quarantine).quarantine(any(),any(),anyString(),eq(code),eq("object:asset"),
         eq("contract-or-mapping:"+code),eq("correlazione"),eq(true));
     verify(durable,never()).stage(any(),any(),any(),any());
   }
@@ -319,7 +321,7 @@ class RowProvenanceTest {
     var receiver = mock(RuntimePorts.DurableHandoffPort.class);
     UUID oldId = UUID.fromString((String)original.payload().get("handoffId"));
     UUID newId = UUID.fromString((String)corrected.payload().get("handoffId"));
-    when(replay.claim(anyString(),any())).thenReturn(Optional.of(
+    when(replay.claim(anyString(),any(),eq(true))).thenReturn(Optional.of(
         new DurablePipelineRepository.ClaimedHandoff(oldId,original.payload(),original.idempotencyKey(),2)),
         Optional.of(new DurablePipelineRepository.ClaimedHandoff(newId,corrected.payload(),corrected.idempotencyKey(),1)),
         Optional.of(new DurablePipelineRepository.ClaimedHandoff(newId,corrected.payload(),corrected.idempotencyKey(),2)),
@@ -327,7 +329,7 @@ class RowProvenanceTest {
     when(receiver.deliver(any(),anyMap(),anyString())).thenReturn(new RuntimePorts.DurableHandoffPort.Receipt("udp:ack",true));
     doThrow(new IllegalStateException("ING_ACK_LEASE_MISMATCH")).doNothing()
         .when(replay).acknowledge(eq(newId),anyString(),eq("udp:ack"));
-    var dispatcher = new OutboxDispatcher(replay,receiver,metrics);
+    var dispatcher = new OutboxDispatcher(replay,receiver,metrics,true);
     assertThat(dispatcher.dispatchOne("worker")).isTrue();
     assertThatThrownBy(() -> dispatcher.dispatchOne("worker")).hasMessage("ING_ACK_LEASE_MISMATCH");
     assertThat(dispatcher.dispatchOne("worker")).isTrue();
@@ -355,7 +357,7 @@ class RowProvenanceTest {
     var bundle = PublishedExecutionMapper.map(snapshot(version,csv,true));
     try (var cursor = adapter(csv).open(bundle,new AdapterSpi.Checkpoint(Map.of()))) {
       var row = cursor.next().orElseThrow();
-      return new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock,true).process(
+      return new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,clock).process(
           new CanonicalRecordPipeline.Command(UUID.randomUUID(),"tabella",1,1,"managed-tabular-v1",bundle,
               row,"correlazione",cursor.checkpoint().value(),Map.of("ordinal",1)));
     }

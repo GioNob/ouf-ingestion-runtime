@@ -13,10 +13,9 @@ import org.slf4j.LoggerFactory;
 public final class CanonicalRecordPipeline {
   private static final Logger LOG=LoggerFactory.getLogger(CanonicalRecordPipeline.class);
   private static final String ENVELOPE="/contracts/rc3/canonical-data-envelope-v1.json",LINEAGE="/contracts/rc3/lineage-record-v1.json",HANDOFF="/contracts/rc3/handoff-payload-v1.json";
-  private final ObjectMapper json;private final FrozenContractValidator contracts;private final DurablePipelineRepository durable;private final QuarantineService quarantine;private final RuntimePorts.DataLakePort lake;private final Clock clock;private final boolean rowProvenanceEnabled;
+  private final ObjectMapper json;private final FrozenContractValidator contracts;private final DurablePipelineRepository durable;private final QuarantineService quarantine;private final RuntimePorts.DataLakePort lake;private final Clock clock;
   public CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake){this(json,contracts,durable,quarantine,lake,Clock.systemUTC());}
-  CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake,Clock clock){this(json,contracts,durable,quarantine,lake,clock,false);}
-  CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake,Clock clock,boolean rowProvenanceEnabled){this.rowProvenanceEnabled=rowProvenanceEnabled;this.json=json;this.contracts=contracts;this.durable=durable;this.quarantine=quarantine;this.lake=lake;this.clock=clock;}
+  CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake,Clock clock){this.json=json;this.contracts=contracts;this.durable=durable;this.quarantine=quarantine;this.lake=lake;this.clock=clock;}
 
   /** Executes the production mapping and all frozen output validators without any persistence. */
   public void validateForCompatibility(Command c){
@@ -41,12 +40,12 @@ public final class CanonicalRecordPipeline {
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();String rawRef=sourceRef(c.record());
     try{
       Config cfg=configuration(c.bundle());
+      Map<String,Object> propertyProvenance=cfg.provenance().extract(c.record().payload());
       Instant acquired=c.claim()==null?clock.instant():durable.acquiredAt(c.claim(),c.sequenceNo(),clock.instant());
       String observed=observedAt(c.record(),cfg,acquired);
       byte[] raw=bytes(c.record().payload());String rawHash=hash(raw);
       RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw");rawRef=rawReceipt.objectRef();
       RecordMetadata metadata=metadata(c.record());Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
-      Map<String,Object> propertyProvenance=cfg.provenance().extract(c.record().payload());
       Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
       if(!propertyProvenance.isEmpty())envelope.put(RowProvenance.FIELD,propertyProvenance);
       contracts.validate(ENVELOPE,envelope);byte[] normalized=c.claim()==null?bytes(envelope):stableBytes(envelope);String normalizedHash=hash(normalized);
@@ -73,7 +72,11 @@ public final class CanonicalRecordPipeline {
   public Result reject(Command c,String reasonCode){
     durable.requireRecoveryBudget(c.runId(),c.claim());
     String code=reasonCode!=null&&reasonCode.matches("ING_[A-Z0-9_]{1,76}")?reasonCode:"ING_PROCESSING_REJECTED";String rawRef=sourceRef(c.record());
-    try{byte[] raw=bytes(c.record().payload());String rawHash=hash(raw);rawRef=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"rejected-raw").objectRef();}catch(RuntimeException ignored){if(controlFailure(ignored))throw ignored;}
+    try{
+      RowProvenance.compile(c.bundle().configuration()).extract(c.record().payload());
+      byte[] raw=bytes(c.record().payload());String rawHash=hash(raw);
+      rawRef=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"rejected-raw").objectRef();
+    }catch(RuntimeException ignored){if(controlFailure(ignored))throw ignored;}
     durable.requireRecoveryBudget(c.runId(),c.claim());
     UUID failed=durable.recordFailure(c.runId(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),code);UUID quarantineId=quarantine.quarantine(c.runId(),failed,c.record().sourceObjectId(),code,rawRef,"schema-surveillance:"+code,c.correlationId());return new Result(failed,null,null,quarantineId,true);
   }
@@ -91,7 +94,6 @@ public final class CanonicalRecordPipeline {
         : ValuePins.EMPTY;
     var provenance = RowProvenance.compile(config);
     if (!provenance.fields().isEmpty()) {
-      if (!rowProvenanceEnabled) throw failure("ING_PROVENANCE_ROW_DISABLED");
       if (!config.containsKey("publishedBundle")
           || !Set.of("INTERNAL_MANAGED_CSV", "INTERNAL_MANAGED_XLSX").contains(bundle.acquisitionMode()))
         throw failure("ING_PROVENANCE_MAPPING_INVALID");
