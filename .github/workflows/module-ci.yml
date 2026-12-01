@@ -23,9 +23,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
       - name: Verify predecessor return and restart the candidate after a synthetic migration
         env:
-          PREDECESSOR: ${{ inputs.predecessor || 'aafeb5683b5b00b7730e6491ff9956a9fb914231' }}
+          PREDECESSOR: ${{ inputs.predecessor || 'c91d215202dcfb15ba6688bad912f1e37fb91d0a' }}
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           PGDATABASE: ouf_ingestion
@@ -76,12 +78,7 @@ jobs:
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -Dtest=OpenApiReleaseGateTest test
       - name: Build non-root container
-        run: |
-          docker build --target ci-image --build-context packaged-app=./target \
-            --label org.opencontainers.image.revision=${{ github.sha }} \
-            --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime \
-            -t ouf-ingestion:${{ github.sha }} .
-          test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
+        run: docker build --build-context application-package=./target --label org.opencontainers.image.revision=${{ github.sha }} --label org.opencontainers.image.source=https://github.com/GioNob/ouf-ingestion-runtime -t ouf-ingestion:${{ github.sha }} . && test "$(docker image inspect ouf-ingestion:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"
       - name: Preserve tested image for governed delivery
         if: github.event_name == 'pull_request'
         env:
@@ -184,7 +181,7 @@ jobs:
       - name: Validate SBOM
         run: test -s target/classes/META-INF/sbom/application.cdx.json && python3 -c "import json; b=json.load(open('target/classes/META-INF/sbom/application.cdx.json')); assert b['bomFormat']=='CycloneDX' and b.get('components')"
       - name: Build deployable image
-        run: docker build --target ci-image --build-context packaged-app=./target -t ouf-ingestion:${{ github.sha }} .
+        run: docker build --build-context application-package=./target -t ouf-ingestion:${{ github.sha }} .
       - name: Scan image and enforce vulnerability policy
         uses: aquasecurity/trivy-action@v0.36.0
         with: {image-ref: 'ouf-ingestion:${{ github.sha }}', format: json, output: target/trivy-image.json, severity: 'HIGH,CRITICAL', ignore-unfixed: false, exit-code: '1'}

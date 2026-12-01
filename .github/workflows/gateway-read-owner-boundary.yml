@@ -54,7 +54,8 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c48ee4b1873a474e81c6e1be70d393854021e2c1
+          # Deployed Ingestion baseline before the Gateway explain receipt change.
+          ref: c91d215202dcfb15ba6688bad912f1e37fb91d0a
           path: .pairwise/ingestion-base
           persist-credentials: false
       - name: Build immutable non-root candidate without starting it

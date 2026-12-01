@@ -29,6 +29,8 @@ public final class FrozenConfigurationProbe {
       if(!configuration.containsKey(key))throw invalid("ING_COMPAT_SECTION_REQUIRED");
       published.put(key,configuration.get(key));
     }
+    if (configuration.containsKey(RowProvenance.MAPPINGS))
+      published.put(RowProvenance.MAPPINGS, configuration.get(RowProvenance.MAPPINGS));
     var semantic=PublishedActivation.map(configuration,"semanticMapping");
     Object refs=semantic.get("semanticRefs");
     if(!(refs instanceof List<?> list)||list.isEmpty()||list.stream().anyMatch(x->!(x instanceof String s)||!s.matches("[^@\\s]+@[^@\\s]+"))||new HashSet<>(list).size()!=list.size())throw invalid("ING_PREFLIGHT_EXACT_REF_REQUIRED");
