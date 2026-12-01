@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Verify V25 return, vertical isolation, and candidate migration restart
         env:
-          PREDECESSOR: ${{ inputs.predecessor || '4c9d3c49076f73ab2c0458bc685bb38daa452c57' }}
+          PREDECESSOR: ${{ inputs.predecessor || '816f18a5b1f88d650822b20ccaf38f10cc0ea8a3' }}
           OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
