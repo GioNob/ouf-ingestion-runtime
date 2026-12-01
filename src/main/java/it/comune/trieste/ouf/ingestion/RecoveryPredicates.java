@@ -70,7 +70,8 @@ final class RecoveryPredicates {
   static final String DELIVERY_EXPIRED = "b.remaining<=0 or not b.authorized or b.deadline<=clock_timestamp()";
   static final String DELIVERY_RECONCILING = """
     h.state='DELIVERING' or coalesce(h.last_error_code in
-      ('ING_EXECUTION_GATEWAY_UNAVAILABLE','ING_EXECUTION_GATEWAY_202','ING_EXECUTION_GATEWAY_502','ING_EXECUTION_GATEWAY_504'),false)
+      ('ING_EXECUTION_GATEWAY_UNAVAILABLE','ING_EXECUTION_GATEWAY_202','ING_EXECUTION_GATEWAY_502','ING_EXECUTION_GATEWAY_504',
+        'ING_ROW_ACK_UNCONFIRMED','ING_EXECUTION_GATEWAY_408'),false)
     """;
   static final String DELIVERY_SUPERSEDED = """
     h.delivery_session_id is not null and r.publication_id is not null and not exists(

@@ -18,6 +18,8 @@ public final class PublishedExecutionMapper {
     var config=new LinkedHashMap<String,Object>(execution);
     config.putAll(snapshot.configuration());
     config.put("typeCode",typeCode);
+    config.remove(RowProvenance.MAPPINGS);
+    if(published.containsKey(RowProvenance.MAPPINGS))config.put(RowProvenance.MAPPINGS,published.get(RowProvenance.MAPPINGS));
     config.put("propertyMappings",semantic.getOrDefault("propertyMappings",List.of()));
     Object compositions=semantic.getOrDefault("compositions",List.of());
     if(!(compositions instanceof List<?> builders))throw invalid();
@@ -43,7 +45,7 @@ public final class PublishedExecutionMapper {
     if(!(config.get("identityFields") instanceof List<?> keys)||keys.isEmpty())throw new IllegalArgumentException("ING_IDENTITY_POLICY_REQUIRED");
     String mode=PublishedActivation.text(execution,"acquisitionMode");
     String binding=snapshot.bindingRef();
-    if("MANAGED".equals(snapshot.acquisitionMode())){
+    if("MANAGED".equals(snapshot.acquisitionMode()) || PublishedActivation.MANAGED_ROW_V1.equals(snapshot.acquisitionMode())){
       if("INTERNAL_MANAGED_GEOPACKAGE".equals(mode)){
         if(!"managed-geopackage-v1".equals(config.get("adapterId"))||keys.equals(List.of("$managedRowOrdinal")))throw invalid();
         for(String key:List.of("layer","sourceCrs","geometryColumn")){String approved=PublishedActivation.text(runtime,key);if(!approved.equals(config.get(key)))throw invalid();}
@@ -71,6 +73,7 @@ public final class PublishedExecutionMapper {
       }
       if(keys.equals(List.of("$managedRowOrdinal")))config.put("identityFields",List.of());
     }else if(!Set.of("REST_JSON","WFS").contains(mode))throw invalid();
+    RowProvenance.compile(config);
     if(config.get("changeRepresentationProfile")==null)throw new IllegalArgumentException("ING_CHANGE_PROFILE_REQUIRED");
     return new ExecutionBundle(snapshot.bundleId(),snapshot.bundleVersion(),snapshot.checksum(),snapshot.sourceId(),mode,binding,config);
   }

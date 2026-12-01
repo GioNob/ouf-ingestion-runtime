@@ -14,12 +14,15 @@ public class OperationalAwarenessService {
   private static final String DEFAULT_HUMAN_DECISION_WINDOW = "PT24H";
   private final JdbcClient sql;
   private final OperationalRecovery recovery;
-  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW);}
+  private final boolean rowDeliveryEnabled;
+  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false);}
   @Autowired
   public OperationalAwarenessService(JdbcClient sql,
-      @Value("${ouf.ingestion.recovery.human-decision-window:" + DEFAULT_HUMAN_DECISION_WINDOW + "}") String humanDecisionWindow){
+      @Value("${ouf.ingestion.recovery.human-decision-window:" + DEFAULT_HUMAN_DECISION_WINDOW + "}") String humanDecisionWindow,
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
     this.sql=sql;
     this.recovery=new OperationalRecovery(Duration.parse(humanDecisionWindow));
+    this.rowDeliveryEnabled=rowDeliveryEnabled;
   }
 
   public List<Map<String,Object>> status(String source,int limit,TrustedAuthorizationContext.Context actor){
@@ -33,7 +36,7 @@ public class OperationalAwarenessService {
         order by last_seen_at desc nulls last,source_ref limit :n
       )
       """+OperationalRecovery.SELECT+" order by page.last_seen_at desc nulls last,page.source_ref")
-      .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).query().listOfRows()
+      .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).param("rowEnabled",rowDeliveryEnabled).query().listOfRows()
       .stream().map(recovery::project).toList();
   }
 
@@ -55,7 +58,7 @@ public class OperationalAwarenessService {
         order by is_current_publication desc,last_seen_at desc,source_ref,job_ref desc limit :n
       )
       """+OperationalRecovery.SELECT+" order by page.is_current_publication desc,page.last_seen_at desc,page.source_ref,page.job_ref desc")
-      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",bound(limit,200)).query().listOfRows()
+      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",bound(limit,200)).param("rowEnabled",rowDeliveryEnabled).query().listOfRows()
       .stream().map(recovery::project).toList();
   }
 
