@@ -90,6 +90,14 @@
     "canonicalPayload": {
       "type": "object"
     },
+    "propertyProvenance": {
+      "$ref": "../common/property-provenance-v1.json"
+    },
+    "publicationRef": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Riferimento immutabile del bundle che autorizza i mapping di provenienza."
+    },
     "rawObjectRef": {
       "type": [
         "string",
@@ -317,6 +325,10 @@
     }
   },
   "allOf": [
+    {
+      "if": { "required": ["propertyProvenance"] },
+      "then": { "required": ["publicationRef"] }
+    },
     {
       "if": {
         "properties": {

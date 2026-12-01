@@ -27,7 +27,10 @@ jobs:
       - name: Verify canonical SDK source mirror
         run: diff -r .pairwise/authorization/authorization-sdk vendor/authorization-sdk
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: authorization-sdk
       - name: Build shared SDK and execute consumer boundary tests
         run: |
           bash scripts/install-authorization-sdk.sh

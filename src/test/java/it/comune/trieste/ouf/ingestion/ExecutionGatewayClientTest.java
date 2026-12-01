@@ -4,13 +4,63 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ExecutionGatewayClientTest {
+  @TempDir Path directory;
+
+  @Test void rereadsTheTokenFileAcrossRotation()throws Exception{
+    Path token=directory.resolve("token");
+    Files.writeString(token,"");
+    var waits=new ArrayList<Long>();
+    String value=WorkloadTokenFile.read(token,millis->{
+      waits.add(millis);
+      String replacement=waits.size()==1?"eyJhbGciOiJSUzI1NiJ9.":"complete-token";
+      assertThatCode(()->Files.writeString(token,replacement)).doesNotThrowAnyException();
+    });
+    assertThat(waits).containsExactly(25L,50L);
+    assertThat(value).isEqualTo("complete-token");
+  }
+
+  @ParameterizedTest @ValueSource(strings={"", "eyJhbGciOiJSUzI1NiJ9.", "partial token"})
+  void incompleteTokenStopsBeforePostAndRotationRecovers(String incomplete)throws Exception{
+    Path token=directory.resolve("token");
+    Files.writeString(token,incomplete);
+    var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+    var requests=new AtomicInteger();
+    server.createContext("/",exchange->{
+      requests.incrementAndGet();
+      try{exchange.sendResponseHeaders(200,-1);}finally{exchange.close();}
+    });
+    server.start();
+    try{
+      var client=new ExecutionGatewayClient(new ObjectMapper(),mock(RunExecutionRepository.class),
+          "http://127.0.0.1:"+server.getAddress().getPort(),token.toString());
+      assertThatThrownBy(()->client.fetch("gateway://fixture",Map.of(),"corr"))
+          .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,f->{
+            assertThat(f.safeCode()).isEqualTo("ING_WORKLOAD_TOKEN_INVALID");
+            assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+          });
+      assertThat(requests).hasValue(0);
+      Files.writeString(token,"rotated-token");
+      client.fetch("gateway://fixture",Map.of(),"corr");
+      assertThat(requests).hasValue(1);
+    }finally{server.stop(0);}
+  }
+
   @Test void rejectsAcceptedWithoutDurableAckAndChecksManagedBytes()throws Exception{
     var json=new ObjectMapper();var mode=new AtomicInteger();UUID handoff=UUID.randomUUID();
     Path token=Files.createTempFile("execution-client-",".token");Files.writeString(token,"test-token");
@@ -27,5 +77,135 @@ class ExecutionGatewayClientTest {
       assertThatThrownBy(()->client.read("object://file/asset",3,ExecutionGatewayClient.hash(new byte[]{1,2,3}))).hasMessage("ING_MANAGED_INTEGRITY_MISMATCH");
       Files.writeString(token,"rotated-token");assertThatThrownBy(()->client.deliver(handoff,Map.of("handoffId",handoff.toString()),"key")).hasMessage("ING_EXECUTION_GATEWAY_403");
     }finally{server.stop(0);Files.deleteIfExists(token);}
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints={404,405,422,307,201})
+  void rowDeliveryUsesOnlyDedicatedPathAndClassifiesResponse(int status)throws Exception{
+    Path token=directory.resolve("token");
+    Files.writeString(token,"fixture-token");
+    var json=new ObjectMapper();
+    var handoff=UUID.randomUUID();
+    var payload=rowPayload(handoff);
+    String key="fixture-"+handoff;
+    var requests=Collections.synchronizedList(new ArrayList<String>());
+    var keys=Collections.synchronizedList(new ArrayList<String>());
+    var server=HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(),0),0);
+    server.createContext("/",exchange->{
+      try{
+        requests.add(exchange.getRequestURI().getPath());
+        keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+        exchange.getRequestBody().readAllBytes();
+        exchange.getResponseHeaders().set("Location","/api/internal/v1/handoffs");
+        exchange.getResponseHeaders().set("Retry-After","30");
+        byte[] response=json.writeValueAsBytes(Map.of("durable",false,"receiptRef","udp://handoffs/"+handoff));
+        exchange.sendResponseHeaders(status,response.length);
+        exchange.getResponseBody().write(response);
+      }finally{exchange.close();}
+    });
+    server.start();
+    try {
+      String endpoint="http://localhost:"+server.getAddress().getPort();
+      var runs=mock(RunExecutionRepository.class);
+      var disabled=new ExecutionGatewayClient(json,runs,endpoint,token.toString());
+      assertThatThrownBy(()->disabled.deliver(handoff,payload,key)).hasMessage("ING_PROVENANCE_ROW_DISABLED");
+      var enabled=new ExecutionGatewayClient(json,runs,endpoint,token.toString(),new GatewayPacing(k->null),true);
+      var invalid=new LinkedHashMap<>(payload);
+      invalid.put(RowProvenance.FIELD,Map.of("version",2,"row",Map.of()));
+      assertThatThrownBy(()->enabled.deliver(handoff,invalid,key)).hasMessage("ING_CONTRACT_INVALID");
+      assertThat(requests).isEmpty();
+      assertThatThrownBy(()->enabled.deliver(handoff,payload,key))
+          .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,failure->{
+            assertThat(failure.safeCode()).isEqualTo(status==201?"ING_ROW_ACK_UNCONFIRMED":"ING_EXECUTION_GATEWAY_"+status);
+            assertThat(failure.errorClass()).isEqualTo(status==307||status==422
+                ?AdapterSpi.ErrorClass.CONFIGURATION:AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+            if(status==404||status==405)assertThat(failure.retryAfter()).hasValueSatisfying(
+                wait->assertThat(wait).isGreaterThanOrEqualTo(java.time.Duration.ofSeconds(30)));
+          });
+      assertThat(requests).containsExactly("/rc3/row/v1/handoff");
+      assertThat(keys).containsExactly(key);
+    } finally {server.stop(0);}
+  }
+
+  @Test void interruptedRowAckIsRetriedWithTheSameRequest() throws Exception {
+    Path token=directory.resolve("token");
+    Files.writeString(token,"fixture-token");
+    var json=new ObjectMapper();
+    UUID handoff=UUID.randomUUID();
+    var payload=rowPayload(handoff);
+    String key="fixture-"+handoff;
+    String receiptRef="udp://handoffs/"+handoff;
+    var accepted=new CountDownLatch(1);
+    var release=new CountDownLatch(1);
+    record Request(String path,String key,String body) {}
+    var requests=Collections.synchronizedList(new ArrayList<Request>());
+    var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+    server.createContext("/",exchange->{
+      try {
+        String body=new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8);
+        requests.add(new Request(exchange.getRequestURI().getPath(),
+            exchange.getRequestHeaders().getFirst("Idempotency-Key"),body));
+        if(requests.size()==1){
+          accepted.countDown();
+          release.await(10,TimeUnit.SECONDS);
+        }else{
+          byte[] response=json.writeValueAsBytes(Map.of("durable",true,"receiptRef",receiptRef));
+          exchange.sendResponseHeaders(201,response.length);
+          exchange.getResponseBody().write(response);
+        }
+      }catch(InterruptedException stopped){
+        Thread.currentThread().interrupt();
+      }finally{exchange.close();}
+    });
+    var repository=mock(DurablePipelineRepository.class);
+    when(repository.claim(anyString(),any(),eq(true)))
+        .thenReturn(Optional.of(new DurablePipelineRepository.ClaimedHandoff(handoff,payload,key,1)))
+        .thenReturn(Optional.of(new DurablePipelineRepository.ClaimedHandoff(handoff,payload,key,2)));
+    doAnswer(call->{
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+      return null;
+    }).when(repository).retry(eq(handoff),anyString(),eq("ING_ROW_ACK_UNCONFIRMED"),any(),eq(false));
+    var client=new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),
+        "http://127.0.0.1:"+server.getAddress().getPort(),token.toString(),new GatewayPacing(k->null),true);
+    var outbox=new OutboxDispatcher(repository,client,mock(IngestionMetrics.class),true);
+    var dispatch=new FutureTask<>(()->{
+      assertThat(outbox.dispatchOne("first")).isTrue();
+      return Thread.currentThread().isInterrupted();
+    });
+    server.start();
+    Thread worker=Thread.ofVirtual().start(dispatch);
+    try {
+      assertThat(accepted.await(5,TimeUnit.SECONDS)).isTrue();
+      worker.interrupt();
+      assertThat(dispatch.get(5,TimeUnit.SECONDS)).isTrue();
+      verify(repository).retry(eq(handoff),startsWith("first:"),eq("ING_ROW_ACK_UNCONFIRMED"),
+          argThat(delay->delay.compareTo(Duration.ZERO)>0),eq(false));
+      verify(repository,never()).acknowledge(any(),anyString(),anyString());
+
+      release.countDown();
+      assertThat(outbox.dispatchOne("retry")).isTrue();
+      verify(repository).acknowledge(eq(handoff),startsWith("retry:"),eq(receiptRef));
+      var first=new Request("/rc3/row/v1/handoff",key,json.writeValueAsString(payload));
+      assertThat(requests).containsExactly(first,first);
+    }finally{
+      worker.interrupt();
+      release.countDown();
+      server.stop(0);
+    }
+  }
+
+  private static Map<String,Object> rowPayload(UUID handoff){
+    return Map.ofEntries(
+        Map.entry("handoffId",handoff.toString()), Map.entry("ingestionRunId",UUID.randomUUID().toString()),
+        Map.entry("ingestionId","fixture-ingestion"),Map.entry("lineageId",UUID.randomUUID().toString()),
+        Map.entry("sourceIdentity",Map.of("sourceId","fixture-source","typeCode","PLACE","sourceObjectId","row-1")),
+        Map.entry("operation","UPSERT"),Map.entry("canonicalPayload",Map.of()),
+        Map.entry("contentHash","sha256:fixture"),Map.entry("acquiredAt","2026-11-26T15:30:00Z"),
+        Map.entry("contractRefs",Map.of("sourceSchemaRef","schema:1","bundleRef","bundle:1",
+            "semanticPublicationSetRef","semantic:1","adapterProfileRef","adapter:1")),
+        Map.entry("changeRepresentation",Map.of("mode","FULL_SNAPSHOT")),
+        Map.entry("publicationRef","bundle:1"),
+        Map.entry(RowProvenance.FIELD,Map.of("version",1,"row",Map.of("consultedOn",
+            Map.of("value","2026-11-26","sourceField","data_consultazione")))));
   }
 }

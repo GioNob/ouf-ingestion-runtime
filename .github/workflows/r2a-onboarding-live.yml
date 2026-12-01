@@ -34,12 +34,15 @@ jobs:
           ref: 6d9879f4734c21795d52d86ae8843b188b5623ff
           path: .pairwise/onboarding
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: r2a-onboarding
       - name: Package real applications and isolated publisher fixture
         run: |
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
-          mvn -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           if jar tf .pairwise/onboarding/target/source-onboarding-*.jar | grep -q ActivationPublisherFixture; then exit 1; fi
       - name: Automatic activation and restart without manual coordinator calls
         run: timeout --signal=TERM --kill-after=15s 5m python3 pairwise/r2a_activation.py

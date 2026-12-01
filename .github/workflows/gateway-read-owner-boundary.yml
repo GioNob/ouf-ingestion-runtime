@@ -31,13 +31,10 @@ jobs:
           path: .pairwise/gateway
           persist-credentials: false
       - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            vendor/authorization-sdk/pom.xml
+          scope: gateway-owner
       - name: Produce real Lua owner receipts with a public fixture key
         working-directory: .pairwise/gateway
         run: |
@@ -70,17 +67,22 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c48ee4b1873a474e81c6e1be70d393854021e2c1
+          # Deployed Ingestion baseline before the Gateway explain receipt change.
+          ref: c91d215202dcfb15ba6688bad912f1e37fb91d0a
           path: .pairwise/ingestion-base
           persist-credentials: false
       - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - name: Restore runner Maven dependencies for the Docker build
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            vendor/authorization-sdk/pom.xml
+          path: /home/runner/.m2/repository
+          key: setup-java-${{ runner.os }}-x64-maven-${{ hashFiles('pom.xml', 'vendor/authorization-sdk/pom.xml') }}
+          restore-keys: |
+            ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-gateway-owner-
+            ingestion-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+            ingestion-verify-maven-v1-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-x64-maven-
       - name: Build immutable non-root candidate without starting it
         run: |
           set -euo pipefail

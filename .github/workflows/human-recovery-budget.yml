@@ -44,7 +44,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: human-recovery-budget
       - name: PostgreSQL grant exhaustion concurrency fencing and late results
         run: |
           bash scripts/install-authorization-sdk.sh

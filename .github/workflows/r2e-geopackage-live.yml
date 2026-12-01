@@ -29,6 +29,7 @@ jobs:
       UDP_ROOT: ${{ github.workspace }}/.pairwise/udp
       R2B_PUBLISHER_SHA: 808b717ed4bddeb7e6b22ec42dfb32095464ed2c
       R2B_UDP_SHA: 933443ca5484cd4ca9b08d67227860938148ea1b
+      ONBOARDING_F3_SHA: ee267a939988af9bfde6947962b41d5eeb68b86f
       OUF_R2E_INPUT: ${{ github.workspace }}/src/test/resources/geopackage/cameras.gpkg
       OUF_R2E_INPUT_RELOADED: ${{ github.workspace }}/src/test/resources/geopackage/cameras-reloaded.gpkg
       PGPASSWORD: ci-only-password
@@ -40,8 +41,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-source-onboarding
-          ref: 808b717ed4bddeb7e6b22ec42dfb32095464ed2c
+          ref: ${{ env.R2B_PUBLISHER_SHA }}
           path: .pairwise/onboarding
+      - name: Check out the Onboarding F3 parser
+        uses: actions/checkout@v4
+        with:
+          repository: GioNob/ouf-source-onboarding
+          ref: ${{ env.ONBOARDING_F3_SHA }}
+          path: .pairwise/onboarding-f3
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-udp-object-resolution
@@ -53,9 +61,10 @@ jobs:
           ref: cfef6777ff14c218182c06682c6663840437d3d2
           path: .pairwise/semantic
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
-      - name: Verify profiler and adapter parser parity
-        run: cmp src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java .pairwise/onboarding/src/main/java/it/comune/trieste/ouf/geopackage/GeoPackageReader.java
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: r2e-geopackage
       - name: Start real object storage
         run: |
           docker run -d --name r2b-minio -p 9000:9000 -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" "$(bash scripts/ci/build-pinned-minio-image.sh)" server /data
@@ -64,15 +73,33 @@ jobs:
       - name: Build production applications and isolated identity fixtures
         run: |
           bash scripts/install-authorization-sdk.sh
-          mvn -B -ntp -DskipTests package
-          mvn -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          mvn -B -ntp -Dtest=GeoPackageDepthTest package
+          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           mvn -B -ntp -f .pairwise/udp/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           mvn -B -ntp -f .pairwise/semantic/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           if jar tf .pairwise/semantic/target/semantic-registry-*.jar | grep -q GovernedPublicationFixture; then exit 1; fi
           if jar tf .pairwise/onboarding/target/source-onboarding-*.jar | grep -q ServingPublisherFixture; then exit 1; fi
           if jar tf .pairwise/udp/target/udp-object-resolution-*.jar | grep -q ServingConsumerFixture; then exit 1; fi
+      - name: Verify the same WKB depth boundary with the Onboarding F3 parser
+        run: |
+          f3=.pairwise/onboarding-f3
+          # The F3 application expects a different Authorization SDK under the same Maven coordinates.
+          # Compile the pinned parser in isolation so the probe does not build the F3 application.
+          mvn -B -ntp -f "$f3/pom.xml" dependency:build-classpath \
+            -DincludeScope=test -DexcludeArtifactIds=authorization-sdk -Dmdep.outputFile=target/r2-classpath.txt
+          dependencies=$(cat "$f3/target/r2-classpath.txt")
+          classes="$f3/target/geopackage-classes"
+          mkdir -p "$classes"
+          javac --release 21 -cp "$dependencies" -d "$classes" \
+            "$f3/src/main/java/it/comune/trieste/ouf/geopackage/"*.java
+          java -cp "$classes:target/test-classes:$dependencies" \
+            it.comune.trieste.ouf.geopackage.GeoPackageDepthTest ONB_FILE_LIMIT_EXCEEDED
       - name: Verify GeoPackage identity, late target reconciliation and human reads
         run: timeout --signal=TERM --kill-after=20s 10m python3 pairwise/r2e_geopackage.py
+      - name: Verify the R2e summary identifies the tested Onboarding parser
+        run: |
+          reader_commit=$(git -C .pairwise/onboarding-f3 rev-parse HEAD)
+          jq -e --arg commit "$reader_commit" '.geoPackageReaderCommit == $commit' target/r2e-evidence/summary.json
       - name: Print bounded diagnostic evidence
         if: always()
         run: |
