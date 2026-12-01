@@ -29,7 +29,7 @@ public class OperationalAwarenessService {
     var rows=sql.sql("""
       with page as materialized (
         select tenant_id,source_ref,publication_id,schedule_state,health_state,consecutive_failures,error_code,
-               next_retry_at,circuit_open_until,job_ref,control_version,run_state,last_seen_at,correlation_id,
+               next_retry_at,circuit_open_until,job_ref,control_version,ouf_ingestion.logical_run_state(run_state) run_state,last_seen_at,correlation_id,
                true project_schedule
         from ouf_ingestion.current_source_status
         where tenant_id=:t and (cast(:s as text) is null or source_ref=:s)
@@ -60,7 +60,7 @@ public class OperationalAwarenessService {
     return sql.sql("""
       with page as materialized (
         select z.tenant_id,z.source_id source_ref,z.publication_id,z.publication_ref,z.collection,
-          z.run_id job_ref,coalesce(r.state,case when z.receipt_id is null then 'DISABLED' else 'AWAITING_START' end) run_state,
+          z.run_id job_ref,coalesce(ouf_ingestion.logical_run_state(r.state),case when z.receipt_id is null then 'DISABLED' else 'AWAITING_START' end) run_state,
           r.failure_code error_code,z.checkpoint_ref,s.state schedule_state,r.control_version,r.correlation_id,
           coalesce(r.updated_at,s.discovery_verified_at) last_seen_at,
           z.completed_at is not null as time_zero_complete,z.receipt_id is not null as time_zero_confirmed,
@@ -122,7 +122,7 @@ public class OperationalAwarenessService {
         n.payload#>>'{unitProfileRef,unitRef}' unit_ref,n.payload#>>'{unitProfileRef,schemaHash}' schema_hash,
         n.payload->>'positionState' "positionState",n.payload->>'gapFromCheckpointRef' "gapFromCheckpointRef",n.resume_page,
         coalesce(n.observation_polls,0) "observationPolls",
-        latest.job_ref,latest.run_state,p.confirmed_at is not null and not p.has_more definitive
+        latest.job_ref,ouf_ingestion.logical_run_state(latest.run_state) run_state,p.confirmed_at is not null and not p.has_more definitive
       from ouf_ingestion.api_cursor c
       join ouf_ingestion.ing_schedule s on s.tenant_id=c.tenant_id and s.source_id=c.source_id
       left join ouf_ingestion.current_source_status latest on latest.tenant_id=c.tenant_id and latest.source_ref=c.source_id
@@ -179,7 +179,7 @@ public class OperationalAwarenessService {
     return sql.sql("""
       with page as materialized (
         select history.*, is_current_publication project_schedule from (
-          select r.tenant_id,r.run_id job_ref,r.source_id source_ref,r.publication_id,r.state run_state,r.failure_code error_code,
+          select r.tenant_id,r.run_id job_ref,r.source_id source_ref,r.publication_id,ouf_ingestion.logical_run_state(r.state) run_state,r.failure_code error_code,
             r.correlation_id,r.created_at first_seen_at,r.updated_at last_seen_at,
             r.publication_id is not null and r.publication_id is not distinct from s.publication_id is_current_publication
           from ouf_ingestion.ing_run r left join ouf_ingestion.ing_schedule s

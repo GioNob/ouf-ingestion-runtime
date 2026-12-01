@@ -64,7 +64,7 @@ final class RecoveryPredicates {
   static final String PARTITION_EXHAUSTED = "not (" + PARTITION_ATTEMPTS_LEFT + ") or " + PARTITION_DEADLINE + "<=clock_timestamp()";
   static final String SESSION_CAN_ATTEMPT = "state='ACTIVE' and attempts<max_attempts and deadline_at>clock_timestamp()";
 
-  static final String DELIVERY_LANE = "r.state in ('RUNNING','DRAINING')";
+  static final String DELIVERY_LANE = "r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING')";
   static final String DELIVERY_HEAD = """
     not exists(select 1 from ouf_ingestion.handoff_outbox prior
       where prior.run_id=h.run_id and prior.partition_key=h.partition_key
@@ -84,7 +84,7 @@ final class RecoveryPredicates {
   static final String SCHEDULE_ACTIVE = "s.state in ('ACTIVE','VERTICAL_ACTIVE') and (not s.trigger_once or s.discovered_bundle is not null)";
   static final String SCHEDULE_NO_ACTIVE_RUN = """
     not exists(select 1 from ouf_ingestion.ing_run r where r.source_id=s.source_id
-      and (r.state in ('READY','RUNNING') or (r.state='DRAINING' and not exists(
+      and (r.state in ('READY','RUNNING') or (r.state in ('DRAINING','VERTICAL_DRAINING') and not exists(
           select 1 where r.schedule_id=s.schedule_id and r.tenant_id=s.tenant_id and (
             exists(select 1 from ouf_ingestion.api_delivery d join ouf_ingestion.api_event e using(handoff_id)
               join ouf_ingestion.api_cursor c on c.scope_id=e.scope_id where d.owner_run=r.run_id and d.stop_code is null

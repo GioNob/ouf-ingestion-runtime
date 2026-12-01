@@ -489,11 +489,16 @@ try {
            r.state as run_state, p.state as partition_state
     from api_delivery d join ing_run r on r.run_id=d.owner_run join ing_partition p on p.run_id=r.run_id
     where d.handoff_id='${pendingDelivery.handoffId}') saved`));
-  await waitFor('Cantieri is DRAINING with a persisted delivery retry', async () => {
+  const drainingRun = await waitFor('Cantieri is VERTICAL_DRAINING with a persisted delivery retry', async () => {
     const saved = await cantieriDelivery();
-    return saved.run_state === 'DRAINING' && saved.partition_state === 'DRAINING'
-      && saved.attempts > 0 && saved.receipt_ref === null && saved.lease_id === null && saved.stop_code === null;
+    return saved.run_state === 'VERTICAL_DRAINING' && saved.partition_state === 'DRAINING'
+      && saved.attempts > 0 && saved.receipt_ref === null && saved.lease_id === null && saved.stop_code === null
+      && saved.owner_run;
   });
+  const drainingHistory = (await fixture.read(base, 'history', { sourceId: 'ci-vertical-cantieri' }))
+    .find(row => row.job_ref === drainingRun);
+  assert.equal(drainingHistory?.run_state, 'DRAINING');
+  assert.equal(drainingHistory?.runState, 'DRAINING');
 
   const dueVertical = fixture.publishVertical('slot');
   fixture.confirmVertical('slot');
@@ -502,9 +507,16 @@ try {
       where z.publication_id='${dueVertical}' and z.receipt_id is not null and z.completed_at is not null and r.state='SUCCEEDED'`));
   await docker('stop', '-t', '35', running);
   const savedDelivery = await cantieriDelivery();
-  assert.equal(savedDelivery.run_state, 'DRAINING');
+  assert.equal(savedDelivery.run_state, 'VERTICAL_DRAINING');
   assert.equal(savedDelivery.partition_state, 'DRAINING');
   assert.equal(savedDelivery.receipt_ref, null);
+  const guardedCompletions = await sql(`begin;
+    with completed as (update ing_partition set state='SUCCEEDED' where run_id='${savedDelivery.owner_run}' returning 1)
+    select count(*) from completed;
+    with completed as (update ing_run set state='SUCCEEDED' where run_id='${savedDelivery.owner_run}' returning 1)
+    select count(*) from completed;
+    rollback`, false);
+  assert.deepEqual(guardedCompletions.split(/\r?\n/), ['0', '0'], 'V30 must protect both the partition and the run without a receipt');
   const dueSlot = async () => JSON.parse(await sql(`select row_to_json(slot) from (
     select next_run_at, last_dispatched_at, lease_owner, lease_until, state, publication_enabled
     from ing_schedule where publication_id='${dueVertical}') slot`));
@@ -513,6 +525,17 @@ try {
   assert.equal(savedSlot.publication_enabled, true);
   assert.equal(savedSlot.lease_owner, null);
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '1');
+  const admission = async () => JSON.parse(await sql(`select row_to_json(capacity) from (
+    select global_running_limit, state as pressure, count(distinct source_id) as candidate,
+      count(distinct source_id) filter (where v25) as predecessor
+    from runtime_pressure_policy cross join (
+      select source_id, state<>'VERTICAL_DRAINING' as v25 from ing_run
+      where state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
+      union all select source_id, true from ing_schedule where lease_until>transaction_timestamp()
+    ) admitted where policy_key='GLOBAL' group by global_running_limit, state
+  ) capacity`));
+  const { global_running_limit: originalLimit, candidate: saturatedLimit } = await admission();
+  await sql(`update runtime_pressure_policy set global_running_limit=${saturatedLimit} where policy_key='GLOBAL'`, false);
   const beforeReturn = await verticalEvidence();
   for (const [table, rows] of Object.entries(beforeReturn)) assert.ok(rows.length, table + ' has no candidate writes');
   const priorNotices = fixture.schemaNotices.length;
@@ -529,6 +552,11 @@ try {
     await sql(`select count(*) from ing_schedule where publication_id='${dueVertical}'
       and '${savedSlot.next_run_at}'::timestamptz<=clock_timestamp()
       and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
+  const capacity = await admission();
+  assert.equal(capacity.pressure, 'NORMAL');
+  assert.equal(capacity.global_running_limit, saturatedLimit);
+  assert.ok(capacity.candidate >= saturatedLimit, 'draining vertical sources must saturate the candidate limit');
+  assert.ok(capacity.predecessor < saturatedLimit, 'V25 must have capacity with the vertical drain isolated');
   const duringVerticalReturn = fixture.publish(10, 'Theatre', undefined, undefined, 'source-vertical-return-control');
   verifyAck(await record(duringVerticalReturn, 'ACKED', 1), 1, 'Theatre');
   await docker('stop', '-t', '35', running);
@@ -580,7 +608,8 @@ try {
       and e.outcome='RETIRED' and e.rev4_outcome='REVISION_ADVANCED' and p.next_cursor='after-return'`), '1');
 
   await docker('stop', '-t', '35', running);
-  console.log('PASS: V25 preserved the vertical data and V30 resumed with the saved identities.');
+  await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
+  console.log('PASS: V25 admitted an independent CSV at the global limit with vertical drains, and V30 resumed with the saved identities.');
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);

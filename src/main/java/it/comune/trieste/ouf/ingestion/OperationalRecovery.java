@@ -15,7 +15,7 @@ final class OperationalRecovery {
       (ref.detail_json->>'index')::int reference_index, ref.detail_json->>'semanticId' reference_semantic_id,
       ref.detail_json->>'revisionId' reference_revision_id, ref.detail_json->>'code' reference_code,
       case when r.state='RUNNING' and page.run_state='RETRY_WAIT' then sh.consecutive_failures end retry_streak,
-      r.state persisted_state, r.control_version action_version, r.admission_pending,
+      ouf_ingestion.logical_run_state(r.state) persisted_state, r.control_version action_version, r.admission_pending,
       f.has_snapshot, f.quarantine_not_ready, f.handoff_recovery, f.handoff_renewable,
       f.publication_required, f.publication_current, f.publication_fresh,
       acquisition.retry_at acquisition_retry_at, acquisition.reconciling lake_reconciling,

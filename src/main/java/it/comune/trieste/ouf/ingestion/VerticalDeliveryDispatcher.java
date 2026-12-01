@@ -31,7 +31,7 @@ public class VerticalDeliveryDispatcher {
       with stopped as (
         select r.run_id,d.delivery_session_id,d.stop_code from ouf_ingestion.ing_run r
         join ouf_ingestion.api_delivery d on d.owner_run=r.run_id
-        where r.state in ('RUNNING','DRAINING') and d.receipt_ref is null and d.stop_code is not null
+        where r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING') and d.receipt_ref is null and d.stop_code is not null
         order by d.sequence_no,d.handoff_id limit 1 for update of r,d skip locked
       ), exhausted as (
         update ouf_ingestion.run_recovery_session g set state='EXHAUSTED' from stopped s
@@ -53,7 +53,7 @@ public class VerticalDeliveryDispatcher {
         where d.receipt_ref is null and d.stop_code is null and (d.retry_at<=clock_timestamp()
           or g.deadline_at<=clock_timestamp() or (g.session_id is null and d.started_at+interval '24 hours'<=clock_timestamp()))
           -- Schema observation drains its admitted run. A HUMAN pause or abort revokes dispatch.
-          and r.state in ('RUNNING','DRAINING') and s.publication_enabled
+          and r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING') and s.publication_enabled
           and r.publication_id=s.publication_id and r.tenant_id=s.tenant_id
           and s.discovery_verified_at+interval '5 minutes'>clock_timestamp()
           and not exists(select 1 from ouf_ingestion.api_delivery prior join ouf_ingestion.api_event pe using(handoff_id)
@@ -128,7 +128,7 @@ public class VerticalDeliveryDispatcher {
           and d.stop_code is null and (d.delivery_session_id is null or exists(
             select 1 from ouf_ingestion.run_recovery_session g where g.session_id=d.delivery_session_id and g.state='ACTIVE'
               and g.deadline_at>clock_timestamp()))
-          and r.state in ('RUNNING','DRAINING') and s.publication_enabled
+          and r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING') and s.publication_enabled
           and r.publication_id=s.publication_id and r.tenant_id=s.tenant_id
           and s.discovery_verified_at+interval '5 minutes'>clock_timestamp())
       """).param("h",d.wire).param("f",d.fence).query(Boolean.class).single();

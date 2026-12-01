@@ -28,7 +28,7 @@ public class RunStateRepository {
         select global_running_limit from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'
       ), admitted as (
         select count(distinct source_id) total from (
-          select source_id from ouf_ingestion.ing_run where state in ('READY','PREFLIGHT','RUNNING','DRAINING')
+          select source_id from ouf_ingestion.ing_run where state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
           union all select source_id from ouf_ingestion.ing_schedule where lease_until>transaction_timestamp()
         ) active
       ), tenant_head as (
@@ -43,7 +43,7 @@ public class RunStateRepository {
           and (:pressure not in ('HARD_PRESSURE','RECOVERY') or workload_class<>'BOOTSTRAP')
           and ((select total from admitted)<(select case when :pressure='SOFT_PRESSURE' then greatest(1,global_running_limit/2)
                   when :pressure='RECOVERY' then 1 else global_running_limit end from policy)
-              or exists(select 1 from ouf_ingestion.ing_run rp where rp.schedule_id=s.schedule_id and rp.state in ('PREFLIGHT','DRAINING')))
+              or exists(select 1 from ouf_ingestion.ing_run rp where rp.schedule_id=s.schedule_id and rp.state in ('PREFLIGHT','DRAINING','VERTICAL_DRAINING')))
           and not %s
           and not exists(select 1 from ouf_ingestion.source_health h where h.source_id=s.source_id
               and (h.retry_not_before>transaction_timestamp() or h.circuit_open_until>transaction_timestamp()
@@ -224,7 +224,7 @@ public class RunStateRepository {
   }
 
   @Deprecated @Transactional public void recordHealth(String source,boolean success,String code){if(success)recordSuccess(source);else recordFailure(source,code,AdapterSpi.ErrorClass.CONFIGURATION,null);}
-  public Map<String,Object> run(UUID run){return sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,state,phase,failure_code,tenant_id,correlation_id,created_at,updated_at from ouf_ingestion.ing_run where run_id=:r").param("r",run).query().singleRow();}
+  public Map<String,Object> run(UUID run){return sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,ouf_ingestion.logical_run_state(state) state,phase,failure_code,tenant_id,correlation_id,created_at,updated_at from ouf_ingestion.ing_run where run_id=:r").param("r",run).query().singleRow();}
   private void lockSource(String source){sql.sql("select pg_advisory_xact_lock(hashtextextended(:s,0))").param("s",source).query().singleRow();}
   String refreshPressure(){return sql.sql("select ouf_ingestion.refresh_pressure_state()").query(String.class).single();}
   private void transition(UUID run,String from,String to,String code){int n=sql.sql("update ouf_ingestion.ing_run set state=:t,failure_code=:c,updated_at=transaction_timestamp() where run_id=:r and state=:f").param("t",to).param("c",code).param("r",run).param("f",from).update();if(n!=1)throw new IllegalStateException("ING_RUN_TRANSITION_INVALID");}

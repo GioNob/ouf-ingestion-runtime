@@ -596,7 +596,7 @@ public class VerticalCursorRepository {
   public boolean draining(Lease l){
     return db.sql("""
       select exists(select 1 from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
-        join ouf_ingestion.ing_run r on r.run_id=d.owner_run where e.scope_id=:s and r.state='DRAINING'
+        join ouf_ingestion.ing_run r on r.run_id=d.owner_run where e.scope_id=:s and r.state in ('DRAINING','VERTICAL_DRAINING')
           and d.receipt_ref is null and (r.publication_id<>(select publication_id from ouf_ingestion.ing_run where run_id=:r)
             or exists(select 1 from ouf_ingestion.api_cursor c where c.scope_id=e.scope_id and c.notice_id is not null)))
       """).param("s",l.scope).param("r",l.claim.runId()).query(Boolean.class).single();

@@ -128,7 +128,7 @@ public class DurablePipelineRepository {
 
   /** Serialize a late ACK or failure against the HUMAN disposition of its run. */
   private boolean deliveryAllowed(UUID handoff){
-    return sql.sql("select r.state in ('RUNNING','DRAINING') from ouf_ingestion.ing_run r join ouf_ingestion.handoff_outbox h using(run_id) where h.handoff_id=:h for update of r")
+    return sql.sql("select r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING') from ouf_ingestion.ing_run r join ouf_ingestion.handoff_outbox h using(run_id) where h.handoff_id=:h for update of r")
       .param("h",handoff).query(Boolean.class).optional().orElse(false);
   }
 
