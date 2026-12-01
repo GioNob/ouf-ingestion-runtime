@@ -63,7 +63,7 @@ public final class FrozenConfigurationProbe {
     requireRunning();
     semantics.prepare(snapshot);
     requireRunning();
-    var pipeline=new CanonicalRecordPipeline(json,new FrozenContractValidator(json),null,null,null,java.time.Clock.systemUTC(),true);
+    var pipeline=new CanonicalRecordPipeline(json,new FrozenContractValidator(json),null,null,null);
     pipeline.validateConfiguration(bundle);
     UUID run=UUID.randomUUID();long count=0;
     try(var cursor=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of()))){
