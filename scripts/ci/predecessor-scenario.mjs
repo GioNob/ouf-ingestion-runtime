@@ -634,18 +634,27 @@ try {
       where n.incident_key='${incident}' and n.delivered_version=n.version and not n.stopped
         and n.owner_notice_id='${delivered.receipt.noticeId}'
         and c.block_code='SCHEMA_CHANGED' and c.confirmed_cursor='after-delta'
-        and exists(select 1 from api_cursor b join api_event e using(scope_id)
-          join api_page p using(scope_id)
-          where b.source_id='ci-vertical-cantieri' and p.next_cursor='after-return' and p.confirmed_at is not null
-            and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
+        and exists(select 1 from api_cursor b join api_occurrence o using(scope_id)
+          join api_event e on e.handoff_id=o.original_handoff and e.scope_id=o.scope_id
+          join api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
+          where b.source_id='ci-vertical-cantieri' and p.from_cursor='after-delta' and p.next_cursor='after-return'
+            and not p.cancelled and p.confirmed_at is not null and not o.rejected
+            and e.handoff_id='${pendingDelivery.handoffId}' and e.source_object_id='return' and e.outcome='APPLIED')`) === '1' && delivered;
   });
   assert.deepEqual(returnedNotice.signal, retryingNotice.signal, 'the saved opening changed on retry');
   assert.deepEqual(Object.keys(returnedNotice.receipt), ['noticeId']);
-  assert.equal(await sql(`select count(*) from api_event e join api_cursor c using(scope_id)
-    join api_occurrence o on o.original_handoff=e.handoff_id
+  assert.equal(await sql(`select e.outcome,e.rev4_outcome from api_event e join api_cursor c using(scope_id)
+    where c.source_id='ci-vertical-cantieri' and e.source_object_id='new' and e.revision=3`),
+  'RETIRED|REVISION_ADVANCED', 'Cantieri must retain a single revision advance');
+  // Both reads from after-delta include the tombstone. Schema recovery cancels the first page and confirms its replay.
+  const tombstoneOccurrences = await sql(`select p.from_cursor,p.cancelled,p.confirmed_at is not null,o.rejected
+    from api_event e join api_cursor c using(scope_id)
+    join api_occurrence o on o.scope_id=e.scope_id and o.original_handoff=e.handoff_id
     join api_page p on p.scope_id=o.scope_id and p.page_no=o.page_no
     where c.source_id='ci-vertical-cantieri' and e.source_object_id='new' and e.revision=3
-      and e.outcome='RETIRED' and e.rev4_outcome='REVISION_ADVANCED' and p.next_cursor='after-return'`), '1');
+      and p.next_cursor='after-return' order by p.page_no,o.item_index`);
+  assert.deepEqual(tombstoneOccurrences.split(/\r?\n/), ['after-delta|t|f|f', 'after-delta|f|t|f'],
+    'the tombstone must have one cancelled occurrence and one confirmed replay');
 
   await docker('stop', '-t', '35', running);
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
