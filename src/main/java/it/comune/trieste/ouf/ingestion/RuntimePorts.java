@@ -6,8 +6,49 @@ public final class RuntimePorts {private RuntimePorts(){}
   public interface HistoricalBundlePort {ExecutionBundle loadHistoricalAndVerify(String sourceId,String bundleRef);}
   public interface AdapterResolver {AdapterSpi resolve(ExecutionBundle bundle);}
   public interface OnboardingReviewPort {Receipt request(UUID issueId,String sourceId,String evidenceRef,String correlationId,String idempotencyKey);record Receipt(String reviewRef,boolean durable){} }
-  public interface GatewaySourcePort {byte[] fetch(String governedBindingRef,Map<String,Object> request,String correlationId);}
-  public static final class GatewayFailure extends RuntimeException {
+  public interface GatewaySourcePort {
+    byte[] fetch(String governedBindingRef,Map<String,Object> request,String correlationId);
+    default SourcePage fetchPage(String binding,Map<String,Object> request,String correlation,Duration timeout) {
+      return new SourcePage(fetch(binding,request,correlation),null,null);
+    }
+  }
+  public record SourcePage(byte[] body,String schemaVersion,String epoch) {}
+  public enum SourceCode { SOURCE_CURSOR_EXPIRED, SOURCE_RATE_LIMITED, SOURCE_UNAVAILABLE,
+    SOURCE_CREDENTIAL_REJECTED, SOURCE_RESPONSE_TOO_LARGE, SOURCE_BINDING_NOT_ALLOWED,
+    SOURCE_RESPONSE_INVALID, SOURCE_REQUEST_REJECTED, SOURCE_ADMISSION_DENIED, SOURCE_REQUEST_INVALID }
+  public static final class SourceFailure extends GatewayFailure {
+    public final int status;
+    public final SourceCode code;
+    public final String reason,schemaVersion,epoch;
+    public final byte[] body;
+    SourceFailure(int status, SourceCode code, String reason, String schemaVersion, String epoch,
+        byte[] body, AdapterSpi.ErrorClass type, Duration wait) {
+      super("ING_"+code.name(),type,wait);
+      this.status=status; this.code=code; this.reason=reason; this.schemaVersion=schemaVersion;
+      this.epoch=epoch; this.body=body;
+    }
+  }
+  /** ouf.delta-position.v1 §14: empty while UDP has no definitive outcome; {@link UnknownHandoff} on 404. */
+  public interface UdpOutcomePort {
+    enum Outcome { APPLIED,DUPLICATE,DUPLICATE_REPUBLISHED,SUPERSEDED,RETIRED,REACTIVATED,SEEN,CONFLICT,REVISION_ADVANCED }
+    Optional<Outcome> read(String tenant,String sourceId,UUID originalRun,String handoffId);
+    record Conclusion(String decisionRef,String disposition,String occurrenceRef,String itemSha256) {
+      boolean terminalDiscard(){return "TERMINAL_DISCARD".equals(disposition);}
+    }
+    record Status(Optional<Outcome> outcome,String state,String failureCode,List<Conclusion> conclusions) {}
+    record ConflictEvidence(String occurrenceRef,String itemSha256) {}
+    default void reportConflict(String sourceId,UUID originalRun,String handoffId,ConflictEvidence evidence){
+      throw new GatewayFailure("ING_UDP_CONFLICT_REPORT_UNAVAILABLE",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
+    default Status status(String tenant,String sourceId,UUID originalRun,String handoffId){
+      return new Status(read(tenant,sourceId,originalRun,handoffId),null,null,List.of());
+    }
+    /** UDP does not know the handoff: the caller redelivers the immutable first envelope. */
+    final class UnknownHandoff extends RuntimeException {
+      public UnknownHandoff(){super("ING_API_HANDOFF_UNKNOWN");}
+    }
+  }
+  public static class GatewayFailure extends RuntimeException {
     private final String safeCode;private final AdapterSpi.ErrorClass errorClass;private final Duration retryAfter;
     public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass){this(safeCode,errorClass,null);}
     public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter){super(safeCode);this.safeCode=safeCode;this.errorClass=errorClass;this.retryAfter=retryAfter;if(retryAfter!=null&&(retryAfter.isNegative()||retryAfter.isZero()))throw new IllegalArgumentException("ING_RETRY_AFTER_INVALID");}

@@ -29,9 +29,12 @@ public class OperationalAwarenessApi {
     this.service=service;this.issues=issues;this.authorization=authorization;this.snapshots=snapshots;this.bookmarks=bookmarks;
   }
   @JsonDeserialize(using=QueryDecoder.class)
-  public record Query(String sourceId,String state,OffsetDateTime since,Integer limit,Boolean snapshot,UUID cursor,Boolean coverage,UUID resumeFrom){
+  public record Query(String sourceId,String state,OffsetDateTime since,Integer limit,Boolean snapshot,UUID cursor,Boolean coverage,UUID resumeFrom,UUID publicationId){
     public Query(String sourceId,String state,OffsetDateTime since,Integer limit){this(sourceId,state,since,limit,null,null,null,null);}
     public Query(String sourceId,String state,OffsetDateTime since,Integer limit,Boolean snapshot,UUID cursor){this(sourceId,state,since,limit,snapshot,cursor,null,null);}
+    public Query(String sourceId,String state,OffsetDateTime since,Integer limit,Boolean snapshot,UUID cursor,Boolean coverage,UUID resumeFrom){
+      this(sourceId,state,since,limit,snapshot,cursor,coverage,resumeFrom,null);
+    }
     public Query{
       if(coverage!=null&&!Boolean.TRUE.equals(coverage)||snapshot!=null&&!Boolean.TRUE.equals(snapshot))
         throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
@@ -44,6 +47,9 @@ public class OperationalAwarenessApi {
       }
       if(cursor!=null&&(sourceId!=null||state!=null||since!=null||limit!=null||snapshot!=null))
         throw new IllegalArgumentException("ING_CURSOR_FILTERS_IMMUTABLE");
+      if(publicationId!=null&&(sourceId==null||!sourceId.matches("[A-Za-z0-9_.:-]{1,200}")
+          ||state!=null||since!=null||limit!=null||snapshot!=null||cursor!=null||coverage!=null||resumeFrom!=null))
+        throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
     }
   }
   /** Closed streaming decode: duplicate/unknown/null fields never reach owner I/O. */
@@ -51,7 +57,7 @@ public class OperationalAwarenessApi {
     @Override public Query deserialize(JsonParser parser,DeserializationContext context)throws IOException{
       if(parser.currentToken()!=JsonToken.START_OBJECT)throw JsonMappingException.from(parser,"ING_OPERATIONAL_QUERY_INVALID");
       var values=new HashMap<String,JsonNode>();
-      var known=Set.of("sourceId","state","since","limit","snapshot","cursor","coverage","resumeFrom");
+      var known=Set.of("sourceId","state","since","limit","snapshot","cursor","coverage","resumeFrom","publicationId");
       while(parser.nextToken()!=JsonToken.END_OBJECT){
         if(parser.currentToken()!=JsonToken.FIELD_NAME)throw JsonMappingException.from(parser,"ING_OPERATIONAL_QUERY_INVALID");
         String name=parser.currentName();
@@ -67,7 +73,7 @@ public class OperationalAwarenessApi {
           limit=n.intValue();
         }
         return new Query(source,state,since==null?null:OffsetDateTime.parse(since),limit,flag(values,"snapshot"),
-          token(values,"cursor"),flag(values,"coverage"),token(values,"resumeFrom"));
+          token(values,"cursor"),flag(values,"coverage"),token(values,"resumeFrom"),token(values,"publicationId"));
       }catch(RuntimeException invalid){throw JsonMappingException.from(parser,"ING_OPERATIONAL_QUERY_INVALID");}
     }
     private static String text(Map<String,JsonNode> values,String key){
@@ -89,10 +95,27 @@ public class OperationalAwarenessApi {
   private static int limit(Query q){return q==null||q.limit()==null?50:q.limit();}
 
   @PostMapping("/status")
-  Map<String,Object> status(@RequestBody(required=false)Query q,HttpServletRequest request){nonPaged(q);var actor=authorization.owner(request,"ingestion.operations.read");return service.envelope("ingestion.operations.read",service.status(q==null?null:q.sourceId(),limit(q),actor),actor);}
+  Map<String,Object> status(@RequestBody(required=false)Query q,HttpServletRequest request){
+    nonPaged(q);var actor=authorization.owner(request,"ingestion.operations.read");
+    if(q!=null && q.publicationId()!=null){
+      if(q.sourceId()==null||q.state()!=null||q.since()!=null||q.limit()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
+      return service.envelope("ingestion.operations.read",service.timeZero(q.sourceId(),q.publicationId(),actor),actor);
+    }
+    return service.envelope("ingestion.operations.read",service.status(q==null?null:q.sourceId(),limit(q),actor),actor);
+  }
+
+  @PostMapping("/delta")
+  Map<String,Object> delta(@RequestBody Query q,HttpServletRequest request){
+    nonPaged(q);
+    if(q==null || q.sourceId()==null || !q.sourceId().matches("[A-Za-z0-9_.:-]{1,200}")
+        || q.publicationId()!=null || q.state()!=null || q.since()!=null || q.limit()!=null)
+      throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
+    var actor=authorization.owner(request,"ingestion.operations.read");
+    return service.envelope("ingestion.operations.read",service.delta(q.sourceId(),actor),actor);
+  }
 
   @PostMapping("/history")
-  Map<String,Object> history(@RequestBody(required=false)Query q,HttpServletRequest request){nonPaged(q);var actor=authorization.owner(request,"ingestion.operations.read");return service.envelope("ingestion.operations.read",service.history(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor),actor);}
+  Map<String,Object> history(@RequestBody(required=false)Query q,HttpServletRequest request){nonPaged(q);if(q!=null&&q.publicationId()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");var actor=authorization.owner(request,"ingestion.operations.read");return service.envelope("ingestion.operations.read",service.history(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor),actor);}
 
   @PostMapping("/incidents")
   Map<String,Object> incidents(@RequestBody(required=false)Query q,HttpServletRequest request){var actor=authorization.owner(request,"operations.incident.read");if(q!=null&&(Boolean.TRUE.equals(q.coverage())||q.resumeFrom()!=null)){

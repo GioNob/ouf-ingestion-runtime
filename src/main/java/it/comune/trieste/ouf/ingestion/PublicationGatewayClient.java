@@ -81,7 +81,16 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   if(!source.equals(result.sourceId())||!reference.equals(result.bundleId()+":"+result.bundleVersion()+":"+result.checksum()))throw new IllegalArgumentException("ING_HISTORICAL_REFERENCE_MISMATCH");
   verifyReferences(result,Resolution.HISTORICAL);return result;
  }
- @Override public void preflight(ExecutionBundle bundle){verifyReferences(bundle,Resolution.PUBLISHED);}
+ @org.springframework.beans.factory.annotation.Autowired private org.springframework.beans.factory.ObjectProvider<VerticalPollWorker> vertical;
+ @Override public void preflight(ExecutionBundle bundle){
+  if("PULL".equals(bundle.acquisitionMode()) && bundle.configuration().get("extractionProfile") instanceof Map<?,?> extraction
+     && extraction.get("runtime") instanceof Map<?,?> runtime && runtime.get("execution") instanceof Map<?,?> execution
+     && (VerticalSourceAdapter.MODE.equals(execution.get("acquisitionMode")) || VerticalSourceAdapter.ID.equals(execution.get("adapterId")))){
+    if(!VerticalSourceAdapter.MODE.equals(PublishedExecutionMapper.map(bundle).acquisitionMode()))throw VerticalSourceAdapter.invalid();
+    VerticalPollWorker.requireEnabled(vertical);
+  }
+  verifyReferences(bundle,Resolution.PUBLISHED);
+ }
  @Override public void prepare(ExecutionBundle bundle){verifyReferences(bundle,Resolution.PREPARATION);}
  enum Resolution {
   HISTORICAL, PUBLISHED, PREPARATION;

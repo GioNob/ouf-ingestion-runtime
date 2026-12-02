@@ -103,9 +103,11 @@ jobs:
           severity: 'HIGH,CRITICAL'
           ignore-unfixed: false
           exit-code: '1'
-      - name: Freeze exact bytes, class bindings and unchanged migrations
+      - name: Verify candidate bytes, class bindings and migration history
         run: python3 scripts/ci/emit-ingestion-read-owner-candidate.py
       - uses: actions/upload-artifact@v4
+        # This artifact attests the original hotfix's unchanged migration inventory.
+        if: github.event_name == 'push'
         with:
           name: ingestion-read-owner-image-${{ github.sha }}
           path: target/owner-read-candidate/

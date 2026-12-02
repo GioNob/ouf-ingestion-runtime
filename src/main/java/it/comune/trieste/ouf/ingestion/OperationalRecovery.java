@@ -13,16 +13,14 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 /** Read-only recovery projection over a bounded page of tenant-filtered runs or schedules. */
 final class OperationalRecovery {
   private static final Logger LOG = LoggerFactory.getLogger(OperationalRecovery.class);
-  private static final Map<String,String> SCHEDULE_STATES = Map.of(
-    "ACTIVE","ACTIVE", "PAUSED","PAUSED", "DISABLED","DISABLED", "VERTICAL_ACTIVE","ACTIVE");
-  static final List<String> KNOWN_SCHEDULE_STATES = List.copyOf(SCHEDULE_STATES.keySet());
+  static final List<String> KNOWN_SCHEDULE_STATES = List.of("ACTIVE","VERTICAL_ACTIVE","PAUSED","DISABLED");
 
   static final String SELECT = """
     select page.*, l.lake_cause_code, coalesce(l.lake_next_action,'NONE') lake_next_action,
       (ref.detail_json->>'index')::int reference_index, ref.detail_json->>'semanticId' reference_semantic_id,
       ref.detail_json->>'revisionId' reference_revision_id, ref.detail_json->>'code' reference_code,
       case when r.state='RUNNING' and page.run_state='RETRY_WAIT' then sh.consecutive_failures end retry_streak,
-      r.state persisted_state, r.control_version action_version, r.admission_pending,
+      ouf_ingestion.logical_run_state(r.state) persisted_state, r.control_version action_version, r.admission_pending,
       f.has_snapshot, f.quarantine_not_ready, f.handoff_recovery, f.handoff_renewable,
       f.publication_required, f.publication_current, f.publication_fresh,
       acquisition.retry_at acquisition_retry_at, acquisition.reconciling lake_reconciling,
@@ -61,7 +59,7 @@ final class OperationalRecovery {
     left join lateral (%s where r.state='PAUSED') f on true
     left join lateral (
       select min(coalesce(blocked.paused_at,blocked.created_at)) started_at
-      %s and s.state='ACTIVE'
+      %s and %s
     ) incident on true
     left join lateral (
       select least(
@@ -113,7 +111,7 @@ final class OperationalRecovery {
         and h.acked_at is not null) confirmed
       from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
     ) ack on true
-    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
+    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
       DELIVERY_HEAD, DELIVERY_SUPERSEDED,
       ACQUISITION_RETRY_AT, PENDING_LAKE_WRITE, SESSION_CAN_ATTEMPT, ACQUISITION_LANE,
       PENDING_LAKE_WRITE, BLOCKED_LAKE_WRITE, PARTITION_EXHAUSTED, ACQUISITION_RETRY_AT, PARTITION_DEADLINE,
@@ -144,8 +142,6 @@ final class OperationalRecovery {
     if (unknownRun) {
       row.put("run_state",RunStateProjection.UNKNOWN_LABEL);
       if ("HEALTHY".equals(row.get("health_state"))) row.put("health_state","UNKNOWN");
-    } else if (state != null && !state.name().equals(stored)) {
-      row.put("run_state",state.name());
     }
 
     String storedSchedule = (String) row.get("projected_schedule_state");
@@ -252,8 +248,7 @@ final class OperationalRecovery {
 
   private static String scheduleState(String stored) {
     if (stored == null) return null;
-    String projected = SCHEDULE_STATES.get(stored);
-    if (projected != null) return projected;
+    if (KNOWN_SCHEDULE_STATES.contains(stored)) return stored;
     LOG.warn("ING_SCHEDULE_STATE_UNKNOWN");
     return "UNKNOWN";
   }
@@ -267,7 +262,7 @@ final class OperationalRecovery {
         yield RecoveryAction.flag(row,"schedule_blocked") && row.get("publication_id") != null
           ? RecoveryAction.NEW_PUBLICATION_REQUIRED : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
       }
-      case "ACTIVE" -> {
+      case "ACTIVE", "VERTICAL_ACTIVE" -> {
         if (row.get("schedule_incident_at") != null) yield RecoveryAction.HUMAN_SCHEDULE_REVIEW;
         yield row.get("schedule_retry_at") != null ? RecoveryAction.AUTOMATIC_RETRY : RecoveryAction.NONE;
       }

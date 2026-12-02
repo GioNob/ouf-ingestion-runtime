@@ -9,10 +9,12 @@ import org.springframework.context.annotation.*;
 @Configuration(proxyBeanMethods=false)
 @ConditionalOnProperty(name="ouf.ingestion.execution.enabled",havingValue="true")
 public class ExecutionRuntimeConfiguration {
-  @Bean RuntimePorts.AdapterResolver executionAdapters(ExecutionGatewayClient gateway,ObjectMapper json){
+  @Bean RuntimePorts.AdapterResolver executionAdapters(ExecutionGatewayClient gateway,ObjectMapper json,
+      org.springframework.beans.factory.ObjectProvider<VerticalPollWorker> vertical){
     return bundle->{
       AdapterSpi adapter=switch(bundle.acquisitionMode()){
         case "REST_JSON" -> new GatewayJsonAdapter(gateway,json);
+        case VerticalSourceAdapter.MODE -> new VerticalSourceAdapter(gateway,json,VerticalPollWorker.requireEnabled(vertical));
         case "WFS" -> new GatewayWfsAdapter(gateway);
         case "INTERNAL_MANAGED_CSV","INTERNAL_MANAGED_XLSX","INTERNAL_MANAGED_GEOPACKAGE" ->
             managedAdapter(bundle,gateway,"ING_ADAPTER_ID_MISMATCH");

@@ -16,8 +16,9 @@ final class RecoveryPredicates {
   static final String BLOCKING_QUARANTINE = "blocking and lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING')";
   static final String QUARANTINE_NOT_READY = BLOCKING_QUARANTINE + " and lifecycle_state<>'RETRY_READY'";
   static final String HANDOFF_RECOVERY_PENDING = """
-    exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id
-      and h.delivery_session_id is not null and h.state<>'ACKED')
+    (exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id
+      and h.delivery_session_id is not null and h.state<>'ACKED') or exists(
+      select 1 from ouf_ingestion.api_delivery d where d.owner_run=r.run_id and (d.delivery_session_id is not null or d.stop_code is not null) and d.receipt_ref is null))
     """;
   static final String RENEWABLE_HANDOFF = """
     ((state='FAILED_TERMINAL' and delivery_stop_reason='ING_HANDOFF_BUDGET_EXHAUSTED')
@@ -32,7 +33,9 @@ final class RecoveryPredicates {
       coalesce(r.failure_code='ING_HANDOFF_BLOCKED',false) or %s handoff_recovery,
       (select count(*) filter(where %s)=1
           and count(*) filter(where state='FAILED_TERMINAL' and (%s) is not true)=0
-        from ouf_ingestion.handoff_outbox where run_id=r.run_id) handoff_renewable,
+        from (select state,delivery_stop_reason,delivery_session_id from ouf_ingestion.handoff_outbox where run_id=r.run_id
+          union all select case when stop_code is not null then 'FAILED_TERMINAL' else 'FAILED_RETRYABLE' end,
+            stop_code,delivery_session_id from ouf_ingestion.api_delivery where owner_run=r.run_id and receipt_ref is null) deliveries) handoff_renewable,
       l.lake_next_action,
       coalesce((not r.admission_pending and r.failure_code='ING_ACTIVE_PUBLICATION_CHANGED'),false)
         or r.admission_pending or (r.publication_id is not null and
@@ -61,7 +64,7 @@ final class RecoveryPredicates {
   static final String PARTITION_EXHAUSTED = "not (" + PARTITION_ATTEMPTS_LEFT + ") or " + PARTITION_DEADLINE + "<=clock_timestamp()";
   static final String SESSION_CAN_ATTEMPT = "state='ACTIVE' and attempts<max_attempts and deadline_at>clock_timestamp()";
 
-  static final String DELIVERY_LANE = "r.state in ('RUNNING','DRAINING')";
+  static final String DELIVERY_LANE = "r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING')";
   static final String DELIVERY_HEAD = """
     not exists(select 1 from ouf_ingestion.handoff_outbox prior
       where prior.run_id=h.run_id and prior.partition_key=h.partition_key
@@ -78,10 +81,18 @@ final class RecoveryPredicates {
       select 1 from ouf_ingestion.ing_schedule s where %s)
     """.formatted(CURRENT_PUBLICATION);
 
-  static final String SCHEDULE_ACTIVE = "s.state='ACTIVE' and (not s.trigger_once or s.discovered_bundle is not null)";
+  static final String SCHEDULE_ACTIVE_STATE = "s.state in ('ACTIVE','VERTICAL_ACTIVE')";
+  static final String SCHEDULE_ACTIVE = SCHEDULE_ACTIVE_STATE + " and (not s.trigger_once or s.discovered_bundle is not null)";
   static final String SCHEDULE_NO_ACTIVE_RUN = """
     not exists(select 1 from ouf_ingestion.ing_run r where r.source_id=s.source_id
-      and (r.state in ('READY','RUNNING','DRAINING') or (r.state='PREFLIGHT' and r.schedule_id is distinct from s.schedule_id)))
+      and (r.state in ('READY','RUNNING') or (r.state in ('DRAINING','VERTICAL_DRAINING') and not exists(
+          select 1 where r.schedule_id=s.schedule_id and r.tenant_id=s.tenant_id and (
+            exists(select 1 from ouf_ingestion.api_delivery d join ouf_ingestion.api_event e using(handoff_id)
+              join ouf_ingestion.api_cursor c on c.scope_id=e.scope_id where d.owner_run=r.run_id and d.stop_code is null
+                and d.receipt_ref is null and (s.publication_id<>r.publication_id or c.notice_id is not null))
+            or exists(select 1 from ouf_ingestion.api_occurrence o join ouf_ingestion.ing_quarantine q using(quarantine_id)
+              join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff where q.run_id=r.run_id and e.outcome is null))))
+        or (r.state='PREFLIGHT' and r.schedule_id is distinct from s.schedule_id)))
     """;
   static final String SCHEDULE_BLOCKERS = """
     from ouf_ingestion.ing_run blocked

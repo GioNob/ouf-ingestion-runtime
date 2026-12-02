@@ -124,9 +124,10 @@ class GatewayReadReceiptVerifierTest {
     var service=explainReceipt();service.put("actor","SERVICE");assertThrows(SecurityException.class,()->verifyAt(GatewayReadReceiptVerifier.EXPLAIN_PATH,sign(service),EXPLAIN_BODY));
     assertThrows(SecurityException.class,()->verifyAt(GatewayReadReceiptVerifier.EXPLAIN_PATH,signRaw(JSON.writeValueAsBytes(explainReceipt()),KEY,"ouf-managed-file-owner-v1."),EXPLAIN_BODY));
   }
-  @Test @DisplayName("ING-60n-05 closed table: only status, history and incidents/explain verify")
-  void onlyTheThreeExactOwnerPathsVerify()throws Exception{
-    assertEquals(Set.of(PATH, GatewayReadReceiptVerifier.PREFIX + "history", GatewayReadReceiptVerifier.EXPLAIN_PATH),
+  @Test @DisplayName("ING-60n-05 closed table: only status, history, delta and incidents/explain verify")
+  void onlyTheFourExactOwnerPathsVerify()throws Exception{
+    assertEquals(Set.of(PATH, GatewayReadReceiptVerifier.PREFIX + "history",
+        "/api/internal/v1/ingestion/operations/delta", GatewayReadReceiptVerifier.EXPLAIN_PATH),
         Set.of(GatewayReadReceiptVerifier.paths()));
     assertEquals("/api/internal/v1/ingestion/operations/incidents/explain",GatewayReadReceiptVerifier.EXPLAIN_PATH);
     for(String path:List.of(GatewayReadReceiptVerifier.PREFIX+"incidents",GatewayReadReceiptVerifier.PREFIX+"summary",GatewayReadReceiptVerifier.EXPLAIN_PATH+"/",
@@ -135,5 +136,27 @@ class GatewayReadReceiptVerifierTest {
       assertThrows(SecurityException.class,()->verifyAt(path,p,EXPLAIN_BODY),path);
     }
     assertThrows(SecurityException.class,()->verifyAt(null,sign(explainReceipt()),EXPLAIN_BODY));
+  }
+
+  @Test void deltaReceiptRequiresTheGatewayPathCapabilityAndReadScope()throws Exception{
+    String path = "/api/internal/v1/ingestion/operations/delta";
+    byte[] body = "{\"sourceId\":\"source-a\"}".getBytes(StandardCharsets.UTF_8);
+    var receipt = receipt();
+    receipt.put("path", path);
+    receipt.put("bodyHash", hash(body));
+    receipt.put("capability", "ouf.ingestion.delta.read");
+    receipt.put("scope", "mcp.connect ouf.ingestion.delta.read ingestion.operations.read");
+    String proof = sign(receipt);
+    assertTrue(verifyAt(path, proof, body).scopes().contains("ingestion.operations.read"));
+    for (String other : List.of(PATH, GatewayReadReceiptVerifier.PREFIX + "history",
+        GatewayReadReceiptVerifier.EXPLAIN_PATH, path + "/extra")) {
+      assertThrows(SecurityException.class, () -> verifyAt(other, proof, body), other);
+    }
+
+    receipt.put("capability", "ouf.ingestion.status");
+    assertThrows(SecurityException.class, () -> verifyAt(path, sign(receipt), body));
+    receipt.put("capability", "ouf.ingestion.delta.read");
+    receipt.put("scope", "mcp.connect ouf.ingestion.delta.read");
+    assertThrows(SecurityException.class, () -> verifyAt(path, sign(receipt), body));
   }
 }

@@ -208,4 +208,40 @@ class ExecutionGatewayClientTest {
         Map.entry(RowProvenance.FIELD,Map.of("version",1,"row",Map.of("consultedOn",
             Map.of("value","2026-11-26","sourceField","data_consultazione")))));
   }
+
+  @Test void schemaNoticePostsOwnerReportAndRequiresMatchingReceipt()throws Exception{
+    var json=new ObjectMapper();
+    var expected=new java.util.concurrent.atomic.AtomicReference<Map<String,Object>>();
+    var status=new AtomicInteger(201);
+    var sharedReceipt=new java.util.concurrent.atomic.AtomicBoolean();
+    var key=UUID.randomUUID().toString();
+    Path token=directory.resolve("workload-token");
+    Files.writeString(token,UUID.randomUUID().toString());
+    var server=HttpServer.create(new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),0),0);
+    server.createContext("/",exchange->{try{
+      expected.set(json.readValue(exchange.getRequestBody(),new com.fasterxml.jackson.core.type.TypeReference<>(){}));
+      String receiptKey=status.get()==202?"different":key;
+      byte[] response=json.writeValueAsBytes(sharedReceipt.get()?Map.of("noticeId","owner-notice"):
+        Map.of("detail",Map.of("incidentKey",receiptKey)));
+      exchange.sendResponseHeaders(status.get()==202?201:status.get(),response.length);
+      exchange.getResponseBody().write(response);
+    }finally{exchange.close();}});
+    server.start();
+    try{
+      var address=new java.net.URI("http",null,server.getAddress().getAddress().getHostAddress(),
+        server.getAddress().getPort(),null,null,null);
+      var client=new ExecutionGatewayClient(json,mock(RunExecutionRepository.class),address.toString(),token.toString());
+      var opening=Map.<String,Object>of("incidentKey",key,"state","OPEN","observedSchemaRef","api-schema:fixture",
+          "previousFingerprint","previous","observedFingerprint","observed","classification","UNKNOWN");
+      client.schemaNotice("edicole",opening);
+      assertThat(expected.get()).containsEntry("observedSchemaRef","api-schema:fixture").containsEntry("detail",opening);
+      status.set(200);
+      client.schemaNotice("edicole",opening);
+      sharedReceipt.set(true);
+      client.schemaNotice("edicole",opening);
+      sharedReceipt.set(false);
+      status.set(202);
+      assertThatThrownBy(()->client.schemaNotice("edicole",opening)).hasMessage("ING_SCHEMA_NOTICE_RECEIPT_INVALID");
+    }finally{server.stop(0);}
+  }
 }

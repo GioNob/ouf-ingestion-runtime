@@ -34,18 +34,31 @@ public class DurablePipelineRepository {
     List<Map<String,Object>> existing=sql.sql("select handoff_id,payload_json=cast(:p as jsonb) payload_matches from ouf_ingestion.handoff_outbox where idempotency_key=:i").param("p",encodedPayload).param("i",c.idempotencyKey).query().listOfRows();
     if(!existing.isEmpty()){Map<String,Object> row=existing.getFirst();if(!Boolean.TRUE.equals(row.get("payload_matches")))throw new IllegalStateException("ING_IDEMPOTENCY_CONFLICT");return (UUID)row.get("handoff_id");}
     UUID checkpoint=UUID.randomUUID();
+    stageHistory(c,attempt,lineage);
+    sql.sql("insert into ouf_ingestion.handoff_outbox(handoff_id,run_id,lineage_id,idempotency_key,payload_json,partition_key,sequence_no,candidate_watermark_json) values(:h,:r,:l,:i,cast(:p as jsonb),:pk,:s,cast(:w as jsonb))")
+      .param("h",handoff).param("r",c.runId).param("l",lineage).param("i",c.idempotencyKey).param("p",encodedPayload).param("pk",c.partitionKey).param("s",c.sequenceNo).param("w",encode(c.candidateWatermark)).update();
+    stageCheckpoint(c,checkpoint);
+    if(c.claim()!=null) requireLease(c); // Deadline/fence still valid before commit.
+    return handoff;
+  }
+
+  /** Invoked inside the vertical ledger transaction. Its outbox has a string wire identity. */
+  @Transactional public void stageVerticalHistory(StageCommand c,UUID attempt,UUID lineage){
+    requireLease(c);
+    stageHistory(c,attempt,lineage);
+    stageCheckpoint(c,UUID.randomUUID());
+  }
+  private void stageHistory(StageCommand c,UUID attempt,UUID lineage){
     sql.sql("insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state) values(:a,:r,:o,:n,:ad,:bv,'SUCCEEDED')")
       .param("a",attempt).param("r",c.runId).param("o",c.sourceObjectId).param("n",c.attemptNo).param("ad",c.adapterId).param("bv",c.bundleVersion).update();
     sql.sql("insert into ouf_ingestion.ing_lineage(lineage_id,run_id,attempt_id,source_object_id,bundle_ref,adapter_ref,evidence_json) values(:l,:r,:a,:o,:b,:ad,cast(:e as jsonb))")
       .param("l",lineage).param("r",c.runId).param("a",attempt).param("o",c.sourceObjectId).param("b",c.bundleRef).param("ad",c.adapterId).param("e",encode(c.evidence)).update();
-    sql.sql("insert into ouf_ingestion.handoff_outbox(handoff_id,run_id,lineage_id,idempotency_key,payload_json,partition_key,sequence_no,candidate_watermark_json) values(:h,:r,:l,:i,cast(:p as jsonb),:pk,:s,cast(:w as jsonb))")
-      .param("h",handoff).param("r",c.runId).param("l",lineage).param("i",c.idempotencyKey).param("p",encodedPayload).param("pk",c.partitionKey).param("s",c.sequenceNo).param("w",encode(c.candidateWatermark)).update();
+  }
+  private void stageCheckpoint(StageCommand c,UUID checkpoint){
     sql.sql("insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json) values(:c,:r,:pk,:s,cast(:v as jsonb))")
       .param("c",checkpoint).param("r",c.runId).param("pk",c.partitionKey).param("s",c.sequenceNo).param("v",encode(c.restartCheckpoint)).update();
     sql.sql("update ouf_ingestion.ing_partition set checkpoint_json=cast(:v as jsonb),lock_version=lock_version+1 where run_id=:r and partition_key=:pk")
       .param("v",encode(c.restartCheckpoint)).param("r",c.runId).param("pk",c.partitionKey).update();
-    if(c.claim()!=null) requireLease(c); // Deadline/fence still valid before commit.
-    return handoff;
   }
 
   @Transactional
@@ -115,7 +128,7 @@ public class DurablePipelineRepository {
 
   /** Serialize a late ACK or failure against the HUMAN disposition of its run. */
   private boolean deliveryAllowed(UUID handoff){
-    return sql.sql("select r.state in ('RUNNING','DRAINING') from ouf_ingestion.ing_run r join ouf_ingestion.handoff_outbox h using(run_id) where h.handoff_id=:h for update of r")
+    return sql.sql("select r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING') from ouf_ingestion.ing_run r join ouf_ingestion.handoff_outbox h using(run_id) where h.handoff_id=:h for update of r")
       .param("h",handoff).query(Boolean.class).optional().orElse(false);
   }
 

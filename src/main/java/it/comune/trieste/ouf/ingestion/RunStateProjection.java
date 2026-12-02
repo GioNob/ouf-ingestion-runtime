@@ -8,7 +8,7 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Compatibility aliases for operational reads. Persisted state drives claims and commands. */
+/** Tolerant operational reads of logical run states. Persisted state drives claims and commands. */
 final class RunStateProjection {
   private static final Logger LOG = LoggerFactory.getLogger(RunStateProjection.class);
   private static final Map<String,RunState> STATES = states();
@@ -36,8 +36,6 @@ final class RunStateProjection {
   private static Map<String,RunState> states() {
     var states = new HashMap<String,RunState>();
     for (RunState state : RunState.values()) states.put(state.name(),state);
-    states.put("VERTICAL_ACTIVE",RunState.RUNNING);
-    states.put("VERTICAL_DRAINING",RunState.DRAINING);
     return Map.copyOf(states);
   }
 

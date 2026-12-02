@@ -4,11 +4,31 @@ import com.fasterxml.jackson.databind.*;
 import java.security.MessageDigest;
 import java.time.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Verifies the publisher's immutable bytes/identity before adapting its runtime shape. */
-public record PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution) {
+public record PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution,UUID timeZeroReceipt) {
   static final String MANAGED_ROW_V1 = "MANAGED_ROW_V1";
-
+  private static final String PLAINTEXT_FORBIDDEN="ONB_API_PLAINTEXT_FORBIDDEN";
+  private static final Set<String> SECRET_FIELDS=Set.of("credential","credentials","password","passwd","secret",
+      "clientsecret","apikey","token","accesstoken","refreshtoken","bearertoken","authorization","cookie","credentialref");
+  private static final Pattern CREDENTIAL_VALUE=Pattern.compile(
+    "(?i)^(basic|bearer)\\s+|://[^/?#\\s]+@|[?&](password|secret|api[_-]?key|access[_-]?token|token)=");
+  public PublishedActivation(UUID publicationId,long sequence,String sourceId,String tenantId,boolean enabled,boolean once,int intervalSeconds,ExecutionBundle execution){
+    this(publicationId,sequence,sourceId,tenantId,enabled,once,intervalSeconds,execution,null);
+  }
+  String verticalCollection(){
+    if(!execution.configuration().containsKey("extractionProfile"))return null;
+    return verticalCollection(PublishedActivation.map(execution.configuration(),"extractionProfile"));
+  }
+  private static String verticalCollection(Map<String,Object> extraction){
+    if(!(extraction.get("runtime") instanceof Map<?,?> runtime)
+        || !(runtime.get("execution") instanceof Map<?,?> execution)
+        || !VerticalSourceAdapter.MODE.equals(execution.get("acquisitionMode")))return null;
+    var collection=map(map(map(map(extraction,"runtime"),"execution"),"readParameters"),"api").get("collection");
+    if(!(collection instanceof String name)||!name.matches("[a-z][a-z0-9_-]{0,62}"))throw invalid();
+    return name;
+  }
   public static PublishedActivation decode(Map<String,Object> envelope,String tenant,ObjectMapper json){
     try{
       Map<String,Object> b=map(envelope,"bundle");String source=text(envelope,"sourceId");Map<String,Object> sourceConfig=map(b,"source");
@@ -38,10 +58,39 @@ public record PublishedActivation(UUID publicationId,long sequence,String source
       List<String> refs=new ArrayList<>();Object raw=b.get("semanticRefs");if(!(raw instanceof List<?> list)||list.isEmpty())throw new IllegalArgumentException("ING_PREFLIGHT_REFS_REQUIRED");for(Object ref:list){if(!(ref instanceof String s)||!s.matches("[^@\\s]+@[^@\\s]+"))throw new IllegalArgumentException("ING_PREFLIGHT_EXACT_REF_REQUIRED");refs.add(s);}
       var config=new LinkedHashMap<String,Object>();config.put("publishedBundle",b);config.put("publicationId",text(envelope,"publicationId"));config.put("publicationSequence",number(envelope,"publicationSequence"));config.put("pinnedReferences",refs);config.put("syncProfile",sync);config.put("extractionProfile",extraction);
       String binding=once?null:text(b,"bindingRef");
+      String collection=verticalCollection(extraction);
+      if(collection!=null){
+        rejectPlaintext(envelope);
+        if(binding==null||!binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"))throw plaintext();
+      }
       long sequence=number(envelope,"publicationSequence");if(sequence<1)throw invalid();
-      return new PublishedActivation(UUID.fromString(text(envelope,"publicationId")),sequence,source,tenant,!status.equals("DISABLED"),once,interval,new ExecutionBundle(text(b,"bundleId"),text(b,"bundleVersion"),checksum,source,runtimeMode,binding,config));
-    }catch(IllegalArgumentException e){if(e.getMessage()!=null&&e.getMessage().startsWith("ING_"))throw e;throw invalid();}catch(Exception e){throw invalid();}
+      var bundle=new ExecutionBundle(text(b,"bundleId"),text(b,"bundleVersion"),checksum,source,runtimeMode,binding,config);
+      UUID receipt=null;
+      if(envelope.containsKey("timeZeroConfirmation")){
+        var proof=map(envelope,"timeZeroConfirmation");
+        if(!proof.keySet().equals(Set.of("receiptId","tenantId","collection","publicationRef"))
+            || !tenant.equals(proof.get("tenantId")) || collection==null
+            || !collection.equals(proof.get("collection"))
+            || !CanonicalRecordPipeline.bundleRef(bundle).equals(proof.get("publicationRef")))throw invalid();
+        String id=text(proof,"receiptId");
+        receipt=UUID.fromString(id);
+        if(!receipt.toString().equals(id)||receipt.equals(new UUID(0,0)))throw invalid();
+      }
+      return new PublishedActivation(UUID.fromString(text(envelope,"publicationId")),sequence,source,tenant,!status.equals("DISABLED"),once,interval,bundle,receipt);
+    }catch(IllegalArgumentException e){if(e.getMessage()!=null&&(e.getMessage().startsWith("ING_")||PLAINTEXT_FORBIDDEN.equals(e.getMessage())))throw e;throw invalid();}catch(Exception e){throw invalid();}
   }
+  private static void rejectPlaintext(Object value){
+    if(value instanceof Map<?,?> map){
+      for(var entry:map.entrySet()){
+        if(entry.getKey() instanceof String name &&
+            SECRET_FIELDS.contains(name.toLowerCase(Locale.ROOT).replace("-","").replace("_","")))throw plaintext();
+        rejectPlaintext(entry.getValue());
+      }
+    }else if(value instanceof List<?> list){
+      list.forEach(PublishedActivation::rejectPlaintext);
+    }else if(value instanceof String text && CREDENTIAL_VALUE.matcher(text).find())throw plaintext();
+  }
+  private static IllegalArgumentException plaintext(){return new IllegalArgumentException(PLAINTEXT_FORBIDDEN);}
   @SuppressWarnings("unchecked") static Map<String,Object> map(Map<String,Object> p,String k){if(!(p.get(k) instanceof Map<?,?> m))throw invalid();return (Map<String,Object>)m;}
   static String text(Map<String,Object> p,String k){if(!(p.get(k) instanceof String s)||s.isBlank())throw invalid();return s;}
   static long number(Map<String,Object> p,String k){if(!(p.get(k) instanceof Number n)||n.doubleValue()!=n.longValue())throw invalid();return n.longValue();}

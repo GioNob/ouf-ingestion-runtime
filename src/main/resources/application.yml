@@ -43,3 +43,9 @@ ouf.ingestion.recovery:
 # Abilitare l'invio ROW solo dopo la ricevuta D-080 positiva del sito per immagini, configurazione e rotta effettive.
 ouf.ingestion.provenance.row:
   enabled: ${OUF_ING_PROVENANCE_ROW_ENABLED:false}
+
+# vertical-source-v1 (ouf.delta-position.v1). Off until UDP serves definitive outcomes (§14) and the Gateway
+# admits fetch, the outcome read and the schema notice for the Ingestion workload. Values come from the installation profile.
+ouf.ingestion.vertical:
+  schema-change-enabled: ${OUF_INGESTION_VERTICAL_SCHEMA_CHANGE_ENABLED:false}
+  enabled: ${OUF_ING_VERTICAL_ENABLED:false}

@@ -45,13 +45,20 @@ class OperationalRunStateBridgeRuntimeTest {
   }
 
   @Test void statusAndHistoryProjectMixedPages(CapturedOutput output) {
-    var drain = schedule("vertical-drain","VERTICAL_ACTIVE",120);
-    var active = schedule("vertical-active","VERTICAL_ACTIVE",90);
+    var drain = verticalSchedule("vertical-drain",120);
+    var active = verticalSchedule("vertical-active",90);
     var csv = schedule("csv","DISABLED",60);
     var future = schedule("future","ACTIVE",60);
-    UUID drainingRun = run(drain,"VERTICAL_DRAINING");
-    // V30 uses VERTICAL_ACTIVE on schedules. Also exercise the alias on a future run.
-    UUID activeRun = run(active,"VERTICAL_ACTIVE");
+    UUID drainingRun = run(drain,"RUNNING");
+    sql.sql("""
+      insert into ouf_ingestion.runtime_configuration_snapshot
+        (snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json)
+      select gen_random_uuid(),:run,'bundle','1','checksum',discovered_bundle || '{"acquisitionMode":"PULL"}'::jsonb
+      from ouf_ingestion.ing_schedule where schedule_id=:schedule
+      """).param("run",drainingRun).param("schedule",drain.id()).update();
+    sql.sql("update ouf_ingestion.ing_run set state='DRAINING' where run_id=:run")
+      .param("run",drainingRun).update();
+    UUID activeRun = run(active,"RUNNING");
     UUID csvRun = run(csv,"SUCCEEDED");
     UUID unknownRun = run(future,"FUTURE_RUN_STATE");
 
@@ -66,7 +73,7 @@ class OperationalRunStateBridgeRuntimeTest {
       assertThat(row(page,unknownRun)).containsEntry("run_state","BLOCKED").containsEntry("runState","BLOCKED")
         .containsEntry("recoveryAction","NONE").doesNotContainKeys("retryAt","decisionDeadline","expectedVersion");
     }
-    assertThat(row(status,drainingRun)).containsEntry("schedule_state","ACTIVE").containsEntry("scheduleRecoveryAction","NONE");
+    assertThat(row(status,drainingRun)).containsEntry("schedule_state","VERTICAL_ACTIVE").containsEntry("scheduleRecoveryAction","NONE");
     assertThat(row(history,drainingRun)).containsEntry("scheduleRecoveryAction","NONE");
     assertThat(row(status,unknownRun)).containsEntry("health_state","UNKNOWN");
     assertThat(output.getAll()).contains("ING_RUN_STATE_UNKNOWN runId=" + unknownRun);
@@ -74,6 +81,7 @@ class OperationalRunStateBridgeRuntimeTest {
     var reader = summaryReader();
     assertThat(operations.summary(future.source(),null,10,reader))
       .containsEntry("status","UNKNOWN").containsEntry("partial",false);
+    assertThat(operations.summary(drain.source(),null,10,reader)).containsEntry("status","HEALTHY");
     assertThat(operations.summary(active.source(),null,10,reader)).containsEntry("status","HEALTHY");
 
     var lifecycle = new RunLifecycleService(sql,json,refs -> {},transactions);
@@ -82,7 +90,7 @@ class OperationalRunStateBridgeRuntimeTest {
       assertThat(runs.run(expected.getKey())).containsEntry("state",expected.getValue());
     }
     assertThat(persistedRunState(drainingRun)).isEqualTo("VERTICAL_DRAINING");
-    assertThat(persistedRunState(activeRun)).isEqualTo("VERTICAL_ACTIVE");
+    assertThat(persistedRunState(activeRun)).isEqualTo("RUNNING");
     assertThat(persistedRunState(unknownRun)).isEqualTo("FUTURE_RUN_STATE");
   }
 
@@ -105,52 +113,33 @@ class OperationalRunStateBridgeRuntimeTest {
     assertThat(operations.summary(null,null,1,reader)).containsEntry("status","UNKNOWN");
   }
 
-  @Test void schedulerKeepsVerticalSlotsAndRunsOutsideLegacyAdmission() {
-    // Scheduler admission is global. The fixture and its constraints roll back together.
+  @Test void verticalScheduleReportsItsNativeStateAndRetry() {
+    var pending = verticalSchedule("vertical-retry",60);
+    sql.sql("update ouf_ingestion.ing_schedule set activation_failures=1 where schedule_id=:id")
+      .param("id",pending.id()).update();
+    assertThat(operations.status(pending.source(),10,actor)).singleElement().satisfies(row ->
+      assertThat(row).containsEntry("schedule_state","VERTICAL_ACTIVE")
+        .containsEntry("scheduleRecoveryAction","AUTOMATIC_RETRY").containsKey("scheduleRetryAt"));
+  }
+
+  @Test void candidateAdmitsVerticalSlotsAndCountsDrainingRunsAndLeases() {
     sql.sql("truncate ouf_ingestion.ing_schedule,ouf_ingestion.ing_run cascade").update();
     sql.sql("update ouf_ingestion.runtime_pressure_policy set state='NORMAL',global_running_limit=1 where policy_key='GLOBAL'").update();
-    var drain = schedule("vertical-drain","VERTICAL_ACTIVE",180);
-    var active = schedule("vertical-active","VERTICAL_ACTIVE",120);
-    var leased = schedule("vertical-leased","VERTICAL_ACTIVE",110);
-    sql.sql("""
-      update ouf_ingestion.ing_schedule set lease_owner='vertical-worker',lease_until=transaction_timestamp()+interval '5 minutes'
-      where schedule_id=:id
-      """).param("id",leased.id()).update();
-    var typed = schedule("vertical-typed","ACTIVE",100);
-    sql.sql("""
-      update ouf_ingestion.ing_schedule set discovered_bundle=
-        '{"configuration":{"publishedBundle":{"extractionProfile":{"runtime":{"execution":{"acquisitionMode":"VERTICAL_SOURCE_V1"}}}}}}'
-      where schedule_id=:id
-      """).param("id",typed.id()).update();
+    UUID drainingRun = run(schedule("vertical-drain","DISABLED",180),"VERTICAL_DRAINING");
+    var due = verticalSchedule("vertical-due",120);
     var csv = schedule("csv","ACTIVE",60);
-    schedule("csv-waiting","ACTIVE",45);
-    UUID drainingRun = run(drain,"VERTICAL_DRAINING");
-    UUID activeRun = run(active,"VERTICAL_ACTIVE");
-    UUID runningRun = run(schedule("vertical-running","DISABLED",60),"RUNNING");
-    sql.sql("""
-      insert into ouf_ingestion.runtime_configuration_snapshot
-        (snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json)
-      values (:id,:run,'bundle','1','checksum','{"acquisitionMode":"VERTICAL_SOURCE_V1"}')
-      """).param("id",UUID.randomUUID()).param("run",runningRun).update();
-    UUID legacyRun = run(schedule("already-admitted","DISABLED",60),"DRAINING");
 
     Duration lease = Duration.ofMinutes(1);
-    assertThat(runs.claimDue("bridge-worker",lease)).isEmpty();
+    assertThat(runs.claimDue("candidate-worker",lease)).isEmpty();
     sql.sql("update ouf_ingestion.ing_run set state='SUCCEEDED' where run_id=:run")
-      .param("run",legacyRun).update();
-    assertThat(runs.claimDue("bridge-worker",lease).orElseThrow().scheduleId()).isEqualTo(csv.id());
+      .param("run",drainingRun).update();
+    var claimed = runs.claimDue("candidate-worker",lease).orElseThrow();
+    assertThat(claimed.scheduleId()).isEqualTo(due.id());
+    assertThat(sql.sql("select state from ouf_ingestion.ing_schedule where schedule_id=:id")
+      .param("id",due.id()).query(String.class).single()).isEqualTo("VERTICAL_ACTIVE");
     assertThat(runs.claimDue("other-worker",lease)).isEmpty();
-    for (var vertical : List.of(drain,active)) {
-      assertThat(sql.sql("select state,lease_owner from ouf_ingestion.ing_schedule where schedule_id=:id")
-        .param("id",vertical.id()).query().singleRow())
-        .containsEntry("state","VERTICAL_ACTIVE").containsEntry("lease_owner",null);
-    }
-    assertThat(sql.sql("select state,lease_owner from ouf_ingestion.ing_schedule where schedule_id=:id")
-      .param("id",leased.id()).query().singleRow())
-      .containsEntry("state","VERTICAL_ACTIVE").containsEntry("lease_owner","vertical-worker");
-    assertThat(persistedRunState(drainingRun)).isEqualTo("VERTICAL_DRAINING");
-    assertThat(persistedRunState(activeRun)).isEqualTo("VERTICAL_ACTIVE");
-    assertThat(persistedRunState(runningRun)).isEqualTo("RUNNING");
+    runs.releaseSchedule(claimed,true);
+    assertThat(runs.claimDue("other-worker",lease).orElseThrow().scheduleId()).isEqualTo(csv.id());
   }
 
   private TrustedAuthorizationContext.Context summaryReader() {
@@ -164,13 +153,35 @@ class OperationalRunStateBridgeRuntimeTest {
 
   private Schedule schedule(String source, String state, int dueSecondsAgo) {
     var schedule = new Schedule(UUID.randomUUID(),tenant + "-" + source,UUID.randomUUID());
+    insertSchedule(schedule,state,dueSecondsAgo,null);
+    return schedule;
+  }
+
+  private Schedule verticalSchedule(String source, int dueSecondsAgo) {
+    var schedule = new Schedule(UUID.randomUUID(),tenant + "-" + source,UUID.randomUUID());
+    sql.sql("""
+      insert into ouf_ingestion.api_time_zero
+        (tenant_id,source_id,collection,publication_id,publication_ref,receipt_id,completed_at)
+      values (:tenant,:source,'fixture',:publication,'fixture',:receipt,transaction_timestamp())
+      """).param("tenant",tenant).param("source",schedule.source()).param("publication",schedule.publication())
+      .param("receipt",UUID.randomUUID()).update();
+    insertSchedule(schedule,"ACTIVE",dueSecondsAgo,"""
+      {"configuration":{"publishedBundle":{"extractionProfile":{"runtime":{"execution":{
+        "acquisitionMode":"VERTICAL_SOURCE_V1","readParameters":{"api":{"collection":"fixture"}}
+      }}}}}}
+      """);
+    return schedule;
+  }
+
+  private void insertSchedule(Schedule schedule, String state, int dueSecondsAgo, String bundle) {
     sql.sql("""
       insert into ouf_ingestion.ing_schedule
-        (schedule_id,tenant_id,source_id,interval_seconds,next_run_at,state,publication_id,discovery_verified_at)
-      values (:id,:tenant,:source,60,transaction_timestamp() - :age * interval '1 second',:state,:publication,transaction_timestamp())
+        (schedule_id,tenant_id,source_id,interval_seconds,next_run_at,state,publication_id,discovery_verified_at,discovered_bundle)
+      values (:id,:tenant,:source,60,transaction_timestamp() - :age * interval '1 second',
+        :state,:publication,transaction_timestamp(),cast(:bundle as jsonb))
       """).param("id",schedule.id()).param("tenant",tenant).param("source",schedule.source())
-      .param("age",dueSecondsAgo).param("state",state).param("publication",schedule.publication()).update();
-    return schedule;
+      .param("age",dueSecondsAgo).param("state",state).param("publication",schedule.publication())
+      .param("bundle",bundle).update();
   }
 
   private UUID run(Schedule schedule, String state) {
