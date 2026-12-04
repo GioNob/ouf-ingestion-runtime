@@ -66,6 +66,7 @@ class VerticalCursorRuntimeTest {
   private final List<OutcomeRead> outcomeReads=new ArrayList<>();
   private final Map<String,Long> revisions=new HashMap<>();
   private final Map<String,Boolean> retired=new HashMap<>();
+  private final List<JsonNode> postedHandoffs=new ArrayList<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
   private RuntimePorts.SourceFailure fault;
   private int rawWrites,failRawAt=-1,crashRawAt=-1;
@@ -302,6 +303,7 @@ class VerticalCursorRuntimeTest {
       if(unavailableIntake)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       posts++;
       JsonNode body=json.valueToTree(payload);
+      postedHandoffs.add(body);
       assertThat(body.get("handoffId").textValue()).isEqualTo(wire).matches("api:[a-f0-9]{64}");
       beforeIntake.run();
       var first=accepted.putIfAbsent(wire,body);
@@ -372,7 +374,8 @@ class VerticalCursorRuntimeTest {
     var reopened=feed.upsert(SCIA,practice,4,"RIESAME",52);
     feed.page(SCIA,null,"scia-bootstrap-continuation",true,presented,otherPresented);
     feed.page(SCIA,"scia-bootstrap-continuation","scia-baseline",false,closed,otherClosed);
-    feed.page(SCIA,"scia-baseline","scia-delta-continuation",true,corrected,corrected);
+    // The delta overlaps the bootstrap page at the already admitted closure.
+    feed.page(SCIA,"scia-baseline","scia-delta-continuation",true,closed,corrected);
     feed.page(SCIA,"scia-delta-continuation","scia-delta-end",false,deleted,reopened);
     feed.page(SCIA,"scia-delta-end","scia-idle",false);
 
@@ -382,6 +385,7 @@ class VerticalCursorRuntimeTest {
     assertThat(state(SCIA)).containsEntry("confirmed_cursor",null).containsEntry("last_page",2L);
     deliver(false);
     assertThat(posts).isEqualTo(4);
+    var originalClosure=suapHandoff(practice,2);
     assertThat(state(SCIA)).containsEntry("confirmed_cursor",null);
 
     var interrupted=newRun(approved);
@@ -409,9 +413,13 @@ class VerticalCursorRuntimeTest {
     assertThat(state(SCIA)).containsEntry("confirmed_cursor","scia-idle").containsEntry("confirmed_page",5L)
         .containsEntry("block_code",null).containsEntry("incident_id",null);
 
-    // Both source occurrences link to the same accepted correction.
+    // The receipt map itself deduplicates by handoff ID, so count actual POSTs for this revision.
+    assertThat(postedHandoffs).as("UDP POSTs for the replayed closure")
+        .filteredOn(body->body.at("/sourceIdentity/sourceObjectId").asText().equals(practice)
+            && body.at("/sourceIdentity/sourceRevision").asInt()==2)
+        .containsExactly(originalClosure);
     assertThat(occurrences()).isEqualTo(8);
-    assertSuapLedger(SCIA,presented,otherPresented,closed,otherClosed,corrected,corrected,deleted,reopened);
+    assertSuapLedger(SCIA,presented,otherPresented,closed,otherClosed,closed,corrected,deleted,reopened);
     var correction=suapHandoff(practice,3).path("canonicalPayload");
     assertThat(correction.path("urn:fixture:suap:stato_pratica").asText()).isEqualTo("EVASA");
     assertThat(correction.path("urn:fixture:suap:superficie_vendita_mq").asInt()).isEqualTo(52);
