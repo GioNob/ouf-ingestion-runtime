@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static it.comune.trieste.ouf.ingestion.SuapCursorFeed.*;
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
@@ -65,6 +66,7 @@ class VerticalCursorRuntimeTest {
   private final List<OutcomeRead> outcomeReads=new ArrayList<>();
   private final Map<String,Long> revisions=new HashMap<>();
   private final Map<String,Boolean> retired=new HashMap<>();
+  private final List<JsonNode> postedHandoffs=new ArrayList<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
   private RuntimePorts.SourceFailure fault;
   private int rawWrites,failRawAt=-1,crashRawAt=-1;
@@ -126,12 +128,15 @@ class VerticalCursorRuntimeTest {
     return new ExecutionBundle("bundle",version,checksum,source,VerticalSourceAdapter.MODE,"gateway://sources/fixture",c);
   }
   private RunExecutionRepository.Claim newRun(){
+    return newRun(bundle());
+  }
+  private RunExecutionRepository.Claim newRun(ExecutionBundle b){
     UUID run=UUID.randomUUID();
     db.sql("""
       insert into ouf_ingestion.ing_run(run_id,source_id,tenant_id,bundle_id,bundle_version,bundle_checksum,mode,phase,state,
         correlation_id,schedule_id,publication_id) values(:r,:s,:t,'bundle',:v,:hash,'FULL_SNAPSHOT',
         'FULL_SNAPSHOT','RUNNING',:corr,:schedule,:pub)
-      """).param("r",run).param("s",source).param("t",tenant).param("v",version).param("hash",checksum).param("corr",run.toString())
+      """).param("r",run).param("s",source).param("t",tenant).param("v",b.bundleVersion()).param("hash",b.checksum()).param("corr",run.toString())
         .param("schedule",schedule).param("pub",publication).update();
     return leasePartition(run);
   }
@@ -197,6 +202,14 @@ class VerticalCursorRuntimeTest {
     return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
   }
   private VerticalSourceAdapter runtime(){
+    return runtime(new RuntimePorts.GatewaySourcePort(){
+      public byte[] fetch(String b,Map<String,Object> p,String c){throw new AssertionError("metadata required");}
+      public RuntimePorts.SourcePage fetchPage(String b,Map<String,Object> p,String c,Duration timeout){
+        return VerticalCursorRuntimeTest.this.fetch(b,p,c);
+      }
+    });
+  }
+  private VerticalSourceAdapter runtime(RuntimePorts.GatewaySourcePort gateway){
     var lake=(RuntimePorts.DataLakePort)(zone,run,id,body,hash,key)->{
       if(zone==RuntimePorts.DataLakePort.Zone.RAW && rawWrites++==failRawAt)
         throw new RuntimePorts.GatewayFailure("ING_LAKE_TRANSPORT_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -236,12 +249,6 @@ class VerticalCursorRuntimeTest {
         conflictReports.add(new ConflictReport(h,evidence));
       }
     },workerInstance);
-    RuntimePorts.GatewaySourcePort gateway=new RuntimePorts.GatewaySourcePort(){
-      public byte[] fetch(String b,Map<String,Object> p,String c){throw new AssertionError("metadata required");}
-      public RuntimePorts.SourcePage fetchPage(String b,Map<String,Object> p,String c,Duration timeout){
-        return VerticalCursorRuntimeTest.this.fetch(b,p,c);
-      }
-    };
     return new VerticalSourceAdapter(gateway,json,worker);
   }
   private void poll(RunExecutionRepository.Claim claim){
@@ -296,6 +303,7 @@ class VerticalCursorRuntimeTest {
       if(unavailableIntake)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       posts++;
       JsonNode body=json.valueToTree(payload);
+      postedHandoffs.add(body);
       assertThat(body.get("handoffId").textValue()).isEqualTo(wire).matches("api:[a-f0-9]{64}");
       beforeIntake.run();
       var first=accepted.putIfAbsent(wire,body);
@@ -333,7 +341,11 @@ class VerticalCursorRuntimeTest {
     runs.completeDrained();
   }
   private Map<String,Object> state(){
-    return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s and collection='places'").param("s",source).query().singleRow();
+    return state("places");
+  }
+  private Map<String,Object> state(String collection){
+    return db.sql("select * from ouf_ingestion.api_cursor where source_id=:s and collection=:c")
+        .param("s",source).param("c",collection).query().singleRow();
   }
   private void makeReadDue(){
     db.sql("update ouf_ingestion.api_cursor set retry_at=clock_timestamp() where source_id=:s")
@@ -347,6 +359,258 @@ class VerticalCursorRuntimeTest {
   private int occurrences(){
     return db.sql("select count(*) from ouf_ingestion.api_occurrence o join ouf_ingestion.api_cursor c using(scope_id) where c.source_id=:s")
       .param("s",source).query(Integer.class).single();
+  }
+
+  @Test void suapV3ReplaysTheSameCursorAndHandsOffEachRevisionOnce() throws Exception {
+    var feed=new SuapCursorFeed(json,bundle().bindingRef());
+    var approved=suapBundle(SCIA,feed.schema(SCIA),Map.of());
+    String practice="SCIA-FITT-A", removed="SCIA-FITT-B";
+    var presented=feed.upsert(SCIA,practice,1,"RICEVUTA",40);
+    var otherPresented=feed.upsert(SCIA,removed,1,"RICEVUTA",25);
+    var closed=feed.upsert(SCIA,practice,2,"EVASA",40);
+    var otherClosed=feed.upsert(SCIA,removed,2,"EVASA",25);
+    var corrected=feed.upsert(SCIA,practice,3,"EVASA",52);
+    var deleted=feed.tombstone(removed,3);
+    var reopened=feed.upsert(SCIA,practice,4,"RIESAME",52);
+    feed.page(SCIA,null,"scia-bootstrap-continuation",true,presented,otherPresented);
+    feed.page(SCIA,"scia-bootstrap-continuation","scia-baseline",false,closed,otherClosed);
+    // The delta overlaps the bootstrap page at the already admitted closure.
+    feed.page(SCIA,"scia-baseline","scia-delta-continuation",true,closed,corrected);
+    feed.page(SCIA,"scia-delta-continuation","scia-delta-end",false,deleted,reopened);
+    feed.page(SCIA,"scia-delta-end","scia-idle",false);
+
+    var bootstrap=newRun(approved);
+    pollSuap(feed,approved,bootstrap);
+    pollSuap(feed,approved,leasePartition(bootstrap.runId()));
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor",null).containsEntry("last_page",2L);
+    deliver(false);
+    assertThat(posts).isEqualTo(4);
+    var originalClosure=suapHandoff(practice,2);
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor",null);
+
+    var interrupted=newRun(approved);
+    feed.loseNextItemsReply();
+    pollSuap(feed,approved,interrupted);
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor","scia-baseline").containsEntry("last_page",2L)
+        .containsEntry("retry_run",interrupted.runId()).containsEntry("retry_attempts",1);
+    assertThat(occurrences()).isEqualTo(4);
+
+    workerInstance=UUID.randomUUID();
+    makeReadDue();
+    pollSuap(feed,approved,leasePartition(interrupted.runId()));
+    pollSuap(feed,approved,leasePartition(interrupted.runId()));
+    var replay=feed.responses(SCIA,"scia-baseline");
+    assertThat(replay).hasSize(2).containsOnly(replay.getFirst());
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor","scia-baseline").containsEntry("last_page",4L);
+
+    deliver(true); // UDP durably accepts the first resumed handoff, then its transport ACK is lost.
+    deliver(false);
+    assertThat(posts).isEqualTo(7);
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor","scia-baseline");
+    pollSuap(feed,approved,newRun(approved));
+    assertThat(feed.requests(SCIA)).containsExactly(null,"scia-bootstrap-continuation","scia-baseline",
+        "scia-baseline","scia-delta-continuation","scia-delta-end");
+    assertThat(state(SCIA)).containsEntry("confirmed_cursor","scia-idle").containsEntry("confirmed_page",5L)
+        .containsEntry("block_code",null).containsEntry("incident_id",null);
+
+    // The receipt map itself deduplicates by handoff ID, so count actual POSTs for this revision.
+    assertThat(postedHandoffs).as("UDP POSTs for the replayed closure")
+        .filteredOn(body->body.at("/sourceIdentity/sourceObjectId").asText().equals(practice)
+            && body.at("/sourceIdentity/sourceRevision").asInt()==2)
+        .containsExactly(originalClosure);
+    assertThat(occurrences()).isEqualTo(8);
+    assertSuapLedger(SCIA,presented,otherPresented,closed,otherClosed,closed,corrected,deleted,reopened);
+    var correction=suapHandoff(practice,3).path("canonicalPayload");
+    assertThat(correction.path("urn:fixture:suap:stato_pratica").asText()).isEqualTo("EVASA");
+    assertThat(correction.path("urn:fixture:suap:superficie_vendita_mq").asInt()).isEqualTo(52);
+    assertThat(correction.path("urn:fixture:suap:data_chiusura_scia").asText()).isEqualTo("1970-01-01");
+    var reopening=suapHandoff(practice,4).path("canonicalPayload");
+    assertThat(reopening.path("urn:fixture:suap:stato_pratica").asText()).isEqualTo("RIESAME");
+    assertThat(reopening.path("urn:fixture:suap:superficie_vendita_mq").asInt()).isEqualTo(52);
+    assertThat(reopening.path("urn:fixture:suap:data_chiusura_scia").isNull()).isTrue();
+    var tombstone=suapHandoff(removed,3);
+    assertThat(tombstone.path("operation").asText()).isEqualTo("TOMBSTONE");
+    assertThat(tombstone.has("canonicalPayload")).isFalse();
+    assertThat(retired).containsEntry(removed,true).containsEntry(practice,false);
+    assertThat(revisions).containsEntry(practice,4L).containsEntry(removed,3L);
+  }
+
+  @Test void suapV4FreezesOnlySciaAndResumesFromTheSameCursorAfterRevision() throws Exception {
+    enableSchemaChange();
+    onboardingVersion=UUID.randomUUID();
+    var feed=new SuapCursorFeed(json,bundle().bindingRef());
+    var originalSchema=feed.schema(SCIA);
+    var original=suapBundle(SCIA,originalSchema,Map.of());
+    var independent=suapBundle(FUEL,feed.schema(FUEL),Map.of());
+    String first="SCIA-FITT-A", last="SCIA-FITT-B", fuel="AUT-FITT-A";
+    var presented=feed.upsert(SCIA,first,1,"RICEVUTA",40);
+    var otherPresented=feed.upsert(SCIA,last,1,"RICEVUTA",25);
+    var closed=feed.upsert(SCIA,first,2,"EVASA",40);
+    var otherClosed=feed.upsert(SCIA,last,2,"EVASA",25);
+    var fuelPresented=feed.upsert(FUEL,fuel,1,"ISTR",3);
+    var fuelClosed=feed.upsert(FUEL,fuel,2,"DEFIN",3);
+    feed.page(SCIA,null,"scia-frozen",true,presented,otherPresented);
+    feed.page(SCIA,"scia-frozen","scia-delta-end",false,closed,otherClosed);
+    feed.page(SCIA,"scia-delta-end","scia-delta-end",false);
+    feed.page(FUEL,null,"fuel-baseline",false,fuelPresented);
+    feed.page(FUEL,"fuel-baseline","fuel-delta-end",false,fuelClosed);
+    feed.page(FUEL,"fuel-delta-end","fuel-idle",false);
+
+    var cycle=newRun(original);
+    pollSuap(feed,original,cycle);
+    pollSuap(feed,independent,newRun(independent));
+    deliver(false);
+    feed.addOptionalSciaField();
+    var changedSchema=feed.schema(SCIA);
+    assertThat(changedSchema.get("schemaVersion")).isNotEqualTo(originalSchema.get("schemaVersion"));
+    pollSuap(feed,original,leasePartition(cycle.runId()));
+    var frozen=state(SCIA);
+    var notice=frozen.get("notice_id");
+    assertThat(notice).isNotNull();
+    assertThat(frozen).containsEntry("block_code","SCHEMA_CHANGED").containsEntry("confirmed_cursor","scia-frozen")
+        .containsEntry("confirmed_page",1L).containsEntry("last_page",1L);
+    assertThat(occurrences()).isEqualTo(3);
+
+    var sent=new ArrayList<Map<String,Object>>();
+    var gateway=mock(ExecutionGatewayClient.class);
+    when(gateway.schemaNoticeV4(eq(source),anyMap())).thenAnswer(call->{
+      sent.add(call.getArgument(1));
+      return "fixture-owner-notice";
+    });
+    var notices=new VerticalNoticeDispatcher(db,gateway,json);
+    notices.dispatch();
+    assertThat(sent).hasSize(1);
+    var opening=sent.getFirst();
+    assertThat(opening).containsEntry("state","OPEN").containsEntry("collection",SCIA).containsEntry("classification","ADDITIVE")
+        .containsEntry("previousFingerprint",originalSchema.get("fieldsSha256").textValue())
+        .containsEntry("observedFingerprint",changedSchema.get("fieldsSha256").textValue())
+        .containsEntry("differences",List.of(Map.of("field",EXTRA_FIELD,"change","ADDED")))
+        .containsEntry("frozenCheckpointRef","api-position:"+frozen.get("scope_id")+"/1");
+    assertThat(db.sql("select frozen_cursor,suspended_cursor,owner_notice_id from ouf_ingestion.api_schema_notice where notice_id=:id")
+        .param("id",notice).query().singleRow()).containsEntry("frozen_cursor","scia-frozen")
+        .containsEntry("suspended_cursor","scia-frozen").containsEntry("owner_notice_id","fixture-owner-notice");
+
+    workerInstance=UUID.randomUUID();
+    pollSuap(feed,original,newRun(original));
+    pollSuap(feed,independent,newRun(independent));
+    deliver(false);
+    pollSuap(feed,independent,newRun(independent));
+    assertThat(state(FUEL)).containsEntry("block_code",null).containsEntry("notice_id",null)
+        .containsEntry("confirmed_cursor","fuel-idle");
+    assertSuapLedger(FUEL,fuelPresented,fuelClosed);
+    assertThat(state(SCIA)).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED")
+        .containsEntry("confirmed_cursor","scia-frozen").containsEntry("last_page",1L);
+    assertThat(posts).isEqualTo(4);
+
+    var approval=approvalForOpenNotice(notice);
+    onboardingVersion=UUID.randomUUID();
+    var revised=suapBundle(SCIA,changedSchema,approval);
+    replacePublication();
+    var resumed=newRun(revised);
+    pollSuap(feed,revised,resumed); // Compare the approved revision at the frozen position.
+    assertThat(state(SCIA)).containsEntry("notice_id",notice).containsEntry("block_code",null)
+        .containsEntry("confirmed_cursor","scia-frozen").containsEntry("last_page",1L);
+    pollSuap(feed,revised,leasePartition(resumed.runId()));
+    assertThat(feed.requests(SCIA)).containsExactly(null,"scia-frozen","scia-frozen","scia-frozen","scia-frozen");
+    var rereads=feed.responses(SCIA,"scia-frozen");
+    assertThat(rereads).hasSize(4).containsOnly(rereads.getFirst());
+    deliver(false);
+    assertThat(posts).isEqualTo(5);
+    assertThat(state(SCIA)).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","scia-frozen");
+    pollSuap(feed,revised,newRun(revised)); // The first definitive outcome unlocks dispatch of the other item.
+    deliver(false);
+    String lastWire=suapHandoff(last,2).get("handoffId").textValue();
+    var withheld=udp.remove(lastWire);
+    assertThat(withheld).isEqualTo(RuntimePorts.UdpOutcomePort.Outcome.APPLIED);
+    pollSuap(feed,revised,newRun(revised));
+    assertThat(state(SCIA)).containsEntry("notice_id",notice).containsEntry("confirmed_cursor","scia-frozen");
+    notices.dispatch();
+    assertThat(sent.getLast()).containsEntry("state","UPDATE").containsEntry("incidentKey",opening.get("incidentKey"));
+
+    udp.put(lastWire,withheld);
+    pollSuap(feed,revised,newRun(revised));
+    assertThat(state(SCIA)).containsEntry("notice_id",null).containsEntry("confirmed_cursor","scia-delta-end");
+    notices.dispatch();
+    assertThat(sent.stream().map(m->m.get("state"))).containsExactly("OPEN","UPDATE","RESOLVED");
+    assertThat(sent.getLast()).containsEntry("incidentKey",opening.get("incidentKey")).containsEntry("reason","REVISION_ACTIVATED");
+    assertThat(suapHandoff(first,1).get("publicationRef").textValue()).isEqualTo(CanonicalRecordPipeline.bundleRef(original));
+    assertThat(suapHandoff(first,2).get("publicationRef").textValue()).isEqualTo(CanonicalRecordPipeline.bundleRef(revised));
+    assertThat(posts).isEqualTo(6);
+    assertThat(occurrences()).isEqualTo(6);
+    // The retained events are rendered under the new schema, including the newly nullable field.
+    var renderedClosed=closed.deepCopy();
+    var renderedOtherClosed=otherClosed.deepCopy();
+    renderedClosed.withObject("/properties").putNull(EXTRA_FIELD);
+    renderedOtherClosed.withObject("/properties").putNull(EXTRA_FIELD);
+    assertSuapLedger(SCIA,presented,otherPresented,renderedClosed,renderedOtherClosed);
+  }
+
+  private ExecutionBundle suapBundle(String collection,JsonNode schema,Map<String,Object> approval){
+    var template=bundle();
+    var config=new HashMap<>(template.configuration());
+    String schemaVersion=schema.get("schemaVersion").textValue();
+    var api=new HashMap<>(PublishedActivation.map(PublishedActivation.map(config,"readParameters"),"api"));
+    api.put("collection",collection);
+    api.put("schemaVersion",schemaVersion);
+    api.put("fieldsSha256",schema.get("fieldsSha256").textValue());
+    api.put("pageSize",PAGE_SIZE);
+    config.put("readParameters",Map.of("api",api));
+    var sync=new HashMap<>(PublishedActivation.map(config,"syncProfile"));
+    sync.put("pageSize",PAGE_SIZE);
+    config.put("syncProfile",sync);
+    var extraction=new HashMap<>(PublishedActivation.map(config,"extractionProfile"));
+    var extractionSync=new HashMap<>(PublishedActivation.map(extraction,"sync"));
+    extractionSync.put("pageSize",PAGE_SIZE);
+    extraction.put("sync",extractionSync);
+    config.put("extractionProfile",extraction);
+    config.put("sourceSchemaId",collection);
+    config.put("sourceSchemaRef","schema:"+collection+":"+schemaVersion);
+    config.put("sourceSchemaVersion",schemaVersion);
+    config.put("typeCode",collection);
+    var mapped=SCIA.equals(collection)?List.of("stato_pratica","superficie_vendita_mq","data_chiusura_scia")
+        :List.of("esito_iter","numero_erogatori","data_definizione");
+    var expected=new ArrayList<>(mapped);
+    expected.add("id");
+    config.put("expectedFieldNames",expected);
+    config.put("propertyMappings",mapped.stream().map(field->Map.of("sourceField",field,"targetPropertyIri",
+        "urn:fixture:suap:"+field,"transform","IDENTITY")).toList());
+    if(!approval.isEmpty()){
+      var published=new HashMap<>(PublishedActivation.map(config,"publishedBundle"));
+      published.put("schemaChangeActivation",approval);
+      config.put("publishedBundle",published);
+    }
+    return new ExecutionBundle(template.bundleId(),schemaVersion,template.checksum(),source,
+        template.acquisitionMode(),template.bindingRef(),config);
+  }
+
+  private void pollSuap(SuapCursorFeed feed,ExecutionBundle b,RunExecutionRepository.Claim claim){
+    var adapter=runtime(feed);
+    adapter.worker.poll(adapter,b,claim,claim.runId().toString());
+  }
+
+  private JsonNode suapHandoff(String id,int revision){
+    var matches=accepted.values().stream().filter(e->e.at("/sourceIdentity/sourceObjectId").asText().equals(id)
+        && e.at("/sourceIdentity/sourceRevision").asInt()==revision).toList();
+    assertThat(matches).as("UDP handoff for %s revision %s",id,revision).hasSize(1);
+    return matches.getFirst();
+  }
+
+  private void assertSuapLedger(String collection,JsonNode... expected){
+    var ledger=db.sql("""
+      select e.handoff_id,coalesce(e.rev4_outcome,e.outcome) outcome
+      from ouf_ingestion.api_occurrence o join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff
+      join ouf_ingestion.api_cursor c on c.scope_id=o.scope_id
+      where c.source_id=:s and c.collection=:collection and o.page_no<=c.confirmed_page and not o.rejected
+      order by o.page_no,o.item_index
+      """).param("s",source).param("collection",collection).query().listOfRows();
+    assertThat(ledger).hasSize(expected.length);
+    for(int i=0;i<expected.length;i++){
+      var item=expected[i];
+      var handoff=suapHandoff(item.get("id").textValue(),item.get("revision").intValue());
+      assertThat(ledger.get(i)).containsEntry("handoff_id",handoff.get("handoffId").textValue())
+          .containsEntry("outcome","DELETE".equals(item.get("op").textValue())?"RETIRED":"APPLIED");
+      assertThat(handoff.at("/apiObservation/itemSha256").textValue()).isEqualTo(VerticalSourceAdapter.itemDigest(item));
+    }
   }
 
   @Test void firstRunNeedsConfirmationAndDefinitiveOutcomesBeforeOrdinaryPolls()throws Exception{
@@ -1010,10 +1274,13 @@ class VerticalCursorRuntimeTest {
   }
 
   private Map<String,Object> approvalForOpenNotice(){
+    return approvalForOpenNotice(state().get("notice_id"));
+  }
+  private Map<String,Object> approvalForOpenNotice(Object notice){
     return db.sql("""
       select incident_key "incidentKey",payload->>'observedSchemaRef' "observedSchemaRef",payload->>'parentVersionId' "parentVersionId"
       from ouf_ingestion.api_schema_notice where notice_id=:id
-      """).param("id",state().get("notice_id")).query().singleRow();
+      """).param("id",notice).query().singleRow();
   }
 
   @Test void newerRenderingUpdatesComparisonOnTheSameOpenIncident(){

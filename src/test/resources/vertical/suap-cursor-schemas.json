@@ -1,0 +1,35 @@
+{
+  "scia_vicinato": {
+    "lifecycle": {"stateField":"stato_pratica","presentedField":"data_invio_scia","closedField":"data_chiusura_scia","initial":"RICEVUTA","closed":"EVASA","reopened":"RIESAME"},
+    "fields": [
+      {"name":"aggiornamento_scia","type":"datetime","nullable":false,"description":"Istante dell'ultimo aggiornamento della scheda SCIA"},
+      {"name":"cf_impresa","type":"string","nullable":false,"description":"Codice fiscale fittizio dell'impresa dichiarante"},
+      {"name":"data_chiusura_scia","type":"date","nullable":true,"description":"Data di chiusura dell'istruttoria corrente"},
+      {"name":"data_invio_scia","type":"date","nullable":false,"description":"Data di presentazione della SCIA"},
+      {"name":"foglio_catastale","type":"string","nullable":false,"description":"Foglio fittizio dichiarato nella SCIA"},
+      {"name":"id","type":"string","nullable":false,"description":"Numero interno della pratica SCIA"},
+      {"name":"indirizzo_locale","type":"string","nullable":false,"description":"Ubicazione testuale fittizia del locale"},
+      {"name":"particella_catastale","type":"string","nullable":false,"description":"Particella fittizia dichiarata nella SCIA"},
+      {"name":"piva_dichiarante","type":"string","nullable":false,"description":"Partita IVA fittizia dell'impresa dichiarante"},
+      {"name":"settore_merceologico","type":"string","nullable":false,"description":"Codifica fittizia dello sportello, A per alimentare e N per non alimentare"},
+      {"name":"stato_pratica","type":"string","nullable":false,"description":"Stato della SCIA nella codifica dello sportello"},
+      {"name":"superficie_vendita_mq","type":"integer","nullable":false,"description":"Superficie di vendita dichiarata, in metri quadrati"}
+    ]
+  },
+  "aut_carburanti": {
+    "lifecycle": {"stateField":"esito_iter","presentedField":"data_domanda","closedField":"data_definizione","initial":"ISTR","closed":"DEFIN","reopened":"RIATT"},
+    "fields": [
+      {"name":"cod_fisc_richiedente","type":"string","nullable":false,"description":"Codice fiscale fittizio dell'impresa richiedente"},
+      {"name":"codice_miscela","type":"string","nullable":false,"description":"Codifica fittizia del gestionale, BG per benzina e gasolio e BGM con aggiunta di metano"},
+      {"name":"data_definizione","type":"date","nullable":true,"description":"Data di definizione dell'iter corrente"},
+      {"name":"data_domanda","type":"date","nullable":false,"description":"Data di presentazione della domanda"},
+      {"name":"esito_iter","type":"string","nullable":false,"description":"Stato dell'iter nel gestionale delle autorizzazioni"},
+      {"name":"id","type":"string","nullable":false,"description":"Numero interno dell'istanza di autorizzazione"},
+      {"name":"numero_erogatori","type":"integer","nullable":false,"description":"Numero di erogatori indicati nella domanda"},
+      {"name":"partita_iva_gestore","type":"string","nullable":false,"description":"Partita IVA fittizia del gestore"},
+      {"name":"riferimento_mappale","type":"string","nullable":false,"description":"Riferimento catastale fittizio con foglio e mappale"},
+      {"name":"ubicazione_impianto","type":"string","nullable":false,"description":"Ubicazione testuale fittizia indicata nella domanda"},
+      {"name":"ultima_variazione","type":"datetime","nullable":false,"description":"Istante dell'ultima variazione registrata nell'iter"}
+    ]
+  }
+}
