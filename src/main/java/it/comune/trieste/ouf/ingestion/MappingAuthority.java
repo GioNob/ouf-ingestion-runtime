@@ -93,23 +93,60 @@ final class MappingAuthority {
         || !str(grant,"onboardingClient").equals(client) || !scopes.equals(Set.of(expected))
         || !str(grant,"gatewayCertificateSha256").equals(certificate))throw new SecurityException();
   }
+  private static void exactFields(JsonNode node,String... names){
+    require(node.isObject() && node.size()==names.length);
+    for(String name:names)require(node.hasNonNull(name));
+  }
+  private static String uuid(JsonNode node,String key){
+    String id=str(node,key);
+    require(UUID.fromString(id).toString().equals(id));
+    return id;
+  }
+  static MappingPlan.Archive candidateArchive(JsonNode candidate,JsonNode grant){
+    exactFields(candidate,"publication","mapping","evidence");
+    var doc=candidate.required("evidence");
+    require(!doc.has("attestations"));
+    return archive(doc,grant);
+  }
   static MappingPlan.Archive archive(JsonNode doc,JsonNode grant){
-    require(MappingPlan.PROFILE.size()==doc.required("contracts").size()
-        && JSON.valueToTree(MappingPlan.PROFILE).equals(doc.path("contracts"))
+    require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
+    var original=without(doc,"attestations");
+    exactFields(original,"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+        "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
+        "receiptRef","thsApproval","nativeDecision");
+    require(JSON.valueToTree(MappingPlan.PROFILE).equals(doc.path("contracts"))
         && grant.required("scope").equals(doc.required("scope"))
         && str(grant,"bundleHash").equals(str(doc,"bundleHash"))
         && str(grant,"generation").equals(str(doc,"generation"))
-        && str(grant,"evidenceHash").equals(h(without(doc,"attestations"))));
-    var ths=doc.required("thsProof");
+        && str(grant,"evidenceHash").equals(h(original)));
+    var ths=doc.required("thsApproval");
     var decision=doc.required("nativeDecision");
-    require(str(ths,"receiptRef").equals(str(doc,"receiptRef"))
-        && str(ths,"basisHash").equals(doc.at("/model/result/approval/basisHash").textValue())
-        && ths.path("approved").booleanValue() && decision.path("approved").booleanValue());
-    str(decision,"decisionRef");
+    exactFields(decision,"decisionId","decision","challengeId","onboardingVersionId","configRevision","configurationHash");
+    String nativeId=uuid(decision,"decisionId");
+    uuid(decision,"challengeId");
+    require("APPROVE".equals(str(decision,"decision")));
     for(String k:List.of("configurationHash","configRevision","onboardingVersionId"))
       require(doc.required(k).equals(decision.required(k)));
+    String receipt=str(doc,"receiptRef");
+    String thsId=uuid(ths,"decisionId");
+    require("THS".equals(str(ths,"channel")) && receipt.equals("ths:row-model:"+thsId)
+        && receipt.equals(str(ths,"receiptRef")) && receipt.equals(doc.at("/model/result/approval/receiptRef").textValue()));
+    switch(str(doc.at("/model/source"),"mode")){
+      case "CSV" -> {
+        exactFields(ths,"channel","decisionId","configurationHash","receiptRef");
+        require(thsId.equals(nativeId) && str(ths,"configurationHash").equals(str(doc,"configurationHash")));
+      }
+      case "SCHEMA" -> {
+        // Onboarding approves the row model separately, before the native publication.
+        exactFields(ths,"channel","decisionId","version","configurationHash","receiptRef");
+        var version=ths.required("version");
+        require(version.canConvertToInt() && LotFeed.position(version)>0
+            && str(ths,"configurationHash").matches("sha256:[0-9a-f]{64}"));
+      }
+      default -> throw invalid();
+    }
     return new MappingPlan.Archive(MappingPlan.PROFILE,doc.required("model"),doc.required("manifest"),
-        doc.required("scope"),str(doc,"bundleHash"),str(doc,"receiptRef"),str(doc,"generation"),
+        doc.required("scope"),str(doc,"bundleHash"),receipt,str(doc,"generation"),
         str(doc,"onboardingVersionId"),LotFeed.position(doc.required("configRevision")),str(doc,"configurationHash"),
         str(doc,"sourceSchemaRef"),str(doc,"authorityPolicyRef"),str(doc,"changeRepresentationProfile"));
   }

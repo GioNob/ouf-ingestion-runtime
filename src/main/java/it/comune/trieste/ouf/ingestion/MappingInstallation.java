@@ -50,8 +50,7 @@ final class MappingInstallation implements MappingWorker.Installation {
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
-    require(candidate.size()==3 && !candidate.required("evidence").has("attestations"));
-    var archive=MappingAuthority.archive(candidate.required("evidence"),grant);
+    var archive=MappingAuthority.candidateArchive(candidate,grant);
     check(publications.mappingPublication(candidate.required("publication")),candidate.required("mapping"),archive);
     require(authority.valid(archive.scope()).equals(grant));
     return authority.attest(candidate,grant);

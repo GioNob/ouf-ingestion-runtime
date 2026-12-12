@@ -119,37 +119,109 @@ final class MappingExchange {
     check("L".equals(str(values,"urn:ns:dcterms:identifier")) && "01".equals(str(values,"urn:fixture:prisma:voce")));
   }
 
-  static void authority(Path dir)throws Exception{
-    var plan=plan("attesa");
-    var b=plan.bundle;
-    var scope=b.required("scope");
-    String tenant=str(scope,"tenant");
-    var store=new LotJournal(dir,2000000);
-    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant);
-    ObjectNode doc=(ObjectNode)parse(canonical(JSON.valueToTree(archive("attesa",b))));
-    doc.putObject("thsProof").put("receiptRef",str(doc,"receiptRef")).put("approved",true)
-        .put("basisHash",doc.at("/model/result/approval/basisHash").textValue());
-    var decision=doc.putObject("nativeDecision").put("decisionRef","synthetic:human").put("approved",true);
-    for(String key:List.of("configurationHash","configRevision","onboardingVersionId"))decision.set(key,b.required(key));
+  // Mirror RowPublication.candidate independently of the consumer's Archive record.
+  private static ObjectNode candidate(String name){
+    var plan=plan(name);
+    ObjectNode b=plan.bundle.deepCopy();
+    var review=fixture("casi-riferimento/"+name);
+    ObjectNode model=review.required("model").deepCopy();
+    String decisionId="72aeb317-2217-48aa-a021-606e400c2131";
+    String thsId=plan.csv?decisionId:"5118e7e1-a609-4b6a-84ca-7684f6230ee6";
+    String receipt="ths:row-model:"+thsId;
+    model.withObject("/result/approval").put("receiptRef",receipt);
+    b.withObject("/model/approval").put("receiptRef",receipt);
+    b.put("bundleHash",h(without(b,"bundleHash")));
+
     var candidate=obj();
-    candidate.set("mapping",b);
-    candidate.set("evidence",doc.deepCopy());
     var nativeBundle=candidate.putObject("publication").put("createdFromOnboardingVersion",str(b,"onboardingVersionId"))
-        .put("changeRepresentationProfile","FULL_SNAPSHOT");
+        .put("configurationHash",str(b,"configurationHash")).put("bundleVersion",str(b.path("scope"),"bundleVersion"));
+    nativeBundle.putObject("source").put("sourceId",str(b.path("scope"),"sourceId"));
+    nativeBundle.putObject("changeRepresentationProfile").put("mode","FULL_SNAPSHOT");
+    candidate.set("mapping",b);
+    var doc=candidate.putObject("evidence");
+    doc.putArray("contracts").add("ouf.row-model.v2").add("ouf.mapping-bundle.v1").add("ouf.lot-outcome.v1");
+    for(String key:List.of("scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+        "generation","authorityPolicyRef","changeRepresentationProfile"))doc.set(key,b.required(key));
+    doc.set("sourceSchemaRef",b.at("/source/sourceSchemaRef"));
+    doc.set("model",model);
+    doc.set("manifest",fixture("catalogo"));
+    doc.put("receiptRef",receipt);
+    var ths=doc.putObject("thsApproval").put("channel","THS").put("decisionId",thsId);
+    if(plan.csv)ths.set("configurationHash",b.required("configurationHash"));
+    else ths.put("version",4).put("configurationHash",h(review));
+    ths.put("receiptRef",receipt);
+    var decision=doc.putObject("nativeDecision").put("decisionId",decisionId).put("decision","APPROVE")
+        .put("challengeId","52245664-a459-42f3-addf-8b2df885fafa");
+    for(String key:List.of("onboardingVersionId","configRevision","configurationHash"))decision.set(key,b.required(key));
+
     nativeBundle.putArray("objectTypes").addObject().put("typeCode","MOD").put("schemaRef",str(doc,"sourceSchemaRef"));
     nativeBundle.withObject("/semanticMapping/sourceType").put("typeCode","MOD");
     nativeBundle.withObject("/extractionProfile/runtime/execution").put("authorityPolicyRef",str(doc,"authorityPolicyRef"))
         .put("sourceSchemaRef",str(doc,"sourceSchemaRef"));
+    nativeBundle.withObject("/extractionProfile/runtime/udp/materialization").put("policyRef",str(doc,"authorityPolicyRef"));
     nativeBundle.withObject("/extractionProfile/projection").set("MOD",JSON.valueToTree(plan.fields.keySet()));
     nativeBundle.putObject("authorityProfile").put("authorityPolicyRef",str(doc,"authorityPolicyRef"));
     nativeBundle.putArray("dataAccessPolicies").addObject().put("label","OPEN");
-    MappingInstallation.checkNative(nativeBundle,plan);
-    var bad=nativeBundle.deepCopy();
-    ((ObjectNode)bad.at("/objectTypes/0")).put("schemaRef","changed");
-    rejects(()->MappingInstallation.checkNative(bad,plan));
-    bad.withObject("/authorityProfile").put("authorityPolicyRef","changed");
-    ((ObjectNode)bad.at("/objectTypes/0")).put("schemaRef",str(doc,"sourceSchemaRef"));
-    rejects(()->MappingInstallation.checkNative(bad,plan));
+    return candidate;
+  }
+  private static void rejectEvidence(ObjectNode doc,ObjectNode grant,java.util.function.Consumer<ObjectNode> change){
+    var bad=doc.deepCopy();
+    change.accept(bad);
+    // A matching digest must not hide an invalid structure or inconsistent decisions.
+    var matching=grant.deepCopy().put("evidenceHash",h(without(bad,"attestations")));
+    try{
+      MappingAuthority.archive(bad,matching);
+      throw new AssertionError("Invalid evidence accepted");
+    }catch(IllegalArgumentException refused){
+      check("ING_MAPPING_BUNDLE_INVALID".equals(refused.getMessage()));
+    }
+  }
+  private static void invalidEvidence(ObjectNode doc,ObjectNode grant,boolean csv){
+    rejectEvidence(doc,grant,d->d.set("thsProof",d.remove("thsApproval")));
+    rejectEvidence(doc,grant,d->d.set("thsProof",d.required("thsApproval")));
+    rejectEvidence(doc,grant,d->d.put("extra",true));
+    rejectEvidence(doc,grant,d->d.put("receiptRef","wrong"));
+    rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("approved",true));
+    rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("channel","other"));
+    rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("receiptRef","wrong"));
+    rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("decisionId",str(d.path("nativeDecision"),"challengeId")));
+    rejectEvidence(doc,grant,d->d.withObject("/model/result/approval").put("receiptRef","wrong"));
+    rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").put("approved",true));
+    rejectEvidence(doc,grant,d->{
+      var decision=d.withObject("/nativeDecision");
+      decision.remove("decision");
+      decision.put("approved",true);
+    });
+    rejectEvidence(doc,grant,d->{
+      var decision=d.withObject("/nativeDecision");
+      decision.set("decisionRef",decision.remove("decisionId"));
+    });
+    rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").put("decision","REJECT"));
+    rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").remove("challengeId"));
+    rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").put("challengeId",""));
+    for(String key:List.of("configurationHash","configRevision","onboardingVersionId"))
+      rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").put(key,"changed"));
+    if(csv){
+      rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("version",4));
+      rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("configurationHash",h(doc)));
+      rejectEvidence(doc,grant,d->d.withObject("/nativeDecision").put("decisionId",str(d.path("nativeDecision"),"challengeId")));
+    }else{
+      rejectEvidence(doc,grant,d->d.withObject("/thsApproval").remove("version"));
+      rejectEvidence(doc,grant,d->d.withObject("/thsApproval").put("version","4"));
+      rejectEvidence(doc,grant,d->d.withObject("/thsApproval").remove("configurationHash"));
+    }
+  }
+  static void authority(Path dir)throws Exception{
+    for(String name:List.of("attesa","liste"))authority(dir,candidate(name));
+  }
+  private static void authority(Path dir,ObjectNode candidate)throws Exception{
+    var b=candidate.required("mapping");
+    var scope=b.required("scope");
+    String tenant=str(scope,"tenant");
+    var store=new LotJournal(dir,2000000);
+    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant);
+    var doc=candidate.withObject("/evidence").deepCopy();
+    var nativeBundle=candidate.withObject("/publication");
     String expires="2026-01-01T01:00:00Z";
     var grant=obj().put("expiresAt",expires).put("attestationExpiresAt",expires)
         .put("bundleHash",str(doc,"bundleHash")).put("generation",str(doc,"generation")).put("reserved",true)
@@ -157,6 +229,16 @@ final class MappingExchange {
         .put("evidenceHash",h(doc)).put("candidateHash",h(candidate))
         .put("onboardingClient","owner").put("gatewayCertificateSha256","test-cert");
     grant.set("scope",scope);
+    var plan=new MappingPlan(b,MappingAuthority.candidateArchive(candidate,grant));
+    rejects(()->MappingAuthority.candidateArchive(candidate.deepCopy().put("extra",true),grant));
+    invalidEvidence(doc,grant,plan.csv);
+    MappingInstallation.checkNative(nativeBundle,plan);
+    var bad=nativeBundle.deepCopy();
+    ((ObjectNode)bad.at("/objectTypes/0")).put("schemaRef","changed");
+    rejects(()->MappingInstallation.checkNative(bad,plan));
+    bad.withObject("/authorityProfile").put("authorityPolicyRef","changed");
+    ((ObjectNode)bad.at("/objectTypes/0")).put("schemaRef",str(doc,"sourceSchemaRef"));
+    rejects(()->MappingInstallation.checkNative(bad,plan));
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var e=grant.withObject("/events").putArray(owner).addObject().put("sequence",1).put("version",1)
           .put("eventId",owner).put("tenant",tenant).put("sourceId",str(scope,"sourceId"))
@@ -175,8 +257,9 @@ final class MappingExchange {
       var other=((ObjectNode)scope.deepCopy()).put("sourceId","other");
       rejects(()->MappingAuthority.service(other,grant,tenant,"owner",exact,"test-cert",capability));
     }
-    new MappingPlan(b,MappingAuthority.archive(doc,grant));
-    rejects(()->MappingAuthority.archive(doc.deepCopy().put("receiptRef","wrong"),grant));
+    var changed=doc.deepCopy();
+    changed.withObject("/nativeDecision").put("challengeId","c0505d47-2991-4ae5-8a5a-6c8c629294df");
+    rejects(()->MappingAuthority.archive(changed,grant));
     var local=authority.attest(candidate,grant);
     check(local.equals(authority.attest(candidate,grant)));
     var udp=((ObjectNode)local.deepCopy()).put("consumer","UDP").put("attestationRef","synthetic:udp");
@@ -184,6 +267,17 @@ final class MappingExchange {
     doc.putArray("attestations").add(local);
     rejects(()->authority.verify(doc,grant));
     doc.withArray("attestations").add(udp);
+    var archived=candidate.deepCopy();
+    archived.set("evidence",doc);
+    rejects(()->MappingAuthority.candidateArchive(archived,grant));
+    new MappingPlan(b,MappingAuthority.archive(doc,grant));
+    archived.set("evidence",without(doc,"attestations"));
+    check(h(archived).equals(str(grant,"candidateHash")));
+    rejects(()->MappingAuthority.archive(doc,grant.deepCopy().put("evidenceHash",h(doc))));
+    rejectEvidence(doc,grant,d->d.put("extra",true));
+    var extra=doc.deepCopy();
+    extra.withObject("/attestations/1").put("approved",true);
+    rejects(()->authority.verify(extra,grant));
     authority.verify(doc,grant);
     rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant).verify(doc,grant));
     var events=(ArrayNode)grant.at("/events/AUTHORIZATION");
