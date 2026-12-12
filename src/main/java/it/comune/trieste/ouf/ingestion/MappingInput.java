@@ -1,0 +1,95 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import java.time.*;
+
+final class MappingInput {
+  private MappingInput(){}
+  static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
+                              ExecutionGatewayClient gateway,LotCredentials credentials){
+    var config=bundle.configuration();
+    var position=obj().put("acquiredAt",Instant.now().toString());
+    position.set("unitProfileRef",plan.source.required("unitProfileRef"));
+    var refs=position.putObject("contractRefs").put("bundleRef",str(lot.required("scope"),"bundleRef"));
+    for(String k:List.of("sourceSchemaRef","authorityPolicyRef","adapterProfileRef","semanticPublicationSetRef"))
+      refs.put(k,PublishedActivation.text(config,k));
+    for(String k:List.of("mappingRefs","relationshipResolutionStrategyRefs"))
+      if(config.containsKey(k))refs.set(k,JSON.valueToTree(config.get(k)));
+    position.set("labels",JSON.valueToTree(config.get("dataAccessLabels")));
+    var changes=new HashMap<String,String>();
+    var notices=grant.required("listChanges");
+    require(notices.isObject());
+    notices.fields().forEachRemaining(e->changes.put(e.getKey(),e.getValue().textValue()));
+    var fields=List.copyOf(plan.fields.keySet());
+    var records=new ArrayList<LotRuntime.Input>();
+    String sourceScope=str(grant,"sourceCapability");
+    if(plan.csv){
+      long offset=cursor==null?0:Long.parseLong(cursor);
+      long count=LotFeed.position(plan.source.at("/observed/rowCount"));
+      require(offset>=0 && offset<=count && str(plan.source.path("observed"),"fileHash").equals(config.get("expectedHash")));
+      position.put("fileHash",str(plan.source.path("observed"),"fileHash"));
+      var adapter=new ManagedTabularAdapter((ref,size,hash)->gateway.lotCsv(bundle,credentials,sourceScope));
+      try(var rows=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset)))){
+        while(records.size()<512 && offset<count){
+          var record=rows.next().orElseThrow();
+          require(record.ordinal()==++offset);
+          var selected=obj();
+          for(String field:fields){
+            require(record.payload().containsKey(field));
+            selected.set(field,JSON.valueToTree(record.payload().get(field)));
+          }
+          boolean stable=config.get("identityFields") instanceof List<?> keys && !keys.isEmpty();
+          records.add(new LotRuntime.Input(canonical(selected),str(plan.source,"schemaHash"),true,changes,
+              stable?record.sourceObjectId():null));
+        }
+        if(offset==count)require(rows.next().isEmpty());
+      }
+      return new LotRuntime.Page(records,offset==count?null:Long.toString(offset),offset==count,position);
+    }
+    var profile=VerticalSourceAdapter.profile(bundle);
+    var parameters=new LinkedHashMap<String,Object>();
+    parameters.put("resource","ITEMS");
+    parameters.put("collection",profile.collection());
+    parameters.put("mode","SNAPSHOT");
+    parameters.put("limit",profile.pageSize());
+    parameters.put("fields",fields);
+    if(cursor!=null)parameters.put("cursor",cursor);
+    var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
+    var page=LotSource.tree(result.body());
+    require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection"))
+        && page.path("items").isArray() && page.path("items").size()<=profile.pageSize());
+    if(!profile.version().equals(str(page,"schemaVersion")) || !profile.epoch().equals(str(page,"epoch"))
+        || !profile.fields().equals(str(page,"fieldsSha256"))
+        || result.schemaVersion()!=null && !result.schemaVersion().equals(profile.version())
+        || result.epoch()!=null && !result.epoch().equals(profile.epoch()))
+      return new LotRuntime.Page(List.of(new LotRuntime.Input(new byte[0],"",false,Map.of())),null,true,position);
+    String next=page.required("next").isNull()?null:str(page,"next");
+    require(page.path("hasMore").isBoolean() && page.path("hasMore").booleanValue()==(next!=null)
+        && page.path("snapshotComplete").isBoolean() && page.path("snapshotComplete").booleanValue()==(next==null));
+    var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
+        .put("revisionFromTime",profile.revisionFromTime());
+    require(LotFeed.position(grant.required("snapshotGeneration"))>0);
+    snapshot.set("generation",grant.required("snapshotGeneration"));
+    for(String k:List.of("collection","epoch","schemaVersion","fieldsSha256","snapshotId","snapshotAt"))
+      snapshot.put(k,str(page,k));
+    OffsetDateTime.parse(str(snapshot,"snapshotAt"));
+    if(next==null){
+      require(str(snapshot,"snapshotAt").equals(str(page.required("resume"),"snapshotAt")));
+      position.set("resume",page.required("resume"));
+    }else require(!page.hasNonNull("resume"));
+    for(byte[] raw:LotSource.originals(result.body())){
+      var item=LotSource.tree(raw);
+      boolean approved=true;
+      try{
+        LotSource.validate(item,profile.revisionFromTime());
+        require(profile.explicit() || !"DELETE".equals(str(item,"op")));
+      }catch(RuntimeException refused){approved=false;}
+      records.add(new LotRuntime.Input(raw,str(plan.source,"schemaHash"),approved,changes));
+    }
+    require(records.size()==page.path("items").size());
+    return new LotRuntime.Page(records,next,next==null,position);
+  }
+}

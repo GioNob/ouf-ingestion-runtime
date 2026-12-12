@@ -175,14 +175,56 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
-  JsonNode postLot(String route,JsonNode document,String key){
-    LotJson.require(Set.of(LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
-    return LotJson.parse(exchange(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,key));
+  JsonNode postLot(String route,JsonNode document,String key,LotCredentials credentials){
+    String scope=switch(route){
+      case LotRuntime.HANDOFF -> LotRuntime.WRITE;
+      case LotRuntime.UDP -> LotRuntime.UDP_WRITE;
+      case LotRuntime.ONBOARDING -> LotRuntime.ONBOARDING_WRITE;
+      default -> throw LotJson.invalid();
+    };
+    LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
+    return LotJson.parse(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
+        Duration.ofSeconds(10),false,key,credentials,scope).body());
   }
-  JsonNode lotOutcomes(JsonNode lot,String after){
-    String path=LotRuntime.FEED+"?sourceId="+escape(LotJson.str(lot.path("scope"),"sourceId"))
-        +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+escape(after)+"&limit=100";
-    return LotJson.parse(exchange(path,null,2*1024*1024,200));
+  JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials credentials){
+    String path=feedPath(lot,after);
+    return LotJson.parse(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
+        credentials,LotRuntime.WRITE).body());
+  }
+  static String feedPath(JsonNode lot,String after){
+    LotJson.require(after.matches("0|[1-9][0-9]*"));
+    return LotRuntime.FEED+"?sourceId="+escape(LotJson.str(lot.path("scope"),"sourceId"))
+        +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+after+"&limit=100";
+  }
+  JsonNode lotConclusions(String id,LotCredentials credentials){
+    LotJson.require(id.matches("api:[0-9a-f]{64}"));
+    return LotJson.parse(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
+        false,null,credentials,LotRuntime.WRITE).body());
+  }
+  byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String scope){
+    String ref=bundle.bindingRef();
+    var config=bundle.configuration();
+    int size=Math.toIntExact(PublishedActivation.number(config,"expectedSize"));
+    LotJson.require(ref.matches("object://[a-z0-9._/-]+") && size>0 && size<=50_000_000);
+    byte[] data=exchangeResponse("/internal/object-storage/v1/content?ref="+escape(ref),null,size,200,
+        Duration.ofSeconds(10),false,null,credentials,scope).body();
+    LotJson.require(data.length==size && hash(data).equals(config.get("expectedHash")));
+    return data;
+  }
+  RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,LotCredentials credentials,String scope){
+    LotJson.require(binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"));
+    var response=exchangeResponse("/internal/sources/v1/fetch",Map.of("bindingRef",binding,"parameters",parameters,
+        "correlationId",UUID.randomUUID().toString()),50_000_000,200,Duration.ofSeconds(10),true,null,credentials,scope);
+    return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
+        response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
+  }
+  String lotRaw(JsonNode lot,String type,String object,byte[] content,String key,LotCredentials credentials,String scope){
+    String digest=hash(content);
+    var body=Map.of("runId",LotJson.str(lot,"ingestionRunId"),"sourceId",LotJson.str(lot.path("scope"),"sourceId"),
+        "typeCode",type,"sourceObjectId",object,"zone","RAW","contentBase64",Base64.getEncoder().encodeToString(content),
+        "contentHash",digest,"idempotencyKey",key);
+    var receipt=LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope).body());
+    return LotSource.verifiedRaw(receipt,type,digest);
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
@@ -242,6 +284,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return exchangeResponse(path,body,limit,expected,timeout,source,null);
   }
   private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,String idempotencyKey){
+    return exchangeResponse(path,body,limit,expected,timeout,source,idempotencyKey,null,null);
+  }
+  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+      String idempotencyKey,LotCredentials credentials,String scope){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
@@ -256,7 +302,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(body==null)builder.GET();
       else {
         byte[] encoded=json.writeValueAsBytes(body);
-        if(encoded.length>10_485_760)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
+        if(encoded.length>10_485_760 || credentials!=null && !lake && encoded.length>2097152)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
         if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
         if(conflictReport && body instanceof Map<?,?> proof)
           builder.header("Idempotency-Key",(String)proof.get("occurrenceRef"));
@@ -264,7 +310,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       }
       if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
       if(lane!=null)lane.acquire();
-      request=builder.header("Authorization","Bearer "+WorkloadTokenFile.read(token)).build();
+      request=builder.header("Authorization","Bearer "+WorkloadTokenFile.read(credentials==null?token:credentials.token(gateway,scope))).build();
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -294,12 +340,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
         transportFailure|=cause instanceof IOException;
       }
+      if(credentials!=null && !transportFailure)throw LotJson.invalid();
       if(lake && !(e.getCause() instanceof IOException))
         throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       if(row && !transportFailure)
         throw failure("ING_HANDOFF_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_TRANSPORT_UNCONFIRMED":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
     }
+    if(credentials!=null)credentials.verify(response);
     int status=response.statusCode();
     boolean lotPost=LotRuntime.HANDOFF.equals(path)||LotRuntime.UDP.equals(path)||LotRuntime.ONBOARDING.equals(path);
     boolean retry=(lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504

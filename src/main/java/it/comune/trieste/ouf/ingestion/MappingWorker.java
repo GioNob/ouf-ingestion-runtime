@@ -4,12 +4,10 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
-import java.nio.file.Path;
 import java.time.Clock;
 import java.util.*;
 import java.util.function.Supplier;
 import org.slf4j.*;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -24,43 +22,50 @@ final class MappingWorker implements LotRuntime.Owner {
     void authorize(JsonNode lot,String capability);
     void verifyHumanGrant(JsonNode lot,String operation,LotRuntime.Renewal renewal);
     /** Exact owner association including approved extraction, readers, generation, policies and UDP compatibility. */
-    MappingPlan.Archive verifiedArchive(JsonNode lot);
+    MappingPlan verify(JsonNode lot);
     /** Vertical sends only fields. Managed files must come from the approved immutable unit. */
-    LotRuntime.Page page(JsonNode lot,List<String> fields,String cursor);
+    LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor);
     /** Idempotent per lot/ordinal/projection/index. Must resolve durable RAW and native identity before returning. */
     LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution);
     LotQuality.Evidence evidence(JsonNode lot);
-    /** Verify ouf.udp-handoff-outcomes.v1 scope and cursor against the original request. */
-    LotRuntime.Feed verifiedFeed(JsonNode lot,String after,JsonNode response);
   }
   private static final Logger LOG=LoggerFactory.getLogger(MappingWorker.class);
-  private final ObjectProvider<Installation> installation;
-  private final ObjectProvider<PublicationGatewayClient> publications;
-  private final ObjectProvider<ExecutionGatewayClient> gateway;
-  private final String checksums;
+  private final MappingInstallation installation;
+  private final ExecutionGatewayClient gateway;
   private final LotJournal journal;
   private final LotRuntime runtime;
-  private int next;
-  MappingWorker(ObjectProvider<Installation> installation,ObjectProvider<PublicationGatewayClient> publications,
-      ObjectProvider<ExecutionGatewayClient> gateway,
-      @Value("${ouf.ingestion.mapping-bundle.publication-checksums:}") String checksums,
-      @Value("${ouf.ingestion.mapping-bundle.directory:}") String directory,
-      @Value("${ouf.ingestion.mapping-bundle.max-partition-bytes:33554432}") long limit,
+  private int next,command;
+  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
-    this.installation=installation;this.publications=publications;this.gateway=gateway;
-    this.checksums=checksums;
-    journal=directory.isBlank()?null:new LotJournal(Path.of(directory),limit);
-    runtime=new LotRuntime(journal,this,Clock.systemUTC(),journal!=null,vertical);
+    this.installation=installation;this.gateway=gateway;
+    journal=installation.journal;
+    runtime=new LotRuntime(journal,this,Clock.systemUTC(),true,vertical);
   }
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
   void renew(JsonNode lot,String operation,LotRuntime.Renewal renewal){
-    runtime.renew(lot,operation,renewal,installation.getObject()::verifyHumanGrant);
+    runtime.renew(lot,operation,renewal,installation::verifyHumanGrant);
   }
 
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
   void poll(){
-    if(journal==null || installation.getIfAvailable()==null)return;
+    // The owner projects explicit, immutable commands separately from publication/discovery.
+    try{
+      var commands=installation.authority.commands();
+      if(!commands.isEmpty()){
+        var request=installation.authority.command(commands.get(Math.floorMod(command++,commands.size())));
+        var lot=request.required("lot");
+        var state=journal.read(LotJournal.partition(lot));
+        if(!lot.equals(state.path("lot")))activate(lot);
+        if(request.has("renewal")){
+          var renewal=JSON.treeToValue(request.required("renewal"),LotRuntime.Renewal.class);
+          String operation=str(request,"operation");
+          var job=state.path("jobs").path(operation);
+          if("EXHAUSTED".equals(job.path("stop").textValue()) && job.path("session").asInt()==renewal.expectedSession())
+            renew(lot,operation,renewal);
+        }
+      }
+    }catch(IOException|RuntimeException refused){LOG.warn("ING_LOT_COMMAND_UNAVAILABLE");}
     try{
       var ids=journal.partitions();
       for(int i=0;i<ids.size();i++){
@@ -78,26 +83,25 @@ final class MappingWorker implements LotRuntime.Owner {
     }
   }
   @Override public void authorize(JsonNode lot,String capability){
-    installation.getObject().authorize(lot,capability);
-    require(gateway.getIfAvailable()!=null && publications.getIfAvailable()!=null);
+    installation.authorize(lot,capability);
   }
   @Override public MappingPlan verify(JsonNode lot){
-    var a=installation.getObject().verifiedArchive(lot);
-    require(a.scope().equals(lot.required("scope")) && a.contracts().equals(MappingPlan.PROFILE));
-    return call(()->publications.getObject().resolveMapping(a,checksums));
+    return call(()->installation.verify(lot));
   }
-  @Override public LotRuntime.Page read(JsonNode lot,List<String> fields,String after){
-    return call(()->installation.getObject().page(lot,fields,after));
+  @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
+    return call(()->installation.page(lot,plan,after));
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
-    return call(()->installation.getObject().metadata(lot,ordinal,row,contribution));
+    return call(()->installation.metadata(lot,ordinal,row,contribution));
   }
-  @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.getObject().evidence(lot);}
+  @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
   @Override public JsonNode send(String route,JsonNode document,String key){
-    return call(()->gateway.getObject().postLot(route,document,key));
+    return call(()->gateway.postLot(route,document,key,installation.credentials));
   }
-  @Override public LotRuntime.Feed outcomes(JsonNode lot,String after){
-    var response=call(()->gateway.getObject().lotOutcomes(lot,after));
-    return installation.getObject().verifiedFeed(lot,after,response);
+  @Override public JsonNode outcomes(JsonNode lot,String after){
+    return call(()->gateway.lotOutcomes(lot,after,installation.credentials));
+  }
+  @Override public JsonNode conclusions(JsonNode lot,String id){
+    return call(()->gateway.lotConclusions(id,installation.credentials));
   }
 }

@@ -1,0 +1,117 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import com.fasterxml.jackson.core.*;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import java.io.IOException;
+import java.time.*;
+
+/** Slice the original UTF-8 item before decoding any projected numeric token. */
+final class LotSource {
+  private LotSource(){}
+  static JsonNode tree(byte[] bytes){
+    try{
+      return JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(bytes);
+    }catch(IOException malformed){throw invalid();}
+  }
+  static List<byte[]> originals(byte[] bytes){
+    var items=new ArrayList<byte[]>();
+    try(var parser=JSON.createParser(bytes)){
+      require(parser.nextToken()==JsonToken.START_OBJECT);
+      while(parser.nextToken()==JsonToken.FIELD_NAME){
+        String key=parser.currentName();
+        parser.nextToken();
+        if(!"items".equals(key)){parser.skipChildren();continue;}
+        require(parser.currentToken()==JsonToken.START_ARRAY);
+        while(parser.nextToken()!=JsonToken.END_ARRAY){
+          require(parser.currentToken()==JsonToken.START_OBJECT);
+          int from=Math.toIntExact(parser.currentTokenLocation().getByteOffset());
+          parser.skipChildren();
+          int to=Math.toIntExact(parser.currentLocation().getByteOffset());
+          items.add(Arrays.copyOfRange(bytes,from,to));
+        }
+      }
+      require(parser.currentToken()==JsonToken.END_OBJECT && parser.nextToken()==null);
+      return items;
+    }catch(IOException malformed){throw invalid();}
+  }
+
+  static long revision(JsonNode item,boolean fromTime){
+    var time=OffsetDateTime.parse(str(item,"changedAt")).toInstant();
+    long rev=fromTime?Math.addExact(Math.multiplyExact(time.getEpochSecond(),1000000),time.getNano()/1000)
+        :LotFeed.position(item.required("revision"));
+    require(rev>0);
+    return rev;
+  }
+  static void validate(JsonNode item,boolean fromTime){
+    String id=str(item,"id");
+    require(id.codePointCount(0,id.length())<=256 && id.codePoints().noneMatch(Character::isISOControl));
+    revision(item,fromTime);
+    if(item.has("revision"))require(LotFeed.position(item.required("revision"))>0);
+    var keys=Set.of("id","op","changedAt","revision","properties");
+    item.fieldNames().forEachRemaining(k->require(keys.contains(k)));
+    if("DELETE".equals(str(item,"op")))require(!item.has("properties"));
+    else require("UPSERT".equals(str(item,"op")) && item.path("properties").isObject());
+  }
+  static String verifiedRaw(JsonNode receipt,String type,String digest){
+    require(receipt.path("durable").booleanValue() && type.equals(str(receipt,"typeCode"))
+        && Set.of("VERIFIED","COMPACTED").contains(str(receipt,"state"))
+        && digest.equals(str(receipt,"contentHash")));
+    return str(receipt,"objectRef");
+  }
+  @FunctionalInterface interface Lake {
+    String persist(String type,String object,byte[] content,String key);
+  }
+  static LotHandoff.Native metadata(JsonNode lot,ObjectNode row,JsonNode c,Lake lake){
+    var pos=row.required("position");
+    var scope=lot.required("scope");
+    var occurrence=LotHandoff.occurrence(row,c);
+    String key=LotHandoff.key(lot,pos.required("unitProfileRef"),occurrence);
+    String type=str(c.required("projection"),"typeCode");
+    boolean root="record".equals(str(occurrence,"node")) && occurrence.path("step").asInt()==0;
+    boolean api=pos.has("snapshot");
+    byte[] raw=api?Base64.getDecoder().decode(str(row,"raw")):canonical(row.required("original"));
+    require(digest(raw).equals(str(row,"rawHash")));
+    String object=key,wire=uuid(key,"handoff").toString(),ref=null,op="UPSERT";
+    var change=obj().put("mode","FULL_SNAPSHOT");
+    var identity=obj();
+    ObjectNode observation=null;
+    if(!api && root && row.has("stableId"))object=str(row,"stableId");
+    if(api){
+      var snapshot=pos.required("snapshot");
+      var item=tree(raw);
+      boolean fromTime=snapshot.path("revisionFromTime").booleanValue();
+      validate(item,fromTime);
+      require(str(item,"id").equals(str(row,"rootId")));
+      if(root)object=str(item,"id");
+      long generation=LotFeed.position(snapshot.required("generation"));
+      require(generation>0);
+      String revision=Long.toString(revision(item,fromTime));
+      identity.put("sourceRevision",revision).put("observedAt",str(item,"changedAt"));
+      boolean deleted="DELETE".equals(str(item,"op"));
+      require(!deleted || root);
+      if(deleted)op="TOMBSTONE";
+      String kind=deleted?"SNAPSHOT_DELETE":"PRESENCE";
+      String epoch=str(snapshot,"epoch");
+      observation=obj().put("schema","ouf.api-observation.v1").put("kind",kind).put("epoch",epoch)
+          .put("renderedSchemaVersion",str(snapshot,"schemaVersion")).put("generation",generation)
+          .put("snapshotAt",str(snapshot,"snapshotAt")).put("itemSha256",VerticalSourceAdapter.itemDigest(item));
+      change.put("eventSequence",generation);
+      wire="api:"+h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")).add(str(snapshot,"collection"))
+          .add(epoch).add(kind).add(object).add(revision).add(generation).add(str(scope,"bundleRef"))).substring(7);
+      ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+(row.required("page").intValue()+1)
+          +"/"+row.required("offset").intValue();
+    }
+    String rawRef=lake.persist(type,object,raw,"raw:"+key.substring(7));
+    require(rawRef.startsWith("lake://") && rawRef.equals("lake://"+UUID.fromString(rawRef.substring(7))));
+    return new LotHandoff.Native(api?wire:"handoff:"+key.substring(7),wire,uuid(key,"lineage"),
+        uuid(key,"ingestion").toString(),object,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
+        change,observation,pos.required("labels"),identity,ref);
+  }
+  private static UUID uuid(String key,String kind){
+    return UUID.nameUUIDFromBytes(canonical(arr().add(key).add(kind)));
+  }
+}

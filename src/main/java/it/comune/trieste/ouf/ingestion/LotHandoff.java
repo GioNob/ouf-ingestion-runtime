@@ -14,6 +14,17 @@ final class LotHandoff {
   record Entry(String idempotencyKey,ObjectNode message,String occurrenceRef){}
   private LotHandoff(){}
 
+  static ObjectNode occurrence(JsonNode row,JsonNode contribution){
+    var p=contribution.required("projection");
+    var o=obj().put("ordinal",row.required("ordinal").intValue()).put("group",str(row,"group"));
+    o.set("indices",contribution.required("index"));
+    return o.put("node",str(p,"node")).put("step",p.required("step").intValue());
+  }
+  static String key(JsonNode lot,JsonNode unit,JsonNode occurrence){
+    var ref=h(arr().add(lot).add(unit).add(occurrence.required("group")).add(occurrence.required("ordinal")));
+    return h(arr().add(ref).add(occurrence.required("node")).add(occurrence.required("step")).add(occurrence.required("indices")));
+  }
+
   static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
     require(n.rawHash.equals(str(row,"rawHash")) && !n.rawObjectRef.isBlank() && !n.idempotencyKey.isBlank()
         && !n.handoffId.isBlank() && !n.sourceObjectId.isBlank() && n.labels.isArray() && !n.labels.isEmpty());
@@ -34,15 +45,12 @@ final class LotHandoff {
     var change=(ObjectNode)n.changeRepresentation.deepCopy();
     String mode=str(change,"mode");
     require(mode.equals(str(plan.bundle,"changeRepresentationProfile")));
-    if(!"FULL_SNAPSHOT".equals(mode)){
-      require(lot.hasNonNull("baseVisibleHash"));
-      if("DELTA_PATCH".equals(mode))require(change.hasNonNull("baseRevisionRef") || change.hasNonNull("baseContentHash"));
-      if("PROPERTY_EVENTS".equals(mode))require(change.hasNonNull("eventSequence"));
-    }
+    require("FULL_SNAPSHOT".equals(mode));
     var payload=obj().put("handoffId",n.handoffId).put("lineageId",n.lineageId.toString())
         .put("ingestionRunId",str(lot,"ingestionRunId")).put("ingestionId",n.ingestionId)
         .put("operation",n.operation).put("rawObjectRef",n.rawObjectRef).put("acquiredAt",n.acquiredAt)
         .put("publicationRef",str(scope,"bundleRef"));
+    payload.set("lotOccurrence",occurrence(row,contribution));
     var identity=payload.putObject("sourceIdentity");
     identity.setAll((ObjectNode)n.identityMetadata);
     identity.put("sourceId",str(scope,"sourceId")).put("typeCode",type).put("sourceObjectId",n.sourceObjectId);
@@ -59,21 +67,18 @@ final class LotHandoff {
       if(plan.nodes.containsKey(node) && projection.path("step").intValue()!=plan.nodes.get(node).path("path").size())continue;
       ((ObjectNode)cell).put("lineageId",n.lineageId.toString());
       if(!"UPSERT".equals(n.operation))continue;
-      // LIST identifies the local scheme embedded in its CONCEPT keys, never the record.
-      if("LIST".equals(leaf.at("/nativeList/kind").textValue()))continue;
       String property=str(leaf.path("target"),"propertyIri");
       if(cell.hasNonNull("value")){
         require(!values.has(property));
-        values.set(property,cell.get("value"));
-      }else if(!"FULL_SNAPSHOT".equals(mode) && cell.has("original") && cell.get("original").isNull()){
-        values.putNull(property);
+        if(leaf.has("nativeList"))values.put(property,CellWhitespace.trim(str(cell,"original")));
+        else values.set(property,cell.get("value"));
       }
     }
     boolean upsert="UPSERT".equals(n.operation);
     var curated=upsert?values:obj().put("operation",n.operation).put("sourceObjectId",n.sourceObjectId);
     if(!upsert && identity.hasNonNull("sourceRevision"))curated.set("sourceRevision",identity.get("sourceRevision"));
     String contentHash;
-    try{contentHash=digest(JSON.writeValueAsBytes(curated));}
+    try{contentHash=digest(JSON.writeValueAsBytes(parse(canonical(curated))));}
     catch(java.io.IOException malformed){throw invalid();}
     if(upsert){
       payload.set("canonicalPayload",values);

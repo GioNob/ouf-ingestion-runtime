@@ -130,28 +130,10 @@ final class LotVectors {
     ObjectNode bundle=fixture("esempi/bundle-attesa").deepCopy();
     bundle.put("changeRepresentationProfile","DELTA_PATCH");
     bundle.put("bundleHash",h(without(bundle,"bundleHash")));
-    var p=new MappingPlan(bundle,archive("attesa",bundle));
-    ObjectNode lot=fixture("esempi/esito").path("lot").deepCopy();
-    lot.put("bundleHash",str(bundle,"bundleHash"));
-    var refs=obj().put("bundleRef",str(bundle.path("scope"),"bundleRef"))
-        .put("authorityPolicyRef",str(bundle,"authorityPolicyRef")).put("adapterProfileRef","synthetic:adapter")
-        .put("semanticPublicationSetRef","synthetic:catalog").put("sourceSchemaRef",str(bundle.path("source"),"sourceSchemaRef"));
-    var original=obj().put("sigla","M01");
-    for(boolean explicit:List.of(false,true)){
-      if(explicit)original.putNull("tono");
-      var row=new LotCells(p,Map.of()).read(canonical(original));
-      var change=obj().put("mode","DELTA_PATCH").put("eventSequence",3).put("baseRevisionRef","synthetic:base");
-      var nativeInput=new LotHandoff.Native("k","h",UUID.randomUUID(),"i","source","raw",str(row,"rawHash"),
-          "2026-01-01T00:00:00Z","UPSERT",refs,change,null,arr().add(obj().put("labelId","OPEN")),obj(),null);
-      var contribution=row.at("/contributions/0");
-      lot.putNull("baseVisibleHash");
-      rejects(()->LotHandoff.build(p,lot,row,contribution,nativeInput));
-      lot.put("baseVisibleHash",h(obj()));
-      var payload=LotHandoff.build(p,lot,row,contribution,nativeInput).message().path("payload");
-      check(payload.at("/changeRepresentation/eventSequence").intValue()==3);
-      var value=payload.path("canonicalPayload").path(p.fields.get("/tono").at("/target/propertyIri").asText());
-      check(explicit?value.isNull():value.isMissingNode());
-    }
+    rejects(()->new MappingPlan(bundle,archive("attesa",bundle)));
+    bundle.put("changeRepresentationProfile","PROPERTY_EVENTS");
+    bundle.put("bundleHash",h(without(bundle,"bundleHash")));
+    rejects(()->new MappingPlan(bundle,archive("attesa",bundle)));
   }
   public static void main(String[] args)throws Exception{
     for(String name:List.of("ouf.mapping-bundle.v1.schema","ouf.lot-outcome.v1.schema","intento"))fixture(name);

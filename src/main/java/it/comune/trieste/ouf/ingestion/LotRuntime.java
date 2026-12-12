@@ -14,10 +14,14 @@ final class LotRuntime {
   static final String ONBOARDING="/api/internal/v1/onboarding/lot-outcomes";
   static final String FEED="/api/internal/v1/handoff-outcomes";
   static final String UDP_WRITE="ouf.udp.lot-outcome.write", ONBOARDING_WRITE="ouf.onboarding.lot-outcome.write";
-  record Input(byte[] original, String schemaHash, boolean baseVerified, Map<String,String> listChanges) {}
-  record Page(List<Input> records,String next,boolean closed){}
-  record Decision(String handoffId,String outcome,String decisionRef,String occurrenceRef,String itemSha256){}
-  record Feed(List<Decision> decisions,String next){}
+  record Input(byte[] original, String schemaHash, boolean baseVerified, Map<String,String> listChanges,String stableId) {
+    Input(byte[] original,String schemaHash,boolean baseVerified,Map<String,String> listChanges){
+      this(original,schemaHash,baseVerified,listChanges,null);
+    }
+  }
+  record Page(List<Input> records,String next,boolean closed,JsonNode position){
+    Page(List<Input> records,String next,boolean closed){this(records,next,closed,obj());}
+  }
   record Renewal(String actor,String reason,String decisionRef,int attempts,int seconds,int expectedSession){}
   @FunctionalInterface interface HumanGrant {
     void verify(JsonNode lot,String operation,Renewal renewal);
@@ -26,11 +30,12 @@ final class LotRuntime {
   interface Owner {
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
-    Page read(JsonNode lot,List<String> fields,String after);
+    Page read(JsonNode lot,MappingPlan plan,String after);
     LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution);
     LotQuality.Evidence evidence(JsonNode lot);
     JsonNode send(String route,JsonNode document,String key);
-    Feed outcomes(JsonNode lot,String after);
+    JsonNode outcomes(JsonNode lot,String after);
+    JsonNode conclusions(JsonNode lot,String id);
   }
   static final class Transient extends RuntimeException {
     final Duration after;
@@ -59,11 +64,13 @@ final class LotRuntime {
         store.archive(s,lot);
         s.removeAll();
       }
+      else require(lot.path("sequenceNo").longValue()==1);
       s.set("lot",lot.deepCopy());
       s.putObject("jobs").putObject("verify");
       s.putArray("rows");
       s.putArray("handoffs");
-      s.put("prefix",0);
+      s.put("prefix",0).put("after",0);
+      s.putArray("pages");
       return null;
     });
   }
@@ -92,7 +99,7 @@ final class LotRuntime {
       history.set("grant",JSON.valueToTree(request));
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
-          .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",now());
+          .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
       job.remove(List.of("stop","token"));
       return null;
     });
@@ -105,18 +112,21 @@ final class LotRuntime {
     var jobs=s.path("jobs");
     // Close and measure before draining a long handoff backlog. No dependency on ACK or visibility.
     var order=new ArrayList<String>();
-    for(String name:List.of("verify","read","measure","udp","onboarding","feed"))if(jobs.has(name))order.add(name);
+    for(String name:List.of("verify","read","prepare","measure","udp","onboarding","feed"))if(jobs.has(name))order.add(name);
     jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
-      if(job.has("receipt") || job.has("stop") || job.path("due").asLong()>now)continue;
+      if(job.has("receipt") || job.has("stop"))continue;
       int attempts=job.path("attempts").asInt();
       long start=job.path("start").asLong(now);
       long end=start+job.path("seconds").asInt(RetryPolicy.SECONDS);
+      if(job.has("token") && job.path("due").asLong()>now)continue;
       if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || now>=end){
+        job.remove("token");
         job.put("stop","EXHAUSTED");
         continue;
       }
+      if(job.path("due").asLong()>now)continue;
       String token=UUID.randomUUID().toString();
       job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",Math.min(end,now+90));
       return new Claim(name,token,end,s.deepCopy());
@@ -124,7 +134,7 @@ final class LotRuntime {
     return null;
   }
   private static boolean current(ObjectNode s,Claim c){
-    return !s.has("revoked") && c.token.equals(s.path("jobs").path(c.name).path("token").asText());
+    return !s.has("revoked") && !s.path("jobs").path(c.name).has("stop") && c.token.equals(s.path("jobs").path(c.name).path("token").asText());
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   boolean tick(String id){
@@ -132,11 +142,15 @@ final class LotRuntime {
     var c=store.update(id,this::claim);
     if(c==null)return false;
     Commit result;
-    try{result=perform(c);}
+    try{
+      result=perform(c);
+      owner.authorize(c.snapshot.required("lot"),READ);
+    }
     catch(Transient retry){
       result=(s,job)->{
         int attempts=job.path("attempts").asInt();
         long delay=RetryPolicy.delay(attempts,0,retry.after);
+        if(retry.after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(retry.after)));
         if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-now())job.put("stop","EXHAUSTED");
         else job.put("due",now()+delay);
       };
@@ -186,6 +200,7 @@ final class LotRuntime {
         require(plan.bundle.equals(s.path("bundle")));
         return acquire(s,lot,plan);
       }
+      case "prepare" -> {return prepare(s,lot);}
       case "measure" -> {
         owner.authorize(lot,READ);
         require(s.path("closed").asBoolean());
@@ -212,8 +227,9 @@ final class LotRuntime {
       }
       case "feed" -> {
         owner.authorize(lot,WRITE);
-        var feed=owner.outcomes(lot,s.path("after").asText(""));
-        return reconcile(s,feed);
+        var pending=jobs.path("feed").get("pending");
+        var page=pending==null?owner.outcomes(lot,Long.toString(LotFeed.position(s.required("after")))):pending;
+        return reconcile(s,page);
       }
       default -> {
         require(name.startsWith("item-"));
@@ -229,77 +245,127 @@ final class LotRuntime {
   private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
-    var page=owner.read(lot,List.copyOf(plan.fields.keySet()),from);
-    require(page.closed || page.next!=null && !page.next.isBlank() && !page.next.equals(from));
+    var page=owner.read(lot,plan,from);
+    require(page.closed ? page.next==null : page.next!=null && !page.next.isBlank() && !page.next.equals(from));
+    if(page.next!=null)for(var prior:s.path("pages"))require(!page.next.equals(prior.path("next").textValue()));
+    if(!s.path("pages").isEmpty() && !s.at("/pages/0/position/snapshot").equals(page.position.path("snapshot")))
+      page=new Page(List.of(new Input(new byte[0],"",false,Map.of())),null,true,obj());
     var rows=arr();
-    var deliveries=new ArrayList<LotHandoff.Entry>();
-    var ids=new HashSet<String>();
-    var keys=new HashSet<String>();
-    for(var job:s.path("jobs"))if(job.has("key"))keys.add(str(job,"key"));
-    for(var message:s.path("handoffs"))ids.add(str(message.path("item"),"handoffId"));
-    boolean blocked=false;
+    int number=s.path("pages").size();
     for(var input:page.records){
       var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
-          ?new LotCells(plan,input.listChanges).read(input.original):LotCells.blocked("INCOMPATIBLE_DRIFT");
+          ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"))
+          :LotCells.blocked("INCOMPATIBLE_DRIFT");
+      if(plan.csv && input.stableId!=null && !row.has("block"))row.put("stableId",input.stableId);
       int ordinal=start+rows.size();
-      row.put("ordinal",ordinal);
+      row.put("ordinal",ordinal).put("page",number).put("offset",rows.size());
       row.put("traceId",h(arr().add(lot).add(ordinal)));
-      var items=row.putArray("items");
-      for(var contribution:row.path("contributions")){
-        owner.authorize(lot,WRITE);
-        var nativeValues=owner.metadata(lot,ordinal,row.deepCopy(),contribution.deepCopy());
-        var entry=LotHandoff.build(plan,lot,row,contribution,nativeValues);
-        require(ids.add(nativeValues.handoffId()) && keys.add(entry.idempotencyKey()));
-        items.add(s.path("handoffs").size()+deliveries.size());
-        deliveries.add(entry);
-      }
+      row.putArray("items");
       rows.add(row);
-      if(row.has("block")){blocked=true;break;}
+      if(row.has("block"))break;
     }
-    boolean close=page.closed || blocked;
+    var staged=page;
+    boolean blocked=!rows.isEmpty() && rows.get(rows.size()-1).has("block");
     return (state,job)->{
-      var jobs=state.withObject("/jobs");
-      var handoffs=state.withArray("handoffs");
       state.withArray("rows").addAll(rows);
-      if(close){
-        state.put("closed",true);
-        job.put("receipt","CLOSED");
-        jobs.putObject("measure");
-      }else{
-        state.put("cursor",page.next);
-        jobs.putObject("read");
-      }
-      for(var entry:deliveries){
-        jobs.putObject("item-"+handoffs.size()).put("key",entry.idempotencyKey()).put("occurrenceRef",entry.occurrenceRef());
-        handoffs.add(entry.message());
-      }
+      var saved=state.withArray("pages").addObject().put("end",start+rows.size()).put("next",staged.next)
+          .put("closed",staged.closed || blocked).put("blocked",blocked);
+      saved.set("position",staged.position);
+      job.put("receipt","STAGED");
+      state.withObject("/jobs").putObject("prepare").put("row",start).put("contribution",0);
     };
   }
-  private Commit reconcile(ObjectNode s,Feed feed){
-    var resolved=new HashMap<Integer,Decision>();
-    for(var d:feed.decisions){
-      for(int i=0;i<s.path("handoffs").size();i++){
-        var msg=s.path("handoffs").get(i);
-        if(!str(msg.path("item"),"handoffId").equals(d.handoffId))continue;
-        if("CONFLICT".equals(d.outcome))return (state,job)->job.put("stop","CONFLICT");
-        if("TERMINAL_DISCARD".equals(d.outcome)){
-          require(d.decisionRef!=null && !d.decisionRef.isBlank() && d.occurrenceRef!=null
-              && d.occurrenceRef.equals(s.path("jobs").path("item-"+i).path("occurrenceRef").textValue())
-              && d.itemSha256!=null && d.itemSha256.equals(msg.at("/payload/apiObservation/itemSha256").textValue()));
-        }else require(Set.of("APPLIED","DUPLICATE","DUPLICATE_REPUBLISHED","SUPERSEDED","RETIRED","REACTIVATED","SEEN","REVISION_ADVANCED").contains(d.outcome));
-        var existing=s.path("jobs").path("item-"+i);
-        if(existing.has("definitive"))require(existing.path("definitive").equals(JSON.valueToTree(d)));
-        else require(resolved.put(i,d)==null);
+
+  // No external RAW write before the authorized input, ordinal and identity have been frozen.
+  private Commit prepare(ObjectNode s,JsonNode lot){
+    var job=s.at("/jobs/prepare");
+    int i=job.path("row").intValue(),k=job.path("contribution").intValue();
+    var pages=s.required("pages");
+    var page=pages.get(pages.size()-1);
+    while(i<s.path("rows").size() && k>=s.path("rows").get(i).path("contributions").size()){i++;k=0;}
+    if(i==s.path("rows").size())return (state,current)->{
+      var jobs=state.withObject("/jobs");
+      current.put("receipt","PREPARED");
+      pageComplete(state);
+      if(page.path("closed").asBoolean()){
+        state.put("closed",true);
+        jobs.putObject("measure");
+      }else{
+        state.put("cursor",str(page,"next"));
+        jobs.putObject("read");
       }
+    };
+    owner.authorize(lot,WRITE);
+    var row=(ObjectNode)s.path("rows").get(i);
+    var contribution=row.path("contributions").required(k);
+    var plan=owner.verify(lot);
+    require(plan.bundle.equals(s.path("bundle")));
+    var work=row.deepCopy();
+    work.set("position",page.required("position"));
+    var n=owner.metadata(lot,i,work,contribution.deepCopy());
+    var entry=LotHandoff.build(plan,lot,row,contribution,n);
+    for(var old:s.path("jobs"))require(!entry.idempotencyKey().equals(old.path("key").textValue()));
+    for(var old:s.path("handoffs"))require(!n.handoffId().equals(str(old.path("item"),"handoffId")));
+    int ordinal=i,next=k+1;
+    return (state,current)->{
+      var jobs=state.withObject("/jobs");
+      var handoffs=state.withArray("handoffs");
+      jobs.putObject("item-"+handoffs.size()).put("key",entry.idempotencyKey()).put("occurrenceRef",entry.occurrenceRef());
+      row.withArray("items").add(handoffs.size());
+      state.withArray("rows").set(ordinal,row);
+      handoffs.add(entry.message());
+      jobs.putObject("prepare").put("row",ordinal).put("contribution",next);
+    };
+  }
+  private static void pageComplete(ObjectNode state){
+    var pages=state.withArray("pages");
+    ((ObjectNode)pages.get(pages.size()-1)).put("prepared",true);
+  }
+  private Commit reconcile(ObjectNode s,JsonNode page){
+    var resolved=LotFeed.decode(s,page);
+    var confirmed=new LinkedHashMap<Integer,ObjectNode>();
+    boolean wait=false;
+    for(var entry:resolved.entrySet()){
+      var d=entry.getValue();
+      if("CONFLICT".equals(str(d,"outcome"))){
+        var status=owner.conclusions(s.required("lot"),str(d,"handoffId"));
+        if(!LotFeed.terminal(s,entry.getKey(),d,status)){wait=true;break;}
+      }
+      confirmed.put(entry.getKey(),d);
     }
-    if(resolved.isEmpty() && (feed.next==null || Objects.equals(feed.next,s.path("after").asText(""))))throw new Transient(null);
+    if(wait && !confirmed.isEmpty())return (state,job)->{
+      var jobs=state.withObject("/jobs");
+      confirmed.forEach((i,v)->{
+        jobs.withObject("/item-"+i).set("definitive",v);
+        state.set("after",v.required("position"));
+      });
+      jobs.putObject("feed");
+    };
+    if(wait || page.path("items").isEmpty())return (state,job)->{
+      if(!page.path("items").isEmpty())job.set("pending",page);
+      job.put("due",now()+RetryPolicy.delay(job.path("attempts").asInt(),0,null));
+    };
     return (state,job)->{
       var jobs=state.withObject("/jobs");
-      resolved.forEach((i,v)->jobs.withObject("/item-"+i).set("definitive",JSON.valueToTree(v)));
-      if(feed.next!=null)state.put("after",feed.next);
-      if(resolved.isEmpty())job.put("due",now()+RetryPolicy.delay(job.path("attempts").asInt(),0,null));
-      else jobs.putObject("feed");
+      resolved.forEach((i,v)->jobs.withObject("/item-"+i).set("definitive",v));
+      state.set("after",page.required("nextAfter"));
+      job.remove("pending");
+      job.put("due",now());
+      if(!resolved.isEmpty())jobs.putObject("feed");
     };
+  }
+  private static void checkpoint(ObjectNode state){
+    if(!state.path("vertical").asBoolean())return;
+    var pages=state.path("pages");
+    for(int i=state.at("/checkpoint/page").asInt(0);i<pages.size();i++){
+      var page=pages.get(i);
+      if(!page.path("prepared").asBoolean() || page.path("blocked").asBoolean()
+          || page.path("end").asInt()>state.path("prefix").asInt())break;
+      var point=state.putObject("checkpoint").put("schema","ouf.delta-position.v1").put("page",i+1)
+          .put("prefix",page.path("end").asInt());
+      point.set("next",page.required("next"));
+      point.set("position",page.required("position"));
+    }
   }
   private static void advance(ObjectNode s){
     var jobs=s.withObject("/jobs");
@@ -307,7 +373,7 @@ final class LotRuntime {
     boolean vertical=s.path("vertical").asBoolean();
     while(prefix<s.path("rows").size()){
       var row=s.path("rows").get(prefix);
-      if(row.has("block"))return;
+      if(row.has("block") || !s.path("pages").get(row.path("page").intValue()).path("prepared").asBoolean())break;
       for(var i:row.path("items")){
         var job=jobs.path("item-"+i.asInt());
         if(!job.has("receipt"))return;
@@ -317,8 +383,10 @@ final class LotRuntime {
         }
       }
       s.put("prefix",++prefix);
+      checkpoint(s);
     }
-    if(s.path("closed").asBoolean() && "COMPLETE".equals(s.at("/outcome/status").textValue())
+    checkpoint(s);
+    if(prefix==s.path("rows").size() && s.path("closed").asBoolean() && "COMPLETE".equals(s.at("/outcome/status").textValue())
         && jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt")){
       s.put("finished",true);
       jobs.remove("feed");

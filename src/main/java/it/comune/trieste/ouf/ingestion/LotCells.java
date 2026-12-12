@@ -24,16 +24,48 @@ final class LotCells {
     changes.forEach((f,v)->require(plan.fields.containsKey(f) && Set.of("LIST_MISSING","LIST_CHANGED").contains(v)));
   }
   static ObjectNode blocked(String code){return obj().put("block",code);}
-  ObjectNode read(byte[] raw){
+  ObjectNode read(byte[] raw){return read(raw,false);}
+  ObjectNode read(byte[] raw,boolean apiItem){
     try(var parser=JSON.createParser(raw)){
       require(parser.nextToken()==JsonToken.START_OBJECT);
       input=token(parser,"");
       require(parser.nextToken()==null);
       if(plan.csv){
         var selected=obj();
-        for(String f:plan.fields.keySet())if(input.has(f))selected.set(f,input.get(f));
+        require(!apiItem && numbers.isEmpty());
+        for(String f:plan.fields.keySet()){
+          var cell=input.path(f);
+          require(cell.isMissingNode() || cell.isTextual() || cell.isNull());
+          if(!cell.isMissingNode())selected.set(f,cell);
+        }
         input=selected;
-      }else checkProjection(input,"",plan.source.at("/projection/document"));
+      }else{
+        if(apiItem){
+          var item=input;
+          require(numbers.stream().allMatch(k->k.equals("/revision") || k.startsWith("/properties/")));
+          var paths=numbers.stream().filter(k->k.startsWith("/properties/")).map(k->k.substring(11)).toList();
+          numbers.clear();
+          numbers.addAll(paths);
+          if("DELETE".equals(str(item,"op"))){
+            var groups=plan.bundle.required("groups");
+            require(groups.size()==1 && "INCLUDE".equals(str(groups.get(0),"action")));
+            row.put("group",str(groups.get(0),"id")).put("rootId",str(item,"id"))
+                .put("rawHash",digest(raw)).put("raw",Base64.getEncoder().encodeToString(raw));
+            var contributions=row.putArray("contributions");
+            for(var p:plan.bundle.path("projections"))if("record".equals(str(p,"node"))){
+              var c=contributions.addObject();
+              c.set("projection",p);
+              c.putArray("index");
+            }
+            require(contributions.size()==1);
+            return row;
+          }
+          input=item.required("properties");
+          require(input.isObject());
+          row.put("rootId",str(item,"id"));
+        }
+        checkProjection(input,"",plan.source.at("/projection/document"));
+      }
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
@@ -47,7 +79,7 @@ final class LotCells {
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
       for(String f:plan.fields.keySet()){
-        for(var index:indices(MappingPlan.context(f)))readCell(f,index);
+        for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index);
       }
       var key=key(group.path("key"),List.of());
       if(key.size()!=group.path("key").size())return row.put("block","UNUSABLE_IDENTITY");
@@ -111,6 +143,7 @@ final class LotCells {
   private List<List<Integer>> indices(String portion){
     List<List<Integer>> indexes=List.of(List.of());
     for(int start=portion.indexOf("/*");start>=0;start=portion.indexOf("/*",start+2)){
+      if(start+2<portion.length() && portion.charAt(start+2)!='/')continue;
       List<List<Integer>> next=new ArrayList<>();
       for(var index:indexes){
         var array=get(portion.substring(0,start),index);
@@ -216,7 +249,7 @@ final class LotCells {
         boolean list="LIST".equals(str(n,"kind"));
         String producer=list?f:str(n,"listField");
         var scheme=get(producer,index);
-        if(missing(scheme)){
+        if(missing(scheme) || !scheme.isTextual() || numbers.contains(plan.csv?"/"+escape(producer):path(producer,index))){
           cell.put("review","LIST_MISSING");
           warnings.add("UNRESOLVED_CODE");
         }else{

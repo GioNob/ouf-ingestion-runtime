@@ -18,7 +18,11 @@ final class MappingPlan {
   final Set<String> required=new HashSet<>();
   final boolean csv;
 
-  MappingPlan(JsonNode document,Archive a){
+  final ExecutionBundle execution;
+
+  MappingPlan(JsonNode document,Archive a){this(document,a,null);}
+  MappingPlan(JsonNode document,Archive a,ExecutionBundle execution){
+    this.execution=execution;
     bundle=document.deepCopy();
     CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
     require(PROFILE.equals(a.contracts) && a.scope.equals(bundle.get("scope"))
@@ -28,8 +32,10 @@ final class MappingPlan {
         && a.configurationHash.equals(str(bundle,"configurationHash"))
         && a.sourceSchemaRef.equals(str(bundle.path("source"),"sourceSchemaRef"))
         && a.authorityPolicyRef.equals(str(bundle,"authorityPolicyRef"))
+        && "FULL_SNAPSHOT".equals(a.changeRepresentationProfile)
         && a.changeRepresentationProfile.equals(str(bundle,"changeRepresentationProfile")));
     var model=a.model;
+    CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
     source=model.required("source").deepCopy();
     csv="CSV".equals(str(source,"mode"));
     var ref=bundle.required("model");
@@ -79,7 +85,12 @@ final class MappingPlan {
     require(include.equals(bundle.path("include")));
     verifyMaps(a.manifest,str(catalog,"publicationSetId"));
     verifyGraph(plan);
-    for(var leaf:fields.values())verifyLeaf(leaf,model.required("evidence"));
+    var targets=new HashSet<List<String>>();
+    for(var leaf:fields.values()){
+      verifyLeaf(leaf,model.required("evidence"));
+      var target=leaf.required("target");
+      require(targets.add(List.of(str(target,"node"),str(target,"propertyIri"))));
+    }
     var used=new HashSet<String>();
     for(var l:fields.values())if(l.has("valueMapRef"))used.add(str(l,"valueMapRef"));
     require(used.equals(maps.keySet()));
@@ -93,7 +104,9 @@ final class MappingPlan {
     require(field.startsWith("/"));
     var node=projection.required("document");
     for(String token:field.substring(1).split("/",-1)){
-      if("*".equals(token)){node=node.required("items");continue;}
+      require(!token.matches(".*~(?![01]).*"));
+      if("*".equals(token)){require("array".equals(str(node,"type")));node=node.required("items");continue;}
+      require("object".equals(str(node,"type")));
       var key=token.replace("~1","/").replace("~0","~");
       if(has(node.path("required"),JSON.getNodeFactory().textNode(key)))required.add(field);
       node=node.path("properties").required(key);
@@ -123,6 +136,7 @@ final class MappingPlan {
   }
   static String context(String path){
     int i=path.lastIndexOf("/*");
+    while(i>=0 && i+2<path.length() && path.charAt(i+2)!='/')i=path.lastIndexOf("/*",i-1);
     return i<0?"":path.substring(0,i+2);
   }
   private void verifyLeaf(JsonNode l,JsonNode evidence){
@@ -144,7 +158,7 @@ final class MappingPlan {
       boolean point="POINT_FROM_LAT_LON_V1".equals(l.at("/constructor/constructorId").asText());
       for(var input:l.at("/constructor/inputs")){
         String k=str(input,"fieldName");
-        require(inputs.add(k) && (f.equals(k)||deps.contains(k)) && context(k).equals(context(f)));
+        require(inputs.add(k) && (f.equals(k)||deps.contains(k)) && (csv || context(k).equals(context(f))));
         roles.add(str(input,"role"));
         if(!point)require("string".equals(str(columns.get(k),"type")));
       }
@@ -162,7 +176,7 @@ final class MappingPlan {
         }
       }else{
         String k=str(n,"listField");
-        require(deps.contains(k) && context(k).equals(context(f)) && "LIST".equals(fields.get(k).at("/nativeList/kind").asText()));
+        require(deps.contains(k) && (csv || context(k).equals(context(f))) && "LIST".equals(fields.get(k).at("/nativeList/kind").asText()));
       }
     }
     if(reader.startsWith("VALUE_MAP"))require(maps.containsKey(str(l,"valueMapRef")));
@@ -177,7 +191,7 @@ final class MappingPlan {
     for(var code:c.path("sentinels"))require(codes.contains(code.textValue()));
     if("PAIR".equals(str(c,"criterion"))){
       String k=str(c,"descriptionField");
-      require(deps.contains(k) && context(k).equals(context(f)) && "string".equals(str(columns.get(k),"type")));
+      require(deps.contains(k) && (csv || context(k).equals(context(f))) && "string".equals(str(columns.get(k),"type")));
     }
     long matched=c.path("matched").longValue();
     require(matched>0 && matched<=codes.size());

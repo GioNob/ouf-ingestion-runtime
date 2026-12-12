@@ -34,25 +34,43 @@ final class LotJournal {
   }
   ObjectNode read(String id){
     require(id.matches("[0-9a-f]{64}"));
-    var file=directory.resolve(id+".lot");
+    return readFile(directory.resolve(id+".lot"),id);
+  }
+  ObjectNode evidence(JsonNode lot){
+    var current=read(partition(lot));
+    if(lot.equals(current.path("lot")))return current;
+    var old=readFile(history(lot),partition(lot));
+    require(lot.equals(old.required("lot")));
+    return old;
+  }
+  private ObjectNode readFile(Path file,String id){
     try{
       if(Files.notExists(file))return obj();
       require(Files.size(file)<=limit);
       var stored=(ObjectNode)parse(Files.readAllBytes(file));
       String hash=stored.remove("checksum").asText();
-      require(h(stored).equals(hash) && id.equals(partition(stored.path("lot"))));
+      require(h(stored).equals(hash) && id.equals(stored.has("controlId")?str(stored,"controlId"):partition(stored.path("lot"))));
       return stored;
     }catch(IOException e){throw unavailable();}
   }
   <T> T update(String id,Function<ObjectNode,T> action){
+    return change(id,false,action);
+  }
+  <T> T control(JsonNode scope,Function<ObjectNode,T> action){
+    return change(h(scope).substring(7),true,action);
+  }
+  private <T> T change(String id,boolean control,Function<ObjectNode,T> action){
     require(id.matches("[0-9a-f]{64}"));
+    var target=directory.resolve(id+(control?".control":".lot"));
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
         var lock=channel.tryLock()){
       if(lock==null)throw unavailable();
-      var state=read(id);
+      var state=readFile(target,id);
+      if(control)state.put("controlId",id);
+      else require(!state.has("controlId"));
       String before=h(state);
       T result=action.apply(state);
-      if(!before.equals(h(state)))write(directory.resolve(id+".lot"),state);
+      if(!before.equals(h(state)))write(target,state);
       return result;
     }catch(OverlappingFileLockException|IOException e){throw unavailable();}
   }

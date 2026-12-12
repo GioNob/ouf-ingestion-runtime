@@ -16,7 +16,10 @@ final class LotQuality {
     final Set<String> unmatched=new HashSet<>();
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
-    void add(JsonNode cell){
+    final String description;
+    final Map<String,Set<String>> pairs=new HashMap<>();
+    Metric(JsonNode leaf){description=leaf.at("/codelist/descriptionField").textValue();}
+    void add(JsonNode cell,JsonNode row){
       for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       if(!cell.has("comparison")){missing++;return;}
       var value=cell.path("comparison");
@@ -24,7 +27,15 @@ final class LotQuality {
       histogram.merge(bucket,1,Integer::sum);
       observations++;
       if(cell.path("sentinel").asBoolean())sentinels++;
-      if(!cell.hasNonNull("value")){unmatched.add(bucket);unmatchedRows++;}
+      if(!cell.hasNonNull("value")){
+        unmatched.add(bucket);
+        unmatchedRows++;
+        if(description!=null)for(var dep:row.path("cells")){
+          if(description.equals(str(dep,"field")) && dep.path("index").equals(cell.path("index"))
+              && dep.path("original").isTextual() && dep.has("comparison"))
+            pairs.computeIfAbsent(bucket,k->new HashSet<>()).add(CellWhitespace.trim(str(dep,"original")));
+        }
+      }
       if(cell.has("listNotice")){
         notice=str(cell,"listNotice");
         noticeLineage=cell.path("lineageId").textValue();
@@ -45,9 +56,14 @@ final class LotQuality {
           .put("observations",observations).put("missing",missing).put("distinct",histogram.size());
       var dist=measure.putArray("distribution");
       histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
+      int ambiguous=0,ambiguousRows=0;
+      for(var pair:pairs.entrySet())if(pair.getValue().size()>1){
+        ambiguous++;
+        ambiguousRows+=histogram.get(pair.getKey());
+      }
       measure.putObject("coverage").put("matched",histogram.size()-unmatched.size())
-          .put("unmatched",unmatched.size()).put("ambiguous",0)
-          .put("matchedRows",observations-unmatchedRows).put("unmatchedRows",unmatchedRows).put("ambiguousRows",0);
+          .put("unmatched",unmatched.size()).put("ambiguous",ambiguous)
+          .put("matchedRows",observations-unmatchedRows).put("unmatchedRows",unmatchedRows).put("ambiguousRows",ambiguousRows);
       warnings.forEach((code,count)->out.withArray("anomalies").addObject().put("field",f)
           .put("code",code).put("count",count).put("evidenceRef",refs.trace));
       var proof=evidence.putObject(f).put("sentinels",sentinels);
@@ -76,7 +92,7 @@ final class LotQuality {
     out.set("lot",lot);
     for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
     var fields=new LinkedHashMap<String,Metric>();
-    for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric());
+    for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
     var excluded=new TreeMap<String,Integer>();
     var keys=new HashSet<String>();
     var blocks=new TreeSet<String>();
@@ -88,7 +104,7 @@ final class LotQuality {
       if(row.has("block"))blocks.add(str(row,"block"));
       if(row.has("keyHash") && !keys.add(str(row,"keyHash")))duplicates++;
       cardinality &= row.path("cardinality").asBoolean(true);
-      for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell);
+      for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell,row);
     }
     out.put("represented",represented).put("duplicateRows",duplicates);
     excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));

@@ -27,22 +27,16 @@ final class LotRecovery {
       if(unavailable)throw new Transient(Duration.ofHours(2));
       return plan;
     }
-    @Override public Page read(JsonNode lot,List<String> fields,String cursor){
+    @Override public Page read(JsonNode lot,MappingPlan plan,String cursor){
+      var fields=List.copyOf(plan.fields.keySet());
       check(fields.equals(List.of("/sigla","/tono","/codice","/nome")));
       reads++;
       int i=cursor==null?0:1;
-      byte[] raw=canonical(sample.path("records").get(i));
-      return new Page(List.of(new Input(raw,drift?"changed":str(plan.source,"schemaHash"),true,Map.of())),i==0?"page-2":null,i==1);
+      byte[] raw=MappingExchange.item(sample.path("records").get(i),i);
+      return new Page(List.of(new Input(raw,drift?"changed":str(plan.source,"schemaHash"),true,Map.of())),i==0?"page-2":null,i==1,MappingExchange.position(plan,lot));
     }
     @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode c){
-      String type=c.at("/projection/typeCode").asText();
-      var key=ordinal+type;
-      var refs=obj().put("sourceSchemaRef",str(plan.bundle.path("source"),"sourceSchemaRef"))
-          .put("bundleRef",str(lot.path("scope"),"bundleRef")).put("adapterProfileRef","synthetic:adapter")
-          .put("authorityPolicyRef",str(plan.bundle,"authorityPolicyRef")).put("semanticPublicationSetRef","synthetic:catalog");
-      return new LotHandoff.Native(key,key,UUID.nameUUIDFromBytes(canonical(c.path("projection"))),key,
-          key,"synthetic:raw:"+ordinal,str(row,"rawHash"),"2026-01-01T00:00:00Z","UPSERT",refs,
-          obj().put("mode","FULL_SNAPSHOT"),null,arr().add(obj().put("labelId","OPEN")),obj(),"occurrence:"+ordinal);
+      return MappingExchange.metadata(lot,row,c);
     }
     @Override public LotQuality.Evidence evidence(JsonNode lot){
       return new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
@@ -52,7 +46,7 @@ final class LotRecovery {
       if(HANDOFF.equals(route)){
         var first=committed.putIfAbsent(key,document);
         if(first!=null)check(first.equals(document));
-        if("0MOD".equals(key) && first==null)throw new Transient(Duration.ofHours(3));
+        if("r0".equals(document.at("/item/sourceObjectId").asText()) && first==null)throw new Transient(Duration.ofHours(3));
         return obj().put("durable",true).put("duplicate",first!=null).put("receiptRef","receipt:"+key);
       }
       check(UDP.equals(route)||ONBOARDING.equals(route));
@@ -61,8 +55,18 @@ final class LotRecovery {
       if(ONBOARDING.equals(route) && first==null)throw new Transient(Duration.ofHours(1));
       return obj().put("outcomeHash",key).put("receiptRef","receipt:"+route).put("duplicate",first!=null);
     }
-    @Override public Feed outcomes(JsonNode lot,String after){
-      return new Feed(committed.keySet().stream().map(k->new Decision(k,conflict?"CONFLICT":"APPLIED",null,null,null)).toList(),"end");
+    @Override public JsonNode outcomes(JsonNode lot,String after){
+      check("0".equals(after));
+      var page=obj().put("schema","ouf.udp-handoff-outcomes.v1").put("hasMore",false);
+      var items=page.putArray("items");
+      for(String id:committed.keySet())items.addObject().put("handoffId",id).put("position",12+items.size())
+          .put("outcome",conflict?"CONFLICT":"APPLIED").put("sourceObjectId",committed.get(id).at("/item/sourceObjectId").asText()).put("sourceRevision","3")
+          .put("urbanObjectId","b93f0906-42ed-4db4-bf76-775779464507");
+      return page.put("nextAfter",12+items.size());
+    }
+    @Override public JsonNode conclusions(JsonNode lot,String id){
+      return obj().put("source_id",str(lot.path("scope"),"sourceId")).put("ingestion_run_id",str(lot,"ingestionRunId"))
+          .put("handoff_id",id).set("conclusions",arr());
     }
   }
   static void drain(LotRuntime rt,String id){
@@ -150,8 +154,30 @@ final class LotRecovery {
     check(state.path("handoffs").size()==4 && p.committed.size()==4 && state.path("prefix").intValue()==0);
     check(p.reports.size()==2 && p.reports.get(UDP).equals(p.reports.get(ONBOARDING)));
     check(state.at("/jobs/udp").has("receipt") && !state.at("/jobs/onboarding").has("receipt"));
+    var review=state.at("/outcome/reviews/0");
+    var request=obj().put("outcomeHash",state.at("/outcome/outcomeHash").asText()).put("field","/tono")
+        .put("criterion","NOTATION").put("period","atemporal").put("distinctRef",str(review,"distinctRef"))
+        .put("distinctHash",str(review,"distinctHash"));
+    request.set("lot",lot);
+    var result=LotDistinct.resolve(request,state,Set.of("/tono"));
+    check(result.size()==4 && result.at("/values/0/count").asInt()==1 && "Z".equals(result.at("/values/0/code").asText())
+        && str(result,"distinctHash").equals(fixture("esempi/esito").at("/reviews/0/distinctHash").asText()));
+    rejects(()->LotDistinct.resolve(request,state,Set.of("/nome")));
+    rejects(()->LotDistinct.resolve(request.deepCopy().put("period","wrong"),state,Set.of("/tono")));
+    rejects(()->LotDistinct.resolve(request.deepCopy().put("outcomeHash",h(obj())),state,Set.of("/tono")));
+    var bad=(ObjectNode)p.outcomes(lot,"0");
+    check(LotFeed.decode(state,bad).size()==4);
+    rejects(()->LotFeed.decode(state,bad.deepCopy().put("nextAfter",0)));
+    ((ObjectNode)bad.at("/items/0")).put("sourceRevision","4");
+    rejects(()->LotFeed.decode(state,bad));
     check(!off.tick(id));
-    var reboot=new LotRuntime(new LotJournal(directory,2000000),p,clock(2),true,true);
+    // A crash before atomic replace can leave an apparently complete, but uncommitted ACK.
+    var pendingAck=state.deepCopy();
+    pendingAck.withObject("/jobs/item-0").put("receipt","uncommitted");
+    Files.write(directory.resolve(id+".lot.pending"),canonical(pendingAck.put("checksum",h(pendingAck))));
+    var reopened=new LotJournal(directory,2000000);
+    check(!reopened.read(id).at("/jobs/item-0").has("receipt") && reopened.read(id).path("prefix").asInt()==0);
+    var reboot=new LotRuntime(reopened,p,clock(2),true,true);
     drain(reboot,id);
     check(store.read(id).at("/jobs/onboarding").has("receipt") && store.read(id).path("prefix").intValue()==0);
     reboot=new LotRuntime(store,p,clock(4),true,true);
@@ -159,14 +185,25 @@ final class LotRecovery {
     check(store.read(id).path("prefix").intValue()==0);
     drain(reboot,id);
     check(store.read(id).path("prefix").intValue()==2 && store.read(id).path("finished").asBoolean());
-    check(p.reads==3);
+    check(p.reads==3 && store.read(id).at("/checkpoint/prefix").asInt()==2);
     var gap=lot.deepCopy().put("partitionKey","gap");
     p.conflict=true;
     p.committed.clear();
     rt.activate(gap);
     drain(rt,LotJournal.partition(gap));
     drain(reboot,LotJournal.partition(gap));
-    check(store.read(LotJournal.partition(gap)).at("/jobs/feed/stop").asText().equals("CONFLICT"));
+    var pending=store.read(LotJournal.partition(gap));
+    check(pending.at("/jobs/feed/pending").isObject() && pending.path("after").asInt()==0);
+    var entry=(ObjectNode)pending.at("/jobs/feed/pending/items/0");
+    var status=(ObjectNode)p.conclusions(gap,str(entry,"handoffId"));
+    var conclusion=status.withArray("conclusions").addObject().put("decisionRef","synthetic:decision")
+        .put("occurrenceRef",pending.at("/jobs/item-0/occurrenceRef").asText()).put("disposition","RETRY_AUTHORIZED")
+        .put("itemSha256",pending.at("/handoffs/0/payload/apiObservation/itemSha256").asText());
+    check(!LotFeed.terminal(pending,0,entry,status));
+    conclusion.put("disposition","TERMINAL_DISCARD");
+    check(LotFeed.terminal(pending,0,entry,status));
+    conclusion.put("itemSha256","sha256:"+str(conclusion,"itemSha256"));
+    rejects(()->LotFeed.terminal(pending,0,entry,status));
     check(store.read(LotJournal.partition(gap)).path("prefix").intValue()==0);
     System.out.println("OK lot restart, isolated drift, durable ACK, independent receipts, conflict and finite retry");
   }
