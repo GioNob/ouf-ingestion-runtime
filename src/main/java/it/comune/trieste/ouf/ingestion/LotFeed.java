@@ -64,8 +64,8 @@ final class LotFeed {
     JsonNode terminal=null;
     for(var c:status.path("conclusions")){
       String disposition=str(c,"disposition");
-      require(str(c,"decisionRef").length()<=512 && Set.of("TERMINAL_DISCARD","APPLIED","RETRY_AUTHORIZED").contains(disposition));
-      if(!ref.equals(c.path("occurrenceRef").textValue()))continue;
+      require(c.isObject() && c.size()==4 && str(c,"decisionRef").length()<=512 && Set.of("TERMINAL_DISCARD","APPLIED","RETRY_AUTHORIZED").contains(disposition));
+      if(!ref.equals(str(c,"occurrenceRef")))continue;
       require(digest.equals(str(c,"itemSha256")) && terminal==null);
       if(!"RETRY_AUTHORIZED".equals(disposition))terminal=c;
     }

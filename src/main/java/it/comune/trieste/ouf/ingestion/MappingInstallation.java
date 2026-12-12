@@ -13,7 +13,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 @Component
-@ConditionalOnProperty(name="ouf.ingestion.mapping-bundle.enabled",havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 final class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
@@ -32,11 +32,14 @@ final class MappingInstallation implements MappingWorker.Installation {
       @Value("${ouf.ingestion.mapping-bundle.client-certificate-sha256}") String cert,
       @Value("${ouf.ingestion.mapping-bundle.publication-checksums}") String checksums,
       @Value("${ouf.ingestion.activation.tenant-id}") String tenant,
+      @Value("${ouf.ingestion.mapping-bundle.onboarding-decision-path}") String onboardingPath,
+      @Value("${ouf.ingestion.mapping-bundle.authorization-decision-path}") String authorizationPath,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
     this.publications=publications;this.gateway=gateway;this.vertical=vertical;this.checksums=checksums;
     journal=new LotJournal(Path.of(directory),limit);
-    authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant);
     credentials=new LotCredentials(Path.of(tokens),cert);
+    authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,
+        MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath));
   }
 
   @Override public void authorize(JsonNode lot,String capability){
@@ -103,13 +106,22 @@ final class MappingInstallation implements MappingWorker.Installation {
     authority.run(lot,str(grant,"sourceCapability"));
     authority.run(lot,str(grant,"lakeCapability"));
     require(grant.path("listChanges").isObject());
-    if(!verified.csv){
+    if(verified.csv){
+      fileProof(verified,grant);
+    }else{
       UUID.fromString(str(grant,"scopeId"));
       require(LotFeed.position(grant.required("snapshotGeneration"))>0);
     }
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     authority.verify(doc,grant,published.publicationId());
     return verified;
+  }
+  static JsonNode fileProof(MappingPlan plan,JsonNode grant){
+    var proof=grant.required("fileProof");
+    require(proof.size()==3 && str(proof,"fileHash").equals(str(plan.source.required("observed"),"fileHash"))
+        && proof.required("unitProfileRef").equals(plan.source.required("unitProfileRef"))
+        && str(proof,"onboardingVersionId").equals(str(plan.bundle,"onboardingVersionId")));
+    return proof;
   }
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive){
     var bundle=PublishedExecutionMapper.map(activation.execution());
@@ -168,15 +180,23 @@ final class MappingInstallation implements MappingWorker.Installation {
   @Override public LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor){
     require(plan.execution!=null);
     var grant=authority.run(lot,LotRuntime.READ);
-    authority.run(lot,str(grant,"sourceCapability"));
+    authority.installed(lot,grant);
+    require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,credentials);
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
     require(row.required("ordinal").intValue()==ordinal);
     return LotSource.metadata(lot,row,contribution,(type,object,bytes,key)->{
       var grant=authority.run(lot,LotRuntime.WRITE);
+      authority.installed(lot,grant);
+      var pos=row.required("position");
+      if(!pos.has("snapshot")){
+        require(grant.required("fileProof").equals(pos.required("fileProof"))
+            && pos.at("/fileProof/unitProfileRef").equals(pos.required("unitProfileRef"))
+            && ordinal==Math.addExact(LotFeed.position(pos.required("firstOrdinal")),LotFeed.position(row.required("offset"))));
+      }
       String scope=str(grant,"lakeCapability");
-      authority.run(lot,scope);
+      require(grant.equals(authority.run(lot,scope)));
       return gateway.lotRaw(lot,type,object,bytes,key,credentials,scope);
     });
   }

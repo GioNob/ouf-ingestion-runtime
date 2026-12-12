@@ -5,6 +5,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 final class MappingBundleTest {
+  @Test void boundaries()throws Exception{
+    MappingBoundary.main(new String[0]);
+  }
+  @Test void parity()throws Exception{
+    LotParity.main(new String[0]);
+  }
   @Test void contractVectors()throws Exception{
     LotVectors.main(new String[0]);
   }

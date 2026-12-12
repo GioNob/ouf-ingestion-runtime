@@ -9,6 +9,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.security.cert.X509Certificate;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 
@@ -17,7 +18,35 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/internal/v1/ingestion")
 final class MappingApi {
   private final MappingInstallation installation;
-  MappingApi(MappingInstallation installation){this.installation=installation;}
+  private final String producer,certificate,tenant;
+  MappingApi(MappingInstallation installation,
+      @Value("${ouf.ingestion.mapping-bundle.withdrawal-client}") String producer,
+      @Value("${ouf.ingestion.mapping-bundle.gateway-certificate-sha256}") String certificate,
+      @Value("${ouf.ingestion.activation.tenant-id}") String tenant){
+    this.installation=installation;this.producer=producer;this.certificate=certificate;this.tenant=tenant;
+  }
+
+  @PostMapping(value="/mapping-withdrawals",consumes="application/json",produces="application/json")
+  ResponseEntity<JsonNode> withdraw(HttpServletRequest request)throws IOException{
+    var event=body(request);
+    var owner=OwnerAuthorization.bind(request);
+    var principal=owner.principal();
+    var chain=(X509Certificate[])request.getAttribute("jakarta.servlet.request.X509Certificate");
+    require(request.isSecure() && chain!=null && chain.length>0 && principal.actorType()==PrincipalContext.ActorType.SERVICE
+        && tenant.equals(principal.tenantId()) && tenant.equals(str(event,"tenant"))
+        && !producer.isBlank() && producer.equals(principal.servicePrincipalId())
+        && Set.of(MappingWithdrawals.WRITE).equals(principal.scopes()));
+    try{
+      chain[0].checkValidity();
+      require(certificate.equals(digest(chain[0].getEncoded())));
+    }catch(java.security.cert.CertificateException invalid){throw new SecurityException();}
+    var keys=Collections.list(request.getHeaders("Idempotency-Key"));
+    require(keys.size()==1);
+    owner.require(MappingWithdrawals.WRITE,new ResourceContext("source",str(event,"sourceId"),tenant,null,
+        Map.of("bundleRef",str(event,"bundleRef"),"recipient","INGESTION_RUNTIME")));
+    var ack=installation.authority.withdrawals.receive(event,keys.getFirst());
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(ack);
+  }
 
   private static JsonNode body(HttpServletRequest request)throws IOException{
     var bytes=request.getInputStream().readNBytes(2097153);

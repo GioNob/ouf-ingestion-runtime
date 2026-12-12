@@ -31,7 +31,8 @@ final class MappingExchange {
     return LotSource.metadata(lot,row,c,(type,object,bytes,key)->{
       check(digest(bytes).equals(str(row,"rawHash")));
       if(row.has("rootId"))check(str(LotSource.tree(bytes),"id").equals(str(row,"rootId")));
-      return "lake://"+UUID.nameUUIDFromBytes(canonical(arr().add(key)));
+      return obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(canonical(arr().add(key))))
+          .put("contentHash",digest(bytes)).put("state","VERIFIED").put("durable",true).put("typeCode",type);
     });
   }
   static void pairs(){
@@ -213,10 +214,18 @@ final class MappingExchange {
   static void authority(Path dir)throws Exception{
     for(String name:List.of("attesa","liste"))authority(dir,candidate(name));
   }
+  static ObjectNode answer(String owner,JsonNode grant){
+    var events=grant.at("/events/"+owner);
+    var last=events.required(events.size()-1);
+    var result=obj().put("producer",owner).put("recipient","INGESTION_RUNTIME")
+        .put("grantHash",h(grant)).put("expiresAt",str(grant,"expiresAt")).put("allowed",true);
+    for(String k:List.of("sequence","version","scope","effectiveAt"))result.set(k,last.required(k));
+    return result;
+  }
   static ObjectNode grant(ObjectNode candidate,String expires){
     var doc=candidate.required("evidence");
     var scope=doc.required("scope");
-    var grant=obj().put("expiresAt",expires).put("attestationExpiresAt",expires)
+    var grant=obj().put("withdrawalSequence",0).put("expiresAt",expires).put("attestationExpiresAt",expires)
         .put("bundleHash",str(doc,"bundleHash")).put("generation",str(doc,"generation")).put("reserved",true)
         .put("policyVerified",true).put("historyVerified",true).put("newPractice",true)
         .put("evidenceHash",h(doc)).put("candidateHash",h(candidate))
@@ -235,10 +244,12 @@ final class MappingExchange {
     var scope=b.required("scope");
     String tenant=str(scope,"tenant");
     var store=new LotJournal(dir,2000000);
-    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant);
+
     var doc=candidate.withObject("/evidence").deepCopy();
     var nativeBundle=candidate.withObject("/publication");
     var grant=grant(candidate,"2026-01-01T01:00:00Z");
+    MappingDecisions.Reader reader=(owner,key)->answer(owner,grant);
+    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant,reader);
     var plan=new MappingPlan(b,MappingAuthority.candidateArchive(candidate,grant));
     rejects(()->MappingAuthority.candidateArchive(candidate.deepCopy().put("extra",true),grant));
     invalidEvidence(doc,grant,plan.csv);
@@ -255,6 +266,9 @@ final class MappingExchange {
     Path path=dir.resolve(h(scope).substring(7)+".json");
     Files.write(path,canonical(grant));
     check(authority.valid(scope).equals(grant));
+    Files.write(path,canonical(grant.deepCopy().put("generation","different")));
+    rejects(()->authority.valid(scope));
+    Files.write(path,canonical(grant));
     for(String capability:List.of(MappingAuthority.CHECK,MappingAuthority.DISTINCT)){
       var exact=Set.of(capability);
       MappingAuthority.service(scope,grant,tenant,"owner",exact,"test-cert",capability);
@@ -287,7 +301,7 @@ final class MappingExchange {
     extra.withObject("/attestations/1").put("approved",true);
     rejects(()->authority.verify(extra,grant,id));
     authority.verify(doc,grant,id);
-    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant).verify(doc,grant,id));
+    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant,reader).verify(doc,grant,id));
     var events=(ArrayNode)grant.at("/events/AUTHORIZATION");
     var event=((ObjectNode)events.get(0).deepCopy()).put("eventId","withdrawn").put("sequence",3).put("version",2).put("revoked",true);
     events.add(event);

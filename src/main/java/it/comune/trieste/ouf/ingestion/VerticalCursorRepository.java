@@ -1027,6 +1027,108 @@ public class VerticalCursorRepository {
         profile.reconcileEvery()==null?-1:RetryPolicy.seconds(profile.reconcileEvery()))
       .query(Boolean.class).single();
   }
+  // Initial mapping snapshots only. The activation owner must already own the native run and both leases.
+  @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle){
+    lotLease(lot,grant,bundle);
+  }
+  private Lease lotLease(JsonNode lot,JsonNode grant,ExecutionBundle bundle){
+    var scope=lot.required("scope");
+    var profile=VerticalSourceAdapter.profile(bundle);
+    var nativeLease=grant.required("nativeLease");
+    var claim=new RunExecutionRepository.Claim(UUID.fromString(LotJson.str(lot,"ingestionRunId")),
+        LotJson.str(lot,"partitionKey"),Map.of(),LotFeed.position(nativeLease.required("partitionGeneration")),
+        LotJson.str(nativeLease,"worker"));
+    var l=new Lease(UUID.fromString(LotJson.str(grant,"scopeId")),LotJson.str(scope,"tenant"),
+        LotFeed.position(nativeLease.required("generation")),claim);
+    fence(l);
+    boolean eligible=db.sql("""
+        select exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_run r on r.run_id=c.writer_run
+          where c.scope_id=:id and c.tenant_id=:t and r.tenant_id=:t and c.source_id=:src and r.source_id=:src
+          and c.collection=:collection and c.epoch=:epoch and c.binding_ref=:binding
+          and r.publication_id=:pub and r.bundle_checksum=:checksum and r.bundle_version=:version and r.bundle_id=:bundle
+          and c.confirmed_page=0 and c.last_page=0 and c.snapshot_generation=0
+          and c.confirmed_cursor is null and c.watermark_at is null and c.watermark_floor is null
+          and c.block_code is null and c.notice_id is null and c.retry_started_at is null and c.exhausted_run is null
+          and c.incident_id is null and not c.recovery_snapshot and not c.bootstrap_pending)
+        """).param("id",l.scope).param("t",l.tenant).param("src",LotJson.str(scope,"sourceId"))
+        .param("collection",profile.collection()).param("epoch",profile.epoch()).param("binding",bundle.bindingRef())
+        .param("pub",UUID.fromString(PublishedActivation.text(bundle.configuration(),"publicationId")))
+        .param("checksum",bundle.checksum()).param("version",bundle.bundleVersion()).param("bundle",bundle.bundleId())
+        .query(Boolean.class).single();
+    LotJson.require(eligible && profile.snapshotBootstrap() && LotFeed.position(grant.required("snapshotGeneration"))==1
+        && CanonicalRecordPipeline.bundleRef(bundle).equals(LotJson.str(scope,"bundleRef")));
+    return l;
+  }
+
+  /** The history receipt and native snapshot move in one transaction. Reconcile a lost return by exact proof. */
+  @Transactional public void commitLot(JsonNode state,JsonNode grant,ExecutionBundle bundle,String proof){
+    var lot=state.required("lot");
+    var run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
+    String partition=LotJson.str(lot,"partitionKey");
+    long sequence=LotFeed.position(lot.required("sequenceNo"));
+    var pages=state.required("pages");
+    LotJson.require(proof.equals(LotRuntime.checkpointProof(state)) && lot.equals(grant.required("lot"))
+        && state.path("closed").asBoolean() && state.path("prefix").asInt()==state.required("rows").size()
+        && state.at("/checkpoint/page").asInt()==pages.size() && !pages.isEmpty()
+        && "COMPLETE".equals(state.at("/outcome/status").textValue())
+        && state.at("/jobs/udp").has("receipt") && state.at("/jobs/onboarding").has("receipt"));
+    var receipt=LotJson.obj().put("schema","ouf.delta-position.v1").put("proof",proof)
+        .put("scopeId",LotJson.str(grant,"scopeId")).put("page",pages.size()).put("lotHash",LotJson.h(lot));
+    var prior=db.sql("""
+        select checkpoint_json=cast(:receipt as jsonb) from ouf_ingestion.checkpoint_history
+        where run_id=:run and partition_key=:pk and sequence_no=:seq
+        """).param("receipt",encode(receipt)).param("run",run).param("pk",partition).param("seq",sequence)
+        .query(Boolean.class).optional();
+    if(prior.isPresent()){
+      LotJson.require(prior.get());
+      return;
+    }
+    var l=lotLease(lot,grant,bundle);
+    var profile=VerticalSourceAdapter.profile(bundle);
+    startSnapshot(l,profile,LotJson.str(lot.required("scope"),"bundleRef"));
+    int offset=0;
+    for(var saved:pages){
+      var pos=saved.required("position");
+      var header=pos.required("snapshot");
+      LotJson.require(l.scope.toString().equals(LotJson.str(header,"scopeId")) && header.path("generation").asLong()==1
+          && profile.collection().equals(LotJson.str(header,"collection")) && profile.epoch().equals(LotJson.str(header,"epoch"))
+          && profile.version().equals(LotJson.str(header,"schemaVersion")) && profile.fields().equals(LotJson.str(header,"fieldsSha256")));
+      var body=LotJson.without(header,"scopeId");
+      body.remove(List.of("generation","revisionFromTime"));
+      body.put("mode","SNAPSHOT").put("snapshotComplete",saved.path("closed").asBoolean())
+          .put("hasMore",!saved.path("closed").asBoolean()).set("next",saved.required("next"));
+      if(pos.has("resume"))body.set("resume",pos.required("resume"));
+      var items=body.putArray("items");
+      var seen=new ArrayList<String>();
+      for(;offset<saved.required("end").intValue();offset++){
+        var row=state.required("rows").required(offset);
+        var raw=Base64.getDecoder().decode(LotJson.str(row,"raw"));
+        LotJson.require(LotJson.digest(raw).equals(LotJson.str(row,"rawHash")));
+        var item=LotSource.tree(raw);
+        seen.add(LotJson.str(item,"id"));
+        items.add(item);
+      }
+      var page=new VerticalSourceAdapter.Page(body,profile.version(),profile.fields(),profile.epoch(),null);
+      LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
+    }
+    LotJson.require(offset==state.path("rows").size() && state(l).last==pages.size()
+        && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    // Each native page is admitted as one lot. Its multiple handoffs and conclusions are bound by proof.
+    LotJson.require(db.sql("""
+        update ouf_ingestion.api_page set next_index=item_count
+        where scope_id=:s and run_id=:r and snapshot_generation=1 and position_mode='SNAPSHOT'
+          and not cancelled and quarantine_id is null and next_index=0
+        """).param("s",l.scope).param("r",run).update()==pages.size());
+    advanceSnapshot(l);
+    LotJson.require(state(l).confirmed==pages.size());
+    db.sql("""
+        insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
+        values(:id,:run,:pk,:seq,cast(:receipt as jsonb))
+        """).param("id",UUID.randomUUID()).param("run",run).param("pk",partition).param("seq",sequence)
+        .param("receipt",encode(receipt)).update();
+    fence(l);
+  }
+
   @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
     fence(l);
     var state=state(l);
@@ -1059,6 +1161,10 @@ public class VerticalCursorRepository {
   }
   @Transactional public boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile,List<String> seen){
+    return stageSnapshot(l,snapshot,page,profile,seen,false);
+  }
+  private boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile,List<String> seen,boolean journaled){
     fence(l);
     Snapshot current=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
     if(!snapshot.equals(current) || !"READING".equals(snapshot.state))throw lost();
@@ -1070,7 +1176,7 @@ public class VerticalCursorRepository {
         || snapshot.id!=null && (!snapshot.id.equals(id) || !snapshot.at.equals(at)))
       throw VerticalSourceAdapter.badPage();
     if(next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
-    if(!readSucceeded(l))return false;
+    if(!journaled && !readSucceeded(l))return false;
     var s=state(l);
     insertPage(l,s.last+1,snapshot.cursor,next,page,snapshot.publication,"SNAPSHOT",snapshot.generation);
     if(snapshot.id==null)db.sql("""

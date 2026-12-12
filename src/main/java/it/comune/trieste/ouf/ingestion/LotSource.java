@@ -57,13 +57,18 @@ final class LotSource {
     else require("UPSERT".equals(str(item,"op")) && item.path("properties").isObject());
   }
   static String verifiedRaw(JsonNode receipt,String type,String digest){
-    require(receipt.path("durable").booleanValue() && type.equals(str(receipt,"typeCode"))
+    require(receipt.isObject() && receipt.size()==5 && digest.matches("sha256:[0-9a-f]{64}")
+        && receipt.path("durable").isBoolean() && receipt.path("durable").booleanValue()
+        && type.equals(str(receipt,"typeCode"))
         && Set.of("VERIFIED","COMPACTED").contains(str(receipt,"state"))
         && digest.equals(str(receipt,"contentHash")));
-    return str(receipt,"objectRef");
+    String ref=str(receipt,"objectRef");
+    require(ref.startsWith("lake://") && !ref.equals("lake://"+new UUID(0,0))
+        && ref.equals("lake://"+UUID.fromString(ref.substring(7))));
+    return ref;
   }
   @FunctionalInterface interface Lake {
-    String persist(String type,String object,byte[] content,String key);
+    JsonNode persist(String type,String object,byte[] content,String key);
   }
   static LotHandoff.Native metadata(JsonNode lot,ObjectNode row,JsonNode c,Lake lake){
     var pos=row.required("position");
@@ -105,11 +110,11 @@ final class LotSource {
       ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+(row.required("page").intValue()+1)
           +"/"+row.required("offset").intValue();
     }
-    String rawRef=lake.persist(type,object,raw,"raw:"+key.substring(7));
-    require(rawRef.startsWith("lake://") && rawRef.equals("lake://"+UUID.fromString(rawRef.substring(7))));
+    var receipt=lake.persist(type,object,raw,"raw:"+key.substring(7));
+    String rawRef=verifiedRaw(receipt,type,digest(raw));
     return new LotHandoff.Native(api?wire:"handoff:"+key.substring(7),wire,uuid(key,"lineage"),
         uuid(key,"ingestion").toString(),object,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
-        change,observation,pos.required("labels"),identity,ref);
+        change,observation,pos.required("labels"),identity,ref,receipt);
   }
   private static UUID uuid(String key,String kind){
     return UUID.nameUUIDFromBytes(canonical(arr().add(key).add(kind)));

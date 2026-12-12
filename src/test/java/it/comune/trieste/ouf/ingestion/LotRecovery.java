@@ -10,12 +10,22 @@ import java.time.*;
 import java.util.*;
 
 final class LotRecovery {
+  private static final class Crash extends Error {}
   private static final class Peer implements Owner {
     final MappingPlan plan=plan("attesa");
     final JsonNode sample=fixture("lotto-sintetico");
     final Map<String,JsonNode> committed=new LinkedHashMap<>();
     final Map<String,JsonNode> reports=new HashMap<>();
     int reads,posts;
+    final Map<String,String> checkpoints=new HashMap<>();
+    boolean crashBefore,crashAfter;
+    @Override public void checkpoint(JsonNode state,String proof){
+      check(!state.has("finished") && state.path("prefix").intValue()==state.path("rows").size());
+      if(crashBefore){crashBefore=false;throw new Crash();}
+      String previous=checkpoints.putIfAbsent(h(state.required("lot")),proof);
+      check(previous==null || previous.equals(proof));
+      if(crashAfter){crashAfter=false;throw new Crash();}
+    }
     boolean unavailable,conflict,drift,client=true;
     Runnable duringVerify=()->{};
     String forbidden="";
@@ -114,6 +124,14 @@ final class LotRecovery {
       check(!store.read(LotJournal.partition(denied)).has("run"));
     }
     p.forbidden="";
+    var revokedOnResume=lot.deepCopy().put("partitionKey","revoked-on-resume");
+    rt.activate(revokedOnResume);
+    var resumeId=LotJournal.partition(revokedOnResume);
+    check(rt.tick(resumeId) && store.read(resumeId).has("run"));
+    p.client=false;
+    drain(new LotRuntime(new LotJournal(directory,2000000),p,clock(1),true,true),resumeId);
+    check(p.reads==0 && p.posts==0 && store.read(resumeId).at("/jobs/read").has("stop"));
+    p.client=true;
     var paused=lot.deepCopy().put("partitionKey","paused");
     var pausedId=LotJournal.partition(paused);
     p.unavailable=true;
@@ -183,7 +201,18 @@ final class LotRecovery {
     reboot=new LotRuntime(store,p,clock(4),true,true);
     check(reboot.tick(id));
     check(store.read(id).path("prefix").intValue()==0);
-    drain(reboot,id);
+    check(reboot.tick(id) && store.read(id).at("/jobs/feed/pending").isObject());
+    check(store.read(id).path("after").asInt()==0 && !store.read(id).at("/jobs/item-0").has("definitive"));
+    check(reboot.tick(id) && store.read(id).at("/jobs/item-0").has("definitive"));
+    check(store.read(id).path("after").asInt()==0 && !store.read(id).has("checkpoint"));
+    p.crashBefore=true;
+    try{drain(reboot,id);throw new AssertionError();}catch(Crash expected){}
+    check(p.checkpoints.isEmpty() && !store.read(id).has("finished"));
+    p.crashAfter=true;
+    try{drain(new LotRuntime(reopened,p,clock(5),true,true),id);throw new AssertionError();}catch(Crash expected){}
+    check(p.checkpoints.size()==1 && !store.read(id).has("finished"));
+    drain(new LotRuntime(store,p,clock(6),true,true),id);
+    check(p.checkpoints.size()==1 && store.read(id).at("/jobs/checkpoint/receipt").asText().equals(p.checkpoints.get(h(lot))));
     check(store.read(id).path("prefix").intValue()==2 && store.read(id).path("finished").asBoolean());
     check(p.reads==3 && store.read(id).at("/checkpoint/prefix").asInt()==2);
     var gap=lot.deepCopy().put("partitionKey","gap");
@@ -201,6 +230,12 @@ final class LotRecovery {
         .put("itemSha256",pending.at("/handoffs/0/payload/apiObservation/itemSha256").asText());
     check(!LotFeed.terminal(pending,0,entry,status));
     conclusion.put("disposition","TERMINAL_DISCARD");
+    var ref=str(conclusion,"occurrenceRef");
+    conclusion.put("occurrenceRef","different");
+    check(!LotFeed.terminal(pending,0,entry,status));
+    conclusion.put("occurrenceRef",ref).put("decisionRef","");
+    rejects(()->LotFeed.terminal(pending,0,entry,status));
+    conclusion.put("decisionRef","synthetic:decision");
     check(LotFeed.terminal(pending,0,entry,status));
     conclusion.put("itemSha256","sha256:"+str(conclusion,"itemSha256"));
     rejects(()->LotFeed.terminal(pending,0,entry,status));

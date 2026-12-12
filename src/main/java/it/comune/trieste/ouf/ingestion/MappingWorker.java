@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 
 /** Private integration point. Discovery is never an activation. Missing owner evidence denies admission. */
 @Component
-@ConditionalOnProperty(name="ouf.ingestion.mapping-bundle.enabled",havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 final class MappingWorker implements LotRuntime.Owner {
   interface Installation {
     /** Check current SERVICE client, mTLS, capability, source, run, fresh authority and revocations. */
@@ -35,8 +35,10 @@ final class MappingWorker implements LotRuntime.Owner {
   private final LotJournal journal;
   private final LotRuntime runtime;
   private int next,command;
-  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,
+  private final VerticalCursorRepository cursors;
+  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
+    this.cursors=cursors;
     this.installation=installation;this.gateway=gateway;
     journal=installation.journal;
     runtime=new LotRuntime(journal,this,Clock.systemUTC(),true,vertical);
@@ -44,7 +46,7 @@ final class MappingWorker implements LotRuntime.Owner {
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
   void renew(JsonNode lot,String operation,LotRuntime.Renewal renewal){
-    runtime.renew(lot,operation,renewal,installation::verifyHumanGrant);
+    call(()->{runtime.renew(lot,operation,renewal,installation::verifyHumanGrant);return null;});
   }
 
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
@@ -56,13 +58,16 @@ final class MappingWorker implements LotRuntime.Owner {
         var request=installation.authority.command(commands.get(Math.floorMod(command++,commands.size())));
         var lot=request.required("lot");
         var state=journal.read(LotJournal.partition(lot));
-        if(!lot.equals(state.path("lot")))activate(lot);
+        if(!lot.equals(state.path("lot")) && !request.has("renewal")){
+          command(request,()->activate(lot));
+        }
         if(request.has("renewal")){
           var renewal=JSON.treeToValue(request.required("renewal"),LotRuntime.Renewal.class);
           String operation=str(request,"operation");
           var job=state.path("jobs").path(operation);
-          if("EXHAUSTED".equals(job.path("stop").textValue()) && job.path("session").asInt()==renewal.expectedSession())
-            renew(lot,operation,renewal);
+          if(lot.equals(state.path("lot")) && "EXHAUSTED".equals(job.path("stop").textValue())
+              && job.path("session").asInt()==renewal.expectedSession())
+            command(request,()->renew(lot,operation,renewal));
         }
       }
     }catch(IOException|RuntimeException refused){LOG.warn("ING_LOT_COMMAND_UNAVAILABLE");}
@@ -75,6 +80,44 @@ final class MappingWorker implements LotRuntime.Owner {
       }
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
   }
+  // Admission has no lot file yet. Fence and charge its own attempt before either owner call.
+  private void command(JsonNode request,Runnable action){
+    var lot=request.required("lot");
+    var key=arr().add("admission").add(lot.required("scope")).add(lot.required("sequenceNo"));
+    if(request.has("renewal"))key.add(request.required("operation")).add(request.at("/renewal/expectedSession"));
+    String token=UUID.randomUUID().toString();
+    long now=Clock.systemUTC().instant().getEpochSecond();
+    boolean acquired=journal.control(key,s->{
+      if(s.has("stop") || s.has("done") || s.path("due").asLong()>now)return false;
+      long start=s.path("start").asLong(now);
+      int attempts=s.path("attempts").asInt();
+      if(now-start>=RetryPolicy.SECONDS || attempts>=RetryPolicy.ATTEMPTS){
+        s.put("stop","EXHAUSTED");
+        return false;
+      }
+      s.put("start",start).put("attempts",attempts+1).put("token",token).put("due",now+90);
+      return true;
+    });
+    if(!acquired)return;
+    try{
+      call(()->{installation.authority.confirmCommand(request);return null;});
+      action.run();
+      journal.control(key,s->{if(token.equals(s.path("token").asText()))s.put("done",h(request));return null;});
+    }catch(RuntimeException failure){
+      journal.control(key,s->{
+        if(!token.equals(s.path("token").asText()))return null;
+        long at=Clock.systemUTC().instant().getEpochSecond();
+        if(failure instanceof LotRuntime.Transient retry){
+          long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,retry.after);
+          if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
+            s.put("stop","EXHAUSTED");
+          else s.put("due",at+delay);
+        }else s.put("stop","INTERVENTION_REQUIRED");
+        return null;
+      });
+      throw failure;
+    }
+  }
   private static <T> T call(Supplier<T> request){
     try{return request.get();}
     catch(RuntimePorts.GatewayFailure f){
@@ -83,10 +126,15 @@ final class MappingWorker implements LotRuntime.Owner {
     }
   }
   @Override public void authorize(JsonNode lot,String capability){
-    installation.authorize(lot,capability);
+    call(()->{installation.authorize(lot,capability);return null;});
   }
   @Override public MappingPlan verify(JsonNode lot){
-    return call(()->installation.verify(lot));
+    var plan=call(()->installation.verify(lot));
+    if(!plan.csv){
+      var grant=call(()->installation.authority.run(lot,LotRuntime.READ));
+      cursors.checkLot(lot,grant,plan.execution);
+    }
+    return plan;
   }
   @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
     return call(()->installation.page(lot,plan,after));
@@ -100,6 +148,15 @@ final class MappingWorker implements LotRuntime.Owner {
   }
   @Override public JsonNode outcomes(JsonNode lot,String after){
     return call(()->gateway.lotOutcomes(lot,after,installation.credentials));
+  }
+  @Override public void checkpoint(JsonNode state,String proof){
+    var lot=state.required("lot");
+    var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+    installation.authority.installed(lot,grant);
+    var plan=call(()->installation.verify(lot));
+    require(!plan.csv && plan.bundle.equals(state.required("bundle")));
+    require(grant.equals(call(()->installation.authority.run(lot,LotRuntime.WRITE))));
+    cursors.commitLot(state,grant,plan.execution,proof);
   }
   @Override public JsonNode conclusions(JsonNode lot,String id){
     return call(()->gateway.lotConclusions(id,installation.credentials));

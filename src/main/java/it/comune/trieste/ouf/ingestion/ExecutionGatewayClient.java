@@ -218,13 +218,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
         response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
-  String lotRaw(JsonNode lot,String type,String object,byte[] content,String key,LotCredentials credentials,String scope){
+  JsonNode lotRaw(JsonNode lot,String type,String object,byte[] content,String key,LotCredentials credentials,String scope){
     String digest=hash(content);
     var body=Map.of("runId",LotJson.str(lot,"ingestionRunId"),"sourceId",LotJson.str(lot.path("scope"),"sourceId"),
         "typeCode",type,"sourceObjectId",object,"zone","RAW","contentBase64",Base64.getEncoder().encodeToString(content),
         "contentHash",digest,"idempotencyKey",key);
-    var receipt=LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope).body());
-    return LotSource.verifiedRaw(receipt,type,digest);
+    return LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope).body());
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
@@ -340,6 +339,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
         transportFailure|=cause instanceof IOException;
       }
+      if(credentials!=null && e instanceof TimeoutException && (body==null || source || idempotencyKey!=null))
+        throw new RuntimePorts.GatewayFailure("ING_LOT_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
+            pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
       if(credentials!=null && !transportFailure)throw LotJson.invalid();
       if(lake && !(e.getCause() instanceof IOException))
         throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);

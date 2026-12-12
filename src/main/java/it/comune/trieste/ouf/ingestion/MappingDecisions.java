@@ -1,0 +1,56 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.*;
+import java.util.*;
+
+/** Live owner attestations. A local projection (including a command) is only a proposal. */
+final class MappingDecisions {
+  interface Reader { JsonNode read(String owner,JsonNode scope); }
+  private final Reader reader;
+  private final Clock clock;
+  private final LotJournal journal;
+
+  MappingDecisions(Reader reader,Clock clock,LotJournal journal){
+    this.reader=reader;
+    this.clock=clock;
+    this.journal=journal;
+  }
+
+  static Reader gateway(PublicationGatewayClient gateway,LotCredentials credentials,
+                        String onboardingPath,String authorizationPath){
+    return (owner,scope)->{
+      boolean onboarding="ONBOARDING".equals(owner);
+      String path=onboarding?onboardingPath:authorizationPath;
+      require(!onboardingPath.equals(authorizationPath) && path.matches("/api/internal/[a-zA-Z0-9_/-]+"));
+      String capability=onboarding?"ouf.onboarding.ingestion-decision.read":"ouf.authorization.ingestion-decision.read";
+      return gateway.mappingDocument(path+"?scopeHash="+h(scope).substring(7),credentials,capability);
+    };
+  }
+
+  void check(JsonNode grant){
+    var scope=grant.required("scope");
+    String hash=h(grant);
+    var answers=new LinkedHashMap<String,JsonNode>();
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var answer=reader.read(owner,scope);
+      require(answer.isObject() && answer.size()==9 && owner.equals(str(answer,"producer"))
+          && "INGESTION_RUNTIME".equals(str(answer,"recipient")) && scope.equals(answer.required("scope"))
+          && answer.path("allowed").isBoolean() && !Instant.parse(str(answer,"effectiveAt")).isAfter(clock.instant())
+          && clock.instant().isBefore(Instant.parse(str(answer,"expiresAt"))));
+      long seq=LotFeed.position(answer.required("sequence"));
+      long version=LotFeed.position(answer.required("version"));
+      require(seq>0 && version>0);
+      if(!answer.path("allowed").booleanValue()){
+        journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
+        throw invalid();
+      }
+      var events=grant.required("events").required(owner);
+      require(seq==events.size() && version==LotFeed.position(events.required(events.size()-1).required("version"))
+          && hash.equals(str(answer,"grantHash")));
+      answers.put(owner,answer);
+    }
+    for(var answer:answers.values())require(clock.instant().isBefore(Instant.parse(str(answer,"expiresAt"))));
+  }
+}

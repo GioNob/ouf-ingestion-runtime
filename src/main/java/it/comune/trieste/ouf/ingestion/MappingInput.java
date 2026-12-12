@@ -30,7 +30,8 @@ final class MappingInput {
       long offset=cursor==null?0:Long.parseLong(cursor);
       long count=LotFeed.position(plan.source.at("/observed/rowCount"));
       require(offset>=0 && offset<=count && str(plan.source.path("observed"),"fileHash").equals(config.get("expectedHash")));
-      position.put("fileHash",str(plan.source.path("observed"),"fileHash"));
+      position.put("firstOrdinal",offset);
+      position.set("fileProof",MappingInstallation.fileProof(plan,grant));
       var adapter=new ManagedTabularAdapter((ref,size,hash)->gateway.lotCsv(bundle,credentials,sourceScope));
       try(var rows=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset)))){
         while(records.size()<512 && offset<count){
