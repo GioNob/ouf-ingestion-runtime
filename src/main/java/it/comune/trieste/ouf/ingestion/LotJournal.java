@@ -59,12 +59,49 @@ final class LotJournal {
   <T> T control(JsonNode scope,Function<ObjectNode,T> action){
     return change(h(scope).substring(7),true,action);
   }
+  // The deduplication index and the veto are one atomic replacement. A leftover
+  // write is ambiguous even if the previous committed file appears empty.
+  <T> T inbox(Function<ObjectNode,T> action){
+    String id=h(arr().add("INGESTION_RUNTIME").add("row-model")).substring(7);
+    return change(id,true,s->{
+      if(!Files.notExists(directory.resolve(id+".control.pending")))throw unavailable();
+      if(!s.has("indexed")){
+        indexWithdrawals(s);
+        s.put("indexed",true);
+      }
+      return action.apply(s);
+    });
+  }
+  // One-time import from the previous source-scoped journal, with the old writers drained.
+  // Never answer ABSENT for a legacy ID merely because this recipient index is new.
+  private void indexWithdrawals(ObjectNode root){
+    var events=root.withObject("/ONBOARDING");
+    try(var files=Files.list(directory)){
+      for(var file:files.toList()){
+        String name=file.getFileName().toString();
+        if(name.endsWith(".control.pending"))throw unavailable();
+        if(!name.matches("[0-9a-f]{64}[.]control"))continue;
+        String id=name.substring(0,64);
+        var old=readFile(file,id);
+        if(!old.has("withdrawn") && !old.has("gap") && !old.has("conflict"))continue;
+        if(old.has("conflict") || old.has("gap"))root.withObject("/legacyBlocked").put(id,true);
+        for(var event:old.path("events")){
+          String key=str(event,"eventId");
+          require(id.equals(h(arr().add("V61").add(str(event,"tenant")).add(str(event,"sourceId"))).substring(7)));
+          if(events.has(key) && !events.required(key).equals(event)){
+            for(var e:List.of(event,events.required(key)))
+              root.withObject("/conflicts").put(h(arr().add(str(e,"tenant")).add(str(e,"sourceId"))),h(e));
+          }else events.set(key,event);
+        }
+      }
+    }catch(IOException failure){throw unavailable();}
+  }
   private <T> T change(String id,boolean control,Function<ObjectNode,T> action){
     require(id.matches("[0-9a-f]{64}"));
     var target=directory.resolve(id+(control?".control":".lot"));
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
         var lock=channel.tryLock()){
-      if(lock==null)throw unavailable();
+      if(lock==null)throw new LotRuntime.Transient(null);
       var state=readFile(target,id);
       if(control)state.put("controlId",id);
       else require(!state.has("controlId"));
@@ -72,7 +109,8 @@ final class LotJournal {
       T result=action.apply(state);
       if(!before.equals(h(state)))write(target,state);
       return result;
-    }catch(OverlappingFileLockException|IOException e){throw unavailable();}
+    }catch(OverlappingFileLockException busy){throw new LotRuntime.Transient(null);}
+    catch(IOException e){throw unavailable();}
   }
   private Path history(JsonNode lot){
     return directory.resolve(partition(lot)+"-"+h(lot.required("lotId")).substring(7)+".history");

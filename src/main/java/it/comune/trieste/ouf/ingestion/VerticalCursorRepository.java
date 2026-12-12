@@ -1027,6 +1027,234 @@ public class VerticalCursorRepository {
         profile.reconcileEvery()==null?-1:RetryPolicy.seconds(profile.reconcileEvery()))
       .query(Boolean.class).single();
   }
+  boolean recordedLot(JsonNode lot){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.checkpoint_history
+          where run_id=:r and partition_key=:pk and sequence_no=:seq)
+        """).param("r",UUID.fromString(LotJson.str(lot,"ingestionRunId"))).param("pk",LotJson.str(lot,"partitionKey"))
+        .param("seq",LotFeed.position(lot.required("sequenceNo"))).query(Boolean.class).single();
+  }
+  boolean liveLot(Lease l){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_partition p on p.run_id=c.writer_run
+          where c.scope_id=:s and c.generation=:g and c.lease_until>clock_timestamp() and p.run_id=:r
+            and p.partition_key=:pk and p.lease_generation=:pg and p.lease_owner=:w and p.lease_until>clock_timestamp())
+        """).param("s",l.scope).param("g",l.generation).param("r",l.claim.runId()).param("pk",l.claim.partitionKey())
+        .param("pg",l.claim.generation()).param("w",l.claim.worker()).query(Boolean.class).single();
+  }
+  @Transactional public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String worker,Lease prior){
+    UUID run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
+    var profile=VerticalSourceAdapter.profile(bundle);
+    Lease lease;
+    if(prior!=null){
+      runs.renewLot(prior.claim);
+      fence(prior);
+      int renewed=db.sql("""
+          update ouf_ingestion.api_cursor set lease_until=(select lease_until from ouf_ingestion.ing_partition
+            where run_id=:r and partition_key=:pk)
+          where scope_id=:s and generation=:g and writer_run=:r and lease_until>clock_timestamp()
+          """).param("s",prior.scope).param("r",run).param("g",prior.generation)
+          .param("pk",prior.claim.partitionKey()).update();
+      if(renewed!=1 || !worker.equals(prior.claim.worker()))throw lost();
+      lease=prior;
+    }else{
+      // A restarted worker must wait for the previous pair to expire, never adopt its generations.
+      if(db.sql("""
+          select exists(select 1 from ouf_ingestion.ing_partition
+            where run_id=:run and partition_key=:pk and lease_until>clock_timestamp())
+            or exists(select 1 from ouf_ingestion.api_cursor where scope_id=:scope
+            and writer_run is not null and lease_until>clock_timestamp())
+          """).param("run",run).param("pk",LotJson.str(lot,"partitionKey"))
+          .param("scope",UUID.fromString(LotJson.str(grant,"scopeId"))).query(Boolean.class).single())
+        throw new LotRuntime.Transient(null);
+      var claim=runs.claimLot(run,LotJson.str(lot,"partitionKey"),worker,bundle);
+      db.sql("""
+          insert into ouf_ingestion.api_cursor(scope_id,tenant_id,source_id,collection,epoch,binding_ref)
+          values(:id,:t,:s,:c,:e,:b) on conflict(tenant_id,source_id,collection) do nothing
+          """).param("id",UUID.fromString(LotJson.str(grant,"scopeId")))
+          .param("t",LotJson.str(lot.required("scope"),"tenant")).param("s",bundle.sourceId())
+          .param("c",profile.collection()).param("e",profile.epoch()).param("b",bundle.bindingRef()).update();
+      lease=acquire(claim,bundle,profile).orElseThrow(VerticalCursorRepository::lost);
+    }
+    checkLot(lot,grant,bundle,lease);
+    return lease;
+  }
+  @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,Lease l){
+    var scope=lot.required("scope");
+    var profile=VerticalSourceAdapter.profile(bundle);
+    LotJson.require(l.scope.toString().equals(LotJson.str(grant,"scopeId"))
+        && l.tenant.equals(LotJson.str(scope,"tenant")) && lot.equals(grant.required("lot"))
+        && l.claim.runId().toString().equals(LotJson.str(lot,"ingestionRunId"))
+        && l.claim.partitionKey().equals(LotJson.str(lot,"partitionKey"))
+        && LotFeed.position(lot.required("sequenceNo"))==1 && lot.required("baseVisibleHash").isNull()
+        && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    fence(l);
+    boolean eligible=db.sql("""
+        select exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_run r on r.run_id=c.writer_run
+          where c.scope_id=:id and c.tenant_id=:t and r.tenant_id=:t and c.source_id=:src and r.source_id=:src
+          and c.collection=:collection and c.epoch=:epoch and c.binding_ref=:binding
+          and r.publication_id=:pub and r.bundle_checksum=:checksum and r.bundle_version=:version and r.bundle_id=:bundle
+          and c.confirmed_page=0 and c.last_page=0 and c.snapshot_generation=0
+          and c.confirmed_cursor is null and c.watermark_at is null and c.watermark_floor is null
+          and c.block_code is null and c.notice_id is null and c.retry_started_at is null and c.exhausted_run is null
+          and c.incident_id is null and not c.recovery_snapshot and not c.bootstrap_pending)
+        """).param("id",l.scope).param("t",l.tenant).param("src",LotJson.str(scope,"sourceId"))
+        .param("collection",profile.collection()).param("epoch",profile.epoch()).param("binding",bundle.bindingRef())
+        .param("pub",UUID.fromString(PublishedActivation.text(bundle.configuration(),"publicationId")))
+        .param("checksum",bundle.checksum()).param("version",bundle.bundleVersion()).param("bundle",bundle.bundleId())
+        .query(Boolean.class).single();
+    LotJson.require(eligible && profile.snapshot() && profile.snapshotBootstrap() && LotFeed.position(grant.required("snapshotGeneration"))==1
+        && CanonicalRecordPipeline.bundleRef(bundle).equals(LotJson.str(scope,"bundleRef")));
+  }
+
+  /** The history receipt and native snapshot move in one transaction. Reconcile a lost return by exact proof. */
+  @Transactional public void commitLot(JsonNode state,JsonNode grant,ExecutionBundle bundle,String proof,Lease lease){
+    var lot=state.required("lot");
+    var run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
+    String partition=LotJson.str(lot,"partitionKey");
+    long sequence=LotFeed.position(lot.required("sequenceNo"));
+    var pages=state.required("pages");
+    LotJson.require(proof.equals(LotRuntime.checkpointProof(state)) && lot.equals(grant.required("lot"))
+        && state.path("closed").asBoolean() && state.path("prefix").asInt()==state.required("rows").size()
+        && state.at("/checkpoint/page").asInt()==pages.size() && !pages.isEmpty()
+        && "COMPLETE".equals(state.at("/outcome/status").textValue())
+        && state.at("/jobs/udp").has("receipt") && state.at("/jobs/onboarding").has("receipt"));
+    var receipt=LotJson.obj().put("schema","ouf.delta-position.v1").put("proof",proof)
+        .put("scopeId",LotJson.str(grant,"scopeId")).put("page",pages.size()).put("lotHash",LotJson.h(lot));
+    var prior=db.sql("""
+        select checkpoint_json=cast(:receipt as jsonb) from ouf_ingestion.checkpoint_history
+        where run_id=:run and partition_key=:pk and sequence_no=:seq
+        """).param("receipt",encode(receipt)).param("run",run).param("pk",partition).param("seq",sequence)
+        .query(Boolean.class).optional();
+    if(prior.isPresent()){
+      LotJson.require(prior.get());
+      return;
+    }
+    var l=Objects.requireNonNull(lease);
+    checkLot(lot,grant,bundle,l);
+    var profile=VerticalSourceAdapter.profile(bundle);
+    startSnapshot(l,profile,LotJson.str(lot.required("scope"),"bundleRef"));
+    int offset=0,pageNumber=0;
+    for(var saved:pages){
+      int first=offset;
+      pageNumber++;
+      LotJson.require(saved.path("closed").booleanValue()==(pageNumber==pages.size())
+          && saved.required("next").isNull()==(pageNumber==pages.size()));
+      var pos=saved.required("position");
+      var header=pos.required("snapshot");
+      LotJson.require(l.scope.toString().equals(LotJson.str(header,"scopeId")) && header.path("generation").asLong()==1
+          && profile.collection().equals(LotJson.str(header,"collection")) && profile.epoch().equals(LotJson.str(header,"epoch"))
+          && profile.version().equals(LotJson.str(header,"schemaVersion")) && profile.fields().equals(LotJson.str(header,"fieldsSha256")));
+      var body=LotJson.without(header,"scopeId");
+      body.remove(List.of("generation","revisionFromTime"));
+      body.put("mode","SNAPSHOT").put("snapshotComplete",saved.path("closed").asBoolean())
+          .put("hasMore",!saved.path("closed").asBoolean()).set("next",saved.required("next"));
+      if(pos.has("resume"))body.set("resume",pos.required("resume"));
+      var items=body.putArray("items");
+      var seen=new ArrayList<String>();
+      for(;offset<saved.required("end").intValue();offset++){
+        var row=state.required("rows").required(offset);
+        var raw=Base64.getDecoder().decode(LotJson.str(row,"raw"));
+        LotJson.require(LotJson.digest(raw).equals(LotJson.str(row,"rawHash")));
+        var item=LotSource.tree(raw);
+        seen.add(LotJson.str(item,"id"));
+        items.add(item);
+      }
+      var page=new VerticalSourceAdapter.Page(body,profile.version(),profile.fields(),profile.epoch(),null);
+      LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
+      for(int ordinal=first;ordinal<offset;ordinal++)
+        lotEvent(l,state,bundle,profile,pageNumber,ordinal,ordinal-first,proof);
+    }
+    LotJson.require(offset==state.path("rows").size() && state(l).last==pages.size()
+        && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    advanceSnapshot(l);
+    LotJson.require(state(l).confirmed==pages.size());
+    db.sql("""
+        insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
+        values(:id,:run,:pk,:seq,cast(:receipt as jsonb))
+        """).param("id",UUID.randomUUID()).param("run",run).param("pk",partition).param("seq",sequence)
+        .param("receipt",encode(receipt)).update();
+    fence(l);
+    LotJson.require(java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    if(state.at("/jobs/checkpoint").has("due"))
+      LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
+    runs.inputExhausted(l.claim);
+    release(l);
+  }
+
+  // Keep the native root identity. All child proofs belong to this same position,
+  // never to synthetic extra offsets or to separately deliverable native events.
+  private void lotEvent(Lease l,JsonNode state,ExecutionBundle bundle,VerticalSourceAdapter.Profile profile,
+                        int page,int ordinal,int index,String proof){
+    var row=state.required("rows").required(ordinal);
+    LotJson.require(row.required("page").intValue()==page-1 && row.required("offset").intValue()==index
+        && row.required("ordinal").intValue()==ordinal && !row.required("items").isEmpty());
+    var item=LotSource.tree(Base64.getDecoder().decode(LotJson.str(row,"raw")));
+    String object=LotJson.str(item,"id"),digest=VerticalSourceAdapter.itemDigest(item);
+    long revision=LotSource.revision(item,profile.revisionFromTime());
+    var evidence=LotJson.obj().put("proof",proof).put("itemSha256",digest);
+    var contributions=evidence.putArray("contributions");
+    JsonNode root=null,rootJob=null;
+    for(var n:row.required("items")){
+      var msg=state.required("handoffs").required(n.intValue());
+      var payload=msg.required("payload");
+      var job=state.at("/jobs/item-"+n.intValue());
+      var part=contributions.addObject();
+      part.set("item",msg.required("item"));
+      part.set("rawReceipt",job.required("rawReceipt"));
+      part.set("definitive",job.required("definitive"));
+      part.set("receipt",job.required("receipt"));
+      var occurrence=payload.required("lotOccurrence");
+      LotJson.require(occurrence.required("ordinal").intValue()==ordinal
+          && Long.toString(revision).equals(payload.at("/sourceIdentity/sourceRevision").textValue()));
+      if("record".equals(LotJson.str(occurrence,"node")) && occurrence.required("step").intValue()==0){
+        LotJson.require(root==null && object.equals(payload.at("/sourceIdentity/sourceObjectId").textValue()));
+        root=payload;
+        rootJob=job;
+      }
+    }
+    LotJson.require(root!=null);
+    UUID attempt=UUID.randomUUID(),run=l.claim.runId(),lineage=UUID.fromString(LotJson.str(root,"lineageId"));
+    String handoff=LotJson.str(root,"handoffId"),outcome=LotJson.str(rootJob.required("definitive"),"outcome");
+    String publication=CanonicalRecordPipeline.bundleRef(bundle);
+    db.sql("""
+        insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state)
+        values(:id,:r,:o,:n,:adapter,:version,'SUCCEEDED')
+        """).param("id",attempt).param("r",run).param("o",object).param("n",runs.nextAttemptNumber(l.claim,object))
+        .param("adapter",VerticalSourceAdapter.ID).param("version",bundle.bundleVersion()).update();
+    db.sql("""
+        insert into ouf_ingestion.ing_lineage(lineage_id,run_id,attempt_id,source_object_id,bundle_ref,adapter_ref,evidence_json)
+        values(:id,:r,:a,:o,:b,:adapter,cast(:proof as jsonb))
+        """).param("id",lineage).param("r",run).param("a",attempt).param("o",object).param("b",publication)
+        .param("adapter",PublishedActivation.text(bundle.configuration(),"adapterProfileRef")).param("proof",encode(evidence)).update();
+    db.sql("""
+        insert into ouf_ingestion.api_event(handoff_id,scope_id,source_object_id,revision,publication_ref,
+          rendered_schema,item_sha256,lineage_id,first_envelope,retain_until,delta_rev4,outcome,rev4_outcome,terminal_decision_ref)
+        values(:h,:s,:o,:rev,:pub,:v,:digest,:l,cast(:body as jsonb),clock_timestamp()+:keep*interval '1 second',true,
+          case when :result='REVISION_ADVANCED' then 'RETIRED' else :result end,
+          case when :result='REVISION_ADVANCED' then :result end,:terminal)
+        """).param("h",handoff).param("s",l.scope).param("o",object).param("rev",revision)
+        .param("pub","rev4:"+handoff).param("v",profile.version()).param("digest",digest).param("l",lineage)
+        .param("body",encode(root)).param("keep",RetryPolicy.seconds(profile.retention())).param("result",outcome)
+        .param("terminal",rootJob.at("/definitive/conclusion/decisionRef").textValue()).update();
+    db.sql("""
+        insert into ouf_ingestion.api_delivery(handoff_id,local_id,run_id,owner_run,sequence_no,receipt_ref)
+        values(:h,:id,:r,:r,:n,:ack)
+        """).param("h",handoff).param("id",UUID.randomUUID()).param("r",run).param("n",ordinal+1)
+        .param("ack",LotJson.str(rootJob,"receipt")).update();
+    db.sql("""
+        insert into ouf_ingestion.api_occurrence(scope_id,page_no,item_index,original_handoff,
+          item_sha256,rejected,occurrence_lineage_id,acquired_at)
+        values(:s,:n,:i,:h,:digest,false,:l,cast(:at as timestamptz))
+        """).param("s",l.scope).param("n",page).param("i",index).param("h",handoff).param("digest",digest)
+        .param("l",lineage).param("at",LotJson.str(root,"acquiredAt")).update();
+    LotJson.require(db.sql("""
+        update ouf_ingestion.api_page set next_index=next_index+1 where scope_id=:s and run_id=:r
+          and page_no=:n and next_index=:i and snapshot_generation=1 and position_mode='SNAPSHOT'
+          and not cancelled and quarantine_id is null
+        """).param("s",l.scope).param("r",run).param("n",page).param("i",index).update()==1);
+  }
+
   @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
     fence(l);
     var state=state(l);
@@ -1059,6 +1287,10 @@ public class VerticalCursorRepository {
   }
   @Transactional public boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile,List<String> seen){
+    return stageSnapshot(l,snapshot,page,profile,seen,false);
+  }
+  private boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile,List<String> seen,boolean journaled){
     fence(l);
     Snapshot current=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
     if(!snapshot.equals(current) || !"READING".equals(snapshot.state))throw lost();
@@ -1070,7 +1302,7 @@ public class VerticalCursorRepository {
         || snapshot.id!=null && (!snapshot.id.equals(id) || !snapshot.at.equals(at)))
       throw VerticalSourceAdapter.badPage();
     if(next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
-    if(!readSucceeded(l))return false;
+    if(!journaled && !readSucceeded(l))return false;
     var s=state(l);
     insertPage(l,s.last+1,snapshot.cursor,next,page,snapshot.publication,"SNAPSHOT",snapshot.generation);
     if(snapshot.id==null)db.sql("""

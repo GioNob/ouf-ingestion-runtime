@@ -75,7 +75,17 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  }
  private PublishedActivation active(String source){return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
  com.fasterxml.jackson.databind.JsonNode mappingDocument(String path,LotCredentials credentials,String scope){
-   return LotJson.JSON.valueToTree(exchange(path,null,200,MAX_CONFIGURATION_RESPONSE_BYTES,credentials,scope));
+   int limit=MAX_CONFIGURATION_RESPONSE_BYTES;
+   if(scope.endsWith(".ingestion-decision.read")){
+     String owner=switch(scope){
+       case "ouf.onboarding.ingestion-decision.read" -> "onboarding";
+       case "ouf.authorization.ingestion-decision.read" -> "authorization";
+       default -> throw LotJson.invalid();
+     };
+     LotJson.require(path.matches("/api/internal/v1/"+owner+"/ingestion-decision[?]scopeHash=[a-f0-9]{64}"));
+     limit=4096;
+   }
+   return LotJson.JSON.valueToTree(exchange(path,null,200,limit,credentials,scope));
  }
  PublishedActivation mappingPublication(com.fasterxml.jackson.databind.JsonNode document){
    return decode(json.convertValue(document,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));

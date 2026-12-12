@@ -10,7 +10,7 @@ final class LotHandoff {
   record Native(String idempotencyKey,String handoffId,UUID lineageId,String ingestionId,
                 String sourceObjectId,String rawObjectRef,String rawHash,String acquiredAt,
                 String operation,JsonNode contractRefs,JsonNode changeRepresentation,
-                JsonNode apiObservation,JsonNode labels,JsonNode identityMetadata,String occurrenceRef) {}
+                JsonNode apiObservation,JsonNode labels,JsonNode identityMetadata,String occurrenceRef,JsonNode rawReceipt) {}
   record Entry(String idempotencyKey,ObjectNode message,String occurrenceRef){}
   private LotHandoff(){}
 

@@ -4,39 +4,30 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
-import it.comune.trieste.ouf.authorization.*;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
-import java.security.cert.X509Certificate;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.iam.enabled"},havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 @RequestMapping("/api/internal/v1/ingestion")
 final class MappingApi {
   private final MappingInstallation installation;
-  MappingApi(MappingInstallation installation){this.installation=installation;}
-
+  private final MappingServiceIdentity identity;
+  MappingApi(MappingInstallation installation,MappingServiceIdentity identity){
+    this.installation=installation;this.identity=identity;
+  }
   private static JsonNode body(HttpServletRequest request)throws IOException{
     var bytes=request.getInputStream().readNBytes(2097153);
     require(bytes.length<=2097152 && request.getQueryString()==null);
     return parse(bytes);
   }
   private JsonNode authorize(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attributes){
-    var owner=OwnerAuthorization.bind(request);
-    var principal=owner.principal();
-    if(principal.actorType()!=PrincipalContext.ActorType.SERVICE)throw new SecurityException();
-    var chain=(X509Certificate[])request.getAttribute("jakarta.servlet.request.X509Certificate");
-    if(!request.isSecure() || chain==null || chain.length==0)throw new SecurityException();
-    var grant=installation.authority.valid(scope);
-    try{
-      chain[0].checkValidity();
-      MappingAuthority.service(scope,grant,principal.tenantId(),principal.servicePrincipalId(),principal.scopes(),
-          digest(chain[0].getEncoded()),capability);
-    }catch(java.security.cert.CertificateException invalid){throw new SecurityException();}
-    owner.require(capability,new ResourceContext("source",str(scope,"sourceId"),principal.tenantId(),null,attributes));
+    identity.verify(request,scope,capability,attributes,false);
+    var grant=capability.equals(MappingAuthority.CHECK)?installation.authority.preventive(scope):installation.authority.valid(scope);
+    MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
     return grant;
   }
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
@@ -72,7 +63,7 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure){
-    boolean transientFailure=failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+    boolean transientFailure=failure instanceof LotRuntime.Transient || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
     return ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore())
         .body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }

@@ -16,7 +16,11 @@ final class MappingAuthority {
   private final LotJournal journal;
   private final Clock clock;
   private final String tenant;
-  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant){
+  private final MappingDecisions decisions;
+  final MappingWithdrawals withdrawals;
+  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,String ingestionReader,String udpReader,MappingDecisions.Reader reader){
+    decisions=new MappingDecisions(reader,clock,journal);
+    withdrawals=new MappingWithdrawals(journal,clock,tenant,ingestionReader,udpReader);
     require(directory.isAbsolute() && Files.isDirectory(directory) && !tenant.isBlank());
     this.directory=directory;this.journal=journal;this.clock=clock;this.tenant=tenant;
   }
@@ -35,14 +39,66 @@ final class MappingAuthority {
   JsonNode command(Path path){
     var command=load(path);
     require(path.getFileName().toString().equals(h(command.required("lot")).substring(7)+".activation"));
+    if(command.has("renewal"))exactFields(command,"lot","operation","renewal");
+    else exactFields(command,"lot");
     return command;
+  }
+  void confirmCommand(JsonNode command){
+    var lot=command.required("lot");
+    var grant=run(lot,LotRuntime.READ);
+    require(h(command).equals(str(grant,"commandHash")));
+    if(!command.has("renewal") && LotFeed.position(lot.required("sequenceNo"))==1){
+      journal.control(lot.required("scope"),s->{
+        require(!s.has("revoked") && (!s.has("initialLot") || str(s,"initialLot").equals(h(lot))));
+        s.put("initialLot",h(lot));
+        return null;
+      });
+    }
+  }
+  JsonNode preventive(JsonNode scope){
+    require(tenant.equals(str(scope,"tenant")));
+    var proof=load(directory.resolve(h(scope).substring(7)+".preflight"));
+    exactFields(proof,"scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash","generation",
+        "reserved","policyVerified","historyVerified","newPractice","candidateHash","evidenceHash",
+        "onboardingClient","gatewayCertificateSha256");
+    var until=Instant.parse(str(proof,"expiresAt"));
+    require(scope.equals(proof.required("scope")) && proof.path("reserved").booleanValue()
+        && proof.path("policyVerified").booleanValue() && proof.path("historyVerified").booleanValue()
+        && proof.path("newPractice").booleanValue() && clock.instant().isBefore(until)
+        && !until.isAfter(clock.instant().plusSeconds(86400))
+        && !Instant.parse(str(proof,"attestationExpiresAt")).isAfter(until)
+        && journal.control(scope,s->!s.has("revoked")));
+    withdrawals.check(scope,LotFeed.position(proof.required("withdrawalSequence")));
+    return proof;
   }
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));
     require(scope.equals(grant.required("scope")));
-    return journal.control(scope,state->{
+    exactFields(grant.required("events"),"ONBOARDING","AUTHORIZATION");
+    var keys=Set.of("scope","expiresAt","newPractice","policyVerified","historyVerified","reserved","generation",
+        "bundleHash","candidateHash","evidenceHash","attestationExpiresAt","onboardingClient","gatewayCertificateSha256",
+        "events","withdrawalSequence","publicationId","attestationRefs","udpInstalled","lot","capabilities","sourceCapability",
+        "lakeCapability","listChanges","scopeId","snapshotGeneration","reviewLots","reviewFields","recovery","fileProof",
+        "commandHash");
+    grant.fieldNames().forEachRemaining(k->require(keys.contains(k)));
+    long sourceSequence=LotFeed.position(grant.required("withdrawalSequence"));
+    withdrawals.check(scope,sourceSequence);
+    require(journal.control(scope,state->!state.has("revoked")));
+    decisions.check(grant);
+    // Keep an authenticated denial even when its positive predecessor is missing.
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      for(var e:grant.required("events").required(owner)){
+        if(e.path("revoked").booleanValue() && scope.equals(e.path("scope"))){
+          journal.control(scope,state->{state.put("revoked",true).put("denial",h(e));return null;});
+          throw invalid();
+        }
+      }
+    }
+    withdrawals.check(scope,sourceSequence,grant);
+    var result=journal.control(scope,state->{
       var history=state.withObject("/events");
+      boolean progressed=false;
       for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
         var events=grant.required("events").required(owner);
         require(events.isArray() && !events.isEmpty());
@@ -52,6 +108,7 @@ final class MappingAuthority {
         long version=0;
         for(int i=0;i<events.size();i++){
           var e=events.get(i);
+          exactFields(e,"eventId","scope","tenant","sourceId","sequence","version","effectiveAt","revoked");
           require(ids.add(str(e,"eventId")) && scope.equals(e.required("scope"))
               && tenant.equals(str(e,"tenant")) && str(scope,"sourceId").equals(str(e,"sourceId"))
               && LotFeed.position(e.required("sequence"))==i+1
@@ -60,12 +117,17 @@ final class MappingAuthority {
               && e.path("revoked").isBoolean());
           version=e.path("version").longValue();
           if(i<saved.size())require(h(e).equals(saved.get(i).textValue()));
-          else saved.add(h(e));
-          if(e.path("revoked").booleanValue())state.put("revoked",true);
+          else {saved.add(h(e));progressed=true;}
         }
       }
+      String hash=h(grant);
+      require(progressed || !state.has("grantHash") || hash.equals(str(state,"grantHash")));
+      state.put("grantHash",hash);
       return state.has("revoked")?null:grant;
     });
+    require(result!=null);
+    withdrawals.check(scope,sourceSequence,grant);
+    return result;
   }
   JsonNode valid(JsonNode scope){
     var g=current(scope);
@@ -76,13 +138,30 @@ final class MappingAuthority {
   }
   JsonNode run(JsonNode lot,String capability){
     var g=valid(lot.required("scope"));
+    // Both live producers attest H(grant), including U's installation state and these exact bindings.
     require(g.path("udpInstalled").booleanValue() && lot.equals(g.required("lot"))
+        && !uuid(g,"publicationId").equals(new UUID(0,0).toString())
+        && str(g.required("attestationRefs"),"INGESTION_RUNTIME").equals("ingestion:"+str(g,"candidateHash").substring(7))
+        && !str(g.required("attestationRefs"),"UDP").equals(str(g.required("attestationRefs"),"INGESTION_RUNTIME"))
         && str(lot,"bundleHash").equals(str(g,"bundleHash"))
         && has(g.required("capabilities"),TextNode.valueOf(capability)));
     return g;
   }
+  void commit(JsonNode grant,Runnable publish){
+    var scope=grant.required("scope");
+    journal.control(scope,state->{
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
+          && clock.instant().isBefore(Instant.parse(str(state.required("installed"),"expiresAt")))
+          && clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
+      withdrawals.fenced(grant,publish);
+      return null;
+    });
+  }
   void installed(JsonNode lot,JsonNode g){
-    var installed=journal.control(lot.required("scope"),state->state.required("installed"));
+    var installed=journal.control(lot.required("scope"),state->{
+      require(!state.has("revoked") && h(g).equals(str(state,"grantHash")));
+      return state.required("installed");
+    });
     String id=uuid(installed,"publicationId");
     require(clock.instant().isBefore(Instant.parse(str(installed,"expiresAt")))
         && (!g.has("publicationId") || id.equals(str(g,"publicationId")))
@@ -175,6 +254,7 @@ final class MappingAuthority {
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
     var list=doc.required("attestations");
+    exactFields(grant.required("attestationRefs"),"INGESTION_RUNTIME","UDP");
     require(list.isArray() && list.size()==2);
     var consumers=new HashSet<String>();
     Instant until=Instant.MAX;

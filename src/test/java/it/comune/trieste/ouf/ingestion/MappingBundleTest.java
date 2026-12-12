@@ -5,6 +5,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 final class MappingBundleTest {
+  @Test void boundaries()throws Exception{
+    MappingBoundary.main(new String[0]);
+  }
+  @Test void parity()throws Exception{
+    LotParity.main(new String[0]);
+  }
   @Test void contractVectors()throws Exception{
     LotVectors.main(new String[0]);
   }
@@ -13,6 +19,7 @@ final class MappingBundleTest {
   }
   @Test void exchange(@TempDir Path directory)throws Exception{
     MappingExchange.raw();
+    MappingExchange.controls(java.nio.file.Files.createDirectory(directory.resolve("inbox")));
     MappingExchange.authority(directory);
   }
   @Test void activation(@TempDir Path directory)throws Exception{

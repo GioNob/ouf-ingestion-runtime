@@ -1,0 +1,195 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.charset.StandardCharsets;
+import java.time.*;
+import java.util.*;
+
+/** Recipient inbox. An ACK proves durable reception, never permission to use a stream. */
+final class MappingWithdrawals {
+  static final class Collision extends IllegalArgumentException {}
+  private final LotJournal store;
+  private final Clock clock;
+  private final String tenant,reader,udp;
+
+  MappingWithdrawals(LotJournal store,Clock clock,String tenant,String reader,String udp){
+    require(!tenant.isBlank() && !reader.isBlank() && !udp.isBlank() && !reader.equals(udp));
+    this.store=store;this.clock=clock;this.tenant=tenant;this.reader=reader;this.udp=udp;
+  }
+  private String source(JsonNode e){
+    return h(arr().add(str(e,"tenant")).add(str(e,"sourceId")));
+  }
+  private boolean legacyBlocked(JsonNode root,JsonNode scope){
+    return root.path("legacyBlocked").has(h(arr().add("V61").add(tenant).add(str(scope,"sourceId"))).substring(7));
+  }
+  private static String uuid(JsonNode e,String field){
+    String id=str(e,field);
+    require(UUID.fromString(id).toString().equals(id));
+    return id;
+  }
+  private String readerOf(JsonNode e){
+    String scope=str(e,"scope"),bundle=str(e,"bundleRef");
+    if("ONBOARDING".equals(str(e,"producer"))){
+      require("PUBLISH".equals(str(e,"operation")) && scope.equals("PUBLISH:"+bundle));
+      return reader;
+    }
+    var parts=parse(scope.getBytes(StandardCharsets.UTF_8));
+    require("AUTHORIZATION".equals(str(e,"producer")) && "MAPPING_READ".equals(str(e,"operation"))
+        && parts.isArray() && parts.size()==3 && parts.get(0).equals(e.required("operation"))
+        && parts.get(1).equals(e.required("bundleRef")) && Set.of(reader,udp).contains(parts.get(2).asText())
+        && parts.get(2).isTextual());
+    return parts.get(2).textValue();
+  }
+  private void validate(JsonNode e,String owner,boolean decision){
+    require(e.isObject() && e.size()==(decision?16:7) && LotFeed.position(e.required("sequence"))>0);
+    uuid(e,"version");
+    str(e,"bundleRef");
+    Instant at=Instant.parse(str(e,"effectiveAt"));
+    if(!decision){require("ONBOARDING".equals(owner));return;}
+    require(owner.equals(str(e,"producer")) && e.path("allowed").isBoolean()
+        && LotFeed.position(e.required("authorityVersion"))>0 && LotFeed.position(e.required("configRevision"))>0);
+    LotFeed.position(e.required("withdrawalHead"));
+    str(e,"decisionRef");
+    readerOf(e);
+    Instant until=Instant.parse(str(e,"freshUntil"));
+    if(e.path("allowed").booleanValue())require(until.isAfter(at) && !until.isAfter(at.plusSeconds(86400)));
+  }
+  JsonNode receive(JsonNode event,String key){return exchange("ONBOARDING",false,false,event,key);}
+  JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key){
+    String id=uuid(body,"eventId"),src=source(body);
+    require(id.equals(key) && tenant.equals(str(body,"tenant")) && Set.of("ONBOARDING","AUTHORIZATION").contains(owner));
+    if(lookup)require(body.isObject() && body.size()==4 && str(body,"bodyHash").matches("sha256:[0-9a-f]{64}"));
+    else validate(body,owner,decision);
+    String hash=lookup?str(body,"bodyHash"):h(body);
+    JsonNode reply=store.inbox(root->{
+      var events=root.withObject("/"+owner);
+      var conflicts=root.withObject("/conflicts");
+      var saved=events.get(id);
+      if(saved!=null && (!hash.equals(h(saved)) || !source(saved).equals(src) || decision!=saved.has("producer"))){
+        conflicts.put(src,hash).put(source(saved),h(saved));
+        root.withObject("/collisions").set(hash,body.deepCopy());
+        return null;
+      }
+      if(lookup && (conflicts.has(src) || legacyBlocked(root,body)))return null;
+      if(saved==null && lookup){
+        // A missing event in an incomplete stream is not evidence of absence.
+        var counts=new HashMap<String,Long>();
+        var heads=new HashMap<String,Long>();
+        long withdrawalHead=0;
+        for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
+          for(var prior:root.path(producer)){
+            if(!source(prior).equals(src))continue;
+            String stream=prior.path("scope").asText("V61");
+            counts.merge(stream,1L,Long::sum);
+            heads.merge(stream,LotFeed.position(prior.required("sequence")),Math::max);
+            withdrawalHead=Math.max(withdrawalHead,prior.path("withdrawalHead").asLong());
+          }
+        }
+        require(counts.equals(heads) && counts.getOrDefault("V61",0L)>=withdrawalHead);
+        return obj().put("status","ABSENT").put("eventId",id).put("bodyHash",hash);
+      }
+      if(saved==null){
+        for(var prior:events){
+          if(!source(prior).equals(src) || !prior.path("scope").equals(body.path("scope")))continue;
+          int order=Long.compare(body.path("sequence").longValue(),prior.path("sequence").longValue());
+          if(order==0 || decision && (order!=Long.compare(body.path("authorityVersion").longValue(),
+              prior.path("authorityVersion").longValue()) || order*Long.compare(body.path("withdrawalHead").longValue(),
+              prior.path("withdrawalHead").longValue())<0)){
+            conflicts.put(src,hash);
+            root.withObject("/collisions").set(hash,body.deepCopy());
+            return null;
+          }
+        }
+        events.set(id,body.deepCopy());
+      }
+      if(conflicts.has(src) || legacyBlocked(root,body))return null;
+      return obj().put("eventId",id).put("bodyHash",hash).put("receiptRef","ingestion:"+hash.substring(7))
+          .put("duplicate",saved!=null);
+    });
+    if(reply==null)throw new Collision();
+    return reply;
+  }
+  void check(JsonNode scope,long expected){check(scope,expected,null);}
+  void check(JsonNode scope,long expected,JsonNode grant){
+    check(scope,expected,grant,()->{});
+  }
+  void fenced(JsonNode grant,Runnable commit){
+    check(grant.required("scope"),LotFeed.position(grant.required("withdrawalSequence")),grant,commit);
+  }
+  private void check(JsonNode scope,long expected,JsonNode grant,Runnable commit){
+    String src=source(scope),bundle=str(scope,"bundleRef");
+    require(tenant.equals(str(scope,"tenant")));
+    store.inbox(root->{
+      require(!root.path("conflicts").has(src) && !legacyBlocked(root,scope));
+      long head=expected;
+      var withdrawals=new TreeMap<Long,JsonNode>();
+      var streams=new HashMap<String,TreeMap<Long,JsonNode>>();
+      var counts=new HashMap<String,Long>();
+      var heads=new HashMap<String,Long>();
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+        for(var e:root.path(owner)){
+          if(!source(e).equals(src))continue;
+          long seq=LotFeed.position(e.required("sequence"));
+          if(!e.has("producer")){
+            require(!str(e,"bundleRef").equals(bundle));
+            withdrawals.put(seq,e);
+            continue;
+          }
+          if(owner.equals("ONBOARDING"))head=Math.max(head,LotFeed.position(e.required("withdrawalHead")));
+          if(!reader.equals(readerOf(e)))continue;
+          String streamKey=str(e,"scope");
+          counts.merge(streamKey,1L,Long::sum);
+          heads.merge(streamKey,seq,Math::max);
+          if(!str(e,"bundleRef").equals(bundle))continue;
+          require(e.path("allowed").booleanValue());
+          head=Math.max(head,LotFeed.position(e.required("withdrawalHead")));
+          var stream=streams.computeIfAbsent(owner,k->new TreeMap<>());
+          require(stream.isEmpty() || str(e,"scope").equals(str(stream.firstEntry().getValue(),"scope")));
+          stream.put(seq,e);
+        }
+      }
+      require(counts.equals(heads));
+      require(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
+      for(var stream:streams.values())require(stream.lastKey()==stream.size());
+      if(grant!=null)project(grant,streams);
+      commit.run();
+      return null;
+    });
+  }
+  private void project(JsonNode grant,Map<String,TreeMap<Long,JsonNode>> streams){
+    JsonNode revision=null,version=null;
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var events=grant.required("events").required(owner);
+      var stream=streams.get(owner);
+      require(stream!=null && events.isArray() && events.size()==stream.size());
+      long head=0;
+      for(int i=0;i<events.size();i++){
+        var wire=stream.get(i+1L);
+        var event=events.get(i);
+        for(String k:List.of("eventId","sequence","tenant","sourceId","effectiveAt"))
+          require(wire.required(k).equals(event.required(k)));
+        require(wire.required("authorityVersion").equals(event.required("version"))
+            && !event.path("revoked").asBoolean(true) && LotFeed.position(wire.required("withdrawalHead"))>=head);
+        head=LotFeed.position(wire.required("withdrawalHead"));
+        if(revision==null){revision=wire.required("configRevision");version=wire.required("version");}
+        require(revision.equals(wire.required("configRevision")) && version.equals(wire.required("version")));
+      }
+      var last=stream.lastEntry().getValue();
+      var until=Instant.parse(str(last,"freshUntil"));
+      require(!clock.instant().isBefore(Instant.parse(str(last,"effectiveAt"))) && clock.instant().isBefore(until)
+          && !Instant.parse(str(grant,"expiresAt")).isAfter(until)
+          && LotFeed.position(grant.required("withdrawalSequence"))>=head);
+    }
+  }
+  void binding(JsonNode scope,JsonNode doc){
+    store.inbox(root->{
+      for(var e:root.path("ONBOARDING")){
+        if(e.has("producer") && source(e).equals(source(scope)) && e.required("bundleRef").equals(scope.required("bundleRef")))
+          require(e.required("configRevision").equals(doc.required("configRevision"))
+              && e.required("version").equals(doc.required("onboardingVersionId")));
+      }
+      return null;
+    });
+  }
+}
