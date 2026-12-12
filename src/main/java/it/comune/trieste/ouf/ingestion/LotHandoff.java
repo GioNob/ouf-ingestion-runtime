@@ -1,0 +1,97 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.*;
+
+/** Technical values supplied by the approved channel, independently for each autonomous contribution. */
+final class LotHandoff {
+  record Native(String idempotencyKey,String handoffId,UUID lineageId,String ingestionId,
+                String sourceObjectId,String rawObjectRef,String rawHash,String acquiredAt,
+                String operation,JsonNode contractRefs,JsonNode changeRepresentation,
+                JsonNode apiObservation,JsonNode labels,JsonNode identityMetadata,String occurrenceRef) {}
+  record Entry(String idempotencyKey,ObjectNode message,String occurrenceRef){}
+  private LotHandoff(){}
+
+  static ObjectNode occurrence(JsonNode row,JsonNode contribution){
+    var p=contribution.required("projection");
+    var o=obj().put("ordinal",row.required("ordinal").intValue()).put("group",str(row,"group"));
+    o.set("indices",contribution.required("index"));
+    return o.put("node",str(p,"node")).put("step",p.required("step").intValue());
+  }
+  static String key(JsonNode lot,JsonNode unit,JsonNode occurrence){
+    var ref=h(arr().add(lot).add(unit).add(occurrence.required("group")).add(occurrence.required("ordinal")));
+    return h(arr().add(ref).add(occurrence.required("node")).add(occurrence.required("step")).add(occurrence.required("indices")));
+  }
+
+  static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
+    require(n.rawHash.equals(str(row,"rawHash")) && !n.rawObjectRef.isBlank() && !n.idempotencyKey.isBlank()
+        && !n.handoffId.isBlank() && !n.sourceObjectId.isBlank() && n.labels.isArray() && !n.labels.isEmpty());
+    var scope=lot.required("scope");
+    var projection=contribution.required("projection");
+    var type=str(projection,"typeCode");
+    var refs=n.contractRefs;
+    require(str(refs,"bundleRef").equals(str(scope,"bundleRef"))
+        && str(refs,"sourceSchemaRef").equals(plan.bundle.at("/source/sourceSchemaRef").asText())
+        && str(refs,"authorityPolicyRef").equals(str(plan.bundle,"authorityPolicyRef")));
+    var labels=new HashSet<String>();
+    for(var label:n.labels){
+      String name=str(label,"labelId");
+      require(Set.of("OPEN","ANONYMOUS").contains(name));
+      labels.add(name);
+    }
+    for(var l:plan.fields.values())require(labels.contains(str(l,"dataAccessLabel")));
+    var change=(ObjectNode)n.changeRepresentation.deepCopy();
+    String mode=str(change,"mode");
+    require(mode.equals(str(plan.bundle,"changeRepresentationProfile")));
+    require("FULL_SNAPSHOT".equals(mode));
+    var payload=obj().put("handoffId",n.handoffId).put("lineageId",n.lineageId.toString())
+        .put("ingestionRunId",str(lot,"ingestionRunId")).put("ingestionId",n.ingestionId)
+        .put("operation",n.operation).put("rawObjectRef",n.rawObjectRef).put("acquiredAt",n.acquiredAt)
+        .put("publicationRef",str(scope,"bundleRef"));
+    payload.set("lotOccurrence",occurrence(row,contribution));
+    var identity=payload.putObject("sourceIdentity");
+    identity.setAll((ObjectNode)n.identityMetadata);
+    identity.put("sourceId",str(scope,"sourceId")).put("typeCode",type).put("sourceObjectId",n.sourceObjectId);
+    payload.set("contractRefs",refs);
+    payload.set("dataAccessLabels",n.labels);
+    payload.set("changeRepresentation",change);
+    if(n.apiObservation!=null)payload.set("apiObservation",n.apiObservation);
+    var values=obj();
+    var node=str(projection,"node");
+    for(var cell:row.path("cells")){
+      String field=str(cell,"field");
+      var leaf=plan.fields.get(field);
+      if(!node.equals(str(leaf.path("target"),"node")) || !cell.path("index").equals(contribution.path("index")))continue;
+      if(plan.nodes.containsKey(node) && projection.path("step").intValue()!=plan.nodes.get(node).path("path").size())continue;
+      ((ObjectNode)cell).put("lineageId",n.lineageId.toString());
+      if(!"UPSERT".equals(n.operation))continue;
+      String property=str(leaf.path("target"),"propertyIri");
+      if(cell.hasNonNull("value")){
+        require(!values.has(property));
+        if(leaf.has("nativeList"))values.put(property,CellWhitespace.trim(str(cell,"original")));
+        else values.set(property,cell.get("value"));
+      }
+    }
+    boolean upsert="UPSERT".equals(n.operation);
+    var curated=upsert?values:obj().put("operation",n.operation).put("sourceObjectId",n.sourceObjectId);
+    if(!upsert && identity.hasNonNull("sourceRevision"))curated.set("sourceRevision",identity.get("sourceRevision"));
+    String contentHash;
+    try{contentHash=digest(JSON.writeValueAsBytes(parse(canonical(curated))));}
+    catch(java.io.IOException malformed){throw invalid();}
+    if(upsert){
+      payload.set("canonicalPayload",values);
+      change.put("canonicalContentHash",contentHash);
+    }
+    payload.put("contentHash",contentHash);
+    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",payload);
+    var envelope=obj().put("contract","ouf.lot-handoff.v1");
+    envelope.set("lot",lot);
+    envelope.set("payload",payload);
+    envelope.putObject("item").put("handoffId",n.handoffId).put("lineageId",n.lineageId.toString())
+        .put("typeCode",type).put("sourceObjectId",n.sourceObjectId).put("payloadHash",h(payload));
+    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",envelope);
+    return new Entry(n.idempotencyKey,envelope,n.occurrenceRef);
+  }
+}

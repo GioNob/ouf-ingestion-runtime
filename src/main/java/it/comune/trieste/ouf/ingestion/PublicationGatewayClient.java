@@ -74,6 +74,18 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   preflight(published.execution());
  }
  private PublishedActivation active(String source){return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
+ com.fasterxml.jackson.databind.JsonNode mappingDocument(String path,LotCredentials credentials,String scope){
+   return LotJson.JSON.valueToTree(exchange(path,null,200,MAX_CONFIGURATION_RESPONSE_BYTES,credentials,scope));
+ }
+ PublishedActivation mappingPublication(com.fasterxml.jackson.databind.JsonNode document){
+   return decode(json.convertValue(document,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
+ }
+ void mappingPins(ExecutionBundle nativeBundle){
+   var bindings=PublishedActivation.map(nativeBundle.configuration(),"publishedBundle").get("semanticReferenceBindings");
+   if(!(bindings instanceof List<?> pins) || pins.isEmpty())throw LotJson.invalid();
+   ValuePins.embedded(pins);
+   references.verify(pins,(Collection<?>)nativeBundle.configuration().get("pinnedReferences"),Resolution.PREPARATION);
+ }
  @Override public void preflight(Collection<String> refs){throw new IllegalArgumentException("ING_EXACT_SEMANTIC_BINDINGS_REQUIRED");}
  @Override public ExecutionBundle loadHistoricalAndVerify(String source,String reference){
   if(reference==null||reference.isBlank()||reference.length()>2048)throw new IllegalArgumentException("ING_HISTORICAL_REFERENCE_REQUIRED");
@@ -122,11 +134,14 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  private Map<String,Object> getConfiguration(String path){return exchange(path,null,200,MAX_CONFIGURATION_RESPONSE_BYTES);}
  private Map<String,Object> exchange(String path,Object body,int expected){return exchange(path,body,expected,MAX_RESPONSE_BYTES);}
  @SuppressWarnings("unchecked") private Map<String,Object> exchange(String path,Object body,int expected,int maxResponseBytes){
+  return exchange(path,body,expected,maxResponseBytes,null,null);
+ }
+ private Map<String,Object> exchange(String path,Object body,int expected,int maxResponseBytes,LotCredentials credentials,String scope){
   boolean batch=path.equals(ReferenceBatch.PATH);
   boolean semantic=batch || path.startsWith("/api/semantic/v1/references:resolve?");
   GatewayPacing.Lane lane=semantic?pacing.references:null;
   if(lane!=null)lane.acquireForRead();
-  try{String token=WorkloadTokenFile.read(tokenFile);
+  try{String token=WorkloadTokenFile.read(credentials==null?tokenFile:credentials.token(gateway,scope));
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
@@ -134,8 +149,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw new PublicationResponseTooLarge();
+     if(credentials!=null && !(failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof ConnectException))
+       throw LotJson.invalid();
      String code=failed.getCause() instanceof HttpTimeoutException?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
      throw new RuntimePorts.GatewayFailure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(InterruptedException cancelled){pending.cancel(true);throw cancelled;}
+   if(credentials!=null)credentials.verify(response);
    int status=response.statusCode();
    boolean retry=Set.of(429,502,503,504).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
