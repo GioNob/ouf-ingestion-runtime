@@ -75,6 +75,120 @@ final class MappingExchange {
     rows.remove(2);
     rejects(()->LotDistinct.resolve(command,state,Set.of("/tono","/nome")));
   }
+  private static JsonNode vector(String name,String pin)throws Exception{
+    String input=System.getenv("OUF_EXCHANGE_VECTORS");
+    try(var in=input==null?MappingExchange.class.getResourceAsStream("/exchange42/"+name+".json"):
+        Files.newInputStream(Path.of(input,name+".json"))){
+      var value=parse(in.readAllBytes());
+      check(h(value).equals("sha256:"+pin));
+      return value;
+    }
+  }
+  static void controls(Path dir)throws Exception{
+    var w=vector("withdrawals","1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6");
+    var g=vector("row-model-exchange","f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d");
+    var b=vector("ths-api","7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6");
+    var l=vector("lot-control","edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1");
+    var grant=w.at("/ingestionCheck/grant");
+    var scope=grant.required("scope");
+    var candidate=(ObjectNode)b.deepCopy();
+    candidate.withObject("/evidence").remove("attestations");
+    check(h(candidate).equals(g.at("/preflight/candidateHash").asText()));
+    var archive=MappingAuthority.candidateArchive(candidate,grant);
+    var plan=new MappingPlan(candidate.required("mapping"),archive);
+    rejects(()->MappingInstallation.checkNative(candidate.required("publication"),plan));
+    var store=new LotJournal(dir,2000000);
+    var clock=java.time.Clock.fixed(java.time.Instant.parse(str(w,"clock")),java.time.ZoneOffset.UTC);
+    MappingDecisions.Reader answers=(owner,key)->w.at("/ingestionCheck/answers/"+("ONBOARDING".equals(owner)?0:1));
+    var authority=new MappingAuthority(dir,store,clock,str(scope,"tenant"),"synthetic-i","synthetic-u",answers);
+    var inbox=authority.withdrawals;
+    Files.write(dir.resolve(h(scope).substring(7)+".json"),canonical(grant));
+    for(int i:List.of(0,2,1)){
+      var event=w.at("/decisions/"+i+"/body");
+      var ack=inbox.exchange(str(event,"producer"),true,false,event,str(event,"eventId"));
+      check(h(event).equals(str(ack,"bodyHash")));
+      if(i==2)rejects(()->authority.valid(scope));
+    }
+    check(grant.equals(authority.valid(scope)));
+    inbox.binding(scope,candidate.required("evidence"));
+    rejects(()->inbox.binding(scope,((ObjectNode)candidate.required("evidence").deepCopy()).put("configRevision",9)));
+    var expired=new MappingAuthority(dir,store,java.time.Clock.fixed(java.time.Instant.parse(str(grant,"expiresAt")),
+        java.time.ZoneOffset.UTC),str(scope,"tenant"),"synthetic-i","synthetic-u",answers);
+    rejects(()->expired.valid(scope));
+    var overlong=((ObjectNode)w.at("/decisions/1/body").deepCopy()).put("freshUntil","2026-01-03T00:00:00Z");
+    rejects(()->inbox.exchange("AUTHORIZATION",true,false,overlong,str(overlong,"eventId")));
+    var deny=w.at("/decisions/3/body");
+    inbox.exchange("AUTHORIZATION",true,false,deny,str(deny,"eventId"));
+    rejects(()->authority.valid(scope));
+    var gapDir=Files.createDirectory(dir.resolve("gap"));
+    var gap=new MappingWithdrawals(new LotJournal(gapDir,2000000),clock,str(scope,"tenant"),"synthetic-i","synthetic-u");
+    gap.exchange("AUTHORIZATION",true,false,deny,str(deny,"eventId"));
+    var prior=w.at("/decisions/1/body");
+    gap.exchange("AUTHORIZATION",true,false,prior,str(prior,"eventId"));
+    rejects(()->gap.check(scope,0));
+    var first=w.at("/withdrawals/0");
+    var second=w.at("/withdrawals/1/body");
+    String id=str(first.required("body"),"eventId");
+    check(inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id).equals(first.required("absent")));
+    inbox.receive(second,str(second,"eventId"));
+    rejects(()->inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id));
+    var independent=((ObjectNode)scope.deepCopy()).put("bundleRef","other");
+    rejects(()->inbox.check(independent,0));
+    check(inbox.receive(first.required("body"),id).equals(first.at("/acks/INGESTION_RUNTIME")));
+    inbox.check(independent,2);
+    rejects(()->inbox.check(independent,3));
+    check(inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id).equals(first.at("/replay/INGESTION_RUNTIME")));
+    var legacyDir=Files.createDirectory(dir.resolve("legacy"));
+    var legacy=new LotJournal(legacyDir,2000000);
+    legacy.control(arr().add("V61").add(str(scope,"tenant")).add(str(scope,"sourceId")),s->{
+      s.putObject("withdrawn").put(str(scope,"bundleRef"),id);
+      s.putObject("events").set(id,first.required("body"));
+      return null;
+    });
+    var migrated=new MappingWithdrawals(legacy,clock,str(scope,"tenant"),"synthetic-i","synthetic-u");
+    check(migrated.exchange("ONBOARDING",false,true,first.required("lookup"),id).equals(first.at("/replay/INGESTION_RUNTIME")));
+    rejects(()->migrated.check(scope,1));
+    var collision=((ObjectNode)first.required("body").deepCopy()).put("sourceId","other");
+    try{inbox.receive(collision,id);throw new AssertionError();}
+    catch(MappingWithdrawals.Collision expected){}
+    rejects(()->inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id));
+    rejects(()->inbox.check(independent,2));
+    var raw=l.required("raw");
+    var request=raw.required("request");
+    var headers=ExecutionGatewayClient.lotHeaders("/api/internal/v1/lake/objects",request,str(request,"idempotencyKey"),null);
+    check("ouf.raw-receipt.v2".equals(headers.get("X-OUF-Lake-Receipt")));
+    rejects(()->ExecutionGatewayClient.lotHeaders("/api/internal/v1/lake/objects",request,"raw:"+"a".repeat(64),null));
+    var api=l.at("/handoff/body");
+    String apiKey=str(api.required("item"),"handoffId");
+    check(ExecutionGatewayClient.lotHeaders(LotRuntime.HANDOFF,api,apiKey,null).isEmpty());
+    String fileHash=str(l.required("asset"),"fileHash");
+    rejects(()->ExecutionGatewayClient.lotHeaders(LotRuntime.HANDOFF,api,apiKey,fileHash));
+    var csv=(ObjectNode)api.deepCopy();
+    csv.withObject("/payload").remove("apiObservation");
+    String key="handoff:"+"b".repeat(64);
+    rejects(()->ExecutionGatewayClient.lotHeaders(LotRuntime.HANDOFF,csv,key,null));
+    check(ExecutionGatewayClient.lotHeaders(LotRuntime.HANDOFF,csv,key,fileHash).equals(Map.of("X-OUF-File-Hash",fileHash)));
+    byte[] original="id;omitted\n1;A\n".getBytes(StandardCharsets.UTF_8);
+    String frozen=digest(original);
+    ExecutionGatewayClient.verifyCsv(original,original.length,frozen);
+    original[original.length-2]='B';
+    rejects(()->ExecutionGatewayClient.verifyCsv(original,original.length,frozen));
+    String type=str(request,"typeCode"),hash=str(request,"contentHash");
+    LotSource.verifiedRaw(raw.required("compacted"),type,hash);
+    rejects(()->LotSource.verifiedRaw(raw.required("withoutHeader"),type,hash));
+    rejects(()->LotSource.verifiedRaw(raw.required("compacted"),type,h(obj())));
+    var state=obj();
+    state.set("lot",api.required("lot"));
+    state.putArray("handoffs").add(api);
+    state.withObject("/jobs/item-0").put("receipt",str(l.at("/handoff/ack"),"receiptRef"))
+        .set("occurrenceRef",l.at("/resolution/decisions/0/entry/occurrenceRef"));
+    var applied=l.at("/resolution/branches/2/response");
+    var entry=(ObjectNode)l.at("/resolution/feed/items/0").deepCopy();
+    check(LotFeed.terminal(state,0,entry,applied));
+    for(String k:List.of("handoff_id","source_id","ingestion_run_id","content_hash"))
+      rejects(()->LotFeed.conclusion(state,0,((ObjectNode)applied.deepCopy()).put(k,"bad")));
+    check("TERMINAL_DISCARD".equals(str(LotFeed.conclusion(state,0,l.at("/resolution/branches/1/response")),"disposition")));
+  }
   static void raw(){
     pairs();
     var p=plan("attesa");
@@ -161,7 +275,14 @@ final class MappingExchange {
         .put("sourceSchemaRef",str(doc,"sourceSchemaRef"));
     nativeBundle.withObject("/extractionProfile/runtime/udp/materialization").put("policyRef",str(doc,"authorityPolicyRef"));
     nativeBundle.withObject("/extractionProfile/projection").set("MOD",JSON.valueToTree(plan.fields.keySet()));
-    nativeBundle.putArray("dataAccessPolicies").addObject().put("label","OPEN");
+    nativeBundle.withObject("/extractionProfile/runtime/execution").put("adapterProfileRef","test:adapter")
+        .put("semanticPublicationSetRef","test:catalog");
+    var rules=nativeBundle.withObject("/extractionProfile/runtime/udp/materialization").putArray("rules");
+    for(var leaf:b.required("include"))rules.addObject().set("propertyIri",leaf.at("/target/propertyIri"));
+    var policies=nativeBundle.putArray("dataAccessPolicies");
+    policies.addObject().put("label","OPEN");
+    for(var node:b.required("nodes"))for(var edge:node.required("path"))
+      policies.addObject().put("label","OPEN").put("scope","RELATIONSHIP").set("target",edge.required("propertyIri"));
     return candidate;
   }
   private static void rejectEvidence(ObjectNode doc,ObjectNode grant,java.util.function.Consumer<ObjectNode> change){
@@ -233,11 +354,28 @@ final class MappingExchange {
     grant.set("scope",scope);
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var e=grant.withObject("/events").putArray(owner).addObject().put("sequence",1).put("version",1)
-          .put("eventId",owner).put("tenant",str(scope,"tenant")).put("sourceId",str(scope,"sourceId"))
+          .put("eventId",UUID.nameUUIDFromBytes(canonical(arr().add(scope).add(owner))).toString()).put("tenant",str(scope,"tenant")).put("sourceId",str(scope,"sourceId"))
           .put("effectiveAt","2025-12-31T23:59:00Z").put("revoked",false);
       e.set("scope",scope);
     }
     return grant;
+  }
+  static void project(MappingAuthority authority,JsonNode grant,JsonNode doc){
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      for(var e:grant.at("/events/"+owner)){
+        var d=without(e,"revoked");
+        String bundle=str(grant.required("scope"),"bundleRef");
+        boolean publish=owner.equals("ONBOARDING");
+        d.put("producer",owner).put("operation",publish?"PUBLISH":"MAPPING_READ")
+            .put("scope",publish?"PUBLISH:"+bundle:arr().add("MAPPING_READ").add(bundle).add("reader-i").toString())
+            .put("decisionRef","test:"+str(e,"eventId")).put("allowed",!e.path("revoked").asBoolean())
+            .put("freshUntil",str(grant,"expiresAt")).put("withdrawalHead",0).put("bundleRef",bundle);
+        d.set("configRevision",doc.required("configRevision"));
+        d.set("authorityVersion",e.required("version"));
+        d.set("version",doc.required("onboardingVersionId"));
+        authority.withdrawals.exchange(owner,true,false,d,str(d,"eventId"));
+      }
+    }
   }
   private static void authority(Path dir,ObjectNode candidate)throws Exception{
     var b=candidate.required("mapping");
@@ -249,7 +387,8 @@ final class MappingExchange {
     var nativeBundle=candidate.withObject("/publication");
     var grant=grant(candidate,"2026-01-01T01:00:00Z");
     MappingDecisions.Reader reader=(owner,key)->answer(owner,grant);
-    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant,reader);
+    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant,"reader-i","reader-u",reader);
+    project(authority,grant,doc);
     var plan=new MappingPlan(b,MappingAuthority.candidateArchive(candidate,grant));
     rejects(()->MappingAuthority.candidateArchive(candidate.deepCopy().put("extra",true),grant));
     invalidEvidence(doc,grant,plan.csv);
@@ -301,7 +440,7 @@ final class MappingExchange {
     extra.withObject("/attestations/1").put("approved",true);
     rejects(()->authority.verify(extra,grant,id));
     authority.verify(doc,grant,id);
-    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant,reader).verify(doc,grant,id));
+    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant,"reader-i","reader-u",reader).verify(doc,grant,id));
     var events=(ArrayNode)grant.at("/events/AUTHORIZATION");
     var event=((ObjectNode)events.get(0).deepCopy()).put("eventId","withdrawn").put("sequence",3).put("version",2).put("revoked",true);
     events.add(event);
@@ -316,6 +455,7 @@ final class MappingExchange {
   }
   public static void main(String[] args)throws Exception{
     raw();
+    controls(Files.createTempDirectory("mapping-inbox"));
     authority(Files.createTempDirectory("mapping-proof"));
     System.out.println("OK native API and CSV, archive, attestations, authority, sequence and revocation");
   }

@@ -13,6 +13,8 @@ const env = process.env;
 assert.equal(env.OUF_LOT_RETURN_FIXTURE, 'synthetic');
 for (const k of ['PGHOST','PGPORT','PGUSER','PGDATABASE','PGPASSWORD','LOT_TEST_PORT','LOT_TEST_NAME',
                  'LOT_PREDECESSOR_IMAGE','LOT_CANDIDATE_IMAGE']) assert.ok(env[k], k);
+const network=env.LOT_TEST_NETWORK ?? 'host';
+assert.match(network,/^(host|container:[a-z][a-z0-9-]+)$/);
 assert.match(env.LOT_TEST_NAME, /^[a-z][a-z0-9-]+$/);
 assert.match(env.LOT_TEST_PORT, /^\d{1,5}$/);
 assert.ok(['localhost','127.0.0.1'].includes(env.PGHOST));
@@ -50,7 +52,7 @@ async function until(check){
 
 async function start(role,image){
   const name=env.LOT_TEST_NAME+'-'+role;
-  const id=await docker('run','--pull=never','-d','--network','host','--name',name,'-v',dir+'/fixture:/fixture:ro',
+  const id=await docker('run','--pull=never','-d','--network',network,'--name',name,'-v',dir+'/fixture:/fixture:ro',
       ...Object.keys(dbEnv).flatMap(k=>['-e',k]),image,'--server.address='+env.PGHOST,'--server.port='+env.LOT_TEST_PORT,
       '--spring.flyway.enabled=true','--spring.flyway.ignore-migration-patterns=*:future',
       '--ouf.ingestion.mapping-bundle.enabled=false','--ouf.ingestion.activation.gateway-url=http://'+env.PGHOST+':'+fixture.port,
@@ -87,7 +89,11 @@ try{
   const saved=await evidence();
   const snapshots=JSON.parse(saved);
   assert.equal(snapshots.length,1);
-  assert.deepEqual(snapshots[0].slice(1),[1,'after-base',false]);
+  assert.deepEqual(snapshots[0].slice(1),[2,'after-base',false]);
+  const contributions=()=>sql(`select count(*)||'/'||sum(jsonb_array_length(l.evidence_json->'contributions'))
+    from api_occurrence o join api_event e on e.handoff_id=o.original_handoff join ing_lineage l using(lineage_id)
+    where l.evidence_json ? 'contributions'`);
+  assert.equal(await contributions(),'2/4');
   await start('return',old);
   assert.equal(await handoff(pub,'ACKED'),key);
   assert.ok((await fixture.read(base,'history')).some(x=>x.publication_id===pub));
@@ -97,6 +103,7 @@ try{
   fixture.holdAck=false;
   assert.equal(await handoff(second,'ACKED'),pending);
   assert.equal(await evidence(),saved);
+  assert.equal(await contributions(),'2/4');
   console.log('Same DB, v1 retry and isolated snapshot retained',old,candidate);
 }finally{
   fixture.close();

@@ -71,8 +71,8 @@ final class MappingActivation {
     }
     JsonNode grant;
     @Override JsonNode mappingDocument(String path,LotCredentials credentials,String scope){
-      if(path.startsWith("/api/internal/onboarding?"))return MappingExchange.answer("ONBOARDING",grant);
-      if(path.startsWith("/api/internal/authorization?"))return MappingExchange.answer("AUTHORIZATION",grant);
+      if(path.startsWith("/api/internal/v1/onboarding/ingestion-decision?"))return MappingExchange.answer("ONBOARDING",grant);
+      if(path.startsWith("/api/internal/v1/authorization/ingestion-decision?"))return MappingExchange.answer("AUTHORIZATION",grant);
       if(path.contains("/mapping-evidence/"))return evidence;
       if(path.contains("/mapping-bundles/"))return mapping;
       if(path.endsWith("/active"))return active;
@@ -98,11 +98,11 @@ final class MappingActivation {
     var gateway=new Gateway(c,tenant);
     gateway.grant=grant;
     String id=str(gateway.active,"publicationId"),other=UUID.randomUUID().toString();
-    if(!csv)grant.put("publicationId",id);
+    var preventive=without(grant,"events");
+    Files.write(dir.resolve(h(scope).substring(7)+".preflight"),canonical(preventive));
     var path=dir.resolve(h(scope).substring(7)+".json");
-    Files.write(path,canonical(grant));
     var installation=new MappingInstallation(gateway,null,dir.toString(),2000000,dir.toString(),
-        dir.toString(),"unused",checksum,tenant,"/api/internal/onboarding","/api/internal/authorization",true);
+        dir.toString(),"unused",checksum,tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
     // The v1 decoder still requires an envelope with an object-valued bundle.
     check(gateway.mappingPublication(gateway.active).enabled());
     denied(()->gateway.mappingPublication(gateway.resolved),"ING_PUBLICATION_INVALID");
@@ -110,10 +110,11 @@ final class MappingActivation {
     var wrapped=c.deepCopy();
     wrapped.set("publication",gateway.active);
     rejects(()->installation.compatibility(wrapped,grant.deepCopy().put("candidateHash",h(wrapped))));
-    var local=installation.compatibility(c,grant);
+    rejects(()->installation.authority.valid(scope));
+    var local=installation.compatibility(c,preventive);
     check(str(local,"attestationRef").equals("ingestion:"+h(c).substring(7)));
-    check(local.equals(installation.compatibility(c,grant)));
-    grant.remove("publicationId");
+    check(local.equals(installation.compatibility(c,preventive)));
+    grant.put("publicationId",id);
     var udp=((ObjectNode)local.deepCopy()).put("consumer","UDP").put("attestationRef","synthetic:udp");
     gateway.evidence.putArray("attestations").add(local.deepCopy()).add(udp);
     grant.putObject("attestationRefs").put("INGESTION_RUNTIME",str(local,"attestationRef")).put("UDP",str(udp,"attestationRef"));
@@ -126,11 +127,11 @@ final class MappingActivation {
           .put("onboardingVersionId",str(c.path("mapping"),"onboardingVersionId"));
       proof.set("unitProfileRef",c.at("/evidence/model/source/unitProfileRef"));
     }
-    grant.put("udpInstalled",true).put("sourceCapability","source").put("lakeCapability","lake")
+    grant.put("udpInstalled",true).put("sourceCapability","source").put("lakeCapability","datalake.write")
         .put("snapshotGeneration",1).put("scopeId",UUID.randomUUID().toString()).putObject("listChanges");
-    var updates=grant.withArray("/events/ONBOARDING");
-    updates.add(((ObjectNode)updates.get(0).deepCopy()).put("eventId","installed").put("sequence",2).put("version",2));
-    grant.putArray("capabilities").add(LotRuntime.READ).add(MappingAuthority.EVIDENCE).add("source").add("lake");
+    for(var stream:grant.required("events"))((ObjectNode)stream.get(0)).put("effectiveAt",Instant.now().minusSeconds(10).toString());
+    MappingExchange.project(installation.authority,grant,c.required("evidence"));
+    grant.putArray("capabilities").add(LotRuntime.READ).add(MappingAuthority.EVIDENCE).add("source").add("datalake.write");
     Files.write(path,canonical(grant));
     check(installation.authority.valid(scope).equals(grant));
     var command=obj();
@@ -147,7 +148,7 @@ final class MappingActivation {
     gateway.resolved.put("bundle",original).put("publicationId",other);
     denied(()->installation.verify(lot),"ING_MAPPING_BUNDLE_INVALID");
     if(!csv){
-      // The preflight grant pinned the UUID even though the new grant omits it.
+      // The current execution grant pins the publication UUID.
       gateway.active.put("publicationId",other);
       denied(()->installation.verify(lot),"ING_MAPPING_BUNDLE_INVALID");
       gateway.active.put("publicationId",id);
@@ -186,7 +187,7 @@ final class MappingActivation {
     var installed=Files.readAllBytes(control);
     check(h(c).equals(parse(installed).at("/installed/candidateHash").textValue()));
     var restarted=new MappingInstallation(gateway,null,dir.toString(),2000000,dir.toString(),
-        dir.toString(),"unused",checksum,tenant,"/api/internal/onboarding","/api/internal/authorization",true);
+        dir.toString(),"unused",checksum,tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
     check(restarted.verify(lot).execution.equals(plan.execution));
     // Even two consistent runtime reads cannot replace the first installation on replay.
     gateway.active.put("publicationId",other);

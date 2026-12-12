@@ -57,7 +57,7 @@ final class LotSource {
     else require("UPSERT".equals(str(item,"op")) && item.path("properties").isObject());
   }
   static String verifiedRaw(JsonNode receipt,String type,String digest){
-    require(receipt.isObject() && receipt.size()==5 && digest.matches("sha256:[0-9a-f]{64}")
+    require(!type.isBlank() && receipt.isObject() && receipt.size()==5 && digest.matches("sha256:[0-9a-f]{64}")
         && receipt.path("durable").isBoolean() && receipt.path("durable").booleanValue()
         && type.equals(str(receipt,"typeCode"))
         && Set.of("VERIFIED","COMPACTED").contains(str(receipt,"state"))
@@ -110,8 +110,10 @@ final class LotSource {
       ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+(row.required("page").intValue()+1)
           +"/"+row.required("offset").intValue();
     }
+    String expected=digest(raw);
     var receipt=lake.persist(type,object,raw,"raw:"+key.substring(7));
-    String rawRef=verifiedRaw(receipt,type,digest(raw));
+    require(expected.equals(digest(raw)));
+    String rawRef=verifiedRaw(receipt,type,expected);
     return new LotHandoff.Native(api?wire:"handoff:"+key.substring(7),wire,uuid(key,"lineage"),
         uuid(key,"ingestion").toString(),object,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
         change,observation,pos.required("labels"),identity,ref,receipt);

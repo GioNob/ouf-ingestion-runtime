@@ -19,6 +19,7 @@ final class MappingBundleTest {
   }
   @Test void exchange(@TempDir Path directory)throws Exception{
     MappingExchange.raw();
+    MappingExchange.controls(java.nio.file.Files.createDirectory(directory.resolve("inbox")));
     MappingExchange.authority(directory);
   }
   @Test void activation(@TempDir Path directory)throws Exception{

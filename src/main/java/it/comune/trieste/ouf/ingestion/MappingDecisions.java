@@ -20,10 +20,11 @@ final class MappingDecisions {
 
   static Reader gateway(PublicationGatewayClient gateway,LotCredentials credentials,
                         String onboardingPath,String authorizationPath){
+    require("/api/internal/v1/onboarding/ingestion-decision".equals(onboardingPath)
+        && "/api/internal/v1/authorization/ingestion-decision".equals(authorizationPath));
     return (owner,scope)->{
       boolean onboarding="ONBOARDING".equals(owner);
       String path=onboarding?onboardingPath:authorizationPath;
-      require(!onboardingPath.equals(authorizationPath) && path.matches("/api/internal/[a-zA-Z0-9_/-]+"));
       String capability=onboarding?"ouf.onboarding.ingestion-decision.read":"ouf.authorization.ingestion-decision.read";
       return gateway.mappingDocument(path+"?scopeHash="+h(scope).substring(7),credentials,capability);
     };
@@ -37,8 +38,7 @@ final class MappingDecisions {
       var answer=reader.read(owner,scope);
       require(answer.isObject() && answer.size()==9 && owner.equals(str(answer,"producer"))
           && "INGESTION_RUNTIME".equals(str(answer,"recipient")) && scope.equals(answer.required("scope"))
-          && answer.path("allowed").isBoolean() && !Instant.parse(str(answer,"effectiveAt")).isAfter(clock.instant())
-          && clock.instant().isBefore(Instant.parse(str(answer,"expiresAt"))));
+          && answer.path("allowed").isBoolean());
       long seq=LotFeed.position(answer.required("sequence"));
       long version=LotFeed.position(answer.required("version"));
       require(seq>0 && version>0);
@@ -46,8 +46,13 @@ final class MappingDecisions {
         journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
         throw invalid();
       }
+      var at=Instant.parse(str(answer,"effectiveAt"));
+      var until=Instant.parse(str(answer,"expiresAt"));
+      require(!at.isAfter(clock.instant()) && clock.instant().isBefore(until)
+          && !until.isAfter(at.plusSeconds(86400)) && !Instant.parse(str(grant,"expiresAt")).isAfter(until));
       var events=grant.required("events").required(owner);
       require(seq==events.size() && version==LotFeed.position(events.required(events.size()-1).required("version"))
+          && at.equals(Instant.parse(str(events.required(events.size()-1),"effectiveAt")))
           && hash.equals(str(answer,"grantHash")));
       answers.put(owner,answer);
     }

@@ -71,8 +71,9 @@ final class MappingBoundary {
     var store=new LotJournal(dir,2000000);
     Files.write(dir.resolve(h(scope).substring(7)+".json"),canonical(grant));
     var authorization=MappingExchange.answer("AUTHORIZATION",grant);
-    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),str(scope,"tenant"),
+    var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),str(scope,"tenant"),"reader-i","reader-u",
         (owner,key)->owner.equals("AUTHORIZATION")?authorization:MappingExchange.answer(owner,grant));
+    MappingExchange.project(authority,grant,MappingExchange.candidate("liste").required("evidence"));
     for(String key:List.of("producer","recipient","expiresAt","grantHash","version","sequence")){
       var old=authorization.required(key);
       authorization.put(key,"different");
@@ -96,15 +97,15 @@ final class MappingBoundary {
     var b=vector.at("/withdrawals/1/event");
     var scope=vector.at("/child/lot/scope");
     String first=str(a,"eventId"),second=str(b,"eventId"),tenant=str(a,"tenant");
-    var receiver=new MappingWithdrawals(new LotJournal(dir,2000000),LotRecovery.clock(0),tenant);
+    var receiver=new MappingWithdrawals(new LotJournal(dir,2000000),LotRecovery.clock(0),tenant,"reader-i","reader-u");
     receiver.check(scope,0);
-    rejects(()->receiver.receive(b,second));
+    check(receiver.receive(b,second).equals(vector.at("/withdrawals/1/ack")));
     rejects(()->receiver.check(scope,0));
     check(receiver.receive(a,first).equals(vector.at("/withdrawals/0/ack")));
-    var reopened=new MappingWithdrawals(new LotJournal(dir,2000000),LotRecovery.clock(0),tenant);
+    var reopened=new MappingWithdrawals(new LotJournal(dir,2000000),LotRecovery.clock(0),tenant,"reader-i","reader-u");
     var duplicate=reopened.receive(a,first);
     check(duplicate.path("duplicate").asBoolean() && without(duplicate,"duplicate").equals(without(vector.at("/withdrawals/0/ack"),"duplicate")));
-    check(reopened.receive(b,second).equals(vector.at("/withdrawals/1/ack")));
+    check(reopened.receive(b,second).path("duplicate").booleanValue());
     rejects(()->reopened.check(scope,2));
     ObjectNode other=scope.deepCopy();
     other.put("bundleRef",str(b,"bundleRef"));

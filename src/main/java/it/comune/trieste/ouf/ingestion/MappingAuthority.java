@@ -18,9 +18,9 @@ final class MappingAuthority {
   private final String tenant;
   private final MappingDecisions decisions;
   final MappingWithdrawals withdrawals;
-  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,MappingDecisions.Reader reader){
+  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,String ingestionReader,String udpReader,MappingDecisions.Reader reader){
     decisions=new MappingDecisions(reader,clock,journal);
-    withdrawals=new MappingWithdrawals(journal,clock,tenant);
+    withdrawals=new MappingWithdrawals(journal,clock,tenant,ingestionReader,udpReader);
     require(directory.isAbsolute() && Files.isDirectory(directory) && !tenant.isBlank());
     this.directory=directory;this.journal=journal;this.clock=clock;this.tenant=tenant;
   }
@@ -55,6 +55,22 @@ final class MappingAuthority {
       });
     }
   }
+  JsonNode preventive(JsonNode scope){
+    require(tenant.equals(str(scope,"tenant")));
+    var proof=load(directory.resolve(h(scope).substring(7)+".preflight"));
+    exactFields(proof,"scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash","generation",
+        "reserved","policyVerified","historyVerified","newPractice","candidateHash","evidenceHash",
+        "onboardingClient","gatewayCertificateSha256");
+    var until=Instant.parse(str(proof,"expiresAt"));
+    require(scope.equals(proof.required("scope")) && proof.path("reserved").booleanValue()
+        && proof.path("policyVerified").booleanValue() && proof.path("historyVerified").booleanValue()
+        && proof.path("newPractice").booleanValue() && clock.instant().isBefore(until)
+        && !until.isAfter(clock.instant().plusSeconds(86400))
+        && !Instant.parse(str(proof,"attestationExpiresAt")).isAfter(until)
+        && journal.control(scope,s->!s.has("revoked")));
+    withdrawals.check(scope,LotFeed.position(proof.required("withdrawalSequence")));
+    return proof;
+  }
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));
@@ -64,12 +80,22 @@ final class MappingAuthority {
         "bundleHash","candidateHash","evidenceHash","attestationExpiresAt","onboardingClient","gatewayCertificateSha256",
         "events","withdrawalSequence","publicationId","attestationRefs","udpInstalled","lot","capabilities","sourceCapability",
         "lakeCapability","listChanges","scopeId","snapshotGeneration","reviewLots","reviewFields","recovery","fileProof",
-        "nativeLease","commandHash");
+        "commandHash");
     grant.fieldNames().forEachRemaining(k->require(keys.contains(k)));
     long sourceSequence=LotFeed.position(grant.required("withdrawalSequence"));
     withdrawals.check(scope,sourceSequence);
     require(journal.control(scope,state->!state.has("revoked")));
     decisions.check(grant);
+    // Keep an authenticated denial even when its positive predecessor is missing.
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      for(var e:grant.required("events").required(owner)){
+        if(e.path("revoked").booleanValue() && scope.equals(e.path("scope"))){
+          journal.control(scope,state->{state.put("revoked",true).put("denial",h(e));return null;});
+          throw invalid();
+        }
+      }
+    }
+    withdrawals.check(scope,sourceSequence,grant);
     var result=journal.control(scope,state->{
       var history=state.withObject("/events");
       boolean progressed=false;
@@ -92,7 +118,6 @@ final class MappingAuthority {
           version=e.path("version").longValue();
           if(i<saved.size())require(h(e).equals(saved.get(i).textValue()));
           else {saved.add(h(e));progressed=true;}
-          if(e.path("revoked").booleanValue())state.put("revoked",true);
         }
       }
       String hash=h(grant);
@@ -100,7 +125,8 @@ final class MappingAuthority {
       state.put("grantHash",hash);
       return state.has("revoked")?null:grant;
     });
-    withdrawals.check(scope,sourceSequence);
+    require(result!=null);
+    withdrawals.check(scope,sourceSequence,grant);
     return result;
   }
   JsonNode valid(JsonNode scope){
@@ -112,10 +138,24 @@ final class MappingAuthority {
   }
   JsonNode run(JsonNode lot,String capability){
     var g=valid(lot.required("scope"));
+    // Both live producers attest H(grant), including U's installation state and these exact bindings.
     require(g.path("udpInstalled").booleanValue() && lot.equals(g.required("lot"))
+        && !uuid(g,"publicationId").equals(new UUID(0,0).toString())
+        && str(g.required("attestationRefs"),"INGESTION_RUNTIME").equals("ingestion:"+str(g,"candidateHash").substring(7))
+        && !str(g.required("attestationRefs"),"UDP").equals(str(g.required("attestationRefs"),"INGESTION_RUNTIME"))
         && str(lot,"bundleHash").equals(str(g,"bundleHash"))
         && has(g.required("capabilities"),TextNode.valueOf(capability)));
     return g;
+  }
+  void commit(JsonNode grant,Runnable publish){
+    var scope=grant.required("scope");
+    journal.control(scope,state->{
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
+          && clock.instant().isBefore(Instant.parse(str(state.required("installed"),"expiresAt")))
+          && clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
+      withdrawals.fenced(grant,publish);
+      return null;
+    });
   }
   void installed(JsonNode lot,JsonNode g){
     var installed=journal.control(lot.required("scope"),state->{

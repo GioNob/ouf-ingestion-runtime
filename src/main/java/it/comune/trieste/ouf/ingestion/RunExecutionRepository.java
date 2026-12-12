@@ -13,6 +13,44 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 public class RunExecutionRepository {
   private final JdbcClient sql;private final ObjectMapper json;
   public RunExecutionRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
+  private String mappingChecksums="";
+  private String reserved(){
+    return String.join(",",Arrays.stream(mappingChecksums.split(",")).map(String::strip).filter(s->!s.isEmpty()).toList());
+  }
+  // This lane can only take an already activated first snapshot. Never create or reactivate a run here.
+  Claim claimLot(UUID run,String partition,String worker,ExecutionBundle bundle){
+    RunStateRepository.enableTimeZeroWorker(sql);
+    String pressure=sql.sql("select ouf_ingestion.refresh_pressure_state()").query(String.class).single();
+    if(Set.of("HARD_PRESSURE","RECOVERY").contains(pressure))throw new LotRuntime.Transient(null);
+    return sql.sql("""
+        update ouf_ingestion.ing_partition p set lease_owner=:w,lease_generation=p.lease_generation+1,
+          batch_started_at=clock_timestamp(),lease_until=clock_timestamp()+interval '2 minutes'
+        from ouf_ingestion.ing_run r
+        where p.run_id=r.run_id and r.run_id=:r and p.partition_key=:pk and %s
+          and r.phase='FULL_SNAPSHOT' and r.bundle_checksum=:checksum and r.source_id=:source
+          and (p.lease_until is null or p.lease_until<=clock_timestamp())
+          and p.retry_at is null and p.retry_started_at is null and not %s
+          and not exists(select 1 from ouf_ingestion.source_health sh where sh.source_id=r.source_id
+            and greatest(sh.circuit_open_until,sh.retry_not_before)>clock_timestamp())
+          and not exists(select 1 from ouf_ingestion.ing_partition other where other.run_id=r.run_id
+            and other.partition_key<>:pk)
+        returning p.lease_generation
+        """.formatted(ACQUISITION_LANE,PENDING_LAKE_WRITE))
+        .param("w",worker).param("r",run).param("pk",partition).param("checksum",bundle.checksum())
+        .param("source",bundle.sourceId()).query((rs,n)->new Claim(run,partition,Map.of(),rs.getLong(1),worker))
+        .optional().orElseThrow(()->new IllegalStateException("ING_PARTITION_UNAVAILABLE"));
+  }
+  void renewLot(Claim claim){
+    RunRecoveryBudget.requireCurrent(sql,claim);
+    int renewed=sql.sql("""
+        update ouf_ingestion.ing_partition set lease_until=clock_timestamp()+interval '2 minutes'
+        where run_id=:r and partition_key=:pk and lease_owner=:w and lease_generation=:g
+          and lease_until>clock_timestamp() and state='RUNNING' and retry_started_at is null and retry_at is null
+        """).param("r",claim.runId()).param("pk",claim.partitionKey()).param("w",claim.worker())
+        .param("g",claim.generation()).update();
+    if(renewed!=1)throw new IllegalStateException("ING_PARTITION_LEASE_LOST");
+  }
   @Transactional public Optional<Claim> claim(String worker,Duration lease){
     RunStateRepository.enableTimeZeroWorker(sql);
     String pressure=sql.sql("select ouf_ingestion.refresh_pressure_state()").query(String.class).single();
@@ -23,6 +61,7 @@ public class RunExecutionRepository {
         from ouf_ingestion.ing_partition p join ouf_ingestion.ing_run r using(run_id)
         left join ouf_ingestion.source_health sh on sh.source_id=r.source_id
         where %s and (p.retry_at is null or %s<=clock_timestamp())
+          and not coalesce(r.bundle_checksum=any(string_to_array(:reserved,',')),false)
           and not exists(select 1 from ouf_ingestion.api_cursor c where c.retry_run=r.run_id
             and c.block_code is distinct from 'RETRY_EXHAUSTED' and c.retry_at>clock_timestamp()
             and c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()
@@ -45,7 +84,7 @@ public class RunExecutionRepository {
                 c.publication_id is not null and (p.retry_at is not null or exists(
                   select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id))
       """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,CURRENT_PUBLICATION,FRESH_DISCOVERY))
-    .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
+    .param("reserved",reserved()).param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
     if(claimed.isPresent()){
       var c=claimed.orElseThrow();
       // A worker can die between the POST and defer(). Re-enter the finite partition

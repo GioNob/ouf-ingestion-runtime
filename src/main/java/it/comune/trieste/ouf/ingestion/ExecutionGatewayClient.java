@@ -175,7 +175,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
-  JsonNode postLot(String route,JsonNode document,String key,LotCredentials credentials){
+  JsonNode postLot(String route,JsonNode document,String key,LotCredentials credentials,String fileHash){
     String scope=switch(route){
       case LotRuntime.HANDOFF -> LotRuntime.WRITE;
       case LotRuntime.UDP -> LotRuntime.UDP_WRITE;
@@ -184,7 +184,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     };
     LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
     return LotJson.parse(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
-        Duration.ofSeconds(10),false,key,credentials,scope).body());
+        Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash)).body());
   }
   JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials credentials){
     String path=feedPath(lot,after);
@@ -208,8 +208,28 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     LotJson.require(ref.matches("object://[a-z0-9._/-]+") && size>0 && size<=50_000_000);
     byte[] data=exchangeResponse("/internal/object-storage/v1/content?ref="+escape(ref),null,size,200,
         Duration.ofSeconds(10),false,null,credentials,scope).body();
-    LotJson.require(data.length==size && hash(data).equals(config.get("expectedHash")));
+    verifyCsv(data,size,PublishedActivation.text(config,"expectedHash"));
     return data;
+  }
+  static void verifyCsv(byte[] data,int size,String hash){
+    LotJson.require(data.length==size && hash(data).equals(hash));
+  }
+  static Map<String,String> lotHeaders(String path,JsonNode document,String key,String fileHash){
+    if(LAKE_PATH.equals(path)){
+      LotJson.require(fileHash==null && key.matches("raw:[0-9a-f]{64}")
+          && key.equals(LotJson.str(document,"idempotencyKey")) && "RAW".equals(LotJson.str(document,"zone")));
+      return Map.of("X-OUF-Lake-Receipt","ouf.raw-receipt.v2");
+    }
+    if(LotRuntime.HANDOFF.equals(path)){
+      String id=LotJson.str(document.required("item"),"handoffId");
+      boolean api=document.required("payload").has("apiObservation");
+      LotJson.require(id.equals(document.at("/payload/handoffId").textValue())
+          && (api?id.equals(key) && key.matches("api:[a-f0-9]{64}"):
+              key.matches("handoff:[a-f0-9]{64}") && fileHash!=null && fileHash.matches("sha256:[a-f0-9]{64}")));
+      if(!api)return Map.of("X-OUF-File-Hash",fileHash);
+    }
+    LotJson.require(fileHash==null);
+    return Map.of();
   }
   RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,LotCredentials credentials,String scope){
     LotJson.require(binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"));
@@ -223,7 +243,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     var body=Map.of("runId",LotJson.str(lot,"ingestionRunId"),"sourceId",LotJson.str(lot.path("scope"),"sourceId"),
         "typeCode",type,"sourceObjectId",object,"zone","RAW","contentBase64",Base64.getEncoder().encodeToString(content),
         "contentHash",digest,"idempotencyKey",key);
-    return LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope).body());
+    LotJson.require("datalake.write".equals(scope));
+    var headers=lotHeaders(LAKE_PATH,LotJson.JSON.valueToTree(body),key,null);
+    var receipt=LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
+        key,credentials,scope,headers).body());
+    LotSource.verifiedRaw(receipt,type,digest);
+    return receipt;
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
@@ -287,6 +312,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope){
+    return exchangeResponse(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,Map.of());
+  }
+  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+      String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
@@ -307,6 +336,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           builder.header("Idempotency-Key",(String)proof.get("occurrenceRef"));
         builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(encoded));
       }
+      headers.forEach(builder::header);
       if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
       if(lane!=null)lane.acquire();
       request=builder.header("Authorization","Bearer "+WorkloadTokenFile.read(credentials==null?token:credentials.token(gateway,scope))).build();

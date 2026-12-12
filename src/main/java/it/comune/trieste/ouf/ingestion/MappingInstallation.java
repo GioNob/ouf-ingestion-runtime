@@ -13,7 +13,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 @Component
-@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.iam.enabled"},havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 final class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
@@ -32,13 +32,15 @@ final class MappingInstallation implements MappingWorker.Installation {
       @Value("${ouf.ingestion.mapping-bundle.client-certificate-sha256}") String cert,
       @Value("${ouf.ingestion.mapping-bundle.publication-checksums}") String checksums,
       @Value("${ouf.ingestion.activation.tenant-id}") String tenant,
+      @Value("${ouf.ingestion.mapping-bundle.ingestion-reader}") String ingestionReader,
+      @Value("${ouf.ingestion.mapping-bundle.udp-reader}") String udpReader,
       @Value("${ouf.ingestion.mapping-bundle.onboarding-decision-path}") String onboardingPath,
       @Value("${ouf.ingestion.mapping-bundle.authorization-decision-path}") String authorizationPath,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
     this.publications=publications;this.gateway=gateway;this.vertical=vertical;this.checksums=checksums;
     journal=new LotJournal(Path.of(directory),limit);
     credentials=new LotCredentials(Path.of(tokens),cert);
-    authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,
+    authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,ingestionReader,udpReader,
         MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath));
   }
 
@@ -54,6 +56,7 @@ final class MappingInstallation implements MappingWorker.Installation {
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
+    require(grant.equals(authority.preventive(candidate.at("/mapping/scope"))));
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
@@ -65,7 +68,7 @@ final class MappingInstallation implements MappingWorker.Installation {
         .put("checksum",str(nativeDoc,"checksum"));
     view.set("bundle",nativeDoc);
     check(publications.mappingPublication(view),candidate.required("mapping"),archive);
-    require(authority.valid(archive.scope()).equals(grant));
+    require(authority.preventive(archive.scope()).equals(grant));
     return authority.attest(candidate,grant);
   }
   private JsonNode runtimeEnvelope(String path){
@@ -102,15 +105,17 @@ final class MappingInstallation implements MappingWorker.Installation {
     candidate.set("mapping",mapping);
     candidate.set("evidence",without(doc,"attestations"));
     require(h(candidate).equals(str(grant,"candidateHash")));
+    require("datalake.write".equals(str(grant,"lakeCapability")));
+    authority.withdrawals.binding(scope,doc);
     var verified=check(published,mapping,archive);
-    authority.run(lot,str(grant,"sourceCapability"));
-    authority.run(lot,str(grant,"lakeCapability"));
+    require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
+    require(grant.equals(authority.run(lot,str(grant,"lakeCapability"))));
     require(grant.path("listChanges").isObject());
     if(verified.csv){
       fileProof(verified,grant);
     }else{
       UUID.fromString(str(grant,"scopeId"));
-      require(LotFeed.position(grant.required("snapshotGeneration"))>0);
+      require(LotFeed.position(grant.required("snapshotGeneration"))==1 && LotFeed.position(lot.required("sequenceNo"))==1);
     }
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     authority.verify(doc,grant,published.publicationId());
@@ -141,7 +146,7 @@ final class MappingInstallation implements MappingWorker.Installation {
           && str(plan.source.path("observed"),"fileHash").equals(bundle.configuration().get("expectedHash")));
     }else{
       var profile=VerticalSourceAdapter.profile(bundle);
-      require(VerticalSourceAdapter.MODE.equals(bundle.acquisitionMode()) && profile.snapshot()
+      require(VerticalSourceAdapter.MODE.equals(bundle.acquisitionMode()) && profile.snapshot() && profile.snapshotBootstrap()
           && profile.version().equals(str(plan.source,"schemaVersion")));
     }
     publications.mappingPins(nativeBundle);
@@ -168,12 +173,21 @@ final class MappingInstallation implements MappingWorker.Installation {
       if(rule.has("authorityPolicyRef"))require(policy.equals(str(rule,"authorityPolicyRef")));
       if(rule.has("schemaRef"))require(schema.equals(str(rule,"schemaRef")));
     }
+    str(execution,"adapterProfileRef");
+    str(execution,"semanticPublicationSetRef");
+    var materialization=b.at("/extractionProfile/runtime/udp/materialization");
+    var properties=new HashSet<>(materialization.findValuesAsText("propertyIri"));
+    for(var leaf:plan.fields.values())require(properties.contains(str(leaf.required("target"),"propertyIri")));
+    var relationships=new HashSet<String>();
     var labels=new HashSet<String>();
     for(var rule:b.required("dataAccessPolicies")){
       String label=str(rule,"label");
       require(Set.of("OPEN","ANONYMOUS").contains(label));
       labels.add(label);
+      if("RELATIONSHIP".equals(rule.path("scope").textValue()))relationships.add(str(rule,"target"));
     }
+    for(var node:mapping.required("nodes"))for(var edge:node.required("path"))
+      require(relationships.contains(str(edge,"propertyIri")));
     for(var leaf:plan.fields.values())require(labels.contains(str(leaf,"dataAccessLabel")));
   }
   @Override public MappingPlan verify(JsonNode lot){return resolve(lot);}

@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 
 /** Private integration point. Discovery is never an activation. Missing owner evidence denies admission. */
 @Component
-@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.iam.enabled"},havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 final class MappingWorker implements LotRuntime.Owner {
   interface Installation {
     /** Check current SERVICE client, mTLS, capability, source, run, fresh authority and revocations. */
@@ -35,6 +35,8 @@ final class MappingWorker implements LotRuntime.Owner {
   private final LotJournal journal;
   private final LotRuntime runtime;
   private int next,command;
+  private final String worker=UUID.randomUUID().toString();
+  private final Map<String,VerticalCursorRepository.Lease> leases=new HashMap<>();
   private final VerticalCursorRepository cursors;
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
@@ -132,9 +134,22 @@ final class MappingWorker implements LotRuntime.Owner {
     var plan=call(()->installation.verify(lot));
     if(!plan.csv){
       var grant=call(()->installation.authority.run(lot,LotRuntime.READ));
-      cursors.checkLot(lot,grant,plan.execution);
+      claim(lot,grant,plan.execution);
     }
     return plan;
+  }
+  private VerticalCursorRepository.Lease claim(JsonNode lot,JsonNode grant,ExecutionBundle bundle){
+    String key=LotJournal.partition(lot);
+    var prior=leases.get(key);
+    if(prior!=null && !cursors.liveLot(prior))leases.remove(key);
+    var lease=cursors.claimLot(lot,grant,bundle,worker,leases.get(key));
+    leases.put(key,lease);
+    return lease;
+  }
+  @Override public void lease(JsonNode lot){
+    var plan=call(()->installation.verify(lot));
+    require(!plan.csv);
+    claim(lot,call(()->installation.authority.run(lot,LotRuntime.READ)),plan.execution);
   }
   @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
     return call(()->installation.page(lot,plan,after));
@@ -143,8 +158,14 @@ final class MappingWorker implements LotRuntime.Owner {
     return call(()->installation.metadata(lot,ordinal,row,contribution));
   }
   @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
-  @Override public JsonNode send(String route,JsonNode document,String key){
-    return call(()->gateway.postLot(route,document,key,installation.credentials));
+  @Override public JsonNode send(String route,JsonNode document,String key,String fileHash){
+    if(fileHash!=null){
+      var lot=document.required("lot");
+      var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+      installation.authority.installed(lot,grant);
+      require(fileHash.equals(str(grant.required("fileProof"),"fileHash")));
+    }
+    return call(()->gateway.postLot(route,document,key,installation.credentials,fileHash));
   }
   @Override public JsonNode outcomes(JsonNode lot,String after){
     return call(()->gateway.lotOutcomes(lot,after,installation.credentials));
@@ -156,7 +177,18 @@ final class MappingWorker implements LotRuntime.Owner {
     var plan=call(()->installation.verify(lot));
     require(!plan.csv && plan.bundle.equals(state.required("bundle")));
     require(grant.equals(call(()->installation.authority.run(lot,LotRuntime.WRITE))));
-    cursors.commitLot(state,grant,plan.execution,proof);
+    var key=LotJournal.partition(lot);
+    var lease=cursors.recordedLot(lot)?null:claim(lot,grant,plan.execution);
+    // No HTTP under a journal lock. Recheck the operation token and local veto at the SQL boundary.
+    journal.update(key,current->{
+      var job=current.at("/jobs/checkpoint");
+      require(!current.has("revoked") && str(job,"token").equals(str(state.at("/jobs/checkpoint"),"token"))
+          && Clock.systemUTC().instant().getEpochSecond()<LotFeed.position(job.required("due"))
+          && proof.equals(LotRuntime.checkpointProof(current)));
+      installation.authority.commit(grant,()->cursors.commitLot(current,grant,plan.execution,proof,lease));
+      return null;
+    });
+    leases.remove(key);
   }
   @Override public JsonNode conclusions(JsonNode lot,String id){
     return call(()->gateway.lotConclusions(id,installation.credentials));

@@ -1,5 +1,7 @@
 """Synthetic frozen owner vectors only. No transport and no site."""
 import hashlib
+import os
+import base64
 import json
 from pathlib import Path
 import unittest
@@ -28,6 +30,14 @@ def h(value):
     return "sha256:" + hashlib.sha256(wire).hexdigest()
 
 
+PINS = {
+    "withdrawals": "sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+    "lot-control": "sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
+    "row-model-exchange": "sha256:f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+    "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
+}
+
+
 class LotExchange(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -41,6 +51,13 @@ class LotExchange(unittest.TestCase):
                 path = RESOURCES.parents[1] / "main" / "resources" / "ondata2" / key
             if h(read(path)) != expected:
                 raise AssertionError(key)
+        root = Path(os.environ.get("OUF_EXCHANGE_VECTORS", RESOURCES / "exchange42"))
+        cls.exchange = {}
+        for name, pin in PINS.items():
+            value = read(root / (name + ".json"))
+            if h(value) != pin:
+                raise AssertionError(name)
+            cls.exchange[name] = value
         cls.vector = read(RESOURCES / "exchange34.json")
 
     def test_reference_inventory(self):
@@ -80,3 +97,68 @@ class LotExchange(unittest.TestCase):
             self.assertEqual(sample["ack"], dict(eventId=event["eventId"], bodyHash=digest,
                                                  receiptRef="ingestion:" + digest[7:], duplicate=False))
             self.assertNotEqual(digest, h(dict(event, sourceId="other")))
+
+    def test_decision_streams_and_archive(self):
+        w = self.exchange["withdrawals"]
+        check = w["ingestionCheck"]
+        grant = check["grant"]
+        self.assertEqual(h(grant["scope"])[7:], check["scopeHash"])
+        for index, answer in enumerate(check["answers"]):
+            e = w["decisions"][index]["body"]
+            local = grant["events"][answer["producer"]][-1]
+            self.assertEqual((e["sequence"], e["authorityVersion"]), (local["sequence"], local["version"]))
+            self.assertEqual((answer["sequence"], answer["version"]), (local["sequence"], local["version"]))
+            self.assertEqual(answer["grantHash"], h(grant))
+            self.assertNotEqual(e["version"], local["version"])
+        for i, reader in ((1, "INGESTION_RUNTIME"), (2, "UDP")):
+            e = w["decisions"][i]["body"]
+            self.assertEqual(json.loads(e["scope"]), ["MAPPING_READ", e["bundleRef"], w["readerByRecipient"][reader]])
+        for item in w["withdrawals"] + w["decisions"]:
+            self.assertEqual(h(item["body"]), item["bodyHash"])
+        candidate = json.loads(json.dumps(self.exchange["ths-api"]))
+        del candidate["evidence"]["attestations"]
+        pins = self.exchange["row-model-exchange"]["preflight"]
+        self.assertEqual(h(candidate), pins["candidateHash"])
+        self.assertEqual(h(candidate["evidence"]), pins["evidenceHash"])
+        self.assertNotIn("adapterProfileRef", candidate["publication"]["extractionProfile"]["runtime"]["execution"])
+
+    def test_raw_pack_and_file(self):
+        lot = self.exchange["lot-control"]
+        raw = lot["raw"]
+        proof = raw["packProof"]
+        digest = lambda b: "sha256:" + hashlib.sha256(b).hexdigest()
+        self.assertEqual(raw["headers"]["Idempotency-Key"], raw["request"]["idempotencyKey"])
+        self.assertEqual(raw["headers"]["X-OUF-Lake-Receipt"], "ouf.raw-receipt.v2")
+        self.assertEqual(len(raw["withoutHeader"]), 3)
+        self.assertEqual(h(raw["request"]), raw["requestHash"])
+        pack = base64.b64decode(proof["packBase64"], validate=True)
+        a = proof["offset"]
+        b = a + proof["length"]
+
+        def verified(data):
+            return (len(data) == proof["packSize"] and digest(data) == proof["packHash"]
+                    and 0 <= a < b <= len(data)
+                    and digest(data[a:b]) == proof["segmentHash"] == raw["compacted"]["contentHash"]
+                    and data[a:b] == base64.b64decode(raw["request"]["contentBase64"], validate=True))
+
+        self.assertTrue(verified(pack))
+        for i in [0, a, b - 1, len(pack) - 1]:
+            self.assertFalse(verified(pack[:i] + bytes([pack[i] ^ 1]) + pack[i+1:]))
+        self.assertEqual(digest(lot["csvUtf8"].encode()), lot["csvHeaders"]["X-OUF-File-Hash"])
+        self.assertEqual(list(map(h, lot["csvInclude"])), lot["asset"]["rowHashes"])
+
+    def test_pending_occurrences(self):
+        lot = self.exchange["lot-control"]
+        api = lot["handoff"]["body"]
+        resolution = lot["resolution"]
+        for branch in resolution["branches"]:
+            status = branch["response"]
+            self.assertEqual(status["handoff_id"], api["item"]["handoffId"])
+            self.assertEqual(status["ingestion_run_id"], api["lot"]["ingestionRunId"])
+            self.assertEqual(status["source_id"], api["lot"]["scope"]["sourceId"])
+            for c in status["conclusions"]:
+                self.assertEqual(c["itemSha256"], api["payload"]["apiObservation"]["itemSha256"])
+                self.assertEqual(c["occurrenceRef"], f"api-page:{resolution['scopeId']}/1/0")
+            self.assertEqual(sum(c["disposition"] != "RETRY_AUTHORIZED" for c in status["conclusions"]),
+                             int(branch["terminal"]))
+        self.assertFalse(resolution["branches"][1]["checkpointWhileHeld"])
