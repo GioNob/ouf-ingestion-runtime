@@ -1,0 +1,176 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.LotVectors.*;
+import static it.comune.trieste.ouf.ingestion.LotRuntime.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+
+final class LotRecovery {
+  private static final class Peer implements Owner {
+    final MappingPlan plan=plan("attesa");
+    final JsonNode sample=fixture("lotto-sintetico");
+    final Map<String,JsonNode> committed=new LinkedHashMap<>();
+    final Map<String,JsonNode> reports=new HashMap<>();
+    int reads,posts;
+    boolean unavailable,conflict,drift,client=true;
+    Runnable duringVerify=()->{};
+    String forbidden="";
+    @Override public void authorize(JsonNode lot,String capability){
+      require(client && !forbidden.equals(capability) && lot.path("scope").equals(plan.bundle.path("scope")));
+    }
+    @Override public MappingPlan verify(JsonNode lot){
+      duringVerify.run();
+      if(unavailable)throw new Transient(Duration.ofHours(2));
+      return plan;
+    }
+    @Override public Page read(JsonNode lot,List<String> fields,String cursor){
+      check(fields.equals(List.of("/sigla","/tono","/codice","/nome")));
+      reads++;
+      int i=cursor==null?0:1;
+      byte[] raw=canonical(sample.path("records").get(i));
+      return new Page(List.of(new Input(raw,drift?"changed":str(plan.source,"schemaHash"),true,Map.of())),i==0?"page-2":null,i==1);
+    }
+    @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode c){
+      String type=c.at("/projection/typeCode").asText();
+      var key=ordinal+type;
+      var refs=obj().put("sourceSchemaRef",str(plan.bundle.path("source"),"sourceSchemaRef"))
+          .put("bundleRef",str(lot.path("scope"),"bundleRef")).put("adapterProfileRef","synthetic:adapter")
+          .put("authorityPolicyRef",str(plan.bundle,"authorityPolicyRef")).put("semanticPublicationSetRef","synthetic:catalog");
+      return new LotHandoff.Native(key,key,UUID.nameUUIDFromBytes(canonical(c.path("projection"))),key,
+          key,"synthetic:raw:"+ordinal,str(row,"rawHash"),"2026-01-01T00:00:00Z","UPSERT",refs,
+          obj().put("mode","FULL_SNAPSHOT"),null,arr().add(obj().put("labelId","OPEN")),obj(),"occurrence:"+ordinal);
+    }
+    @Override public LotQuality.Evidence evidence(JsonNode lot){
+      return new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
+    }
+    @Override public JsonNode send(String route,JsonNode document,String key){
+      posts++;
+      if(HANDOFF.equals(route)){
+        var first=committed.putIfAbsent(key,document);
+        if(first!=null)check(first.equals(document));
+        if("0MOD".equals(key) && first==null)throw new Transient(Duration.ofHours(3));
+        return obj().put("durable",true).put("duplicate",first!=null).put("receiptRef","receipt:"+key);
+      }
+      check(UDP.equals(route)||ONBOARDING.equals(route));
+      check(key.equals(str(document,"outcomeHash")));
+      var first=reports.putIfAbsent(route,document);
+      if(ONBOARDING.equals(route) && first==null)throw new Transient(Duration.ofHours(1));
+      return obj().put("outcomeHash",key).put("receiptRef","receipt:"+route).put("duplicate",first!=null);
+    }
+    @Override public Feed outcomes(JsonNode lot,String after){
+      return new Feed(committed.keySet().stream().map(k->new Decision(k,conflict?"CONFLICT":"APPLIED",null,null,null)).toList(),"end");
+    }
+  }
+  static void drain(LotRuntime rt,String id){
+    for(int i=0;i<32;i++)if(!rt.tick(id))return;
+    throw new AssertionError("unbounded loop");
+  }
+  static Clock clock(int hours){return Clock.fixed(Instant.parse("2026-01-01T00:00:00Z").plusSeconds(hours*3600L),ZoneOffset.UTC);}
+  static void run(Path directory)throws Exception{
+    var store=new LotJournal(directory,2000000);
+    var p=new Peer();
+    ObjectNode lot=fixture("esempi/esito").path("lot").deepCopy();
+    var id=LotJournal.partition(lot);
+    var off=new LotRuntime(store,p,clock(0),false,true);
+    rejects(()->off.activate(lot));
+    check(!off.tick(id) && store.read(id).isEmpty() && p.reads==0);
+    var rt=new LotRuntime(store,p,clock(0),true,true);
+    var noVertical=new LotRuntime(store,p,clock(0),true,false);
+    var stopped=lot.deepCopy().put("partitionKey","vertical-off");
+    noVertical.activate(stopped);
+    drain(noVertical,LotJournal.partition(stopped));
+    check(p.reads==0 && !store.read(LotJournal.partition(stopped)).has("run"));
+    var stale=lot.deepCopy().put("partitionKey","changed").put("revision",9);
+    rt.activate(stale);
+    drain(rt,LotJournal.partition(stale));
+    check(p.reads==0 && !store.read(LotJournal.partition(stale)).has("run"));
+    var interrupted=lot.deepCopy().put("partitionKey","interrupted");
+    p.duringVerify=()->rt.revoke(interrupted);
+    rt.activate(interrupted);
+    drain(rt,LotJournal.partition(interrupted));
+    check(!store.read(LotJournal.partition(interrupted)).has("run"));
+    p.duringVerify=()->{};
+    p.client=false;
+    rejects(()->rt.activate(lot));
+    p.client=true;
+    ObjectNode other=lot.deepCopy();
+    other.withObject("/scope").put("sourceId","other");
+    rejects(()->rt.activate(other));
+    p.forbidden=READ;
+    rejects(()->rt.activate(lot));
+    for(String cap:List.of(WRITE,UDP_WRITE,ONBOARDING_WRITE)){
+      p.forbidden=cap;
+      var denied=lot.deepCopy().put("partitionKey",cap);
+      rt.activate(denied);
+      drain(rt,LotJournal.partition(denied));
+      check(!store.read(LotJournal.partition(denied)).has("run"));
+    }
+    p.forbidden="";
+    var paused=lot.deepCopy().put("partitionKey","paused");
+    var pausedId=LotJournal.partition(paused);
+    p.unavailable=true;
+    rt.activate(paused);
+    drain(rt,pausedId);
+    check(p.reads==0 && !store.read(pausedId).has("run"));
+    var late=new LotRuntime(store,p,clock(25),true,true);
+    late.activate(paused);
+    drain(late,pausedId);
+    check("EXHAUSTED".equals(store.read(pausedId).at("/jobs/verify/stop").asText()));
+    rejects(()->late.activate(paused.deepCopy().put("ingestionRunId",UUID.randomUUID().toString())));
+    var grant=new Renewal("human","verified outage","decision-1",1,60,0);
+    rejects(()->late.renew(paused,"verify",grant,(l,o,g)->{throw invalid();}));
+    late.renew(paused,"verify",grant,(l,o,g)->check(g.equals(grant)));
+    rejects(()->late.renew(paused,"verify",grant,(l,o,g)->{}));
+    drain(late,pausedId);
+    check("EXHAUSTED".equals(store.read(pausedId).at("/jobs/verify/stop").asText()));
+    check(store.read(pausedId).at("/jobs/verify/cumulative").asInt()==1);
+    check(store.read(pausedId).at("/sessions/0/grant/decisionRef").asText().equals("decision-1"));
+    var revoked=lot.deepCopy().put("partitionKey","revoked");
+    rt.activate(revoked);
+    drain(rt,LotJournal.partition(revoked));
+    rt.revoke(revoked);
+    p.unavailable=false;
+    check(!late.tick(LotJournal.partition(revoked)));
+    var drift=lot.deepCopy().put("partitionKey","drift");
+    p.drift=true;
+    rt.activate(drift);
+    drain(rt,LotJournal.partition(drift));
+    var isolated=store.read(LotJournal.partition(drift));
+    check("BLOCKED".equals(isolated.at("/outcome/status").asText()) && isolated.path("prefix").intValue()==0);
+    p.drift=false;
+    p.reports.clear();
+    rt.activate(lot);
+    rt.activate(lot);
+    drain(rt,id);
+    var state=store.read(id);
+    check(state.path("handoffs").size()==4 && p.committed.size()==4 && state.path("prefix").intValue()==0);
+    check(p.reports.size()==2 && p.reports.get(UDP).equals(p.reports.get(ONBOARDING)));
+    check(state.at("/jobs/udp").has("receipt") && !state.at("/jobs/onboarding").has("receipt"));
+    check(!off.tick(id));
+    var reboot=new LotRuntime(new LotJournal(directory,2000000),p,clock(2),true,true);
+    drain(reboot,id);
+    check(store.read(id).at("/jobs/onboarding").has("receipt") && store.read(id).path("prefix").intValue()==0);
+    reboot=new LotRuntime(store,p,clock(4),true,true);
+    check(reboot.tick(id));
+    check(store.read(id).path("prefix").intValue()==0);
+    drain(reboot,id);
+    check(store.read(id).path("prefix").intValue()==2 && store.read(id).path("finished").asBoolean());
+    check(p.reads==3);
+    var gap=lot.deepCopy().put("partitionKey","gap");
+    p.conflict=true;
+    p.committed.clear();
+    rt.activate(gap);
+    drain(rt,LotJournal.partition(gap));
+    drain(reboot,LotJournal.partition(gap));
+    check(store.read(LotJournal.partition(gap)).at("/jobs/feed/stop").asText().equals("CONFLICT"));
+    check(store.read(LotJournal.partition(gap)).path("prefix").intValue()==0);
+    System.out.println("OK lot restart, isolated drift, durable ACK, independent receipts, conflict and finite retry");
+  }
+  public static void main(String[] args)throws Exception{
+    run(Files.createTempDirectory("lot-recovery"));
+  }
+}

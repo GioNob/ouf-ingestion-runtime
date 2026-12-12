@@ -44,6 +44,8 @@ ouf.ingestion.recovery:
 ouf.ingestion.provenance.row:
   enabled: ${OUF_ING_PROVENANCE_ROW_ENABLED:false}
 
+ouf.ingestion.mapping-bundle.enabled: false
+
 # vertical-source-v1 (ouf.delta-position.v1). Off until UDP serves definitive outcomes (§14) and the Gateway
 # admits fetch, the outcome read and the schema notice for the Ingestion workload. Values come from the installation profile.
 ouf.ingestion.vertical:

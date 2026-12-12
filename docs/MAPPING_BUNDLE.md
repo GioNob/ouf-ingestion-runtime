@@ -1,0 +1,25 @@
+# Ingestion · profilo negoziato per lotti
+
+Stato di sviluppo, escluso dall'abilitazione. D-129 e le pubblicazioni v1 conservano i percorsi esistenti. La terna è `ouf.row-model.v2`, `ouf.mapping-bundle.v1`, `ouf.lot-outcome.v1`. I test simulano gli altri owner.
+
+## Perimetro e prerequisiti
+
+* `ouf.ingestion.mapping-bundle.enabled` vale false. La riserva locale `ouf.ingestion.mapping-bundle.publication-checksums` contiene i checksum nativi esatti separati da virgola e agisce anche a worker spento. Configurarla prima che una pubblicazione negoziata diventi rilevabile. La riserva impedisce l'ammissione storica per checksum, anche su schedule e snapshot preesistenti. Il riferimento bundle resta opaco.
+* L'attivazione esplicita invoca `MappingWorker.activate`. Il polling storico non la genera. Servono anche i client Gateway di activation ed execution e, per SCHEMA, `ouf.ingestion.vertical.enabled`. Pubblicazione o ATTESA_LOTTO da sole non avviano un run.
+* `MappingWorker.Installation` è il punto di integrazione ancora da fornire. Richiede assenso corrente, client SERVICE ammesso, mTLS, capability, fonte, tenant, versione e run autorizzati, profilo di nuova pratica, compatibilità UDP e policy su originali e derivati. Deve collegare la ricevuta al modello integrale e al manifest verificati, alla configurazione approvata e alla generazione. La GET del mapping restituisce una proiezione insufficiente per ricalcolare da sola le impronte di piano, base e regole. Non è stato aggiunto alcun campo o endpoint privato per colmare questo vuoto.
+* L'installazione fornisce la pagina dell'unità immutabile CSV o il verticale con le sole foglie ordinate. Restano a suo carico l'identità di provenienza stabile per occorrenza, RAW durevole verificato, lineage nativa, confronto della base delta e dei pin di lista, riferimenti di prova risolvibili e decodifica autenticata del feed. I metadati idempotenti sono legati a lotto, ordinale, proiezione e indici. Nessuna deduzione di APPLIED dall'ACK.
+* Senza adattatore, percorso e riserva non c'è un profilo eseguibile. Il contratto nativo storico del verticale richiede FULL_SNAPSHOT e identità id. DELTA_PATCH e PROPERTY_EVENTS sono esercitabili solo su un canale che li negozia. WKT e GEOJSON restano chiusi in questo ramo per assenza di una codifica esatta qualificata. Da concordare con UDP anche la rappresentazione delle chiavi locali LIST/CONCEPT, delle relazioni e delle occorrenze senza chiave.
+
+## Persistenza e ripresa
+
+Volume privato della singola installazione, directory assoluta preesistente `ouf.ingestion.mapping-bundle.directory`. Richiede custodia, lock esclusivo affidabile, sincronizzazione e sostituzione atomica sul medesimo filesystem. Non usare volumi effimeri o repliche indipendenti. Il limite locale `ouf.ingestion.mapping-bundle.max-partition-bytes` è 33554432 per documento. Un lotto conserva l'intero input ammesso e la outbox. Ogni aggiornamento riscrive il documento. Prima dell'impiego vanno qualificati dimensionamento, saturazione, retention, recovery del volume, accesso alle prove e costo su grandi lotti.
+
+Il journal separa lettura, misura, consegne e feed. Ogni tentativo è prenotato prima dell'I/O con token persistito. La ripresa verifica il token e la revoca. Il profilo di retry usa RetryPolicy, 128 tentativi e 24 ore inclusa la durata. Il fermo per esaurimento resta durevole. Un rinnovo richiede un grant HUMAN verificato e la sessione attesa, conservando storia e conteggi. Restano da collegare il comando HUMAN, l'incidente operativo e il prefisso locale al checkpoint nativo. Il file di stato contiene RAW e identificativi protetti e non va pubblicato o registrato nei log.
+
+## Prove e ritorno
+
+`MappingBundleTest` esegue `LotVectors` e `LotRecovery`. Le fixture copiate sono il sottoinsieme pertinente del pacchetto v2, controllato contro l'inventario H originale. I vettori usano il doppio ridotto per il confronto integrale con gli esiti, mentre la simulazione di recupero valida la busta nativa.
+
+Prova offline del task 16 con Java 21, ECJ 3.38 e Jackson 2.16.1. Verificate 51 impronte del pacchetto e l'uguaglianza integrale dei quattro esiti. Eseguiti i due programmi di prova con sostituti locali per i riferimenti esterni al nucleo. Il test con orologio controllato copre ACK perso per tre ore, esaurimento a 25 ore, rinnovo limitato, riavvio, revoca durante la verifica e conflitto senza avanzamento. Sulle due righe sintetiche il p99 di lettura e proiezione in memoria è stato di 277700 ns su 1000 campioni dopo 200 iterazioni di riscaldamento. Sono esclusi verifica preliminare, file, servizi, trasporto e misura di qualità. Build Maven, regressione v1 completa e p99 end-to-end rimangono da qualificare.
+
+Nessuna migrazione Flyway. Per il ritorno D-080 bloccare nuove attivazioni, drenare o isolare i lotti in corso, preservare journal e prove e impedire al predecessore di scoprire pubblicazioni v2 nel profilo di installazione. Il predecessore ignora la riserva locale. Non dichiarare compatibilità di rilascio senza la prova sul sito.

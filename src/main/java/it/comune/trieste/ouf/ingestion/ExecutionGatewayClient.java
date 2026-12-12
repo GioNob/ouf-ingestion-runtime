@@ -175,6 +175,15 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
+  JsonNode postLot(String route,JsonNode document,String key){
+    LotJson.require(Set.of(LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
+    return LotJson.parse(exchange(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,key));
+  }
+  JsonNode lotOutcomes(JsonNode lot,String after){
+    String path=LotRuntime.FEED+"?sourceId="+escape(LotJson.str(lot.path("scope"),"sourceId"))
+        +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+escape(after)+"&limit=100";
+    return LotJson.parse(exchange(path,null,2*1024*1024,200));
+  }
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
   }
@@ -292,7 +301,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_TRANSPORT_UNCONFIRMED":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
     }
     int status=response.statusCode();
-    boolean retry=((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
+    boolean lotPost=LotRuntime.HANDOFF.equals(path)||LotRuntime.UDP.equals(path)||LotRuntime.ONBOARDING.equals(path);
+    boolean retry=(lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected && !((notice||conflictReport) && status==200)){

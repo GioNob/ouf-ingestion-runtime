@@ -74,6 +74,36 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   preflight(published.execution());
  }
  private PublishedActivation active(String source){return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
+ MappingPlan resolveMapping(MappingPlan.Archive archive,String reservedChecksums){
+   var scope=archive.scope();
+   String source=LotJson.str(scope,"sourceId"),ref=LotJson.str(scope,"bundleRef");
+   LotJson.require(tenant.equals(LotJson.str(scope,"tenant")));
+   var current=active(source);
+   var resolved=decode(getConfiguration("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+escape(ref)));
+   var nativeBundle=resolved.execution();
+   LotJson.require(MappingReservation.reserved(reservedChecksums,nativeBundle.checksum())
+       && current.enabled() && resolved.enabled() && current.publicationId().equals(resolved.publicationId())
+       && current.execution().equals(nativeBundle) && source.equals(nativeBundle.sourceId())
+       && ref.equals(CanonicalRecordPipeline.bundleRef(nativeBundle))
+       && nativeBundle.bundleVersion().equals(LotJson.str(scope,"bundleVersion")));
+   var published=LotJson.JSON.valueToTree(nativeBundle.configuration().get("publishedBundle"));
+   var execution=published.at("/extractionProfile/runtime/execution");
+   LotJson.require(archive.onboardingVersionId().equals(LotJson.str(published,"createdFromOnboardingVersion"))
+       && LotJson.str(scope,"typeCode").equals(published.at("/semanticMapping/sourceType/typeCode").textValue())
+       && archive.sourceSchemaRef().equals(LotJson.str(execution,"sourceSchemaRef"))
+       && archive.authorityPolicyRef().equals(LotJson.str(execution,"authorityPolicyRef")));
+   var change=published.required("changeRepresentationProfile");
+   LotJson.require(archive.changeRepresentationProfile().equals(change.isTextual()?change.textValue():LotJson.str(change,"mode")));
+   var bindings=PublishedActivation.map(nativeBundle.configuration(),"publishedBundle").get("semanticReferenceBindings");
+   if(!(bindings instanceof List<?> pins) || pins.isEmpty())throw LotJson.invalid();
+   ValuePins.embedded(pins);
+   references.verify(pins,(Collection<?>)nativeBundle.configuration().get("pinnedReferences"),Resolution.PREPARATION);
+   var document=getConfiguration("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+escape(ref));
+   var plan=new MappingPlan(LotJson.JSON.valueToTree(document),archive);
+   LotJson.require(plan.csv==resolved.once() && published.at("/extractionProfile/projection")
+       .path(LotJson.str(scope,"typeCode")).equals(LotJson.JSON.valueToTree(plan.fields.keySet())));
+   return plan;
+ }
  @Override public void preflight(Collection<String> refs){throw new IllegalArgumentException("ING_EXACT_SEMANTIC_BINDINGS_REQUIRED");}
  @Override public ExecutionBundle loadHistoricalAndVerify(String source,String reference){
   if(reference==null||reference.isBlank()||reference.length()>2048)throw new IllegalArgumentException("ING_HISTORICAL_REFERENCE_REQUIRED");

@@ -50,7 +50,7 @@ final class VerticalCanonicalJson {
     if(exponent>=-6 && exponent<21)return decimal.toPlainString();
     return decimal.movePointLeft(exponent).stripTrailingZeros().toPlainString()+"e"+(exponent>=0?"+":"")+exponent;
   }
-  private static void string(String value,StringBuilder out){
+  static void string(String value,StringBuilder out){
     out.append('"');
     for(int i=0;i<value.length();i++){
       char c=value.charAt(i);

@@ -10,15 +10,25 @@ import org.springframework.stereotype.Service;
 @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name="ouf.ingestion.activation.enabled",havingValue="true")
 public class RunCoordinator {
   private static final Logger LOG=LoggerFactory.getLogger(RunCoordinator.class);
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
+  private String mappingChecksums="";
   private final RunStateRepository state;private final RuntimePorts.ActiveBundlePort bundles;private final RuntimePorts.SemanticPort semantic;
   public RunCoordinator(RunStateRepository state,RuntimePorts.ActiveBundlePort bundles,RuntimePorts.SemanticPort semantic){this.state=state;this.bundles=bundles;this.semantic=semantic;}
   public Optional<UUID> dispatchOne(String worker){
     var claim=state.claimDue(worker,Duration.ofMinutes(2));if(claim.isEmpty())return Optional.empty();var c=claim.orElseThrow();UUID run=null;
     try{
+      if(MappingReservation.reserved(mappingChecksums,c.publicationChecksum())){
+        state.releaseSchedule(c,false);
+        return Optional.empty();
+      }
       if(c.publicationId()!=null && c.intervalSeconds()==0){
         run=state.prepareManaged(c);if(run==null)return Optional.empty();
       }
       ExecutionBundle b=bundles.loadAndVerify(c);
+      if(MappingReservation.reserved(mappingChecksums,b.checksum())){
+        state.releaseSchedule(c,false);
+        return Optional.empty();
+      }
       if(run==null)run=state.createPreflightRun(c,b,UUID.randomUUID().toString());
       else if(!c.publicationChecksum().equals(b.checksum()) || !c.sourceId().equals(b.sourceId()))throw new IllegalArgumentException("ING_ACTIVE_PUBLICATION_CHANGED");
       semantic.preflight(b);state.completePreflight(c,run);}
