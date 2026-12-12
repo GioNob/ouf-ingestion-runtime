@@ -15,6 +15,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(name="ouf.ingestion.mapping-bundle.enabled",havingValue="true")
 final class MappingInstallation implements MappingWorker.Installation {
+  private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
   private final ExecutionGatewayClient gateway;
   final LotJournal journal;
@@ -51,9 +52,30 @@ final class MappingInstallation implements MappingWorker.Installation {
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
     var archive=MappingAuthority.candidateArchive(candidate,grant);
-    check(publications.mappingPublication(candidate.required("publication")),candidate.required("mapping"),archive);
+    var nativeDoc=candidate.required("publication");
+    require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
+    // Reuse the native checksum/profile validation only. This disabled view has no
+    // published identity and is never persisted, scheduled or included in H.
+    var view=obj().put("sourceStatus","DISABLED").put("publicationId",UNPUBLISHED.toString())
+        .put("publicationSequence",1).put("tenantId",str(archive.scope(),"tenant"))
+        .put("sourceId",str(archive.scope(),"sourceId")).put("onboardingVersionId",archive.onboardingVersionId())
+        .put("checksum",str(nativeDoc,"checksum"));
+    view.set("bundle",nativeDoc);
+    check(publications.mappingPublication(view),candidate.required("mapping"),archive);
     require(authority.valid(archive.scope()).equals(grant));
     return authority.attest(candidate,grant);
+  }
+  private JsonNode runtimeEnvelope(String path){
+    var document=get(path);
+    require(document.isObject());
+    var bundle=document.required("bundle");
+    // Onboarding can already have decoded the stored JSON in RuntimePublicationEnvelope.body.
+    if(bundle.isObject())return document;
+    bundle=parse(str(document,"bundle").getBytes(StandardCharsets.UTF_8));
+    require(bundle.isObject());
+    ObjectNode envelope=document.deepCopy();
+    envelope.set("bundle",bundle);
+    return envelope;
   }
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private JsonNode get(String path){return publications.mappingDocument(path,credentials,LotRuntime.READ);}
@@ -64,13 +86,16 @@ final class MappingInstallation implements MappingWorker.Installation {
     var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
         credentials,MappingAuthority.EVIDENCE);
     var archive=MappingAuthority.archive(doc,grant);
-    var active=publications.mappingPublication(get("/api/onboarding/v1/runtime/publications/"+escape(str(scope,"sourceId"))+"/active"));
-    var publication=get("/api/onboarding/v1/runtime/publications/resolve?bundleRef="+ref);
+    String base="/api/onboarding/v1/runtime/publications/";
+    var active=publications.mappingPublication(runtimeEnvelope(base+escape(str(scope,"sourceId"))+"/active"));
+    var publication=runtimeEnvelope(base+"resolve?bundleRef="+ref);
     var published=publications.mappingPublication(publication);
-    require(active.enabled() && active.equals(published));
+    require(active.enabled() && active.equals(published)
+        && published.publicationId().toString().equals(str(publication,"publicationId"))
+        && !UNPUBLISHED.equals(published.publicationId()));
     var mapping=get("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref);
     var candidate=obj();
-    candidate.set("publication",publication);
+    candidate.set("publication",publication.required("bundle"));
     candidate.set("mapping",mapping);
     candidate.set("evidence",without(doc,"attestations"));
     require(h(candidate).equals(str(grant,"candidateHash")));
@@ -82,8 +107,8 @@ final class MappingInstallation implements MappingWorker.Installation {
       UUID.fromString(str(grant,"scopeId"));
       require(LotFeed.position(grant.required("snapshotGeneration"))>0);
     }
-    authority.verify(doc,grant);
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
+    authority.verify(doc,grant,published.publicationId());
     return verified;
   }
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive){
@@ -119,10 +144,12 @@ final class MappingInstallation implements MappingWorker.Installation {
     var projection=b.at("/extractionProfile/projection");
     var change=b.required("changeRepresentationProfile");
     require(str(mapping,"onboardingVersionId").equals(str(b,"createdFromOnboardingVersion"))
+        && str(mapping,"configurationHash").equals(str(b,"configurationHash"))
         && type.equals(b.at("/semanticMapping/sourceType/typeCode").textValue())
         && type.equals(str(object,"typeCode")) && schema.equals(str(object,"schemaRef"))
         && schema.equals(str(execution,"sourceSchemaRef")) && policy.equals(str(execution,"authorityPolicyRef"))
-        && policy.equals(str(b.required("authorityProfile"),"authorityPolicyRef"))
+        && policy.equals(b.at("/extractionProfile/runtime/udp/materialization/policyRef").textValue())
+        && (!b.has("authorityProfile") || policy.equals(str(b.required("authorityProfile"),"authorityPolicyRef")))
         && "FULL_SNAPSHOT".equals(change.isTextual()?change.textValue():str(change,"mode"))
         && projection.size()==1 && projection.required(type).equals(JSON.valueToTree(plan.fields.keySet())));
     for(var rule:b.path("authorityProfile").path("rules")){

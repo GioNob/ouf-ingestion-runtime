@@ -120,7 +120,7 @@ final class MappingExchange {
   }
 
   // Mirror RowPublication.candidate independently of the consumer's Archive record.
-  private static ObjectNode candidate(String name){
+  static ObjectNode candidate(String name){
     var plan=plan(name);
     ObjectNode b=plan.bundle.deepCopy();
     var review=fixture("casi-riferimento/"+name);
@@ -160,7 +160,6 @@ final class MappingExchange {
         .put("sourceSchemaRef",str(doc,"sourceSchemaRef"));
     nativeBundle.withObject("/extractionProfile/runtime/udp/materialization").put("policyRef",str(doc,"authorityPolicyRef"));
     nativeBundle.withObject("/extractionProfile/projection").set("MOD",JSON.valueToTree(plan.fields.keySet()));
-    nativeBundle.putObject("authorityProfile").put("authorityPolicyRef",str(doc,"authorityPolicyRef"));
     nativeBundle.putArray("dataAccessPolicies").addObject().put("label","OPEN");
     return candidate;
   }
@@ -214,6 +213,23 @@ final class MappingExchange {
   static void authority(Path dir)throws Exception{
     for(String name:List.of("attesa","liste"))authority(dir,candidate(name));
   }
+  static ObjectNode grant(ObjectNode candidate,String expires){
+    var doc=candidate.required("evidence");
+    var scope=doc.required("scope");
+    var grant=obj().put("expiresAt",expires).put("attestationExpiresAt",expires)
+        .put("bundleHash",str(doc,"bundleHash")).put("generation",str(doc,"generation")).put("reserved",true)
+        .put("policyVerified",true).put("historyVerified",true).put("newPractice",true)
+        .put("evidenceHash",h(doc)).put("candidateHash",h(candidate))
+        .put("onboardingClient","owner").put("gatewayCertificateSha256","test-cert");
+    grant.set("scope",scope);
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var e=grant.withObject("/events").putArray(owner).addObject().put("sequence",1).put("version",1)
+          .put("eventId",owner).put("tenant",str(scope,"tenant")).put("sourceId",str(scope,"sourceId"))
+          .put("effectiveAt","2025-12-31T23:59:00Z").put("revoked",false);
+      e.set("scope",scope);
+    }
+    return grant;
+  }
   private static void authority(Path dir,ObjectNode candidate)throws Exception{
     var b=candidate.required("mapping");
     var scope=b.required("scope");
@@ -222,13 +238,7 @@ final class MappingExchange {
     var authority=new MappingAuthority(dir,store,LotRecovery.clock(0),tenant);
     var doc=candidate.withObject("/evidence").deepCopy();
     var nativeBundle=candidate.withObject("/publication");
-    String expires="2026-01-01T01:00:00Z";
-    var grant=obj().put("expiresAt",expires).put("attestationExpiresAt",expires)
-        .put("bundleHash",str(doc,"bundleHash")).put("generation",str(doc,"generation")).put("reserved",true)
-        .put("policyVerified",true).put("historyVerified",true).put("newPractice",true)
-        .put("evidenceHash",h(doc)).put("candidateHash",h(candidate))
-        .put("onboardingClient","owner").put("gatewayCertificateSha256","test-cert");
-    grant.set("scope",scope);
+    var grant=grant(candidate,"2026-01-01T01:00:00Z");
     var plan=new MappingPlan(b,MappingAuthority.candidateArchive(candidate,grant));
     rejects(()->MappingAuthority.candidateArchive(candidate.deepCopy().put("extra",true),grant));
     invalidEvidence(doc,grant,plan.csv);
@@ -239,12 +249,9 @@ final class MappingExchange {
     bad.withObject("/authorityProfile").put("authorityPolicyRef","changed");
     ((ObjectNode)bad.at("/objectTypes/0")).put("schemaRef",str(doc,"sourceSchemaRef"));
     rejects(()->MappingInstallation.checkNative(bad,plan));
-    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
-      var e=grant.withObject("/events").putArray(owner).addObject().put("sequence",1).put("version",1)
-          .put("eventId",owner).put("tenant",tenant).put("sourceId",str(scope,"sourceId"))
-          .put("effectiveAt","2025-12-31T23:59:00Z").put("revoked",false);
-      e.set("scope",scope);
-    }
+    var wrongPolicy=nativeBundle.deepCopy();
+    wrongPolicy.withObject("/extractionProfile/runtime/udp/materialization").put("policyRef","changed");
+    rejects(()->MappingInstallation.checkNative(wrongPolicy,plan));
     Path path=dir.resolve(h(scope).substring(7)+".json");
     Files.write(path,canonical(grant));
     check(authority.valid(scope).equals(grant));
@@ -265,7 +272,8 @@ final class MappingExchange {
     var udp=((ObjectNode)local.deepCopy()).put("consumer","UDP").put("attestationRef","synthetic:udp");
     grant.putObject("attestationRefs").put("INGESTION_RUNTIME",str(local,"attestationRef")).put("UDP",str(udp,"attestationRef"));
     doc.putArray("attestations").add(local);
-    rejects(()->authority.verify(doc,grant));
+    var id=UUID.randomUUID();
+    rejects(()->authority.verify(doc,grant,id));
     doc.withArray("attestations").add(udp);
     var archived=candidate.deepCopy();
     archived.set("evidence",doc);
@@ -277,9 +285,9 @@ final class MappingExchange {
     rejectEvidence(doc,grant,d->d.put("extra",true));
     var extra=doc.deepCopy();
     extra.withObject("/attestations/1").put("approved",true);
-    rejects(()->authority.verify(extra,grant));
-    authority.verify(doc,grant);
-    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant).verify(doc,grant));
+    rejects(()->authority.verify(extra,grant,id));
+    authority.verify(doc,grant,id);
+    rejects(()->new MappingAuthority(dir,store,LotRecovery.clock(2),tenant).verify(doc,grant,id));
     var events=(ArrayNode)grant.at("/events/AUTHORIZATION");
     var event=((ObjectNode)events.get(0).deepCopy()).put("eventId","withdrawn").put("sequence",3).put("version",2).put("revoked",true);
     events.add(event);

@@ -15,6 +15,9 @@ final class MappingBundleTest {
     MappingExchange.raw();
     MappingExchange.authority(directory);
   }
+  @Test void activation(@TempDir Path directory)throws Exception{
+    MappingActivation.run(directory);
+  }
   @Test void reservationAlsoAppliesWithWorkerDisabled(){
     String checksum=LotVectors.fixture("esempi/bundle-attesa").at("/scope/bundleRef").asText().split(":",3)[2];
     LotVectors.check(MappingReservation.reserved(checksum,checksum));

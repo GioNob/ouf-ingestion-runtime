@@ -83,7 +83,9 @@ final class MappingAuthority {
   }
   void installed(JsonNode lot,JsonNode g){
     var installed=journal.control(lot.required("scope"),state->state.required("installed"));
+    String id=uuid(installed,"publicationId");
     require(clock.instant().isBefore(Instant.parse(str(installed,"expiresAt")))
+        && (!g.has("publicationId") || id.equals(str(g,"publicationId")))
         && installed.required("attestationRefs").equals(g.required("attestationRefs"))
         && str(installed,"candidateHash").equals(str(g,"candidateHash")));
   }
@@ -160,15 +162,20 @@ final class MappingAuthority {
     for(String k:List.of("configurationHash","configRevision","bundleHash"))a.set(k,doc.required(k));
     return journal.control(doc.required("scope"),s->{
       require(!s.has("revoked") && (!s.has("attestation") || a.equals(s.path("attestation"))));
+      if(grant.has("publicationId")){
+        String id=uuid(grant,"publicationId");
+        require(!s.has("expectedPublicationId") || id.equals(str(s,"expectedPublicationId")));
+        require(!s.has("installed") || id.equals(str(s.required("installed"),"publicationId")));
+        s.put("expectedPublicationId",id);
+      }
       s.set("attestation",a);
       return a;
     });
   }
-  void verify(JsonNode doc,JsonNode grant){
-    var local=journal.control(doc.required("scope"),s->{require(!s.has("revoked"));return s.required("attestation");});
+  void verify(JsonNode doc,JsonNode grant,UUID publicationId){
+    require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
     var list=doc.required("attestations");
-    require(list.isArray() && list.size()==2 && has(list,local));
-    require(str(local,"attestationRef").equals("ingestion:"+str(grant,"candidateHash").substring(7)));
+    require(list.isArray() && list.size()==2);
     var consumers=new HashSet<String>();
     Instant until=Instant.MAX;
     for(var a:list){
@@ -179,12 +186,19 @@ final class MappingAuthority {
       if(expiry.isBefore(until))until=expiry;
       for(String k:List.of("configurationHash","configRevision","bundleHash"))require(doc.required(k).equals(a.required(k)));
     }
-    require(consumers.equals(Set.of("INGESTION_RUNTIME","UDP"))
-        && !str(local,"attestationRef").equals(grant.at("/attestationRefs/UDP").textValue()));
-    var record=obj().put("expiresAt",until.toString()).put("candidateHash",str(grant,"candidateHash"));
+    require(consumers.equals(Set.of("INGESTION_RUNTIME","UDP")));
+    var record=obj().put("expiresAt",until.toString()).put("candidateHash",str(grant,"candidateHash"))
+        .put("publicationId",publicationId.toString());
     record.set("attestationRefs",grant.required("attestationRefs"));
     journal.control(doc.required("scope"),s->{
-      require(!s.has("revoked"));
+      // The publication UUID is outside H(candidate). Bind it once under the
+      // same lock as the local attestation check, including across restarts.
+      var local=s.required("attestation");
+      require(!s.has("revoked") && has(list,local)
+          && (!s.has("expectedPublicationId") || publicationId.toString().equals(str(s,"expectedPublicationId")))
+          && str(local,"attestationRef").equals("ingestion:"+str(grant,"candidateHash").substring(7))
+          && !str(local,"attestationRef").equals(grant.at("/attestationRefs/UDP").textValue())
+          && (!s.has("installed") || record.equals(s.required("installed"))));
       s.set("installed",record);
       return null;
     });
