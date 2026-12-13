@@ -12,6 +12,13 @@ const base = 'http://127.0.0.1:18133';
 const gatewayPort = 18134;
 const fixtureDir = scratch + '/fixture';
 const read = async file => (await readFile(scratch + '/' + file, 'utf8')).trim();
+const migrationVersions = async role => (await read(role + '.migrations')).split(/\r?\n/).map(script => {
+  const match = /^V([0-9]+(?:[._][0-9]+)*)__.+\.sql$/.exec(script);
+  assert.ok(match, `Invalid ${role} migration filename: ${script}`);
+  return match[1].replaceAll('_', '.');
+}).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+const oldVersions = await migrationVersions('old');
+const newVersions = await migrationVersions('new');
 const docker = async (...args) => (await exec('docker', args, { timeout: 50000 })).stdout.trim();
 const sql = async (query, readOnly = true) => (await exec('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', '-c', query], {
   timeout: 8000, env: { ...process.env, PGOPTIONS: `-c default_transaction_read_only=${readOnly ? 'on' : 'off'} -c search_path=ouf_ingestion,public` },
@@ -68,7 +75,7 @@ async function start(role, restart = false, futureMigrations = 0) {
     const health = await response.json();
     if (health.status !== 'UP') return false;
     const details = health.components.ingestionReadiness.details;
-    assert.equal(details.schemaVersion, role === 'old' ? '25' : '30');
+    assert.equal(details.schemaVersion, (role === 'old' ? oldVersions : newVersions).at(-1));
     assert.equal(details.schemaCompatibility, futureMigrations ? 'FUTURE_MIGRATIONS_PRESENT' : 'EXACT');
     assert.equal(details.futureMigrations, futureMigrations);
     return true;
@@ -165,8 +172,8 @@ try {
   const upgradedHistory = await history('new');
   const rollbackMigrations = upgradedHistory.length - oldHistory.length;
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the predecessor migrations');
-  assert.equal(oldHistory.at(-1).version, '25');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27', '28', '29', '30']);
+  assert.equal(oldHistory.at(-1).version, oldVersions.at(-1));
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), newVersions.slice(oldVersions.length));
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.dropLakeReceipt = true;
@@ -658,7 +665,7 @@ try {
 
   await docker('stop', '-t', '35', running);
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
-  console.log('PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V30 resumed the saved handoff.');
+  console.log(`PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V${newVersions.at(-1)} resumed the saved handoff.`);
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);
