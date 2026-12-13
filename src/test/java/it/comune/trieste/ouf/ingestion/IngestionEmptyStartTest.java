@@ -1,0 +1,349 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+
+import com.sun.net.httpserver.HttpServer;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
+import it.comune.trieste.ouf.authorization.LocalAuthorization;
+import it.comune.trieste.ouf.authorization.PrincipalContext;
+import it.comune.trieste.ouf.authorization.TestAuthorization;
+import java.net.*;
+import java.net.http.*;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.BeanInitializationException;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+@ExtendWith(OutputCaptureExtension.class)
+class IngestionEmptyStartTest {
+  @TempDir Path directory;
+  private static final String HISTORY = """
+      select installed_rank, version, script, checksum, success
+      from ouf_ingestion.flyway_schema_history order by installed_rank
+      """;
+  private final String password = UUID.randomUUID().toString();
+  private final List<String> requests = new CopyOnWriteArrayList<>();
+  private final AtomicInteger response = new AtomicInteger(503);
+  private final UUID handoff = UUID.randomUUID();
+
+  @Test void installationRequiresTheEffectivePrivateFileAndExplicitBindings(CapturedOutput output) throws Exception {
+    try (var profile = new EmptyStartProfile(directory, "https://gateway.example.invalid",
+        "jdbc:postgresql://db.example.invalid:5432/fixture", "fixture", password);
+         var context = new GenericApplicationContext()) {
+      context.setEnvironment(profile.environment());
+      new ConfigDataApplicationContextInitializer().initialize(context);
+      var env = context.getEnvironment();
+      IngestionInstallConfiguration.validate(env);
+      for (String field : List.of("OUF_ING_DB_URL", "OUF_ING_DB_USER", "SERVER_PORT", "OUF_ING_IAM_ISSUER",
+          "OUF_ING_IAM_AUDIENCE", "OUF_ING_GATEWAY_READ_ISSUER", "OUF_ING_GATEWAY_READ_AUDIENCE",
+          "OUF_ING_GATEWAY_READ_WORKLOAD", "OUF_ING_GATEWAY_READ_KEY_FILE", "SPRING_CONFIG_ADDITIONAL_LOCATION")) {
+        Object original = profile.bindings.remove(field);
+        assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env)).as(field)
+            .isInstanceOf(BeanInitializationException.class).hasMessageStartingWith("ING_INSTALL_BINDINGS_INVALID field=");
+        profile.bindings.put(field, original);
+      }
+      var overrides = new HashMap<String, Object>();
+      env.getPropertySources().addFirst(new MapPropertySource("overrides", overrides));
+      Map.ofEntries(
+          Map.entry("spring.config.additional-location", "optional:" + profile.settings.toUri()),
+          Map.entry("spring.datasource.password", password),
+          Map.entry("spring.datasource.url", "jdbc:postgresql://other.example.invalid:5432/fixture"),
+          Map.entry("spring.flyway.enabled", "true"), Map.entry("server.port", "0"),
+          Map.entry("ouf.ingestion.activation.token-file", profile.key.toString()),
+          Map.entry("ouf.ingestion.gateway.reference-batch-items", "0"),
+          Map.entry("ouf.ingestion.gateway.server-wait-max-seconds", ""),
+          Map.entry("ouf.ingestion.iam.enabled", "false"),
+          Map.entry("ouf.ingestion.iam.issuer", "https://other.example.invalid"),
+          Map.entry("ouf.ingestion.gateway-read.workload", "other-workload"),
+          Map.entry("ouf.ingestion.gateway-read.enabled", "false"),
+          Map.entry("ouf.ingestion.activation.enabled", "true"),
+          Map.entry("ouf.ingestion.execution.enabled", "true"),
+          Map.entry("OUF_ING_VERTICAL_ENABLED", "true"),
+          Map.entry("OUF_INGESTION_VERTICAL_SCHEMA_CHANGE_ENABLED", "true"),
+          Map.entry("OUF_ING_PROVENANCE_ROW_ENABLED", "true")
+      ).forEach((field, value) -> {
+        overrides.put(field, value);
+        assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env)).as(field)
+            .hasMessageStartingWith("ING_INSTALL_BINDINGS_INVALID field=").hasNoCause();
+        overrides.clear();
+      });
+      overrides.put("ouf.ingestion.gateway.base-url", "https://gateway.example.invalid");
+      for (String limit : List.of("connect-timeout-ms", "request-timeout-ms", "max-response-bytes")) {
+        assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
+            .hasMessage("ING_INSTALL_BINDINGS_INVALID field=ouf.ingestion.gateway." + limit);
+        overrides.put("ouf.ingestion.gateway." + limit, "1000");
+      }
+      IngestionInstallConfiguration.validate(env);
+      overrides.clear();
+      IngestionInstallConfiguration.validate(env);
+      assertThat(profile.settings.toFile().setWritable(true, true)).isTrue();
+      assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
+          .hasMessage("ING_INSTALL_BINDINGS_INVALID field=spring.config.additional-location");
+      assertThat(profile.settings.toFile().setReadOnly()).isTrue();
+      assertThat(profile.key.toFile().setWritable(true, true)).isTrue();
+      Files.delete(profile.key);
+      assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
+          .hasMessage("ING_INSTALL_BINDINGS_INVALID field=ouf.ingestion.gateway-read.key-file");
+      assertFalse(output.getAll().contains(password));
+    }
+  }
+
+  @Test void emptyPostgresThenRestartWithPendingDelivery(CapturedOutput output) throws Exception {
+    try (var db = new EmptyStartDatabase()) {
+      db.prepare(password);
+      var history = db.owner.queryForList(HISTORY);
+      var gateway = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+      try (var profile = new EmptyStartProfile(directory, origin(gateway.getAddress().getPort()).toString(),
+          db.url, db.application, password)) {
+        gateway.createContext("/", exchange -> {
+          try (exchange) {
+            requests.add(exchange.getRequestURI().getPath());
+            var body = JSON.readTree(exchange.getRequestBody());
+            int status = response.get();
+            if (!("Bearer " + profile.bearer).equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                || (status != 403 && !handoff.toString().equals(body.path("handoffId").asText()))) status = 400;
+            if (status == 503) exchange.getResponseHeaders().add("Retry-After", "90");
+            byte[] result = JSON.writeValueAsBytes(Map.of("durable", status == 201, "receiptRef", "udp://handoffs/" + handoff));
+            exchange.sendResponseHeaders(status, result.length);
+            exchange.getResponseBody().write(result);
+          }
+        });
+        gateway.start();
+        URI listener = origin(profile.port);
+        Map<String, Object> pending;
+        UUID run = UUID.randomUUID();
+        var command = new DurablePipelineRepository.StageCommand(run, "default", 1, "object", 1,
+            "managed-tabular-v1", "1", "fixture:1", "fixture-" + run, Map.of("handoffId", handoff.toString()),
+            Map.of(), Map.of("ordinal", 1), Map.of("ordinal", 1));
+        try (var first = profile.start()) {
+          var sql = first.getBean(JdbcTemplate.class);
+          verifyBoot(first, sql, db.application, listener);
+          assertThat(sql.queryForList(HISTORY)).isEqualTo(history);
+          for (String table : List.of("ing_run", "ing_schedule", "handoff_outbox", "runtime_configuration_snapshot",
+              "api_cursor", "api_page", "api_delivery", "api_schema_notice")) {
+            assertThat(sql.queryForObject("select count(*) from ouf_ingestion." + table, Integer.class)).isZero();
+          }
+          verifyOwnerRead(first, profile, listener);
+          assertThat(requests).isEmpty();
+
+          // A separate synthetic, already admitted non-vertical job. No discovery or activation.
+          insertRunningJob(sql, run);
+          var repository = first.getBean(DurablePipelineRepository.class);
+          repository.stage(command, UUID.randomUUID(), UUID.randomUUID(), handoff);
+          var dispatcher = dispatcher(first);
+          assertThat(dispatcher.dispatchOne("before")).isTrue();
+          assertThat(dispatcher.dispatchOne("early")).isFalse();
+          pending = pending(sql);
+          assertThat(pending).containsEntry("state", "FAILED_RETRYABLE").containsEntry("attempts", 1)
+              .containsEntry("last_error_code", "ING_EXECUTION_GATEWAY_503").containsEntry("remaining", 127)
+              .containsEntry("finite", true).containsEntry("free", true);
+          assertThat(requests).containsExactly("/api/internal/v1/handoffs");
+        }
+
+        try (var second = profile.start()) {
+          var sql = second.getBean(JdbcTemplate.class);
+          verifyBoot(second, sql, db.application, listener);
+          assertThat(sql.queryForList(HISTORY)).isEqualTo(history);
+          assertThat(pending(sql)).isEqualTo(pending);
+          var repository = second.getBean(DurablePipelineRepository.class);
+          assertThat(repository.stage(command)).isEqualTo(handoff);
+          assertThat(sql.queryForObject("select count(*) from ouf_ingestion.checkpoint_history", Integer.class)).isOne();
+          var dispatcher = dispatcher(second);
+          assertThat(dispatcher.dispatchOne("still-early")).isFalse();
+          assertThat(requests).hasSize(1);
+          // Advance only the test clock boundary, keeping attempts, deadline and effect identity.
+          db.owner.update("update ouf_ingestion.handoff_outbox set next_attempt_at=clock_timestamp() where handoff_id=?", handoff);
+          response.set(201);
+          assertThat(dispatcher.dispatchOne("after")).isTrue();
+          assertThat(dispatcher.dispatchOne("duplicate")).isFalse();
+          assertThat(sql.queryForMap("select state, attempts, handoff_id from ouf_ingestion.handoff_outbox"))
+              .containsEntry("state", "ACKED").containsEntry("attempts", 2).containsEntry("handoff_id", handoff);
+          assertThat(sql.queryForObject("select watermark_json->>'ordinal' from ouf_ingestion.ing_watermark", String.class))
+              .isEqualTo("1");
+          assertThat(requests).hasSize(2);
+
+          verifyDenial(second, sql, run);
+          verifyExhaustion(second, sql, 128, 1);
+          verifyExhaustion(second, sql, 1, 25);
+          assertThat(requests).containsOnly("/api/internal/v1/handoffs").hasSize(3);
+          assertThat(profile.token.toFile().setWritable(true, true)).isTrue();
+          Files.delete(profile.token);
+          assertThatThrownBy(() -> client(second).deliver(handoff, command.payload(), command.idempotencyKey()))
+              .hasMessage("ING_WORKLOAD_TOKEN_UNREADABLE");
+          assertThat(requests).hasSize(3);
+
+          db.owner.update("update ouf_ingestion.flyway_schema_history set checksum=checksum+1 where version='1'");
+          assertThat(get(listener, "readiness", 503)).contains("ING_SCHEMA_COMPATIBILITY_FAILED");
+          assertThat(get(listener, "liveness", 200)).contains("UP");
+        }
+        assertFalse(output.getAll().contains(profile.bearer));
+        assertFalse(output.getAll().contains(password));
+      } finally {
+        gateway.stop(0);
+      }
+    }
+  }
+
+  private void verifyBoot(ConfigurableApplicationContext app, JdbcTemplate sql, String role, URI listener) throws Exception {
+    assertThat(app.getBeansOfType(Flyway.class)).isEmpty();
+    assertThat(sql.queryForObject("select current_user", String.class)).isEqualTo(role);
+    assertThat(sql.queryForObject("""
+        select has_schema_privilege('ouf_ingestion','CREATE') or
+          has_table_privilege('ouf_ingestion.flyway_schema_history','INSERT,UPDATE,DELETE')
+        """, Boolean.class)).isFalse();
+    assertThat(get(listener, "liveness", 200)).contains("UP").doesNotContain("ingestionReadiness");
+    assertThat(get(listener, "readiness", 200)).contains("ingestionReadiness", "EXACT", "UP");
+    for (Class<?> type : List.of(ActivationLoop.class, ExecutionLoop.class, PublicationGatewayClient.class,
+        ExecutionGatewayClient.class, VerticalDeliveryDispatcher.class, VerticalNoticeDispatcher.class,
+        VerticalRecoveryApi.class, VerticalPollWorker.class)) {
+      assertThat(app.getBeanNamesForType(type)).isEmpty();
+    }
+    assertThatThrownBy(() -> VerticalPollWorker.requireEnabled(app.getBeanProvider(VerticalPollWorker.class)))
+        .hasMessage("ING_API_OUTCOMES_REQUIRED");
+    var pacing = app.getBean(GatewayPacing.class);
+    assertThat(pacing.batchItems).isEqualTo(17);
+    assertThat(pacing.fallbackTtl).isEqualTo(Duration.ofSeconds(42));
+  }
+
+  private static Map<String, Object> pending(JdbcTemplate sql) {
+    assertThat(sql.queryForObject("select checkpoint_json->>'ordinal' from ouf_ingestion.ing_partition", String.class))
+        .isEqualTo("1");
+    assertThat(sql.queryForObject("select count(*) from ouf_ingestion.ing_watermark", Integer.class)).isZero();
+    return sql.queryForMap("""
+        select state, attempts, last_error_code, idempotency_key, delivery_started_at, next_attempt_at,
+          remaining, deadline, lease_owner is null and lease_until is null as free,
+          next_attempt_at between delivery_started_at + interval '90 seconds' and delivery_started_at + interval '120 seconds'
+          and deadline = delivery_started_at + interval '24 hours' as finite
+        from ouf_ingestion.handoff_outbox join ouf_ingestion.handoff_delivery_budget using(handoff_id)
+        """);
+  }
+
+  private void verifyDenial(ConfigurableApplicationContext app, JdbcTemplate sql, UUID run) {
+    UUID denied = UUID.randomUUID();
+    var command = new DurablePipelineRepository.StageCommand(run, "default", 2, "second", 1,
+        "managed-tabular-v1", "1", "fixture:1", "denied-" + run, Map.of("handoffId", denied.toString()),
+        Map.of(), Map.of("ordinal", 2), Map.of("ordinal", 2));
+    app.getBean(DurablePipelineRepository.class).stage(command, UUID.randomUUID(), UUID.randomUUID(), denied);
+    response.set(403);
+    var dispatcher = dispatcher(app);
+    assertThat(dispatcher.dispatchOne("denied")).isTrue();
+    assertThat(dispatcher.dispatchOne("forbidden")).isFalse();
+    assertThat(sql.queryForMap("""
+        select state, attempts, last_error_code from ouf_ingestion.handoff_outbox where handoff_id=?
+        """, denied)).containsEntry("state", "FAILED_TERMINAL").containsEntry("attempts", 1)
+        .containsEntry("last_error_code", "ING_EXECUTION_GATEWAY_403");
+    assertThat(sql.queryForObject("select state from ouf_ingestion.ing_run", String.class)).isEqualTo("PAUSED");
+    assertThat(sql.queryForObject("select count(*) from ouf_ingestion.runtime_issue where status='OPEN'", Integer.class)).isOne();
+    assertThat(sql.queryForObject("select watermark_json->>'ordinal' from ouf_ingestion.ing_watermark", String.class))
+        .isEqualTo("1");
+  }
+
+  private static void insertRunningJob(JdbcTemplate sql, UUID run) {
+    sql.update("""
+        insert into ouf_ingestion.ing_run(run_id,source_id,bundle_id,bundle_version,bundle_checksum,
+          mode,state,correlation_id,tenant_id) values(?,?,'fixture','1','sha256:fixture',
+          'MANAGED_ONCE','RUNNING','corr','tenant-a')
+        """, run, "fixture-" + run);
+    sql.update("insert into ouf_ingestion.ing_partition(run_id,partition_key,state) values(?,'default','RUNNING')", run);
+  }
+
+  private static void verifyExhaustion(ConfigurableApplicationContext app, JdbcTemplate sql, int attempts, int hours) {
+    UUID run = UUID.randomUUID();
+    insertRunningJob(sql, run);
+    var repository = app.getBean(DurablePipelineRepository.class);
+    UUID id = repository.stage(new DurablePipelineRepository.StageCommand(run, "default", 1, "object", 1,
+        "managed-tabular-v1", "1", "fixture:1", "expired-" + run, Map.of("row", 1), Map.of(),
+        Map.of("ordinal", 1), Map.of("ordinal", 1)));
+    sql.update("""
+        update ouf_ingestion.handoff_outbox set state='FAILED_RETRYABLE', attempts=?,
+          delivery_started_at=clock_timestamp() - ? * interval '1 hour' where handoff_id=?
+        """, attempts, hours, id);
+    assertThat(repository.claim("expired", Duration.ofSeconds(30))).isEmpty();
+    assertThat(repository.claim("again", Duration.ofSeconds(30))).isEmpty();
+    assertThat(sql.queryForMap("""
+        select state, attempts, delivery_stop_reason from ouf_ingestion.handoff_outbox where handoff_id=?
+        """, id)).containsEntry("state", "FAILED_TERMINAL").containsEntry("attempts", attempts)
+        .containsEntry("delivery_stop_reason", "ING_HANDOFF_BUDGET_EXHAUSTED");
+    assertThat(sql.queryForObject("select count(*) from ouf_ingestion.runtime_issue where status='OPEN' and run_id=?",
+        Integer.class, run)).isOne();
+  }
+
+  private static ExecutionGatewayClient client(ConfigurableApplicationContext context) {
+    var env = context.getEnvironment();
+    return new ExecutionGatewayClient(JSON, context.getBean(RunExecutionRepository.class),
+        env.getRequiredProperty("ouf.ingestion.activation.gateway-url"),
+        env.getRequiredProperty("ouf.ingestion.activation.token-file"), context.getBean(GatewayPacing.class));
+  }
+
+  private static OutboxDispatcher dispatcher(ConfigurableApplicationContext context) {
+    return new OutboxDispatcher(context.getBean(DurablePipelineRepository.class), client(context),
+        context.getBean(IngestionMetrics.class));
+  }
+
+  private static void verifyOwnerRead(ConfigurableApplicationContext app, EmptyStartProfile profile, URI listener)
+      throws Exception {
+    String scope = GatewayReadReceiptVerifier.SCOPE;
+    var now = Instant.now();
+    var descriptor = new CapabilityDescriptor(scope, "READ", scope, Set.of(PrincipalContext.ActorType.HUMAN));
+    var grant = new Grant("grant", scope, "tenant-a", "human-a", null, null, now.minusSeconds(60), now.plusSeconds(300),
+        new GrantConstraints("ALLOW", "ouf:viewer", "operational", null, Map.of(), Set.of(),
+            Set.of("TENANT_OPERATIONAL"), null, Set.of(), null));
+    TestAuthorization.install(app.getBean(LocalAuthorization.class),
+        new PolicyBundle("fixture", 1, now, List.of(descriptor), List.of(grant)));
+    for (String mismatch : List.of("", "audience", "workload", "issuer")) {
+      var claims = receipt();
+      long epoch = Instant.now().getEpochSecond();
+      claims.put("iat", epoch);
+      claims.put("exp", epoch + 30);
+      if (!mismatch.isEmpty()) claims.put(mismatch, "unexpected");
+      var request = HttpRequest.newBuilder(listener.resolve(PATH))
+          .header("Content-Type", "application/json").header(GatewayReadReceiptVerifier.HEADER, sign(claims))
+          .header("X-Correlation-ID", "corr").header("X-Tool-Attempt-ID", claims.get("attemptId").toString())
+          .header("Idempotency-Key", "idem").POST(HttpRequest.BodyPublishers.ofByteArray(BODY));
+      var result = send(request, mismatch.isEmpty() ? 200 : 401);
+      if (mismatch.isEmpty()) assertThat(JSON.readTree(result).path("authorization").asText()).isEqualTo("AUTHORIZED");
+    }
+    var env = app.getEnvironment();
+    var decoder = app.getBean(org.springframework.security.oauth2.jwt.JwtDecoder.class);
+    for (String audience : List.of("ingestion-test", "gateway")) {
+      String jwt = IngestionIamHttpBoundaryTest.token(profile.signing, env.getRequiredProperty("ouf.ingestion.iam.issuer"),
+          audience, "tenant-a", "HUMAN", scope, now.plusSeconds(120), Map.of());
+      if (audience.equals("gateway")) {
+        assertThatThrownBy(() -> decoder.decode(jwt)).isInstanceOf(org.springframework.security.oauth2.jwt.JwtException.class);
+      } else {
+        assertThat(decoder.decode(jwt).getSubject()).isEqualTo("iam-subject");
+      }
+    }
+  }
+
+  private static URI origin(int port) throws URISyntaxException {
+    return new URI("http", null, InetAddress.getLoopbackAddress().getHostAddress(), port, "/", null, null);
+  }
+
+  private static String get(URI listener, String probe, int expected) throws Exception {
+    return send(HttpRequest.newBuilder(listener.resolve("/actuator/health/" + probe)).GET(), expected);
+  }
+
+  private static String send(HttpRequest.Builder request, int expected) throws Exception {
+    try (var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()) {
+      var result = http.send(request.timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+      assertThat(result.statusCode()).isEqualTo(expected);
+      return result.body();
+    }
+  }
+}

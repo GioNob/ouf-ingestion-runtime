@@ -1,0 +1,9 @@
+# First application boot only. The protected migration step runs separately.
+spring.flyway.enabled: false
+spring.sql.init.mode: never
+ouf.ingestion:
+  startup.schema-mode: VALIDATE_ONLY
+  iam.enabled: true
+  gateway-read.enabled: true
+  activation.enabled: false
+  execution.enabled: false
