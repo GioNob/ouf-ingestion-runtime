@@ -1,0 +1,187 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.PeriodicAssent.id;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.OffsetDateTime;
+import java.util.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+/** V32 owns the immutable request. Only the DB transition consumes its command. */
+@Repository
+class PeriodicRunRepository {
+  private final JdbcClient db;
+  PeriodicRunRepository(JdbcClient db){this.db=db;}
+
+  record Slot(JsonNode request,String state,String preflightHash,String outcome,String checkpoint) {
+    JsonNode lot(){return request.required("lot");}
+    boolean first(){return LotFeed.position(lot().required("sequenceNo"))==1;}
+    boolean complete(){return "SUCCEEDED".equals(state);}
+  }
+
+  Optional<UUID> next(PeriodicProfile profile,UUID after){
+    return db.sql("""
+        select run_id from ouf_ingestion.periodic_slot
+        where reconciled_at is null and tenant_id=:tenant and jsonb_exists(cast(:sources as jsonb),source_id)
+        order by run_id<=:after,run_id limit 1
+        """).param("tenant",profile.tenant()).param("sources",profile.assignments())
+        .param("after",after).query(UUID.class).optional();
+  }
+
+  Slot read(UUID run){return read(db,run,false);}
+
+  private static Slot read(JdbcClient db,UUID run,boolean lock){
+    return db.sql("""
+        select l.request_body,l.request_hash,l.command_hash,l.lot_id,l.scope_id,l.snapshot_generation,
+          l.sequence_no,l.due_at,l.tenant_id,l.source_id,l.type_code,l.partition_key,r.publication_id,
+          z.receipt_id,z.publication_ref,r.state,pr.preflight_hash,l.outcome_hash,z.checkpoint_ref
+        from ouf_ingestion.periodic_slot l
+        join ouf_ingestion.ing_run r on r.run_id=l.run_id and r.schedule_id=l.schedule_id
+          and r.schedule_due_at=l.due_at and r.source_id=l.source_id and r.tenant_id=l.tenant_id
+        join ouf_ingestion.ing_partition p on p.run_id=l.run_id and p.partition_key=l.partition_key
+        join ouf_ingestion.ing_schedule s on s.schedule_id=l.schedule_id and s.publication_id=r.publication_id
+          and s.publication_checksum=r.bundle_checksum and s.tenant_id=l.tenant_id and s.source_id=l.source_id
+        join ouf_ingestion.runtime_configuration_snapshot x on x.run_id=r.run_id
+          and x.bundle_checksum=r.bundle_checksum and x.snapshot_json=s.discovered_bundle
+        join ouf_ingestion.periodic_reservation pr on pr.tenant_id=l.tenant_id and pr.source_id=l.source_id
+          and pr.checksum=r.bundle_checksum and pr.observed_publication=r.publication_id
+          and pr.observed_sequence=s.publication_sequence
+        join ouf_ingestion.api_time_zero z on z.publication_id=r.publication_id
+          and z.tenant_id=l.tenant_id and z.source_id=l.source_id
+        where l.run_id=:run and l.reconciled_at is null and r.phase='FULL_SNAPSHOT'
+          and r.state=p.state and r.state in ('PREFLIGHT','RUNNING','SUCCEEDED')
+          and (l.outcome_hash is not null)=(r.state='SUCCEEDED')
+          and s.periodic_owned and s.state='VERTICAL_ACTIVE' and s.publication_enabled and not s.activation_blocked
+          and s.periodic_block_code is null and s.periodic_verified_until>clock_timestamp()
+          and s.discovery_verified_at>clock_timestamp()-interval '5 minutes'
+          and pr.checked_at is not null and pr.conflict_hash is null and pr.verification_block_code is null
+          and pr.expires_at>clock_timestamp() and not pr.observed_disabled
+          and not exists(select 1 from ouf_ingestion.periodic_reservation newer where newer.tenant_id=l.tenant_id
+            and newer.source_id=l.source_id and newer.checksum<>pr.checksum and newer.observed_sequence>=pr.observed_sequence)
+          and not exists(select 1 from ouf_ingestion.ing_partition extra where extra.run_id=l.run_id
+            and extra.partition_key<>l.partition_key)
+          and ((l.sequence_no=1 and z.run_id=l.run_id and z.periodic_t0=l.due_at
+              and (z.completed_at is not null)=(r.state='SUCCEEDED'))
+            or (l.sequence_no>1 and z.completed_at is not null and exists(
+              select 1 from ouf_ingestion.periodic_slot prior join ouf_ingestion.periodic_slot initial
+                on initial.run_id=z.run_id and initial.receipt_ack_at is not null and initial.reconciled_at is not null
+              where prior.schedule_id=l.schedule_id and prior.scope_id=l.scope_id and prior.reconciled_at is not null
+                and prior.sequence_no=l.sequence_no-1 and prior.snapshot_generation=l.snapshot_generation-1
+                and prior.due_at+(1+l.skipped_intervals)*s.interval_seconds*interval '1 second'=l.due_at)))
+          and not %s
+        """.formatted(RecoveryPredicates.SCHEDULE_INCIDENT)+(lock?" for update of l,s,r,p,z,pr":""))
+        .param("run",run).query((rs,n)->{
+          byte[] bytes=rs.getBytes(1);
+          var request=PeriodicPreflight.parseObject(bytes);
+          var lot=request.required("lot");
+          var scope=lot.required("scope");
+          require(Arrays.equals(canonical(request),bytes) && digest(bytes).equals(rs.getString(2))
+              && h(obj().set("lot",lot)).equals(rs.getString(3)) && str(request,"commandHash").equals(rs.getString(3))
+              && run.equals(id(lot,"ingestionRunId")) && str(lot,"lotId").equals(rs.getString(4))
+              && str(request,"scopeId").equals(rs.getString(5))
+              && LotFeed.position(request.required("snapshotGeneration"))==rs.getLong(6)
+              && LotFeed.position(lot.required("sequenceNo"))==rs.getLong(7)
+              && str(request,"dueAt").equals(rs.getObject(8,OffsetDateTime.class).toInstant().toString())
+              && str(scope,"tenant").equals(rs.getString(9)) && str(scope,"sourceId").equals(rs.getString(10))
+              && str(scope,"typeCode").equals(rs.getString(11)) && str(lot,"partitionKey").equals(rs.getString(12))
+              && str(request,"publicationId").equals(rs.getString(13)) && str(request,"receiptId").equals(rs.getString(14))
+              && str(scope,"bundleRef").equals(rs.getString(15)));
+          return new Slot(request,rs.getString(16),rs.getString(17),rs.getString(18),rs.getString(19));
+        }).single();
+  }
+
+  static Slot fence(JdbcClient db,JsonNode grant,boolean lock){
+    var slot=read(db,id(grant.required("lot"),"ingestionRunId"),lock);
+    slot.request.properties().forEach(e->require(e.getValue().equals(grant.required(e.getKey()))));
+    var p=obj();
+    for(String key:List.of("scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash",
+        "generation","reserved","policyVerified","historyVerified","newPractice","candidateHash","evidenceHash",
+        "onboardingClient","gatewayCertificateSha256"))p.set(key,grant.required(key));
+    require(slot.preflightHash.equals(h(p)));
+    return slot;
+  }
+
+  void active(JsonNode grant,boolean reconciliation){
+    var slot=fence(db,grant,false);
+    require("RUNNING".equals(slot.state) || reconciliation && slot.complete());
+  }
+
+  void prove(Slot slot,JsonNode grant,String proof){
+    require(slot.complete() && slot.equals(fence(db,grant,false)));
+    var head=PeriodicAssent.result(slot.lot(),slot.outcome);
+    require(db.sql("""
+        select exists(select 1 from ouf_ingestion.checkpoint_history h
+          join ouf_ingestion.periodic_slot l on l.run_id=h.run_id
+            and l.partition_key=h.partition_key and l.sequence_no=h.sequence_no
+          join ouf_ingestion.api_cursor c on c.scope_id=l.scope_id and c.snapshot_generation=l.snapshot_generation
+          join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.generation=c.snapshot_generation
+          join ouf_ingestion.api_page p on p.run_id=l.run_id and p.scope_id=c.scope_id and p.page_no=c.confirmed_page
+          where h.run_id=:run and h.checkpoint_json->>'grantHash'=:grant and h.checkpoint_json->>'proof'=:proof
+            and h.checkpoint_json->'head'=cast(:head as jsonb) and h.checkpoint_json->>'page'=c.confirmed_page::text
+            and c.block_code is null and c.notice_id is null and c.incident_id is null
+            and c.last_page=c.confirmed_page and x.state='COMPLETE' and x.applied_page=c.confirmed_page
+            and p.confirmed_at is not null and not p.has_more and not p.cancelled
+            and (l.sequence_no>1 or :ref='api-position:'||c.scope_id||'/'||c.confirmed_page))
+        """).param("run",id(slot.lot(),"ingestionRunId")).param("grant",h(grant)).param("proof",proof)
+        .param("head",head.toString()).param("ref",slot.checkpoint).query(Boolean.class).single());
+  }
+
+  @Transactional
+  public void start(JsonNode grant){
+    var slot=fence(db,grant,true);
+    if("RUNNING".equals(slot.state))return;
+    require("PREFLIGHT".equals(slot.state));
+    PeriodicScheduleRepository.enableWorker(db);
+    UUID run=id(slot.lot(),"ingestionRunId");
+    require(db.sql("""
+        update ouf_ingestion.ing_run set state='RUNNING',updated_at=clock_timestamp()
+        where run_id=:run and state='PREFLIGHT' and not admission_pending
+        """).param("run",run).update()==1);
+    require(db.sql("""
+        update ouf_ingestion.ing_partition set state='RUNNING'
+        where run_id=:run and state='PREFLIGHT' and lease_owner is null and retry_started_at is null
+        """).param("run",run).update()==1);
+  }
+
+  /** No remote calls here. The first receipt is derivable solely from this transaction and immutable V32 bytes. */
+  static void checkpoint(JdbcClient db,JsonNode grant,String outcome,long page){
+    var lot=grant.required("lot");
+    var run=id(lot,"ingestionRunId");
+    require(db.sql("""
+        update ouf_ingestion.periodic_slot set outcome_hash=:hash
+        where run_id=:run and outcome_hash is null and reconciled_at is null
+        """).param("hash",outcome).param("run",run).update()==1);
+    if(LotFeed.position(lot.required("sequenceNo"))==1){
+      require(db.sql("""
+          update ouf_ingestion.api_time_zero set checkpoint_ref=:ref,completed_at=clock_timestamp()
+          where run_id=:run and receipt_id=:receipt and completed_at is null and checkpoint_ref is null
+          """).param("ref","api-position:"+id(grant,"scopeId")+"/"+page).param("run",run)
+          .param("receipt",id(grant,"receiptId")).update()==1);
+    }
+    require(db.sql("""
+        update ouf_ingestion.ing_schedule s set next_run_at=l.due_at+s.interval_seconds*interval '1 second'
+        from ouf_ingestion.periodic_slot l where l.run_id=:run and s.schedule_id=l.schedule_id
+          and s.periodic_owned and s.publication_enabled and s.periodic_verified_until>clock_timestamp()
+        """).param("run",run).update()==1);
+  }
+
+  @Transactional
+  public void reconcile(JsonNode grant,String proof,String outcome,JsonNode acknowledged){
+    var slot=fence(db,grant,true);
+    prove(slot,grant,proof);
+    require(slot.complete() && outcome.equals(slot.outcome)
+        && (slot.first()?PeriodicAssent.receipt(slot.request,slot.checkpoint).equals(acknowledged):acknowledged==null));
+    require(db.sql("""
+        update ouf_ingestion.periodic_slot l set reconciled_at=clock_timestamp(),
+          receipt_ack_at=case when l.sequence_no=1 then clock_timestamp() end
+        from ouf_ingestion.checkpoint_history c
+        where l.run_id=:run and l.reconciled_at is null and l.receipt_ack_at is null
+          and c.run_id=l.run_id and c.sequence_no=l.sequence_no and c.partition_key=l.partition_key
+          and c.checkpoint_json->>'proof'=:proof and c.checkpoint_json->>'grantHash'=:grant
+          and c.checkpoint_json#>>'{head,outcomeHash}'=l.outcome_hash
+        """).param("run",id(slot.lot(),"ingestionRunId")).param("proof",proof).param("grant",h(grant)).update()==1);
+  }
+}

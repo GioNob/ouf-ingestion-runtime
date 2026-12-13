@@ -15,6 +15,7 @@ public class OperationalAwarenessService {
   private final JdbcClient sql;
   private final OperationalRecovery recovery;
   private final boolean rowDeliveryEnabled;
+  @Autowired private org.springframework.beans.factory.ObjectProvider<MappingInstallation> installations;
   public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false);}
   @Autowired
   public OperationalAwarenessService(JdbcClient sql,
@@ -26,13 +27,19 @@ public class OperationalAwarenessService {
   }
 
   public List<Map<String,Object>> status(String source,int limit,TrustedAuthorizationContext.Context actor){
+    if(source!=null){
+      var view=periodic(source,null,false,false,actor);
+      if(view.isPresent())return view.get();
+    }
     var rows=sql.sql("""
       with page as materialized (
         select tenant_id,source_ref,publication_id,schedule_state,health_state,consecutive_failures,error_code,
                next_retry_at,circuit_open_until,job_ref,control_version,ouf_ingestion.logical_run_state(run_state) run_state,last_seen_at,correlation_id,
                true project_schedule
-        from ouf_ingestion.current_source_status
+        from ouf_ingestion.current_source_status current_status
         where tenant_id=:t and (cast(:s as text) is null or source_ref=:s)
+          and not exists(select 1 from ouf_ingestion.ing_schedule sched where sched.tenant_id=current_status.tenant_id
+            and sched.source_id=current_status.source_ref and sched.periodic_owned)
         order by last_seen_at desc nulls last,source_ref limit :n
       )
       """+OperationalRecovery.SELECT+" order by page.last_seen_at desc nulls last,page.source_ref")
@@ -56,7 +63,102 @@ public class OperationalAwarenessService {
     return rows;
   }
 
+  // A reserved publication never falls back to a position from the legacy status view.
+  private Optional<List<Map<String,Object>>> periodic(String source,UUID publication,boolean initial,boolean delta,
+      TrustedAuthorizationContext.Context actor){
+    var selected=sql.sql("""
+        select s.source_id source_ref,s.publication_id,z.publication_ref,z.collection,
+          pr.preflight_json::text proof,l.run_id job_ref,r.state run_state,l.sequence_no,l.request_hash,
+          c.block_code,s.periodic_block_code,s.activation_blocked,
+          s.publication_enabled and s.periodic_verified_until>clock_timestamp() and not pr.observed_disabled
+            and s.discovery_verified_at>clock_timestamp()-interval '5 minutes'
+            and pr.observed_sequence=s.publication_sequence and pr.checked_at is not null
+            and pr.conflict_hash is null and pr.verification_block_code is null as permitted,
+          h.checkpoint_json->>'page' as page,l.scope_id,
+          l.reconciled_at is not null and l.outcome_hash=h.checkpoint_json#>>'{head,outcomeHash}'
+            and h.checkpoint_json#>>'{head,ingestionRunId}'=l.run_id::text
+            and h.checkpoint_json#>>'{head,lotId}'=l.lot_id::text
+            and h.checkpoint_json->>'scopeId'=l.scope_id::text and r.state='SUCCEEDED'
+            and x.state='COMPLETE' and x.applied_page::text=h.checkpoint_json->>'page'
+            and p.confirmed_at is not null and not p.has_more and not p.cancelled
+            and case when l.sequence_no=1 then z.run_id=l.run_id and z.completed_at is not null
+              and l.receipt_ack_at is not null and z.checkpoint_ref='api-position:'||l.scope_id||'/'||p.page_no
+              else c.confirmed_page=p.page_no and c.last_page=p.page_no and c.snapshot_generation=l.snapshot_generation
+            end as confirmed
+        from ouf_ingestion.ing_schedule s
+        left join ouf_ingestion.periodic_reservation pr on pr.tenant_id=s.tenant_id and pr.source_id=s.source_id
+          and pr.checksum=s.publication_checksum and pr.observed_publication=s.publication_id
+        left join ouf_ingestion.api_time_zero z on z.tenant_id=s.tenant_id and z.source_id=s.source_id
+          and z.publication_id=s.publication_id and z.periodic_t0 is not null
+        left join lateral (select * from ouf_ingestion.periodic_slot slot where slot.schedule_id=s.schedule_id
+          and (not :initial or slot.run_id=z.run_id) and (not :delta or slot.sequence_no>1)
+          order by slot.due_at desc limit 1) l on true
+        left join ouf_ingestion.ing_run r on r.run_id=l.run_id and r.publication_id=s.publication_id
+        left join ouf_ingestion.checkpoint_history h on h.run_id=l.run_id and h.partition_key=l.partition_key
+          and h.sequence_no=l.sequence_no
+        left join ouf_ingestion.api_cursor c on c.scope_id=l.scope_id and c.collection=z.collection
+        left join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.generation=l.snapshot_generation
+        left join ouf_ingestion.api_page p on p.scope_id=x.scope_id and p.run_id=l.run_id and p.page_no=x.applied_page
+        where s.tenant_id=:tenant and s.source_id=:source and s.periodic_owned
+        """).param("tenant",actor.tenantId()).param("source",source).param("initial",initial).param("delta",delta)
+        .query().listOfRows();
+    if(selected.isEmpty())return Optional.empty();
+    var row=selected.getFirst();
+    var installation=installations==null?null:installations.getIfAvailable();
+    if(selected.size()!=1 || installation==null || !Boolean.TRUE.equals(row.get("permitted"))
+        || publication!=null && !publication.equals(row.get("publication_id")) || row.get("publication_ref")==null)
+      return Optional.of(List.of());
+    try{
+      var p=PeriodicPreflight.parseWire(((String)row.get("proof")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      LotJson.require(p.hash().equals(installation.periodicProof(p.scope()).hash())
+          && source.equals(LotJson.str(p.scope(),"sourceId"))
+          && row.get("publication_ref").equals(LotJson.str(p.scope(),"bundleRef")));
+      var journal=installation.journal;
+      boolean active=journal.control(p.scope(),s->s.has("activeLot"));
+      if(active){
+        var grant=installation.authority.valid(p.scope());
+        var lot=grant.required("lot");
+        var current=journal.read(LotJournal.partition(lot));
+        LotJson.require(!current.has("revoked"));
+        if(lot.equals(current.path("lot")) && PeriodicAssent.id(lot,"ingestionRunId").equals(row.get("job_ref")))
+          for(var job:current.path("jobs"))if(job.has("stop"))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+      }else LotJson.require(row.get("job_ref")==null || "PREFLIGHT".equals(row.get("run_state")));
+      if(row.get("request_hash") instanceof String hash){
+        for(String stage:List.of("periodic-start","periodic-close"))
+          if(journal.control(LotJson.arr().add(stage).add(hash),s->s.has("stop")))
+            row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+      }
+      installation.authority.preventive(p);
+      return Optional.of(List.of(periodicDecision(row,delta)));
+    }catch(RuntimeException denied){return Optional.of(List.of());}
+  }
+
+  static Map<String,Object> periodicDecision(Map<String,Object> row,boolean delta){
+    var result=new LinkedHashMap<String,Object>();
+    for(String name:List.of("source_ref","publication_id","collection","job_ref","run_state"))
+      if(row.get(name)!=null)result.put(name,row.get(name));
+    result.put("sourceId",row.get("source_ref"));
+    result.put("publicationId",row.get("publication_id"));
+    result.put("publicationRef",row.get("publication_ref"));
+    if(row.get("job_ref")!=null)result.put("runId",row.get("job_ref"));
+    boolean first=!delta && (row.get("sequence_no")==null || ((Number)row.get("sequence_no")).longValue()==1);
+    boolean blocked=Boolean.TRUE.equals(row.get("activation_blocked")) || row.get("periodic_block_code")!=null
+        || row.get("block_code")!=null || Set.of("PAUSED","FAILED","ABORTED","BLOCKED").contains(String.valueOf(row.get("run_state")));
+    boolean complete=!blocked && result.containsKey("runId") && Boolean.TRUE.equals(row.get("confirmed"))
+        && "SUCCEEDED".equals(row.get("run_state")) && row.get("scope_id")!=null && row.get("page")!=null;
+    result.put("positionConfirmed",complete);
+    result.put("udpHandoffConfirmed",complete);
+    result.put("definitive",complete);
+    if(complete)result.put("confirmedCheckpointRef","api-position:"+row.get("scope_id")+"/"+row.get("page"));
+    if(blocked)decision(result,"BLOCKED",row.get("block_code") instanceof String code?code:"RUN_REVIEW_REQUIRED");
+    else decision(result,complete?(first?"CALL_TOOL":"DONE"):"POLL",
+        (first?"SOURCE_API_TIME_ZERO_":"SOURCE_API_DELTA_")+(complete?"COMPLETE":"RUNNING"));
+    return result;
+  }
+
   public List<Map<String,Object>> timeZero(String source,UUID publication,TrustedAuthorizationContext.Context actor){
+    var view=periodic(source,publication,true,false,actor);
+    if(view.isPresent())return view.get();
     return sql.sql("""
       with page as materialized (
         select z.tenant_id,z.source_id source_ref,z.publication_id,z.publication_ref,z.collection,
@@ -70,7 +172,7 @@ public class OperationalAwarenessService {
         left join ouf_ingestion.ing_run r on r.run_id=z.run_id
         left join ouf_ingestion.ing_schedule s on s.tenant_id=z.tenant_id and s.source_id=z.source_id
         left join ouf_ingestion.api_cursor c on c.tenant_id=z.tenant_id and c.source_id=z.source_id and c.collection=z.collection
-        where z.tenant_id=:t and z.source_id=:s and z.publication_id=:p
+        where z.tenant_id=:t and z.source_id=:s and z.publication_id=:p and z.periodic_t0 is null
       )
       """+OperationalRecovery.SELECT)
       .param("t",actor.tenantId()).param("s",source).param("p",publication)
@@ -110,6 +212,8 @@ public class OperationalAwarenessService {
   }
 
   public List<Map<String,Object>> delta(String source,TrustedAuthorizationContext.Context actor){
+    var view=periodic(source,null,false,true,actor);
+    if(view.isPresent())return view.get();
     return sql.sql("""
       select c.source_id source_ref,c.collection,s.publication_id,s.publication_enabled,c.block_code,
         'api-position:'||c.scope_id||'/'||c.confirmed_page "confirmedCheckpointRef",
@@ -128,7 +232,7 @@ public class OperationalAwarenessService {
       left join ouf_ingestion.current_source_status latest on latest.tenant_id=c.tenant_id and latest.source_ref=c.source_id
       left join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.last_page and p.run_id=latest.job_ref
       left join ouf_ingestion.api_schema_notice n on n.notice_id=c.notice_id
-      where c.tenant_id=:t and c.source_id=:s
+      where c.tenant_id=:t and c.source_id=:s and not s.periodic_owned
       order by c.collection limit 100
       """).param("t",actor.tenantId()).param("s",source).query().listOfRows().stream().map(row->{
         Object block=row.remove("block_code");

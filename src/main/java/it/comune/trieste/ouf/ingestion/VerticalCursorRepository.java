@@ -1045,6 +1045,8 @@ public class VerticalCursorRepository {
   @Transactional public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String worker,Lease prior){
     UUID run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
     var profile=VerticalSourceAdapter.profile(bundle);
+    boolean periodic=grant.has("dueAt");
+    if(periodic)LotJson.require("RUNNING".equals(PeriodicRunRepository.fence(db,grant,true).state()));
     Lease lease;
     if(prior!=null){
       runs.renewLot(prior.claim);
@@ -1067,7 +1069,7 @@ public class VerticalCursorRepository {
           """).param("run",run).param("pk",LotJson.str(lot,"partitionKey"))
           .param("scope",UUID.fromString(LotJson.str(grant,"scopeId"))).query(Boolean.class).single())
         throw new LotRuntime.Transient(null);
-      var claim=runs.claimLot(run,LotJson.str(lot,"partitionKey"),worker,bundle);
+      var claim=runs.claimLot(run,LotJson.str(lot,"partitionKey"),worker,bundle,periodic);
       db.sql("""
           insert into ouf_ingestion.api_cursor(scope_id,tenant_id,source_id,collection,epoch,binding_ref)
           values(:id,:t,:s,:c,:e,:b) on conflict(tenant_id,source_id,collection) do nothing
@@ -1082,11 +1084,15 @@ public class VerticalCursorRepository {
   @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,Lease l){
     var scope=lot.required("scope");
     var profile=VerticalSourceAdapter.profile(bundle);
+    long generation=LotFeed.position(grant.required("snapshotGeneration"));
+    long sequence=LotFeed.position(lot.required("sequenceNo"));
+    boolean initial=sequence==1;
+    LotJson.require(initial?generation==1 && lot.required("baseVisibleHash").isNull()
+        :sequence>1 && generation>1 && grant.has("dueAt"));
     LotJson.require(l.scope.toString().equals(LotJson.str(grant,"scopeId"))
         && l.tenant.equals(LotJson.str(scope,"tenant")) && lot.equals(grant.required("lot"))
         && l.claim.runId().toString().equals(LotJson.str(lot,"ingestionRunId"))
         && l.claim.partitionKey().equals(LotJson.str(lot,"partitionKey"))
-        && LotFeed.position(lot.required("sequenceNo"))==1 && lot.required("baseVisibleHash").isNull()
         && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
     fence(l);
     boolean eligible=db.sql("""
@@ -1094,16 +1100,41 @@ public class VerticalCursorRepository {
           where c.scope_id=:id and c.tenant_id=:t and r.tenant_id=:t and c.source_id=:src and r.source_id=:src
           and c.collection=:collection and c.epoch=:epoch and c.binding_ref=:binding
           and r.publication_id=:pub and r.bundle_checksum=:checksum and r.bundle_version=:version and r.bundle_id=:bundle
-          and c.confirmed_page=0 and c.last_page=0 and c.snapshot_generation=0
-          and c.confirmed_cursor is null and c.watermark_at is null and c.watermark_floor is null
+          and c.confirmed_page=c.last_page and c.snapshot_generation=:generation - 1
+          and (not :initial or (c.confirmed_page=0 and c.confirmed_cursor is null
+            and c.watermark_at is null and c.watermark_floor is null and c.snapshot_completed_at is null))
           and c.block_code is null and c.notice_id is null and c.retry_started_at is null and c.exhausted_run is null
           and c.incident_id is null and not c.recovery_snapshot and not c.bootstrap_pending)
         """).param("id",l.scope).param("t",l.tenant).param("src",LotJson.str(scope,"sourceId"))
+        .param("generation",generation).param("initial",initial)
         .param("collection",profile.collection()).param("epoch",profile.epoch()).param("binding",bundle.bindingRef())
         .param("pub",UUID.fromString(PublishedActivation.text(bundle.configuration(),"publicationId")))
         .param("checksum",bundle.checksum()).param("version",bundle.bundleVersion()).param("bundle",bundle.bundleId())
         .query(Boolean.class).single();
-    LotJson.require(eligible && profile.snapshot() && profile.snapshotBootstrap() && LotFeed.position(grant.required("snapshotGeneration"))==1
+    if(!initial){
+      var base=grant.required("base");
+      LotJson.require(LotFeed.position(base.required("sequenceNo"))==sequence-1
+          && base.required("visibleHash").equals(lot.required("baseVisibleHash"))
+          && db.sql("""
+            select exists(select 1 from ouf_ingestion.api_cursor c
+              join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.generation=c.snapshot_generation
+              join ouf_ingestion.periodic_slot prior on prior.scope_id=c.scope_id and prior.snapshot_generation=x.generation
+              join ouf_ingestion.checkpoint_history h on h.run_id=prior.run_id
+                and h.partition_key=prior.partition_key and h.sequence_no=prior.sequence_no
+              join ouf_ingestion.api_page p on p.scope_id=x.scope_id and p.page_no=x.applied_page
+              where c.scope_id=:scope and c.snapshot_completed_at is not null and c.retry_run is null
+                and x.state='COMPLETE' and x.applied_page=c.confirmed_page and x.publication_ref=:ref
+                and p.run_id=prior.run_id and p.confirmed_at is not null and not p.has_more and not p.cancelled
+                and prior.reconciled_at is not null and prior.sequence_no=:seq and prior.run_id=:run
+                and prior.lot_id=:lot and prior.outcome_hash=:outcome
+                and h.checkpoint_json->'head'=cast(:head as jsonb)
+                and h.checkpoint_json->>'page'=c.confirmed_page::text)
+            """).param("scope",l.scope).param("ref",LotJson.str(scope,"bundleRef")).param("seq",sequence-1)
+            .param("run",PeriodicAssent.id(base,"ingestionRunId")).param("lot",PeriodicAssent.id(base,"lotId"))
+            .param("outcome",LotJson.str(base,"outcomeHash")).param("head",encode(base)).query(Boolean.class).single()
+          && inFlight(l)==0 && snapshot(l).isEmpty());
+    }
+    LotJson.require(eligible && profile.snapshot() && profile.snapshotBootstrap()
         && CanonicalRecordPipeline.bundleRef(bundle).equals(LotJson.str(scope,"bundleRef")));
   }
 
@@ -1119,21 +1150,32 @@ public class VerticalCursorRepository {
         && state.at("/checkpoint/page").asInt()==pages.size() && !pages.isEmpty()
         && "COMPLETE".equals(state.at("/outcome/status").textValue())
         && state.at("/jobs/udp").has("receipt") && state.at("/jobs/onboarding").has("receipt"));
+    long base=grant.has("dueAt")?LotFeed.position(state.required("basePage")):0;
+    long last=Math.addExact(base,pages.size());
     var receipt=LotJson.obj().put("schema","ouf.delta-position.v1").put("proof",proof)
-        .put("scopeId",LotJson.str(grant,"scopeId")).put("page",pages.size()).put("lotHash",LotJson.h(lot));
+        .put("scopeId",LotJson.str(grant,"scopeId")).put("page",last).put("lotHash",LotJson.h(lot));
+    boolean periodic=grant.has("dueAt");
+    LotJson.require(periodic==state.path("periodic").booleanValue());
+    var slot=periodic?PeriodicRunRepository.fence(db,grant,true):null;
+    String outcome=LotJson.str(state.required("outcome"),"outcomeHash");
+    if(periodic)receipt.put("grantHash",LotJson.h(grant)).set("head",PeriodicAssent.result(lot,outcome));
     var prior=db.sql("""
         select checkpoint_json=cast(:receipt as jsonb) from ouf_ingestion.checkpoint_history
         where run_id=:run and partition_key=:pk and sequence_no=:seq
         """).param("receipt",encode(receipt)).param("run",run).param("pk",partition).param("seq",sequence)
         .query(Boolean.class).optional();
     if(prior.isPresent()){
-      LotJson.require(prior.get());
+      LotJson.require(prior.get() && (!periodic || slot.complete() && outcome.equals(slot.outcome())));
       return;
     }
+    LotJson.require(!periodic || "RUNNING".equals(slot.state()));
     var l=Objects.requireNonNull(lease);
     checkLot(lot,grant,bundle,l);
     var profile=VerticalSourceAdapter.profile(bundle);
-    startSnapshot(l,profile,LotJson.str(lot.required("scope"),"bundleRef"));
+    LotJson.require(state(l).confirmed==base);
+    startSnapshot(l,profile,LotJson.str(lot.required("scope"),"bundleRef"),periodic);
+    long generation=LotFeed.position(grant.required("snapshotGeneration"));
+    LotJson.require(snapshot(l).orElseThrow(VerticalCursorRepository::lost).generation==generation);
     int offset=0,pageNumber=0;
     for(var saved:pages){
       int first=offset;
@@ -1142,7 +1184,7 @@ public class VerticalCursorRepository {
           && saved.required("next").isNull()==(pageNumber==pages.size()));
       var pos=saved.required("position");
       var header=pos.required("snapshot");
-      LotJson.require(l.scope.toString().equals(LotJson.str(header,"scopeId")) && header.path("generation").asLong()==1
+      LotJson.require(l.scope.toString().equals(LotJson.str(header,"scopeId")) && LotFeed.position(header.required("generation"))==generation
           && profile.collection().equals(LotJson.str(header,"collection")) && profile.epoch().equals(LotJson.str(header,"epoch"))
           && profile.version().equals(LotJson.str(header,"schemaVersion")) && profile.fields().equals(LotJson.str(header,"fieldsSha256")));
       var body=LotJson.without(header,"scopeId");
@@ -1163,12 +1205,12 @@ public class VerticalCursorRepository {
       var page=new VerticalSourceAdapter.Page(body,profile.version(),profile.fields(),profile.epoch(),null);
       LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
       for(int ordinal=first;ordinal<offset;ordinal++)
-        lotEvent(l,state,bundle,profile,pageNumber,ordinal,ordinal-first,proof);
+        lotEvent(l,state,bundle,profile,pageNumber,ordinal,ordinal-first,proof,base,generation);
     }
-    LotJson.require(offset==state.path("rows").size() && state(l).last==pages.size()
+    LotJson.require(offset==state.path("rows").size() && state(l).last==last
         && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
     advanceSnapshot(l);
-    LotJson.require(state(l).confirmed==pages.size());
+    LotJson.require(state(l).confirmed==last);
     db.sql("""
         insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
         values(:id,:run,:pk,:seq,cast(:receipt as jsonb))
@@ -1179,13 +1221,18 @@ public class VerticalCursorRepository {
     if(state.at("/jobs/checkpoint").has("due"))
       LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
     runs.inputExhausted(l.claim);
+    if(periodic){
+      runs.completePeriodic(l.claim);
+      PeriodicRunRepository.checkpoint(db,grant,outcome,last);
+      LotJson.require(java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    }
     release(l);
   }
 
   // Keep the native root identity. All child proofs belong to this same position,
   // never to synthetic extra offsets or to separately deliverable native events.
   private void lotEvent(Lease l,JsonNode state,ExecutionBundle bundle,VerticalSourceAdapter.Profile profile,
-                        int page,int ordinal,int index,String proof){
+                        int page,int ordinal,int index,String proof,long base,long generation){
     var row=state.required("rows").required(ordinal);
     LotJson.require(row.required("page").intValue()==page-1 && row.required("offset").intValue()==index
         && row.required("ordinal").intValue()==ordinal && !row.required("items").isEmpty());
@@ -1246,16 +1293,20 @@ public class VerticalCursorRepository {
         insert into ouf_ingestion.api_occurrence(scope_id,page_no,item_index,original_handoff,
           item_sha256,rejected,occurrence_lineage_id,acquired_at)
         values(:s,:n,:i,:h,:digest,false,:l,cast(:at as timestamptz))
-        """).param("s",l.scope).param("n",page).param("i",index).param("h",handoff).param("digest",digest)
+        """).param("s",l.scope).param("n",base+page).param("i",index).param("h",handoff).param("digest",digest)
         .param("l",lineage).param("at",LotJson.str(root,"acquiredAt")).update();
     LotJson.require(db.sql("""
         update ouf_ingestion.api_page set next_index=next_index+1 where scope_id=:s and run_id=:r
-          and page_no=:n and next_index=:i and snapshot_generation=1 and position_mode='SNAPSHOT'
+          and page_no=:n and next_index=:i and snapshot_generation=:generation and position_mode='SNAPSHOT'
           and not cancelled and quarantine_id is null
-        """).param("s",l.scope).param("r",run).param("n",page).param("i",index).update()==1);
+        """).param("s",l.scope).param("r",run).param("n",base+page).param("i",index)
+        .param("generation",generation).update()==1);
   }
 
   @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
+    startSnapshot(l,profile,publication,false);
+  }
+  private void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication,boolean periodic){
     fence(l);
     var state=state(l);
     if(inFlight(l)!=0 || state.block!=null || snapshot(l).isPresent())throw lost();
@@ -1268,6 +1319,8 @@ public class VerticalCursorRepository {
       select :s,:g,:epoch,:p,'READING',:n,:last,:mode,recovery_snapshot from ouf_ingestion.api_cursor where scope_id=:s
       """).param("s",l.scope).param("g",generation).param("epoch",profile.epoch()).param("p",publication)
       .param("n",state.confirmed).param("last",state.last).param("mode",profile.mode()).update();
+    // C5 admits explicit tombstones only. Never synthesize ABSENCE pages for a periodic snapshot.
+    if(periodic)return;
     db.sql("""
       insert into ouf_ingestion.api_snapshot_base(scope_id,generation,source_object_id,last_revision)
       select :s,:g,source_object_id,revision from (

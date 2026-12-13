@@ -1,0 +1,96 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Instant;
+import java.util.*;
+
+/** Closed C4 and C5 documents. Neither the file name nor a positive GET supplies missing fields. */
+final class PeriodicAssent {
+  private PeriodicAssent() {}
+
+  static UUID id(JsonNode node,String name) {
+    var value=str(node,name);
+    var id=UUID.fromString(value);
+    require(id.toString().equals(value) && !id.equals(new UUID(0,0)));
+    return id;
+  }
+
+  static JsonNode validate(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
+    var grant=pair.required("grant");
+    var command=pair.required("command");
+    var lot=request.required("lot");
+    var base=request.required("base");
+    long sequence=LotFeed.position(base.required("sequenceNo"));
+    var prior=new PeriodicSlot.Checkpoint(id(request,"scopeId"),
+        LotFeed.position(request.required("snapshotGeneration"))-1,sequence,
+        sequence==0?null:id(base,"lotId"),sequence==0?null:id(base,"ingestionRunId"),
+        sequence==0?null:str(base,"outcomeHash"));
+    var due=Instant.parse(str(request,"dueAt"));
+    require(!due.isAfter(now) && now.isBefore(p.expiresAt())
+        && h(request).equals(h(PeriodicSlot.request(p,id(request,"publicationId"),id(request,"receiptId"),
+            due,LotFeed.position(lot.required("revision")),prior,base,id(lot,"lotId"),id(lot,"ingestionRunId")))));
+    require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
+        && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
+        && grant.isObject() && grant.size()==29 && grant.path("udpInstalled").booleanValue());
+    for(var source:List.of(p.body(),request))
+      source.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
+    var refs=grant.required("attestationRefs");
+    require(refs.isObject() && refs.size()==2
+        && ("ingestion:"+str(p.body(),"candidateHash").substring(7)).equals(str(refs,"INGESTION_RUNTIME")));
+    id(refs,"UDP");
+    var caps=List.of(LotRuntime.READ,MappingAuthority.EVIDENCE,fetchScope,"datalake.write",
+        LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE);
+    require(fetchScope.matches("[a-z][a-z0-9.-]+") && new HashSet<>(caps).size()==7
+        && fetchScope.equals(str(grant,"sourceCapability")) && "datalake.write".equals(str(grant,"lakeCapability"))
+        && JSON.valueToTree(caps).equals(grant.required("capabilities")));
+    var changes=grant.required("listChanges");
+    require(changes.isObject());
+    changes.properties().forEach(e->{require(!e.getKey().isBlank());str(changes,e.getKey());});
+    var events=grant.required("events");
+    require(events.isObject() && events.size()==2);
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var stream=events.required(owner);
+      require(stream.isArray() && !stream.isEmpty());
+      for(var event:stream){
+        id(event,"eventId");
+        String at=str(event,"effectiveAt");
+        require(at.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z") && !Instant.parse(at).isAfter(now));
+      }
+    }
+    return grant;
+  }
+
+  static JsonNode result(JsonNode lot,String outcome) {
+    require(outcome.matches("sha256:[0-9a-f]{64}"));
+    var result=obj().put("partitionKey",str(lot,"partitionKey")).put("lotId",id(lot,"lotId").toString())
+        .put("ingestionRunId",id(lot,"ingestionRunId").toString()).put("outcomeHash",outcome)
+        .put("visibleHash",h(arr().add("visible").add(outcome)));
+    result.set("scope",lot.required("scope"));
+    result.set("sequenceNo",lot.required("sequenceNo"));
+    return result;
+  }
+
+  static void promoted(JsonNode grant,JsonNode outcome,JsonNode head){
+    var lot=grant.required("lot");
+    require(lot.equals(outcome.required("lot")) && "COMPLETE".equals(str(outcome,"status")));
+    if(h(grant.required("base")).equals(h(head)))throw new LotRuntime.Transient(null);
+    require(h(result(lot,str(outcome,"outcomeHash"))).equals(h(head)));
+  }
+
+  static JsonNode receipt(JsonNode request,String checkpoint) {
+    var lot=request.required("lot");
+    require(LotFeed.position(lot.required("sequenceNo"))==1
+        && checkpoint.matches("api-position:"+id(request,"scopeId")+"/[1-9][0-9]*"));
+    return obj().put("publicationId",id(request,"publicationId").toString())
+        .put("publicationRef",str(lot.required("scope"),"bundleRef"))
+        .put("receiptId",id(request,"receiptId").toString()).put("runId",id(lot,"ingestionRunId").toString())
+        .put("confirmedCheckpointRef",checkpoint).put("positionConfirmed",true).put("udpHandoffConfirmed",true);
+  }
+
+  static void acknowledged(JsonNode receipt,JsonNode ack) {
+    require(ack.isObject() && ack.size()==3 && ack.path("positionConfirmed").booleanValue()
+        && id(receipt,"runId").equals(id(ack,"runId")) && id(receipt,"publicationId").equals(id(ack,"publicationId")));
+  }
+}
