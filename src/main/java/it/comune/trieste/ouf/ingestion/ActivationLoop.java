@@ -12,11 +12,21 @@ import org.springframework.stereotype.Component;
 public class ActivationLoop {
  private static final Logger LOG=LoggerFactory.getLogger(ActivationLoop.class);
  private final PublicationGatewayClient gateway;private final ActivationRepository publications;private final RunCoordinator coordinator;
+ private PeriodicActivation periodic;
  private final String worker="activation-"+UUID.randomUUID();private String cursor="";
  public ActivationLoop(PublicationGatewayClient gateway,ActivationRepository publications,RunCoordinator coordinator){this.gateway=gateway;this.publications=publications;this.coordinator=coordinator;}
+ @org.springframework.beans.factory.annotation.Autowired
+ void configurePeriodic(PeriodicActivation periodic){this.periodic=periodic;}
  @Scheduled(fixedDelayString="${ouf.ingestion.activation.poll-ms:10000}",initialDelayString="${ouf.ingestion.activation.initial-delay-ms:1000}")
  public void tick(){
-  try{var page=gateway.discover(cursor);for(var item:page.items())try{publications.reconcile(gateway.decode(item));}catch(RuntimeException invalid){LOG.warn("ING_ACTIVATION_PUBLICATION_REJECTED");}cursor=page.nextAfter();}
+  try{
+    var page=gateway.discover(cursor);
+    for(var item:page.items())try{
+      var publication=gateway.decode(item);
+      if(periodic==null || !periodic.reconcile(publication))publications.reconcile(publication);
+    }catch(RuntimeException invalid){LOG.warn("ING_ACTIVATION_PUBLICATION_REJECTED");}
+    cursor=page.nextAfter();
+  }
   catch(RuntimeException unavailable){LOG.warn("ING_ACTIVATION_DISCOVERY_UNAVAILABLE");return;}
   try{coordinator.dispatchOne(worker);}catch(RuntimeException failure){LOG.warn("ING_ACTIVATION_DISPATCH_FAILED");}
  }

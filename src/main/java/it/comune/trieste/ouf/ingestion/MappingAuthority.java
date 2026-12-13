@@ -11,6 +11,7 @@ import java.time.*;
 /** Read-only, atomically projected owner decisions. Local watermarks cannot grant authority. */
 final class MappingAuthority {
   static final String CHECK="ouf.ingestion.mapping.check", DISTINCT="ouf.ingestion.lot-distinct.read";
+  static final String PREFLIGHT="ouf.ingestion.lot-preflight.write";
   static final String EVIDENCE="ouf.onboarding.mapping-evidence.read";
   private final Path directory;
   private final LotJournal journal;
@@ -70,6 +71,58 @@ final class MappingAuthority {
         && journal.control(scope,s->!s.has("revoked")));
     withdrawals.check(scope,LotFeed.position(proof.required("withdrawalSequence")));
     return proof;
+  }
+  void preventive(PeriodicPreflight preflight){
+    var scope=preflight.scope();
+    Instant now=clock.instant();
+    require(tenant.equals(str(scope,"tenant")) && now.isBefore(preflight.expiresAt())
+        && !preflight.expiresAt().isAfter(now.plusSeconds(86400))
+        && journal.control(scope,s->!s.has("revoked")));
+    long expected=LotFeed.position(preflight.body().required("withdrawalSequence"));
+    withdrawals.check(scope,expected);
+    long observed=journal.inbox(root->{
+      long head=0;
+      for(var event:root.path("ONBOARDING")){
+        if(!event.has("producer") && scope.required("tenant").equals(event.path("tenant"))
+            && scope.required("sourceId").equals(event.path("sourceId")))
+          head=Math.max(head,LotFeed.position(event.required("sequence")));
+      }
+      return head;
+    });
+    require(observed==expected);
+  }
+
+  // The inbox is append-only. Check its source generation on both sides of the
+  // existing V61/V62 validation, then keep the actual recipient lock through COMMIT.
+  void commitPeriodic(PeriodicPreflight proof,Runnable commit){
+    var scope=proof.scope();
+    long before=journal.inbox(root->inboxGeneration(root,scope));
+    preventive(proof);
+    journal.control(scope,state->{
+      var local=state.required("attestation");
+      require(!state.has("revoked")
+          && str(local,"attestationRef").equals("ingestion:"+str(proof.body(),"candidateHash").substring(7))
+          && str(local,"expiresAt").equals(str(proof.body(),"attestationExpiresAt")));
+      return journal.inbox(root->{
+        if(before!=inboxGeneration(root,scope))throw new LotRuntime.Transient(null);
+        require(clock.instant().isBefore(proof.expiresAt()));
+        commit.run();
+        return null;
+      });
+    });
+  }
+
+  private static long inboxGeneration(JsonNode root,JsonNode scope){
+    String source=h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")));
+    require(!root.path("conflicts").has(source));
+    long count=0;
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      for(var event:root.path(owner)){
+        if(scope.required("tenant").equals(event.path("tenant"))
+            && scope.required("sourceId").equals(event.path("sourceId")))count++;
+      }
+    }
+    return count;
   }
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
@@ -253,34 +306,50 @@ final class MappingAuthority {
   }
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
+    verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
+  }
+  Instant verifyPeriodicAttestations(JsonNode doc,PeriodicPreflight preflight){
+    var refs=obj();
     var list=doc.required("attestations");
-    exactFields(grant.required("attestationRefs"),"INGESTION_RUNTIME","UDP");
+    require(list.isArray() && list.size()==2);
+    for(var attestation:list)refs.set(str(attestation,"consumer"),attestation.required("attestationRef"));
+    String udp=uuid(refs,"UDP");
+    require(!new UUID(0,0).toString().equals(udp));
+    return verifyAttestations(doc,str(preflight.body(),"candidateHash"),refs,null,preflight.expiresAt());
+  }
+  private Instant verifyAttestations(JsonNode doc,String candidateHash,JsonNode refs,UUID publicationId,Instant expiryLimit){
+    var list=doc.required("attestations");
+    exactFields(refs,"INGESTION_RUNTIME","UDP");
     require(list.isArray() && list.size()==2);
     var consumers=new HashSet<String>();
     Instant until=Instant.MAX;
     for(var a:list){
-      require(a.size()==7 && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
-          && clock.instant().isBefore(Instant.parse(str(a,"expiresAt")))
-          && str(a,"attestationRef").equals(str(grant.required("attestationRefs"),str(a,"consumer"))));
       var expiry=Instant.parse(str(a,"expiresAt"));
+      require(a.size()==7 && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
+          && clock.instant().isBefore(expiry)
+          && str(a,"attestationRef").equals(str(refs,str(a,"consumer")))
+          && (expiryLimit==null || !expiry.isAfter(expiryLimit)));
       if(expiry.isBefore(until))until=expiry;
       for(String k:List.of("configurationHash","configRevision","bundleHash"))require(doc.required(k).equals(a.required(k)));
     }
     require(consumers.equals(Set.of("INGESTION_RUNTIME","UDP")));
-    var record=obj().put("expiresAt",until.toString()).put("candidateHash",str(grant,"candidateHash"))
-        .put("publicationId",publicationId.toString());
-    record.set("attestationRefs",grant.required("attestationRefs"));
+    var record=obj().put("expiresAt",until.toString()).put("candidateHash",candidateHash);
+    if(publicationId!=null)record.put("publicationId",publicationId.toString());
+    record.set("attestationRefs",refs);
     journal.control(doc.required("scope"),s->{
       // The publication UUID is outside H(candidate). Bind it once under the
       // same lock as the local attestation check, including across restarts.
       var local=s.required("attestation");
       require(!s.has("revoked") && has(list,local)
-          && (!s.has("expectedPublicationId") || publicationId.toString().equals(str(s,"expectedPublicationId")))
-          && str(local,"attestationRef").equals("ingestion:"+str(grant,"candidateHash").substring(7))
-          && !str(local,"attestationRef").equals(grant.at("/attestationRefs/UDP").textValue())
-          && (!s.has("installed") || record.equals(s.required("installed"))));
-      s.set("installed",record);
+          && str(local,"attestationRef").equals("ingestion:"+candidateHash.substring(7))
+          && !str(local,"attestationRef").equals(str(refs,"UDP")));
+      if(publicationId!=null){
+        require((!s.has("expectedPublicationId") || publicationId.toString().equals(str(s,"expectedPublicationId")))
+            && (!s.has("installed") || record.equals(s.required("installed"))));
+        s.set("installed",record);
+      }
       return null;
     });
+    return until;
   }
 }

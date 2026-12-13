@@ -26,6 +26,15 @@ final class MappingServiceIdentity {
     this.tenant=tenant;this.onboarding=onboarding;this.authorization=authorization;
     this.decoder=decoder;this.certificate=certificate;
   }
+  void verifyPreflight(HttpServletRequest request,PeriodicPreflight preflight){
+    var keys=Collections.list(request.getHeaders("Idempotency-Key"));
+    require(keys.equals(List.of(preflight.hash())));
+    verify(request,preflight.scope(),MappingAuthority.PREFLIGHT,
+        Map.of("bundleHash",str(preflight.body(),"bundleHash"),
+            "bundleRef",str(preflight.scope(),"bundleRef"),"candidateHash",str(preflight.body(),"candidateHash")),false);
+    MappingAuthority.service(preflight.scope(),preflight.body(),tenant,onboarding,
+        Set.of(MappingAuthority.PREFLIGHT),certificate,MappingAuthority.PREFLIGHT);
+  }
   void verify(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attrs,boolean iam){
     String producer=iam?authorization:onboarding;
     var owner=OwnerAuthorization.bind(request);

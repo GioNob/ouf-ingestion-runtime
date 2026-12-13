@@ -10,8 +10,6 @@ public final class RunExecutionWorker {
   private static final Logger LOG=LoggerFactory.getLogger(RunExecutionWorker.class);
   private final RunExecutionRepository runs;private final RuntimePorts.AdapterResolver adapters;private final CanonicalRecordPipeline pipeline;private final SchemaSurveillanceService schemas;private final RunStateRepository health;
   private final java.util.function.Consumer<ExecutionBundle> verifyRetry;
-  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
-  private String mappingChecksums="";
   public RunExecutionWorker(RunExecutionRepository runs,RuntimePorts.AdapterResolver adapters,CanonicalRecordPipeline pipeline,
       SchemaSurveillanceService schemas,RunStateRepository health){
     this(runs,adapters,pipeline,schemas,health,b->{throw new IllegalStateException("ING_PUBLICATION_VERIFIER_REQUIRED");});
@@ -28,7 +26,7 @@ public final class RunExecutionWorker {
     var context=runs.context(claim.runId());
     try{
       ExecutionBundle snapshot=runs.bundle(claim.runId());
-      if(MappingReservation.reserved(mappingChecksums,snapshot.checksum()))
+      if(runs.legacyReserved(claim.runId(),snapshot))
         throw new IllegalStateException("ING_MAPPING_BUNDLE_REQUIRED");
       if(claim.publicationRetry())verifyRetry.accept(snapshot);
       ExecutionBundle bundle=PublishedExecutionMapper.map(snapshot);

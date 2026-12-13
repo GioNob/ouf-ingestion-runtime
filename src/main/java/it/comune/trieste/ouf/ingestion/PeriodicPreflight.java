@@ -1,0 +1,70 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String hash, Instant expiresAt) {
+  static final int MAX_BYTES = 64 * 1024;
+  private static final Pattern NATIVE_REF = Pattern.compile("(.+):([^:]+):(sha256:[0-9a-f]{64})");
+  private static final Pattern UTC = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z");
+
+  static PeriodicPreflight parseWire(byte[] bytes) {
+    try {
+      StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes));
+    } catch (CharacterCodingException error) {
+      throw invalid();
+    }
+    // Jackson detects alternate encodings and accepts a UTF-8 BOM on byte input.
+    require(bytes.length > 0 && (bytes[0] == '{' || bytes[0] == ' ' || bytes[0] == '\t'
+        || bytes[0] == '\n' || bytes[0] == '\r'));
+    for (byte value : bytes) require(value != 0);
+    return of(parse(bytes));
+  }
+
+  static PeriodicPreflight of(JsonNode body) {
+    require(body.isObject() && body.size() == 14);
+    var scope = body.required("scope");
+    require(scope.isObject() && scope.size() == 5);
+    String tenant = str(scope, "tenant");
+    require(UUID.fromString(tenant).toString().equals(tenant) && !new UUID(0, 0).toString().equals(tenant));
+    str(scope, "sourceId");
+    str(scope, "typeCode");
+    String checksum = checksum(scope);
+    LotFeed.position(body.required("withdrawalSequence"));
+    var until = str(body, "expiresAt");
+    require(UTC.matcher(until).matches() && until.equals(str(body, "attestationExpiresAt")));
+    var expiry = LocalDateTime.parse(until.substring(0,until.length()-1)).toInstant(ZoneOffset.UTC);
+    for (String field : List.of("reserved", "policyVerified", "historyVerified", "newPractice")) {
+      require(body.path(field).isBoolean() && body.path(field).booleanValue());
+    }
+    for (String field : List.of("bundleHash", "candidateHash", "evidenceHash", "gatewayCertificateSha256")) {
+      require(str(body, field).matches("sha256:[0-9a-f]{64}"));
+    }
+    str(body, "generation");
+    str(body, "onboardingClient");
+    return new PeriodicPreflight(body, scope, checksum, h(body), expiry);
+  }
+
+  static String checksum(JsonNode scope) {
+    String checksum = nativeChecksum(scope);
+    require(checksum!=null);
+    return checksum;
+  }
+
+  static String nativeChecksum(JsonNode scope) {
+    var ref = NATIVE_REF.matcher(str(scope, "bundleRef"));
+    return ref.matches() && ref.group(2).equals(str(scope, "bundleVersion")) ? ref.group(3) : null;
+  }
+
+  static String name(JsonNode scope) { return h(scope).substring(7) + ".preflight"; }
+}
