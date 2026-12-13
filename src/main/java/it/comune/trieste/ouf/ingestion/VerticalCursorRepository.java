@@ -1245,8 +1245,10 @@ public class VerticalCursorRepository {
       LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
       long absolute=PeriodicGeneration.page(base,pageNumber-1);
       LotJson.require(state(l).last==absolute);
-      for(int ordinal=first;ordinal<offset;ordinal++)
+      for(int ordinal=first;ordinal<offset;ordinal++){
         lotEvent(l,state,bundle,profile,pageNumber-1,ordinal,ordinal-first,proof,absolute,generation);
+        advanceLotPosition(l,absolute,ordinal-first,generation);
+      }
     }
     LotJson.require(offset==state.path("rows").size() && state(l).last==last
         && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
@@ -1285,7 +1287,13 @@ public class VerticalCursorRepository {
                         int relative,int ordinal,int index,String proof,long absolute,long generation){
     var row=state.required("rows").required(ordinal);
     LotJson.require(LotFeed.position(row.required("page"))==relative && LotFeed.position(row.required("offset"))==index
-        && row.required("ordinal").intValue()==ordinal && !row.required("items").isEmpty());
+        && LotFeed.position(row.required("ordinal"))==ordinal);
+    // checkpointProof has already checked and hashed the mapping evidence for this position.
+    if(state.path("periodic").booleanValue() && row.has("excluded")){
+      LotJson.require(row.required("items").isEmpty());
+      return;
+    }
+    LotJson.require(!row.required("items").isEmpty());
     var item=LotSource.tree(Base64.getDecoder().decode(LotJson.str(row,"raw")));
     String object=LotJson.str(item,"id"),digest=VerticalSourceAdapter.itemDigest(item);
     long revision=LotSource.revision(item,profile.revisionFromTime());
@@ -1354,11 +1362,14 @@ public class VerticalCursorRepository {
         values(:s,:n,:i,:h,:digest,false,:l,cast(:at as timestamptz))
         """).param("s",l.scope).param("n",absolute).param("i",index).param("h",handoff).param("digest",digest)
         .param("l",lineage).param("at",LotJson.str(root,"acquiredAt")).update();
+  }
+
+  private void advanceLotPosition(Lease l,long absolute,int index,long generation){
     LotJson.require(db.sql("""
         update ouf_ingestion.api_page set next_index=next_index+1 where scope_id=:s and run_id=:r
           and page_no=:n and next_index=:i and snapshot_generation=:generation and position_mode='SNAPSHOT'
-          and not cancelled and quarantine_id is null
-        """).param("s",l.scope).param("r",run).param("n",absolute).param("i",index)
+          and next_index<item_count and not cancelled and quarantine_id is null
+        """).param("s",l.scope).param("r",l.claim.runId()).param("n",absolute).param("i",index)
         .param("generation",generation).update()==1);
   }
 

@@ -15,7 +15,7 @@ import org.junit.jupiter.api.io.TempDir;
 class PeriodicAssentTest {
   private static final Instant NOW=Instant.parse("2026-01-15T09:03:00Z");
   private static final Clock CLOCK=Clock.fixed(NOW,ZoneOffset.UTC);
-  private static JsonNode data(String name){
+  static JsonNode data(String name){
     try(var in=PeriodicAssentTest.class.getResourceAsStream("/periodic-"+name+"-c8.json")){
       return parse(Objects.requireNonNull(in).readAllBytes());
     }catch(Exception e){throw new AssertionError(e);}
@@ -57,7 +57,7 @@ class PeriodicAssentTest {
     var profile=new PeriodicProfile(str(p.scope(),"tenant"),obj().set(str(p.scope(),"sourceId"),
         obj().put("typeCode",str(p.scope(),"typeCode")).put("collection","synthetic")
             .put("bindingRef","gateway://sources/synthetic")).toString());
-    installation.configurePeriodic(profile,null,null,true,true);
+    installation.configurePeriodic(profile,null,null,null,"",true,true,true);
     check(!installation.periodicEnabled() && installation.next(UUID.randomUUID()).isEmpty());
     rejects(()->installation.authorize(lot,READ));
   }
@@ -90,18 +90,37 @@ class PeriodicAssentTest {
     return first.required("ONBOARDING".equals(producer)?"O":"A").deepCopy();
   }
   private void controls(MappingAuthority owner){
+    controls(owner,first.required("grant"),p.expiresAt());
+  }
+  static void controls(MappingAuthority owner,JsonNode grant,Instant fresh){
     for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
-      var projected=first.at("/grant/events/"+producer+"/0");
-      String ref=str(p.scope(),"bundleRef");
+      var projected=grant.at("/events/"+producer+"/0");
+      String ref=str(grant.required("scope"),"bundleRef");
       boolean publish="ONBOARDING".equals(producer);
       var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
           .put("operation",publish?"PUBLISH":"MAPPING_READ")
           .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("reader-i").toString())
           .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
           .put("version","20000000-0000-4000-8000-000000000001").put("configRevision",1)
-          .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",p.expiresAt().toString());
+          .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",fresh.toString());
       owner.withdrawals.exchange(producer,true,false,wire,str(wire,"eventId"));
     }
+  }
+
+  @Test void shorterGrantBoundByBothStreamsAndOriginalPreflight(@TempDir Path dir){
+    var pair=pair(request);
+    var until=NOW.plusSeconds(600);
+    var grant=pair.withObject("/grant").put("expiresAt",until.toString());
+    var authority=owner(dir,(producer,scope)->((ObjectNode)yes(producer,scope))
+        .put("expiresAt",until.toString()).put("grantHash",h(grant)));
+    controls(authority,grant,until);
+    check(grant.equals(authority.project(p,request,pair,"test.fetch")));
+    check(grant.equals(authority.run(lot,READ)));
+    rejects(()->PeriodicAssent.validate(p,request,pair,"test.fetch",until));
+    grant.put("expiresAt",p.expiresAt().plusSeconds(1).toString());
+    rejects(()->PeriodicAssent.validate(p,request,pair,"test.fetch",NOW));
+    grant.put("expiresAt",until.plusSeconds(1).toString());
+    rejects(()->authority.withdrawals.check(p.scope(),0,grant));
   }
 
   @Test void crashBeforeDbRecoversSameProjectionAndRefusesChangedHash(@TempDir Path dir)throws Exception{
@@ -236,6 +255,126 @@ class PeriodicAssentTest {
     rejects(()->PeriodicAssent.receipt(data("slot").at("/slots/1/request"),str(expected,"confirmedCheckpointRef")));
   }
 
+  @Test void workerRecoversFilesActivationAndCheckpointAcrossRestart(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.crashAfterFiles=true;
+    try{f.poll(true);throw new AssertionError();}
+    catch(PeriodicWorkerFixture.Crash expected){
+      check(Files.exists(dir.resolve(h(lot).substring(7)+".activation")) && f.journal().isEmpty());
+    }
+    f.elapse("periodic-start");
+    f.loseStart=true;
+    f.poll(true);
+    check("RUNNING".equals(str(f.db(),"state")) && !f.store.control(f.control("periodic-start"),s->s.has("stop")));
+    f.elapse("periodic-start");
+    f.loseCheckpoint=true;
+    f.throughCheckpoint();
+    check(!f.journal().has("finished") && !f.journal().at("/jobs/checkpoint").has("stop"));
+    f.retryJob("checkpoint");
+    f.unreadable=true;
+    f.poll(true);
+    check(f.journal().at("/jobs/checkpoint/reconciling").asBoolean()
+        && f.journal().at("/jobs/checkpoint/attempts").asInt()==2 && f.receipts==0);
+    f.unreadable=false;
+    f.retryJob("checkpoint");
+    f.poll(true);
+    check(f.journal().path("finished").booleanValue() && !f.db().has("reconciled"));
+    f.poll(true);
+    check(f.db().has("reconciled") && f.receipts==1 && f.db().path("starts").asInt()==1
+        && f.db().path("commits").asInt()==1 && f.run.equals(PeriodicAssent.id(f.journal().required("lot"),"ingestionRunId")));
+  }
+
+  @Test void exhaustedCheckpointStaysPausedAndIntegrityFailureIsTerminal(@TempDir Path dir)throws Exception{
+    check(!PeriodicRunRepository.transientSql(new IllegalStateException(new java.sql.SQLException("synthetic","23505"))));
+    check(!PeriodicRunRepository.transientSql(new IllegalStateException()));
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseCheckpoint=true;
+    f.throughCheckpoint();
+    var before=f.journal().at("/jobs/checkpoint");
+    check(before.path("reconciling").asBoolean() && before.path("attempts").asInt()==1);
+    f.store.update(f.key,s->s.withObject("/jobs/checkpoint").put("attempts",RetryPolicy.ATTEMPTS).put("due",0));
+    f.poll(false);
+    f.poll(true);
+    check("EXHAUSTED".equals(f.journal().at("/jobs/checkpoint/stop").asText())
+        && f.receipts==0 && !f.journal().has("finished") && f.db().path("commits").asInt()==1);
+  }
+
+  @Test void checkpointReplyLostRequiresExactRecovery(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseCheckpoint=true;
+    f.throughCheckpoint();
+    check(!f.journal().at("/jobs/checkpoint").has("stop"));
+    f.store.control(f.dbKey,s->s.put("proof",h(arr())));
+    f.retryJob("checkpoint");
+    f.poll(true);
+    check(f.journal().at("/jobs/checkpoint").has("stop") && !f.journal().has("finished") && f.receipts==0);
+  }
+
+  @Test void discoveryPauseAndRecoveryDuringRun(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.poll(true);
+    f.offline=true;
+    f.poll(true);
+    var paused=f.journal().at("/jobs/read");
+    check(!paused.has("stop") && paused.path("due").asLong()-paused.path("start").asLong()>=7200);
+    f.offline=false;
+    f.poll(true);
+    check(f.reads==0 && paused.equals(f.journal().at("/jobs/read")));
+    f.retryJob("read");
+    f.poll(true);
+    check(f.reads==1 && f.journal().at("/jobs/read/attempts").asInt()==2);
+    try{PeriodicRunRepository.requireReady(false,null);throw new AssertionError();}
+    catch(IllegalArgumentException expected){}
+  }
+
+  @Test void blockedDriftStopsOnlyTheCorrelatedRun(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.drift=true;
+    for(int i=0;i<6;i++)f.poll(true);
+    var current=f.journal();
+    check("BLOCKED".equals(current.at("/outcome/status").textValue()));
+    for(var job:current.required("jobs"))check(job.has("receipt") && !job.has("stop"));
+    var row=new HashMap<String,Object>();
+    row.put("run_state","RUNNING");
+    row.put("job_ref",UUID.randomUUID());
+    OperationalAwarenessService.applyJournal(row,lot,current);
+    check(!row.containsKey("periodic_block_code"));
+    row.put("job_ref",f.run);
+    OperationalAwarenessService.applyJournal(row,lot,current);
+    for(boolean delta:List.of(false,true)){
+      var decision=OperationalAwarenessService.periodicDecision(row,delta);
+      check("BLOCKED".equals(decision.get("nextAction")) && !decision.containsKey("pollAfterSeconds")
+          && !decision.containsKey("confirmedCheckpointRef") && Boolean.FALSE.equals(decision.get("definitive")));
+    }
+  }
+
+  @Test void shutdownReconcilesCommittedCheckpointButHonorsVeto(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseCheckpoint=true;
+    f.throughCheckpoint();
+    check(f.journal().at("/jobs/checkpoint/reconciling").asBoolean());
+    f.retryJob("checkpoint");
+    f.poll(false);
+    check(f.journal().path("finished").asBoolean() && f.receipts==0);
+    f.veto=true;
+    f.poll(false);
+    check(!f.db().has("reconciled") && f.receipts==0 && f.reads==1 && f.grants==1);
+    check(f.store.control(f.control("periodic-close"),s->s.has("stop")));
+  }
+
+  @Test void shutdownAfterReceiptBeforeAck(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.poll(false);
+    check(f.grants==0 && f.journal().isEmpty());
+    f.throughCheckpoint();
+    f.loseAck=true;
+    f.poll(true);
+    check(f.db().has("accepted") && !f.db().has("reconciled"));
+    f.elapse("periodic-close");
+    f.poll(false);
+    check(f.db().has("reconciled") && f.receipts==2 && f.reads==1 && f.grants==1);
+  }
+
   @Test void statusBeforeRunAndNoInheritedPosition(){
     var row=new HashMap<String,Object>();
     row.put("publication_id",str(request,"publicationId"));
@@ -265,7 +404,12 @@ class PeriodicAssentTest {
     var key=LotJournal.partition(nativeLot);
     var effects=new HashMap<String,JsonNode>();
     var commits=new HashSet<String>();
+    var origin=new PeriodicSlot.Checkpoint(PeriodicAssent.id(nativeLot,"ingestionRunId"),0,0,null,null,null);
+    var activation=obj().put("scopeId",origin.scopeId().toString()).put("snapshotGeneration",1);
+    activation.set("lot",nativeLot);
+    activation.set("base",origin.base(nativeLot.required("scope")));
     var peer=new Owner(){
+      public void verifyJournal(JsonNode state,PeriodicGeneration assigned){assigned.bind(state,activation);}
       public void authorize(JsonNode l,String capability){check(l.equals(nativeLot));}
       public MappingPlan verify(JsonNode l){return plan("attesa");}
       public Page read(JsonNode l,MappingPlan plan,String cursor){
@@ -293,10 +437,6 @@ class PeriodicAssentTest {
     var disabled=new LotRuntime(store,peer,CLOCK,false,true);
     rejects(()->disabled.activate(nativeLot));
     var rt=new LotRuntime(store,peer,LotRecovery.clock(0),true,true);
-    var origin=new PeriodicSlot.Checkpoint(PeriodicAssent.id(nativeLot,"ingestionRunId"),0,0,null,null,null);
-    var activation=obj().put("scopeId",origin.scopeId().toString()).put("snapshotGeneration",1);
-    activation.set("lot",nativeLot);
-    activation.set("base",origin.base(nativeLot.required("scope")));
     rt.activatePeriodic(activation,()->{});
     LotRecovery.drain(rt,key);
     check(effects.size()==2 && commits.isEmpty() && !store.read(key).has("finished"));

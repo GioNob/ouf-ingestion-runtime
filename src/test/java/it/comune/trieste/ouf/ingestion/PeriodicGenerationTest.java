@@ -57,10 +57,12 @@ class PeriodicGenerationTest {
     final Set<String> reads=new HashSet<>();
     ObjectNode head=new PeriodicSlot.Checkpoint(scope,0,0,null,null,null)
         .base(plan.bundle.required("scope")).deepCopy();
+    JsonNode activeGrant;
     long confirmed;
     int count,number;
     String fault="";
     boolean empty;
+    int writes,sends;
     VerticalCursorRepository.Lease lease;
 
     ObjectNode command(int generation,int pageCount){
@@ -78,8 +80,10 @@ class PeriodicGenerationTest {
       var claim=new RunExecutionRepository.Claim(PeriodicAssent.id(lot,"ingestionRunId"),
           PeriodicSlot.PARTITION,Map.of(),13,"worker");
       lease=new VerticalCursorRepository.Lease(scope,str(lot.required("scope"),"tenant"),29,claim);
+      activeGrant=request;
       return request;
     }
+    public void verifyJournal(JsonNode state,PeriodicGeneration assigned){assigned.bind(state,activeGrant);}
     public void authorize(JsonNode lot,String capability){}
     public MappingPlan verify(JsonNode lot){return plan;}
     public long basePage(JsonNode lot){return confirmed;}
@@ -100,6 +104,7 @@ class PeriodicGenerationTest {
           last?null:Integer.toString(index+1),last,position);
     }
     public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
+      writes++;
       check(row.required("page").intValue()==ordinal);
       return MappingExchange.metadata(lot,row,contribution);
     }
@@ -107,6 +112,7 @@ class PeriodicGenerationTest {
       return new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
     }
     public JsonNode send(String route,JsonNode doc,String key,String file){
+      sends++;
       if(HANDOFF.equals(route)){
         check(sent.putIfAbsent(key,doc)==null);
         return obj().put("durable",true).put("duplicate",false).put("receiptRef","ack:"+key);
@@ -148,6 +154,10 @@ class PeriodicGenerationTest {
         pages.add(absolute);
         if(empty)continue;
         var row=state.required("rows").required(i);
+        if(row.has("excluded")){
+          check(row.path("page").intValue()==i && row.required("items").isEmpty());
+          continue;
+        }
         check(row.path("page").intValue()==i && row.path("items").size()==2);
         for(var item:row.required("items")){
           var job=state.at("/jobs/item-"+item.asInt());
@@ -264,6 +274,104 @@ class PeriodicGenerationTest {
         new LotRuntime(open(dir),peer,LotRecovery.clock(0),true,false)))
       rejects(()->disabled.activatePeriodic(command,()->{throw new AssertionError();}));
     check(peer.reads.isEmpty() && open(dir).read(LotJournal.partition(command.required("lot"))).isEmpty());
+  }
+
+  @Test void mappedExclusionOnSecondSnapshotBindsReasonAndPosition(@TempDir Path dir){
+    var peer=new Peer();
+    PeriodicWorkerFixture.excludeSecond(peer.plan);
+    check(run(dir,peer,1,1,false).path("finished").asBoolean());
+    var state=run(dir,peer,2,2,false);
+    check(state.path("finished").asBoolean() && peer.confirmed==3 && peer.sent.size()==4 && peer.writes==4);
+    check(state.at("/rows/1/items").isEmpty() && "skip".equals(state.at("/rows/1/group").asText()));
+    check(state.at("/outcome/excluded/0/count").asInt()==1);
+    var slot=new PeriodicRunRepository.Slot(peer.activeGrant,"SUCCEEDED",null,null,null,1,"snapshot-1");
+    slot.checkJournal(state,PeriodicGeneration.journal(state));
+    var wrongBase=state.deepCopy().put("basePage",2);
+    rejects(()->slot.checkJournal(wrongBase,PeriodicGeneration.journal(wrongBase)));
+    var wrongPrior=state.deepCopy().put("priorSnapshot","other");
+    rejects(()->slot.checkJournal(wrongPrior,PeriodicGeneration.journal(wrongPrior)));
+    var proof=checkpointProof(state);
+    check(str(state.at("/jobs/checkpoint"),"receipt").equals(proof));
+    for(String field:List.of("group","excluded","rawHash","offset","page")){
+      var bad=state.deepCopy();
+      bad.withObject("/rows/1").put(field,"forged");
+      rejects(()->checkpointProof(bad));
+    }
+    var forged=state.deepCopy();
+    var included=state.at("/rows/0");
+    for(String field:List.of("original","raw","rawHash","rootId"))
+      forged.withObject("/rows/1").set(field,included.required(field));
+    rejects(()->checkpointProof(forged));
+  }
+
+  @Test void oldJournalCannotReadItemsAfterRestart(@TempDir Path root)throws Exception{
+    for(String fault:List.of("old","scopeId","snapshotGeneration","grantHash","periodic","basePage","cursor")){
+      var f=new PeriodicWorkerFixture(Files.createDirectory(root.resolve(fault)));
+      f.poll(true);
+      check(f.journal().at("/jobs/verify").has("receipt"));
+      f.store.update(f.key,s->{
+        switch(fault){
+          case "old" -> s.remove(List.of("scopeId","snapshotGeneration","grantHash"));
+          case "scopeId" -> s.put(fault,UUID.randomUUID().toString());
+          case "snapshotGeneration" -> s.put(fault,2);
+          case "grantHash" -> s.put(fault,h(arr()));
+          case "periodic" -> s.remove(fault);
+          case "basePage" -> s.put(fault,1);
+          case "cursor" -> s.put(fault,"unstaged");
+        }
+        return null;
+      });
+      f.poll(true);
+      check(f.reads==0 && "INTERVENTION_REQUIRED".equals(f.journal().at("/jobs/read/stop").asText()));
+      var paused=f.journal();
+      f.poll(true);
+      check(paused.equals(f.journal()) && f.reads==0 && f.receipts==0);
+    }
+  }
+
+  @Test void resumedPrepareAndDeliveryValidateEvidenceBeforeEffects(@TempDir Path root)throws Exception{
+    for(String stage:List.of("prepare","udp","item-0","feed","checkpoint")){
+      var dir=Files.createDirectory(root.resolve(stage));
+      var peer=new Peer();
+      var grant=peer.command(1,1);
+      String key=LotJournal.partition(grant.required("lot"));
+      var rt=runtime(dir,peer);
+      rt.activatePeriodic(grant,()->{});
+      for(int i=0;i<40;i++){
+        var jobs=open(dir).read(key).required("jobs");
+        if(jobs.has(stage) && (!stage.equals("item-0") || jobs.path("onboarding").has("receipt")))break;
+        check(rt.tick(key));
+      }
+      var before=open(dir).read(key);
+      check(before.required("jobs").has(stage));
+      int writes=peer.writes,sends=peer.sends;
+      open(dir).update(key,s->{
+        if(stage.equals("udp"))s.withObject("/pages/0/position/snapshot").put("generation",99);
+        else s.remove("grantHash");
+        return null;
+      });
+      var restarted=runtime(dir,peer);
+      check(restarted.tick(key));
+      var stopped=open(dir).read(key);
+      check(peer.writes==writes && peer.sends==sends && peer.confirmed==0 && !stopped.has("finished"));
+      check("INTERVENTION_REQUIRED".equals(stopped.at("/jobs/"+stage+"/stop").asText()));
+      check(!restarted.tick(key) && open(dir).read(key).equals(stopped));
+      check(before.required("rows").equals(stopped.required("rows")));
+    }
+  }
+
+  @Test void committedRunNeedsMatchingJournalBeforeReceipt(@TempDir Path root)throws Exception{
+    for(boolean lost:List.of(true,false)){
+      var f=new PeriodicWorkerFixture(Files.createDirectory(root.resolve("lost-"+lost)));
+      f.loseCheckpoint=lost;
+      f.throughCheckpoint();
+      if(lost)f.retryJob("checkpoint");
+      f.store.update(f.key,s->s.put("grantHash",h(arr())));
+      f.poll(false);
+      f.poll(true);
+      check(f.receipts==0 && !f.db().has("reconciled") && f.db().path("commits").asInt()==1);
+      if(lost)check(!f.journal().has("finished") && f.journal().at("/jobs/checkpoint").has("stop"));
+    }
   }
 
   @Test void absolutePositionDoesNotNarrowToInt(){

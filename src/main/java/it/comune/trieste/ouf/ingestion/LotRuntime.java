@@ -36,6 +36,7 @@ final class LotRuntime {
     JsonNode send(String route,JsonNode document,String key,String fileHash);
     JsonNode outcomes(JsonNode lot,String after);
     JsonNode conclusions(JsonNode lot,String id);
+    default void verifyJournal(JsonNode state,PeriodicGeneration assigned){require(assigned==null);}
     default void lease(JsonNode lot){}
     default long basePage(JsonNode lot){return 0;}
     void checkpoint(JsonNode state,String proof);
@@ -70,7 +71,7 @@ final class LotRuntime {
     store.update(id,s->{
       if(s.path("lot").equals(lot)){
         require(periodic==s.path("periodic").booleanValue());
-        if(periodic)require(h(grant).equals(str(s,"grantHash")));
+        if(periodic)PeriodicGeneration.journal(s).bind(s,grant);
         return null;
       }
       var assigned=periodic?PeriodicGeneration.next(grant,s):null;
@@ -130,7 +131,7 @@ final class LotRuntime {
   private record Claim(String name,String token,long deadline,ObjectNode snapshot){}
   private long now(){return clock.instant().getEpochSecond();}
   private Claim claim(ObjectNode s){
-    if(s.isEmpty() || s.has("revoked") || s.path("finished").asBoolean())return null;
+    if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
@@ -162,24 +163,63 @@ final class LotRuntime {
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   boolean tick(String id){
+    return tick(id,null,null);
+  }
+  @FunctionalInterface interface CheckpointVerifier {
+    java.util.function.Consumer<Runnable> verify(JsonNode state,String proof);
+  }
+  void reconcileCheckpoint(JsonNode lot,CheckpointVerifier verify){
+    tick(LotJournal.partition(lot),lot,verify);
+  }
+  private boolean tick(String id,JsonNode lot,CheckpointVerifier verify){
     if(!enabled)return false;
-    var c=store.update(id,this::claim);
+    var c=store.update(id,s->{
+      if(verify!=null)require(s.path("periodic").booleanValue() && lot.equals(s.path("lot")));
+      var claim=claim(s);
+      if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
+      return claim;
+    });
     if(c==null)return false;
     Commit result;
+    boolean checkingJournal=true;
     try{
-      result=perform(c);
-      owner.authorize(c.snapshot.required("lot"),READ);
+      var state=c.snapshot;
+      boolean periodic=state.path("periodic").booleanValue();
+      require(periodic || !state.has("grantHash") && !state.has("snapshotGeneration")
+          && !state.has("scopeId") && !state.has("basePage"));
+      var assigned=periodic?PeriodicGeneration.journal(state):null;
+      if(verify==null)owner.verifyJournal(state,assigned);
+      checkingJournal=false;
+      if(verify!=null){
+        String proof=checkpointProof(c.snapshot);
+        var fence=verify.verify(c.snapshot,proof);
+        result=(s,job)->{
+          require(proof.equals(checkpointProof(s)));
+          fence.accept(()->job.put("receipt",proof));
+        };
+      }else{
+        result=perform(c);
+        owner.authorize(c.snapshot.required("lot"),READ);
+      }
     }
-    catch(Transient retry){
-      result=(s,job)->{
+    catch(RuntimeException failure){
+      boolean ambiguous=c.snapshot.path("periodic").booleanValue() && PeriodicRunRepository.transientSql(failure);
+      if(!(failure instanceof Transient) && !ambiguous){
+        boolean invalidJournal=checkingJournal;
+        result=(s,job)->{
+          job.put("stop","INTERVENTION_REQUIRED");
+          if(invalidJournal)s.put("reconciliationRequired",true);
+        };
+      }
+      else result=(s,job)->{
+        if(ambiguous && "checkpoint".equals(c.name))job.put("reconciling",true);
+        Duration after=failure instanceof Transient retry?retry.after:null;
         int attempts=job.path("attempts").asInt();
-        long delay=RetryPolicy.delay(attempts,0,retry.after);
-        if(retry.after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(retry.after)));
+        long delay=RetryPolicy.delay(attempts,0,after);
+        if(after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(after)));
         if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-now())job.put("stop","EXHAUSTED");
         else job.put("due",now()+delay);
       };
-    }catch(RuntimeException refused){
-      result=(s,job)->job.put("stop","INTERVENTION_REQUIRED");
     }
     final Commit commit=result;
     store.update(id,s->{
@@ -188,7 +228,8 @@ final class LotRuntime {
       job.remove("token");
       if(now()>=c.deadline || now()>=job.path("due").asLong())job.put("stop","EXHAUSTED");
       else commit.apply(s,job);
-      advance(s);
+      if(job.has("receipt"))job.remove("reconciling");
+      if(!s.has("reconciliationRequired"))advance(s);
       return null;
     });
     return true;
@@ -203,7 +244,14 @@ final class LotRuntime {
     var lot=s.required("lot");
     var jobs=(ObjectNode)s.required("jobs");
     String name=c.name;
-    if(s.path("vertical").booleanValue() && !Set.of("read","prepare","checkpoint").contains(name))owner.lease(lot);
+    if(s.path("vertical").booleanValue() && !Set.of("read","prepare","checkpoint").contains(name)){
+      if(s.path("periodic").booleanValue()){
+        var plan=owner.verify(lot);
+        require(!plan.csv && plan.bundle.equals(s.required("bundle"))
+            && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
+        if("measure".equals(name))PeriodicGeneration.verifyExclusions(s,plan);
+      }else owner.lease(lot);
+    }
     switch(name){
       case "verify","read" -> {
         owner.authorize(lot,READ);
@@ -493,6 +541,7 @@ final class LotRuntime {
       require(LotFeed.position(row.required("ordinal"))==ordinal++);
       require(!row.has("block") && row.required("items").size()==row.path("contributions").size()
           && (row.has("excluded") || !row.path("items").isEmpty()));
+      if(s.path("periodic").booleanValue() && row.has("excluded"))entries.add(PeriodicGeneration.exclusion(s,row));
       int contribution=0;
       for(var id:row.required("items")){
         require(LotFeed.position(id)==index);
