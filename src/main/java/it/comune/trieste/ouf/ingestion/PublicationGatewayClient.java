@@ -20,6 +20,37 @@ import org.springframework.stereotype.Component;
 public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,RuntimePorts.SemanticPort,RuntimePorts.HistoricalBundlePort {
  private final ReferenceBatch references;
  private final GatewayPacing pacing;
+ private static final String HEAD_SCOPE="ouf.udp.lot.ingestion.head.read";
+ // The existing verifier performs synchronous reads, including paged Semantic resolution.
+ // Keep the fence local to this invocation, never to the shared client or the HTTP executor.
+ private final ThreadLocal<PeriodicReads> periodicReads=new ThreadLocal<>();
+ private static final class PeriodicReads {
+   final Runnable renew;
+   long revision;
+   PeriodicReads(Runnable renew){this.renew=renew;}
+ }
+ record VerifiedSlot(long revision,java.time.Instant until,com.fasterxml.jackson.databind.JsonNode head) {}
+
+ VerifiedSlot verifySlot(PublishedActivation activation,PeriodicPreflight proof,
+     MappingInstallation installation,Runnable renew){
+   LotJson.require(periodicReads.get()==null && tenant.equals(activation.tenantId()));
+   var reads=new PeriodicReads(renew);
+   periodicReads.set(reads);
+   try {
+     var until=installation.verifyPeriodicPublication(activation,proof);
+     LotJson.require(reads.revision>0);
+     var head=lotHead(proof.scope(),installation.credentials);
+     installation.authority.preventive(proof);
+     return new VerifiedSlot(reads.revision,until,head);
+   } finally {periodicReads.remove();}
+ }
+
+ com.fasterxml.jackson.databind.JsonNode lotHead(com.fasterxml.jackson.databind.JsonNode scope,LotCredentials credentials){
+   LotJson.require(tenant.equals(LotJson.str(scope,"tenant")));
+   byte[] query=LotJson.canonical(PeriodicSlot.query(scope));
+   LotJson.require(query.length<=4096);
+   return LotJson.JSON.valueToTree(exchange("/api/internal/v1/udp/lot-head/INGESTION",query,200,65536,credentials,HEAD_SCOPE));
+ }
  private static final int MAX_RESPONSE_BYTES=2*1024*1024;
  private static final int MAX_CONFIGURATION_RESPONSE_BYTES=3*1024*1024;
  private static final int MAX_PUBLICATION_PAGE_SIZE=20;
@@ -85,9 +116,18 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      LotJson.require(path.matches("/api/internal/v1/"+owner+"/ingestion-decision[?]scopeHash=[a-f0-9]{64}"));
      limit=4096;
    }
-   return LotJson.JSON.valueToTree(exchange(path,null,200,limit,credentials,scope));
+   com.fasterxml.jackson.databind.JsonNode document=LotJson.JSON.valueToTree(exchange(path,null,200,limit,credentials,scope));
+   var reads=periodicReads.get();
+   if(reads!=null && path.startsWith("/api/internal/v1/onboarding/mapping-bundles/resolve?"))
+     reads.revision=LotFeed.position(document.at("/model/revision"));
+   return document;
  }
  PublishedActivation mappingPublication(com.fasterxml.jackson.databind.JsonNode document){
+   if(periodicReads.get()!=null){
+     String id=LotJson.str(document,"publicationId");
+     LotJson.require("ENABLED".equals(LotJson.str(document,"sourceStatus"))
+         && UUID.fromString(id).toString().equals(id) && !new UUID(0,0).toString().equals(id));
+   }
    return decode(json.convertValue(document,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
  }
  void mappingPins(ExecutionBundle nativeBundle){
@@ -151,6 +191,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   boolean semantic=batch || path.startsWith("/api/semantic/v1/references:resolve?");
   GatewayPacing.Lane lane=semantic?pacing.references:null;
   if(lane!=null)lane.acquireForRead();
+  var reads=periodicReads.get();
+  if(reads!=null)reads.renew.run();
   try{String token=WorkloadTokenFile.read(credentials==null?tokenFile:credentials.token(gateway,scope));
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
@@ -159,13 +201,14 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw new PublicationResponseTooLarge();
-     if(credentials!=null && !(failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof ConnectException))
+     if((credentials!=null || reads!=null) && !(failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof ConnectException))
        throw LotJson.invalid();
      String code=failed.getCause() instanceof HttpTimeoutException?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
      throw new RuntimePorts.GatewayFailure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(InterruptedException cancelled){pending.cancel(true);throw cancelled;}
    if(credentials!=null)credentials.verify(response);
+   if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean retry=Set.of(429,502,503,504).contains(status);
+   boolean retry=(reads==null?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
@@ -177,8 +220,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(status!=expected){
     var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
+    if(retry && reads!=null && response.headers().firstValue("Retry-After").isPresent()){
+      Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
+      if(server.compareTo(wait)>0)wait=server;
+    }
     throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_GATEWAY_"+status,type,wait);
    }
+   if(HEAD_SCOPE.equals(scope))PeriodicPreflight.parseObject(response.body());
    if(batch){
     try{
      Map<String,Object> decoded=json.readerFor(Map.class)

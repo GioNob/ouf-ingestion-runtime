@@ -19,6 +19,10 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   private static final Pattern UTC = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z");
 
   static PeriodicPreflight parseWire(byte[] bytes) {
+    return of(parseObject(bytes));
+  }
+
+  static JsonNode parseObject(byte[] bytes) {
     try {
       StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes));
     } catch (CharacterCodingException error) {
@@ -28,7 +32,9 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     require(bytes.length > 0 && (bytes[0] == '{' || bytes[0] == ' ' || bytes[0] == '\t'
         || bytes[0] == '\n' || bytes[0] == '\r'));
     for (byte value : bytes) require(value != 0);
-    return of(parse(bytes));
+    var document = parse(bytes);
+    require(document.isObject());
+    return document;
   }
 
   static PeriodicPreflight of(JsonNode body) {

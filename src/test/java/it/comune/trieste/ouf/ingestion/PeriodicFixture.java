@@ -17,10 +17,25 @@ final class PeriodicFixture extends PublicationGatewayClient {
   final String tenant,source;
 
   PeriodicFixture() {
-    this(MappingExchange.candidate("attesa"));
+    this(MappingExchange.candidate("attesa"),3600);
   }
 
-  private PeriodicFixture(ObjectNode candidate) {
+  static PeriodicFixture slot() {
+    var candidate=MappingExchange.candidate("attesa");
+    String source="slot-"+UUID.randomUUID();
+    candidate.withObject("/publication/source").put("sourceId",source);
+    candidate.withObject("/mapping/scope").put("sourceId",source);
+    var model=candidate.withObject("/evidence/model");
+    var profile=model.withObject("/source").put("sourceId",source);
+    String basis=h(without(model,"result"));
+    for(var ref:java.util.List.of(model.withObject("/result"),candidate.withObject("/mapping/model"))){
+      ref.withObject("/binding").put("profileHash",h(profile)).put("basisHash",basis);
+      ref.withObject("/approval").put("basisHash",basis);
+    }
+    return new PeriodicFixture(candidate,21600);
+  }
+
+  private PeriodicFixture(ObjectNode candidate,long validitySeconds) {
     super(JSON,"https://test.invalid","unused",str(candidate.at("/mapping/scope"),"tenant"),
         (request,handler)->{throw new AssertionError("Unexpected transport");});
     this.candidate=candidate;
@@ -56,7 +71,7 @@ final class PeriodicFixture extends PublicationGatewayClient {
     mapping.put("bundleHash",h(without(mapping,"bundleHash")));
     candidate.withObject("/evidence").set("bundleHash",mapping.required("bundleHash"));
     evidence=candidate.withObject("/evidence").deepCopy();
-    var expiry=Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.MILLIS);
+    var expiry=Instant.now().plusSeconds(validitySeconds).truncatedTo(ChronoUnit.MILLIS);
     var p=without(MappingExchange.grant(candidate,expiry.toString()),"events")
         .put("gatewayCertificateSha256",h(arr().add("synthetic")));
     proof=PeriodicPreflight.of(p);
@@ -72,8 +87,12 @@ final class PeriodicFixture extends PublicationGatewayClient {
   }
 
   MappingInstallation replica(Path directory,PeriodicReservationRepository reservations) {
+    return replica(directory,reservations,this);
+  }
+
+  MappingInstallation replica(Path directory,PeriodicReservationRepository reservations,PublicationGatewayClient client) {
     String dir=directory.toString();
-    var installation=new MappingInstallation(this,null,dir,2000000,dir,dir,"unused","",tenant,"reader-i",
+    var installation=new MappingInstallation(client,null,dir,2000000,dir,dir,"unused","",tenant,"reader-i",
         "reader-u","/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
     var identity=new MappingServiceIdentity(null,"owner","other",str(proof.body(),"gatewayCertificateSha256"),tenant);
     installation.configurePeriodic(profile,reservations,identity,true,true);

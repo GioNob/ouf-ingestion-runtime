@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
@@ -41,7 +42,8 @@ final class PeriodicCommit {
     }
   }
 
-  Optional<RunStateRepository.ScheduleClaim> claim(Supplier<Optional<RunStateRepository.ScheduleClaim>> acquire) {
+  <T> Optional<T> claim(Supplier<Optional<RunStateRepository.ScheduleClaim>> acquire,
+      Function<RunStateRepository.ScheduleClaim,Optional<T>> stage) {
     var installation=installations.getIfAvailable();
     if(installation==null || !installation.periodicEnabled())return Optional.empty();
     var tx=begin();
@@ -50,10 +52,11 @@ final class PeriodicCommit {
       var selected=acquire.get();
       if(selected.isEmpty()){
         transactions.commit(tx);
-        return selected;
+        return Optional.empty();
       }
       var claim=selected.orElseThrow();
       var proof=reservations.read(claim.tenantId(),claim.sourceId(),claim.publicationChecksum(),true);
+      var result=stage.apply(claim);
       try {
         installation.commitPeriodic(proof,()->transactions.commit(tx));
       } catch(IllegalArgumentException | SecurityException denied) {
@@ -65,7 +68,7 @@ final class PeriodicCommit {
         transactions.commit(tx);
         return Optional.empty();
       }
-      return selected;
+      return result;
     } finally {
       if(!tx.isCompleted())transactions.rollback(tx);
     }
