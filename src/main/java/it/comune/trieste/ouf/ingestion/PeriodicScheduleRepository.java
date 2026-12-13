@@ -16,10 +16,12 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 class PeriodicScheduleRepository {
   private final JdbcClient db;
   private final ObjectMapper json;
+  private final PeriodicCommit commits;
 
-  PeriodicScheduleRepository(JdbcClient db,ObjectMapper json) {
+  PeriodicScheduleRepository(JdbcClient db,ObjectMapper json,PeriodicCommit commits) {
     this.db=db;
     this.json=json;
+    this.commits=commits;
   }
 
   static void enableWorker(JdbcClient db) {
@@ -27,10 +29,15 @@ class PeriodicScheduleRepository {
     db.sql("select set_config('ouf_ingestion.periodic_worker','on',true)").query(String.class).single();
   }
 
-  @Transactional
   public void reconcile(PublishedActivation activation,PeriodicPreflight proof,
       PeriodicReservationRepository.Verification verification,Instant attestationExpiry) {
+    commits.reconcile(proof,()->writeSchedule(activation,proof,verification,attestationExpiry));
+  }
+
+  private void writeSchedule(PublishedActivation activation,PeriodicPreflight proof,
+      PeriodicReservationRepository.Verification verification,Instant attestationExpiry) {
     require(activation.enabled() && !activation.once() && activation.verticalCollection()!=null
+        && activation.publicationId()!=null && !new UUID(0,0).equals(activation.publicationId())
         && activation.timeZeroReceipt()!=null && activation.intervalSeconds()>0
         && activation.execution().checksum().equals(proof.checksum())
         && activation.tenantId().equals(str(proof.scope(),"tenant"))
@@ -160,6 +167,7 @@ class PeriodicScheduleRepository {
     enableWorker(db);
     db.sql("""
         update ouf_ingestion.ing_schedule set publication_enabled=false,periodic_verified_until=null,
+          lease_owner=null,lease_until=null,lock_version=lock_version+1,
           state=case when :disabled then 'DISABLED' else state end
         where periodic_owned and tenant_id=:t and source_id=:s and publication_sequence<=:seq
         """).param("disabled",!observation.enabled()).param("t",observation.tenantId())

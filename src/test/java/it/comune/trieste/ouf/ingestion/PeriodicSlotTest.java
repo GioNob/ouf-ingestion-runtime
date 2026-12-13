@@ -7,12 +7,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.http.HttpTimeoutException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -90,7 +93,7 @@ class PeriodicSlotTest {
   @Test void disabledAndPartialProfilesCannotEvenQueryTheScheduler() {
     var runs = new RunStateRepository(null,JSON);
     assertTrue(runs.claimPeriodicDue("off",Duration.ofMinutes(2)).isEmpty());
-    runs.configurePeriodic(PeriodicProfile.empty(),true,true,true,false,true,true,true);
+    runs.configurePeriodic(PeriodicProfile.empty(),null,true,true,true,false,true,true,true);
     assertTrue(runs.claimPeriodicDue("no-iam",Duration.ofMinutes(2)).isEmpty());
     assertThrows(IllegalArgumentException.class,() -> new PeriodicProfile("tenant","{\"source\":{}}"));
   }
@@ -138,72 +141,184 @@ class PeriodicSlotTest {
     }
   }
 
+  private static final class Bank {
+    final DriverManagerDataSource ds = new DriverManagerDataSource(env("OUF_ING_DB_URL"),env("OUF_ING_DB_USER"),env("OUF_ING_DB_PASSWORD"));
+    final JdbcClient db = JdbcClient.create(ds);
+    final DataSourceTransactionManager manager = new DataSourceTransactionManager(ds);
+    final TransactionTemplate tx = new TransactionTemplate(manager);
+    final PeriodicFixture f = PeriodicFixture.slot();
+    final PeriodicPreflight p = f.proof;
+    final PublishedActivation publication = f.mappingPublication(f.active);
+    final PeriodicReservationRepository reservations = new PeriodicReservationRepository(db);
+    final RunStateRepository runs = new RunStateRepository(db,JSON);
+    final PeriodicScheduleRepository schedules;
+    final PeriodicSlotRepository slots = new PeriodicSlotRepository(db,runs,JSON);
+    final PeriodicSlotRepository replica = new PeriodicSlotRepository(JdbcClient.create(ds),runs,JSON);
+    final MappingInstallation peer;
+
+    Bank(Path dir) {
+      Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("31").load().migrate();
+      peer=f.replica(dir,reservations);
+      var provider=new StaticListableBeanFactory(Map.of("peer",peer)).getBeanProvider(MappingInstallation.class);
+      var commits=new PeriodicCommit(manager,provider,reservations);
+      schedules=new PeriodicScheduleRepository(db,JSON,commits);
+      runs.configurePeriodic(f.profile,commits,true,true,true,true,true,true,true);
+      assertTrue(tx.execute(status -> peer.receive(p)).booleanValue());
+      f.attest(peer.compatibility(f.candidate,p.body()));
+      tx.executeWithoutResult(status -> reservations.observe(publication,p.scope()));
+      var missing=new PublishedActivation(publication.publicationId(),1,f.source,f.tenant,true,false,
+          publication.intervalSeconds(),publication.execution());
+      var verification=reservations.beginVerification(p).orElseThrow();
+      var until=peer.verifyPeriodicPublication(publication,p);
+      assertThrows(IllegalArgumentException.class,()->schedules.reconcile(missing,p,verification,until));
+      assertEquals(0,count(db,f.source));
+      schedules.reconcile(publication,p,verification,until);
+      Flyway.configure().dataSource(ds).schemas("ouf_ingestion").load().migrate();
+    }
+
+    String block() {
+      return db.sql("select coalesce(periodic_block_code,'') from ouf_ingestion.ing_schedule where source_id=:s")
+          .param("s",f.source).query(String.class).single();
+    }
+  }
+
   @Test
   @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
-  void populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart() throws Exception {
-    var ds = new DriverManagerDataSource(env("OUF_ING_DB_URL"),env("OUF_ING_DB_USER"),env("OUF_ING_DB_PASSWORD"));
-    Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("31").load().migrate();
-    var db = JdbcClient.create(ds);
-    var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
-    String source = "slot-"+UUID.randomUUID();
-    ObjectNode body = fixture("preflight").required("P").deepCopy();
-    body.withObject("/scope").put("sourceId",source);
-    var until = db.sql("select clock_timestamp()+interval '6 hours'").query(OffsetDateTime.class).single().toInstant();
-    var p = PeriodicPreflight.of(body.put("expiresAt",until.toString()).put("attestationExpiresAt",until.toString()));
-    String tenant = str(p.scope(),"tenant");
-    var profile = new PeriodicProfile(tenant,obj().set(source,obj().put("typeCode","Sportello")
-        .put("collection","synthetic").put("bindingRef","gateway://sources/synthetic")).toString());
-    var reservations = new PeriodicReservationRepository(db);
-    var schedules = new PeriodicScheduleRepository(db,JSON);
-    var publication = publication(p);
-    assertTrue(tx.execute(status -> reservations.receive(p)).booleanValue());
-    reservations.checked(p);
-    tx.executeWithoutResult(status -> reservations.observe(publication,p.scope()));
-    var missing = new PublishedActivation(publication.publicationId(),1,source,tenant,true,false,60,publication.execution());
-    var verification = reservations.beginVerification(p).orElseThrow();
-    assertThrows(IllegalArgumentException.class,() -> tx.executeWithoutResult(status ->
-        schedules.reconcile(missing,p,verification,until)));
-    assertEquals(0,count(db,source));
-    tx.executeWithoutResult(status -> schedules.reconcile(publication,p,verification,until));
-    Flyway.configure().dataSource(ds).schemas("ouf_ingestion").load().migrate();
-    var runs = new RunStateRepository(db,JSON);
-    runs.configurePeriodic(profile,true,true,true,true,true,true,true);
-    var slots = new PeriodicSlotRepository(db,runs,JSON);
-    var replica = new PeriodicSlotRepository(JdbcClient.create(ds),runs,JSON);
+  void discoverySuspensionFencesLateFailureWithoutLosingBudget(@TempDir Path dir) {
+    var b=new Bank(dir);
+    var a=b.slots.claim("first").orElseThrow();
+    var verification=b.reservations.beginVerification(b.p).orElseThrow();
+    b.tx.executeWithoutResult(status->b.schedules.failed(b.publication,b.p,verification,
+        new RuntimePorts.GatewayFailure("ING_ACTIVATION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE)));
+    var lost=assertThrows(IllegalStateException.class,()->b.tx.executeWithoutResult(status->b.slots.renew(a,b.p)));
+    b.tx.executeWithoutResult(status->b.slots.failed(a,lost));
+    assertEquals("",b.block());
+    assertTrue(b.replica.claim("suspended").isEmpty());
+    b.db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where source_id=:s")
+        .param("s",b.f.source).update();
+    b.schedules.reconcile(b.publication,b.p,b.reservations.beginVerification(b.p).orElseThrow(),
+        b.peer.verifyPeriodicPublication(b.publication,b.p));
+    var next=b.replica.claim("resumed").orElseThrow();
+    assertTrue(next.claim().generation()>a.claim().generation());
+    assertEquals(a.number()+1,next.number());
+    assertEquals(a.claim().dueAt(),next.claim().dueAt());
+    assertEquals(a.receipt(),next.receipt());
+    assertEquals(a.origin(),next.origin());
+    assertEquals(0,count(b.db,b.f.source));
+  }
+
+  private static Optional<UUID> dispatch(Bank b,Path dir,List<String> calls,Runnable onActive) throws Exception {
+    var client=PeriodicSlotDispatchTest.gateway(b.f,dir,calls,onActive);
+    var reader=b.f.replica(dir,b.reservations,client);
+    var provider=new StaticListableBeanFactory(Map.of("reader",reader)).getBeanProvider(MappingInstallation.class);
+    // Standalone test, reproduce the method transaction boundaries without a Spring proxy.
+    var slots=new PeriodicSlotRepository(b.db,b.runs,JSON){
+      @Override public Instant renew(Attempt a,PeriodicPreflight p){
+        return b.tx.execute(status->super.renew(a,p));
+      }
+      @Override public void failed(Attempt a,RuntimeException failure){
+        b.tx.executeWithoutResult(status->super.failed(a,failure));
+      }
+      @Override public UUID prepare(Attempt a,PeriodicPreflight p,PublicationGatewayClient.VerifiedSlot v){
+        return b.tx.execute(status->super.prepare(a,p,v));
+      }
+    };
+    var dispatcher=new PeriodicSlotDispatcher(b.f.profile,b.reservations,slots,client,provider,"reader-i");
+    return dispatcher.dispatch("reader");
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
+  void expiredHeadsBlockUntilRequalificationAcrossRestart(@TempDir Path dir) throws Exception {
+    var b=new Bank(dir);
+    var calls=new ArrayList<String>();
+    var now=Instant.now();
+    PeriodicSlotDispatchTest.decisions(b.f,b.peer,now.minusSeconds(120),now.minusSeconds(60));
+    assertTrue(dispatch(b,dir,calls,()->{}).isEmpty());
+    assertTrue(calls.isEmpty());
+    assertEquals("ING_PERIODIC_REQUALIFICATION_REQUIRED",b.block());
+    assertTrue(b.replica.claim("restart").isEmpty());
+    assertEquals(0,count(b.db,b.f.source));
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
+  void vetoDuringDispatchLeavesNoPersistentSlot(@TempDir Path dir) throws Exception {
+    var b=new Bank(dir);
+    var calls=new ArrayList<String>();
+    var now=Instant.now();
+    PeriodicSlotDispatchTest.decisions(b.f,b.peer,now.minusSeconds(1),now.plusSeconds(600));
+    assertTrue(dispatch(b,dir,calls,()->PeriodicSlotDispatchTest.deny(b.f,b.peer,now)).isEmpty());
+    assertThrows(IllegalArgumentException.class,()->b.peer.authority.preventive(b.p));
+    assertEquals(1,calls.size());
+    assertTrue(calls.getFirst().endsWith("/active"));
+    assertEquals(0,count(b.db,b.f.source));
+    assertTrue(b.db.sql("""
+        select z.run_id is null and z.periodic_t0=s.next_run_at and s.lease_owner is null
+          and s.periodic_block_code is not null and s.periodic_attempts=1
+          and not exists(select 1 from ouf_ingestion.periodic_slot where source_id=:s)
+        from ouf_ingestion.ing_schedule s join ouf_ingestion.api_time_zero z using(source_id)
+        where s.source_id=:s
+        """).param("s",b.f.source).query(Boolean.class).single());
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
+  void pressureStatesAndExhaustionSurviveClaimRefresh(@TempDir Path dir) {
+    var b=new Bank(dir);
+    var db=b.db;
+    String policy=" from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'";
+    int original=db.sql("select recovery_outbox_limit"+policy).query(Integer.class).single();
+    String state=db.sql("select state"+policy).query(String.class).single();
+    try {
+      // V13 permits a dedicated recovery threshold below the empty backlog.
+      db.sql("update ouf_ingestion.runtime_pressure_policy set state='HARD_PRESSURE',recovery_outbox_limit=-1 where policy_key='GLOBAL'").update();
+      assertTrue(b.slots.claim("hard").isEmpty());
+      assertEquals("HARD_PRESSURE",db.sql("select state"+policy).query(String.class).single());
+      db.sql("update ouf_ingestion.runtime_pressure_policy set recovery_outbox_limit=0 where policy_key='GLOBAL'").update();
+      assertTrue(b.slots.claim("recovering").isEmpty());
+      assertEquals("RECOVERY",db.sql("select state"+policy).query(String.class).single());
+    } finally {
+      db.sql("update ouf_ingestion.runtime_pressure_policy set state=:state,recovery_outbox_limit=:limit where policy_key='GLOBAL'")
+          .param("state",state).param("limit",original).update();
+    }
+    db.sql("""
+        update ouf_ingestion.ing_schedule set periodic_attempts=128,periodic_started_at=clock_timestamp()
+        where source_id=:s
+        """).param("s",b.f.source).update();
+    assertTrue(b.slots.claim("exhausted").isEmpty());
+    assertTrue(b.replica.claim("restart").isEmpty());
+    assertEquals("ING_PERIODIC_SLOT_EXHAUSTED",b.block());
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
+  void populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart(@TempDir Path dir) throws Exception {
+    var b=new Bank(dir);
+    var db=b.db;
+    var tx=b.tx;
+    var p=b.p;
+    var publication=b.publication;
+    var slots=b.slots;
+    var replica=b.replica;
+    String source=b.f.source,tenant=b.f.tenant;
     // Age the untouched synthetic calendar before the first claim. No sleeps.
     tx.executeWithoutResult(status -> {
-      db.sql("update ouf_ingestion.api_time_zero set periodic_t0=periodic_t0-interval '3 minutes' where source_id=:s")
+      db.sql("update ouf_ingestion.api_time_zero set periodic_t0=periodic_t0-interval '6 minutes' where source_id=:s")
           .param("s",source).update();
-      db.sql("update ouf_ingestion.ing_schedule set next_run_at=next_run_at-interval '3 minutes' where source_id=:s")
+      db.sql("update ouf_ingestion.ing_schedule set next_run_at=next_run_at-interval '6 minutes' where source_id=:s")
           .param("s",source).update();
     });
     var t0 = db.sql("select periodic_t0 from ouf_ingestion.api_time_zero where source_id=:s")
         .param("s",source).query(OffsetDateTime.class).single();
     db.sql("insert into ouf_ingestion.source_health(source_id,retry_not_before) values(:s,clock_timestamp()+interval '1 hour')")
         .param("s",source).update();
-    assertTrue(tx.execute(status -> slots.claim("delayed")).isEmpty());
+    assertTrue(slots.claim("delayed").isEmpty());
     db.sql("update ouf_ingestion.source_health set retry_not_before=null where source_id=:s").param("s",source).update();
-    tx.executeWithoutResult(status -> {
-      db.sql("update ouf_ingestion.runtime_pressure_policy set state='HARD_PRESSURE' where policy_key='GLOBAL'").update();
-      assertTrue(slots.claim("under-pressure").isEmpty());
-      status.setRollbackOnly();
-    });
-    tx.executeWithoutResult(status -> {
-      db.sql("""
-          update ouf_ingestion.ing_schedule set periodic_attempts=128,periodic_started_at=clock_timestamp()
-          where source_id=:s
-          """).param("s",source).update();
-      assertTrue(slots.claim("exhausted").isEmpty());
-      assertTrue(replica.claim("restart").isEmpty());
-      assertEquals("ING_PERIODIC_SLOT_EXHAUSTED",db.sql(
-          "select periodic_block_code from ouf_ingestion.ing_schedule where source_id=:s")
-          .param("s",source).query(String.class).single());
-      status.setRollbackOnly();
-    });
     PeriodicSlotRepository.Attempt stale;
     try (var pool = Executors.newFixedThreadPool(2)) {
-      var one = pool.submit(() -> tx.execute(status -> slots.claim("one")));
-      var two = pool.submit(() -> tx.execute(status -> replica.claim("two")));
+      var one = pool.submit(() -> slots.claim("one"));
+      var two = pool.submit(() -> replica.claim("two"));
       var winners = List.of(one.get(15,TimeUnit.SECONDS),two.get(15,TimeUnit.SECONDS)).stream()
           .flatMap(Optional::stream).toList();
       assertEquals(1,winners.size());
@@ -216,22 +331,24 @@ class PeriodicSlotTest {
       db.sql("update ouf_ingestion.ing_schedule set lease_until=clock_timestamp()-interval '1 second' where source_id=:s")
           .param("s",source).update();
     });
-    var retry = tx.execute(status -> replica.claim("replacement")).orElseThrow();
+    var retry = replica.claim("replacement").orElseThrow();
     assertTrue(retry.claim().generation()>stale.claim().generation());
     assertEquals(2,retry.number());
     assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status -> slots.renew(stale,p)));
     tx.executeWithoutResult(status -> replica.failed(retry,new LotRuntime.Transient(Duration.ofHours(2))));
-    assertTrue(tx.execute(status -> slots.claim("early")).isEmpty());
+    assertTrue(slots.claim("early").isEmpty());
     assertTrue(db.sql("""
         select periodic_retry_at>clock_timestamp()+interval '119 minutes' and next_run_at=periodic_t0
         from ouf_ingestion.ing_schedule join ouf_ingestion.api_time_zero using(source_id) where source_id=:s
         """).param("s",source).query(Boolean.class).single());
     db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=clock_timestamp() where source_id=:s")
         .param("s",source).update();
-    var current = tx.execute(status -> slots.claim("resumed")).orElseThrow();
+    var current = slots.claim("resumed").orElseThrow();
     assertEquals(3,current.number());
-    var verified = new PublicationGatewayClient.VerifiedSlot(2,until,
-        new PeriodicSlot.Checkpoint(UUID.randomUUID(),0,0,null,null,null).base(p.scope()));
+    var client=PeriodicSlotDispatchTest.gateway(b.f,dir,new ArrayList<>(),()->{});
+    var reader=b.f.replica(dir,b.reservations,client);
+    PeriodicSlotDispatchTest.decisions(b.f,reader,Instant.now().minusSeconds(1),p.expiresAt());
+    var verified=client.verifySlot(publication,p,reader,()->tx.executeWithoutResult(status->slots.renew(current,p)));
     assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status -> slots.prepare(stale,p,verified)));
     tx.executeWithoutResult(status -> {
       slots.prepare(current,p,verified);
@@ -255,15 +372,15 @@ class PeriodicSlotTest {
         join ouf_ingestion.ing_schedule s on s.schedule_id=l.schedule_id
         where r.run_id=:run and r.phase='FULL_SNAPSHOT' and r.state='PREFLIGHT' and p.state='PREFLIGHT'
           and p.partition_key='default' and x.snapshot_json=s.discovered_bundle and l.due_at=z.periodic_t0
-          and s.next_run_at=l.due_at+interval '60 seconds' and z.checkpoint_ref is null
+          and s.next_run_at=l.due_at+interval '120 seconds' and z.checkpoint_ref is null
           and l.sequence_no=1 and l.snapshot_generation=1
         """).param("run",run).query(Integer.class).single());
     assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status ->
         new RunExecutionRepository(db,JSON).claimLot(run,"default","no-items",publication.execution())));
     assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status -> slots.prepare(current,p,verified)));
     assertEquals(1,count(db,source));
-    assertThrows(IllegalArgumentException.class,() -> reservations.predecessorChecksums(""));
-    assertTrue(tx.execute(status -> replica.claim("open")).isEmpty());
+    assertThrows(IllegalArgumentException.class,() -> b.reservations.predecessorChecksums(""));
+    assertTrue(replica.claim("open").isEmpty());
 
     // Simulate only the downstream checkpoint boundary (tasks 62/63).
     String outcome = h(JSON.getNodeFactory().textNode("synthetic-outcome"));
@@ -273,31 +390,31 @@ class PeriodicSlotTest {
       PeriodicScheduleRepository.enableWorker(db);
       var other = new ExecutionBundle("other","2",digest(new byte[]{2}),source,"PULL",
           publication.execution().bindingRef(),publication.execution().configuration());
-      var duplicate = new RunStateRepository.ScheduleClaim(schedule,tenant,source,60,"changed",
-          UUID.randomUUID(),other.checksum(),t0.plusSeconds(60),current.claim().generation());
+      var duplicate = new RunStateRepository.ScheduleClaim(schedule,tenant,source,120,"changed",
+          UUID.randomUUID(),other.checksum(),t0.plusSeconds(120),current.claim().generation());
       UUID secondRun = UUID.randomUUID();
-      runs.insertPreflight(duplicate,other,"synthetic",secondRun);
+      b.runs.insertPreflight(duplicate,other,"synthetic",secondRun);
       db.sql("""
           insert into ouf_ingestion.periodic_slot(run_id,schedule_id,due_at,skipped_intervals,
             tenant_id,source_id,type_code,partition_key,scope_id,snapshot_generation,sequence_no,lot_id,
             request_body,request_hash,command_hash)
-          select :newRun,schedule_id,due_at+interval '60 seconds',0,tenant_id,source_id,type_code,partition_key,
+          select :newRun,schedule_id,due_at+interval '120 seconds',0,tenant_id,source_id,type_code,partition_key,
             :newScope,1,sequence_no,:newLot,request_body,request_hash,command_hash
           from ouf_ingestion.periodic_slot where run_id=:run
           """).param("newRun",secondRun).param("newScope",UUID.randomUUID()).param("newLot",UUID.randomUUID())
           .param("run",run).update();
     }));
     assertEquals(1,count(db,source));
-    assertTrue(tx.execute(status -> slots.claim("no-receipt")).isEmpty());
+    assertTrue(slots.claim("no-receipt").isEmpty());
     db.sql("update ouf_ingestion.periodic_slot set receipt_ack_at=clock_timestamp() where run_id=:run")
         .param("run",run).update();
-    var successor = tx.execute(status -> slots.claim("successor")).orElseThrow();
+    var successor = slots.claim("successor").orElseThrow();
     assertThrows(IllegalArgumentException.class,() -> tx.executeWithoutResult(status ->
         slots.prepare(successor,p,verified))); // old zero is no longer an admissible response
     assertEquals(1,count(db,source));
     var head = new PeriodicSlot.Checkpoint(id(saved,"scopeId"),1,1,id(saved.required("lot"),"lotId"),run,outcome);
     var second = tx.execute(status -> slots.prepare(successor,p,
-        new PublicationGatewayClient.VerifiedSlot(2,until,head.base(p.scope()))));
+        new PublicationGatewayClient.VerifiedSlot(verified.revision(),verified.until(),head.base(p.scope()))));
     var next = replica.pending(schedule).orElseThrow();
     assertNotEquals(run,second);
     assertEquals(saved.required("scopeId"),next.required("scopeId"));
@@ -306,7 +423,7 @@ class PeriodicSlotTest {
     assertEquals(2,count(db,source));
     assertTrue(db.sql("""
         select z.run_id=:first and l.skipped_intervals>=2
-          and l.due_at=z.periodic_t0+(1+l.skipped_intervals)*interval '60 seconds'
+          and l.due_at=z.periodic_t0+(1+l.skipped_intervals)*interval '120 seconds'
         from ouf_ingestion.periodic_slot l join ouf_ingestion.api_time_zero z using(tenant_id,source_id)
         where l.run_id=:second
         """).param("first",run).param("second",second).query(Boolean.class).single());
@@ -318,12 +435,12 @@ class PeriodicSlotTest {
     db.sql("""
         insert into ouf_ingestion.api_cursor(scope_id,tenant_id,source_id,collection,epoch,binding_ref,
             confirmed_page,last_page,snapshot_generation,snapshot_completed_at)
-        select :scope,tenant_id,source_id,'synthetic','epoch-a','gateway://sources/synthetic',2,2,1,clock_timestamp()
+        select :scope,tenant_id,source_id,'test','test','gateway://sources/test',2,2,1,clock_timestamp()
         from ouf_ingestion.ing_run where run_id=:r
         """).param("scope",scope).param("r",run).update();
     db.sql("""
         insert into ouf_ingestion.api_snapshot(scope_id,generation,epoch,publication_ref,state,base_page,applied_page,delta_mode)
-        values(:scope,1,'epoch-a',:ref,'COMPLETE',0,2,'SNAPSHOT')
+        values(:scope,1,'test',:ref,'COMPLETE',0,2,'SNAPSHOT')
         """).param("scope",scope).param("ref",str(lot.required("scope"),"bundleRef")).update();
     db.sql("""
         insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
@@ -336,22 +453,6 @@ class PeriodicSlotTest {
         .param("ref","api-position:"+scope+"/2").param("r",run).update();
     db.sql("update ouf_ingestion.periodic_slot set outcome_hash=:h,reconciled_at=clock_timestamp() where run_id=:r")
         .param("h",outcome).param("r",run).update();
-  }
-
-  private static PublishedActivation publication(PeriodicPreflight p) {
-    var pub = UUID.randomUUID();
-    String source = str(p.scope(),"sourceId");
-    var execution = Map.of("acquisitionMode",VerticalSourceAdapter.MODE,
-        "readParameters",Map.of("api",Map.of("collection","synthetic")));
-    var extraction = Map.of("runtime",Map.of("execution",execution),"sync",Map.of("epoch","epoch-a"));
-    var sync = Map.of("pollInterval","PT1M","bootstrap","FULL_SNAPSHOT");
-    var nativeBundle = Map.of("extractionProfile",extraction,"syncProfile",sync,
-        "source",Map.of("sourceKind","EXTERNAL_API","acquisitionMode","PULL"),
-        "semanticMapping",Map.of("sourceType",Map.of("typeCode","Sportello")));
-    var config = Map.<String,Object>of("extractionProfile",extraction,"syncProfile",sync,"publishedBundle",nativeBundle,
-        "publicationId",pub.toString(),"publicationSequence",1L);
-    var bundle = new ExecutionBundle("bundle-a","1",p.checksum(),source,"PULL","gateway://sources/synthetic",config);
-    return new PublishedActivation(pub,1,source,str(p.scope(),"tenant"),true,false,60,bundle,UUID.randomUUID());
   }
 
   private static int count(JdbcClient db,String source) {

@@ -40,10 +40,7 @@ final class MappingApi {
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
     identity.verifyPreflight(request,proof);
-    try{if(!installation.receive(proof))return preflightError(409);}
-    catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
-      return preflightError(503);
-    }
+    if(!installation.receive(proof))return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
   }
   private static ResponseEntity<JsonNode> preflightError(int status){
@@ -82,8 +79,13 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure){
-    boolean transientFailure=failure instanceof LotRuntime.Transient || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-    return ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore())
+    boolean transientFailure=failure instanceof LotRuntime.Transient
+        || failure instanceof org.springframework.transaction.CannotCreateTransactionException
+        || failure instanceof org.springframework.dao.TransientDataAccessException
+        || failure instanceof org.springframework.dao.DataAccessResourceFailureException
+        || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+    int status=failure instanceof PeriodicReservationRepository.Conflict?409:transientFailure?503:403;
+    return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
         .body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

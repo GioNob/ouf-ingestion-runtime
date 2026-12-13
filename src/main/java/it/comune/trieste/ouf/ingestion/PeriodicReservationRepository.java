@@ -93,18 +93,42 @@ class PeriodicReservationRepository {
         .param("disabled",!activation.enabled()).update();
   }
 
+  static final class Conflict extends IllegalArgumentException {}
+
   PeriodicPreflight read(JsonNode scope, boolean checked) {
+    var proof=read(str(scope,"tenant"),str(scope,"sourceId"),PeriodicPreflight.checksum(scope),checked);
+    if(!scope.equals(proof.scope()))throw new Conflict();
+    return proof;
+  }
+
+  PeriodicPreflight read(String tenant,String source,String checksum,boolean checked) {
     return db.sql("""
-        select preflight_json::text,preflight_hash from ouf_ingestion.periodic_reservation
-        where preflight_name=:name and conflict_hash is null and expires_at>clock_timestamp()
-          and (not :checked or checked_at is not null)
-        """).param("name", PeriodicPreflight.name(scope)).param("checked", checked)
+        select preflight_json::text,preflight_hash,conflict_hash,
+          expires_at>clock_timestamp() as fresh,checked_at is not null as checked,preflight_name
+        from ouf_ingestion.periodic_reservation where tenant_id=:t and source_id=:s and checksum=:h
+        """).param("t",tenant).param("s",source).param("h",checksum)
         .query((rs,n)->{
-          var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
-          require(scope.equals(proof.scope()) && proof.hash().equals(rs.getString(2)));
+          if(rs.getString("conflict_hash")!=null)throw new Conflict();
+          String stored=rs.getString(1);
+          if(stored==null)throw new LotRuntime.Transient(null);
+          require(rs.getBoolean("fresh"));
+          if(checked && !rs.getBoolean("checked"))throw new LotRuntime.Transient(null);
+          var proof=PeriodicPreflight.of(parse(stored.getBytes(StandardCharsets.UTF_8)));
+          require(tenant.equals(str(proof.scope(),"tenant")) && source.equals(str(proof.scope(),"sourceId"))
+              && checksum.equals(proof.checksum()) && proof.hash().equals(rs.getString(2))
+              && PeriodicPreflight.name(proof.scope()).equals(rs.getString("preflight_name")));
           return proof;
         }).optional()
         .orElseThrow(() -> new LotRuntime.Transient(null));
+  }
+
+  void blockClaim(PeriodicPreflight proof) {
+    RunStateRepository.lockAdmission(db);
+    db.sql("""
+        update ouf_ingestion.periodic_reservation set verification_block_code='ING_PERIODIC_AUTHORITY_DENIED',
+          verification_generation=verification_generation+1,verification_until=null
+        where preflight_name=:name and preflight_hash=:hash and verification_block_code is null
+        """).param("name",PeriodicPreflight.name(proof.scope())).param("hash",proof.hash()).update();
   }
 
   void checked(PeriodicPreflight preflight) {
@@ -112,7 +136,10 @@ class PeriodicReservationRepository {
         update ouf_ingestion.periodic_reservation set checked_at=coalesce(checked_at,clock_timestamp())
         where preflight_name=:name and preflight_hash=:hash and conflict_hash is null and expires_at>clock_timestamp()
         """).param("name", PeriodicPreflight.name(preflight.scope())).param("hash", preflight.hash()).update();
-    require(updated == 1);
+    if(updated!=1){
+      read(preflight.scope(),false); // Preserve a collision or expiry concurrent with CHECK.
+      throw invalid();
+    }
   }
 
   record Verification(long generation,int attempt) {}
@@ -153,6 +180,14 @@ class PeriodicReservationRepository {
             where ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
               and r.state not in ('SUCCEEDED','COMPLETED_WITH_WARNINGS','FAILED','ABORTED'))
         """).query(Boolean.class).single());
+    // V30 ignores publication_enabled. Park only at the explicit handover so a transient
+    // suspension can still recover on a normal refresh, without clearing operator pauses.
+    PeriodicScheduleRepository.enableWorker(db);
+    db.sql("""
+        update ouf_ingestion.ing_schedule as s set state='PAUSED'
+        where s.state in ('ACTIVE','VERTICAL_ACTIVE') and
+          (s.periodic_owned or ouf_ingestion.periodic_reserved(s.tenant_id,s.source_id,s.publication_checksum))
+        """).update();
     var result = new ArrayList<>(MappingReservation.checksums(configured));
     result.addAll(db.sql("select distinct checksum from ouf_ingestion.periodic_reservation")
         .query(String.class).list());

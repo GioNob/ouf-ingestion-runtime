@@ -91,6 +91,39 @@ final class MappingAuthority {
     });
     require(observed==expected);
   }
+
+  // The inbox is append-only. Check its source generation on both sides of the
+  // existing V61/V62 validation, then keep the actual recipient lock through COMMIT.
+  void commitPeriodic(PeriodicPreflight proof,Runnable commit){
+    var scope=proof.scope();
+    long before=journal.inbox(root->inboxGeneration(root,scope));
+    preventive(proof);
+    journal.control(scope,state->{
+      var local=state.required("attestation");
+      require(!state.has("revoked")
+          && str(local,"attestationRef").equals("ingestion:"+str(proof.body(),"candidateHash").substring(7))
+          && str(local,"expiresAt").equals(str(proof.body(),"attestationExpiresAt")));
+      return journal.inbox(root->{
+        if(before!=inboxGeneration(root,scope))throw new LotRuntime.Transient(null);
+        require(clock.instant().isBefore(proof.expiresAt()));
+        commit.run();
+        return null;
+      });
+    });
+  }
+
+  private static long inboxGeneration(JsonNode root,JsonNode scope){
+    String source=h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")));
+    require(!root.path("conflicts").has(source));
+    long count=0;
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      for(var event:root.path(owner)){
+        if(scope.required("tenant").equals(event.path("tenant"))
+            && scope.required("sourceId").equals(event.path("sourceId")))count++;
+      }
+    }
+    return count;
+  }
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));

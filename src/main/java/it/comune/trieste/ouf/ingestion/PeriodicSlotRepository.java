@@ -27,12 +27,13 @@ class PeriodicSlotRepository {
   record Attempt(RunStateRepository.ScheduleClaim claim, String frozen, long sequence,
                  UUID receipt, Instant origin, UUID firstRun, String proofHash, int number) {}
 
-  /** Debit before I/O, including attempts interrupted by process death. */
-  @Transactional
+  /** PeriodicCommit owns the physical transaction for both lease and debit. */
   public Optional<Attempt> claim(String worker) {
-    var claimed = runs.claimPeriodicDue(worker, LEASE);
-    if (claimed.isEmpty()) return Optional.empty();
-    var c = claimed.get().schedule();
+    return runs.claimPeriodicDue(worker,LEASE,this::debit);
+  }
+
+  private Optional<Attempt> debit(RunStateRepository.ScheduleClaim c) {
+    String worker=c.worker();
     var attempt = db.sql("""
         update ouf_ingestion.ing_schedule s set periodic_attempts=periodic_attempts+1,
           periodic_started_at=coalesce(periodic_started_at,clock_timestamp()),periodic_retry_at=null
@@ -133,6 +134,10 @@ class PeriodicSlotRepository {
         where schedule_id=:id and lease_owner=:worker and lock_version=:v and lease_until>clock_timestamp()
         """).param("id",c.scheduleId()).param("worker",c.worker()).param("v",c.generation())
         .param("retry",retry).param("delay",delay).param("code",code).param("limit",RetryPolicy.ATTEMPTS).update();
+  }
+
+  static IllegalStateException requalification() {
+    return new IllegalStateException("ING_PERIODIC_REQUALIFICATION_REQUIRED");
   }
 
   private static OffsetDateTime utc(Instant time) { return time.atOffset(ZoneOffset.UTC); }
@@ -239,7 +244,9 @@ class PeriodicSlotRepository {
         .param("s",a.claim().sourceId()).query(Boolean.class).single()) throw new LotRuntime.Transient(null);
     Instant now = renew(a,proof);
     admission(a);
-    require(now.isBefore(verified.until()));
+    // PostgreSQL timestamps have microsecond resolution. Never round a TTL up.
+    var until = verified.until().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+    if (!now.isBefore(until)) throw requalification();
     var c = a.claim();
     var activation = publication(a);
     var prior = checkpoint(a,activation,proof);
@@ -268,13 +275,18 @@ class PeriodicSlotRepository {
         .param("pk",PeriodicSlot.PARTITION).param("scope",prior.scopeId()).param("generation",prior.generation()+1)
         .param("seq",prior.sequence()+1).param("lot",lot).param("body",canonical(request))
         .param("hash",h(request)).param("command",str(request,"commandHash")).update()==1);
-    require(db.sql("""
+    int advanced=db.sql("""
         update ouf_ingestion.ing_schedule set next_run_at=:next,lease_until=null,lease_owner=null,
           lock_version=lock_version+1,periodic_attempts=0,periodic_started_at=null,periodic_retry_at=null
         where schedule_id=:id and lease_owner=:w and lock_version=:v and lease_until>clock_timestamp()
           and periodic_verified_until>clock_timestamp() and :until>clock_timestamp()
         """).param("next",due.plusSeconds(c.intervalSeconds())).param("id",c.scheduleId()).param("w",c.worker())
-        .param("v",c.generation()).param("until",utc(verified.until())).update()==1);
+        .param("v",c.generation()).param("until",utc(until)).update();
+    if (advanced!=1) {
+      if (db.sql("select clock_timestamp()>=:until").param("until",utc(until)).query(Boolean.class).single())
+        throw requalification();
+      throw new IllegalStateException("ING_PERIODIC_FENCE_LOST");
+    }
     return run;
   }
 
