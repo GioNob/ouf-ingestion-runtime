@@ -17,6 +17,23 @@ final class PeriodicAssent {
     return id;
   }
 
+  static void bind(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
+    for(var e:p.body().properties()){
+      if(!"expiresAt".equals(e.getKey()))require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
+    }
+    request.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
+    String value=str(grant,"expiresAt");
+    require(value.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z"));
+    var expiry=java.time.LocalDateTime.parse(value.substring(0,value.length()-1)).toInstant(java.time.ZoneOffset.UTC);
+    require(now.isBefore(expiry) && !expiry.isAfter(p.expiresAt()));
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var stream=grant.required("events").required(owner);
+      require(stream.isArray() && !stream.isEmpty());
+      var at=Instant.parse(str(stream.required(stream.size()-1),"effectiveAt"));
+      require(!at.isAfter(now) && !expiry.isAfter(at.plusSeconds(86400)));
+    }
+  }
+
   static JsonNode validate(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
     var grant=pair.required("grant");
     var command=pair.required("command");
@@ -34,8 +51,7 @@ final class PeriodicAssent {
     require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
         && grant.isObject() && grant.size()==29 && grant.path("udpInstalled").booleanValue());
-    for(var source:List.of(p.body(),request))
-      source.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
+    bind(p,request,grant,now);
     var refs=grant.required("attestationRefs");
     require(refs.isObject() && refs.size()==2
         && ("ingestion:"+str(p.body(),"candidateHash").substring(7)).equals(str(refs,"INGESTION_RUNTIME")));

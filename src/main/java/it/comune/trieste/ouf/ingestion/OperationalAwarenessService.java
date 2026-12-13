@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.ingestion;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -120,8 +121,7 @@ public class OperationalAwarenessService {
         var lot=grant.required("lot");
         var current=journal.read(LotJournal.partition(lot));
         LotJson.require(!current.has("revoked"));
-        if(lot.equals(current.path("lot")) && PeriodicAssent.id(lot,"ingestionRunId").equals(row.get("job_ref")))
-          for(var job:current.path("jobs"))if(job.has("stop"))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+        applyJournal(row,lot,current);
       }else LotJson.require(row.get("job_ref")==null || "PREFLIGHT".equals(row.get("run_state")));
       if(row.get("request_hash") instanceof String hash){
         for(String stage:List.of("periodic-start","periodic-close"))
@@ -131,6 +131,15 @@ public class OperationalAwarenessService {
       installation.authority.preventive(p);
       return Optional.of(List.of(periodicDecision(row,delta)));
     }catch(RuntimeException denied){return Optional.of(List.of());}
+  }
+
+  static void applyJournal(Map<String,Object> row,JsonNode lot,JsonNode current){
+    if(!lot.equals(current.path("lot")) || !PeriodicAssent.id(lot,"ingestionRunId").equals(row.get("job_ref")))return;
+    if(current.has("outcome")){
+      LotJson.require(lot.equals(current.at("/outcome/lot")));
+      if("BLOCKED".equals(current.at("/outcome/status").textValue()))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+    }
+    for(var job:current.path("jobs"))if(job.has("stop"))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
   }
 
   static Map<String,Object> periodicDecision(Map<String,Object> row,boolean delta){

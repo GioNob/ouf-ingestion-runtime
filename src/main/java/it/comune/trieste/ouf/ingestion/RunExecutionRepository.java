@@ -202,7 +202,7 @@ public class RunExecutionRepository {
         """).param("run",c.runId()).param("pk",c.partitionKey()).param("generation",c.generation()).update()==1);
     LotJson.require(sql.sql("""
         update ouf_ingestion.ing_run r set state='SUCCEEDED',updated_at=clock_timestamp()
-        where r.run_id=:run and r.state='DRAINING'
+        where r.run_id=:run and r.state in ('DRAINING','VERTICAL_DRAINING')
           and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED')
           and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking
             and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))

@@ -150,24 +150,49 @@ final class LotRuntime {
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   boolean tick(String id){
+    return tick(id,null,null);
+  }
+  @FunctionalInterface interface CheckpointVerifier {
+    java.util.function.Consumer<Runnable> verify(JsonNode state,String proof);
+  }
+  void reconcileCheckpoint(JsonNode lot,CheckpointVerifier verify){
+    tick(LotJournal.partition(lot),lot,verify);
+  }
+  private boolean tick(String id,JsonNode lot,CheckpointVerifier verify){
     if(!enabled)return false;
-    var c=store.update(id,this::claim);
+    var c=store.update(id,s->{
+      if(verify!=null)require(s.path("periodic").booleanValue() && lot.equals(s.path("lot")));
+      var claim=claim(s);
+      if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
+      return claim;
+    });
     if(c==null)return false;
     Commit result;
     try{
-      result=perform(c);
-      owner.authorize(c.snapshot.required("lot"),READ);
+      if(verify!=null){
+        String proof=checkpointProof(c.snapshot);
+        var fence=verify.verify(c.snapshot,proof);
+        result=(s,job)->{
+          require(proof.equals(checkpointProof(s)));
+          fence.accept(()->job.put("receipt",proof));
+        };
+      }else{
+        result=perform(c);
+        owner.authorize(c.snapshot.required("lot"),READ);
+      }
     }
-    catch(Transient retry){
-      result=(s,job)->{
+    catch(RuntimeException failure){
+      boolean ambiguous=c.snapshot.path("periodic").booleanValue() && PeriodicRunRepository.transientSql(failure);
+      if(!(failure instanceof Transient) && !ambiguous)result=(s,job)->job.put("stop","INTERVENTION_REQUIRED");
+      else result=(s,job)->{
+        if(ambiguous && "checkpoint".equals(c.name))job.put("reconciling",true);
+        Duration after=failure instanceof Transient retry?retry.after:null;
         int attempts=job.path("attempts").asInt();
-        long delay=RetryPolicy.delay(attempts,0,retry.after);
-        if(retry.after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(retry.after)));
+        long delay=RetryPolicy.delay(attempts,0,after);
+        if(after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(after)));
         if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-now())job.put("stop","EXHAUSTED");
         else job.put("due",now()+delay);
       };
-    }catch(RuntimeException refused){
-      result=(s,job)->job.put("stop","INTERVENTION_REQUIRED");
     }
     final Commit commit=result;
     store.update(id,s->{
@@ -176,6 +201,7 @@ final class LotRuntime {
       job.remove("token");
       if(now()>=c.deadline || now()>=job.path("due").asLong())job.put("stop","EXHAUSTED");
       else commit.apply(s,job);
+      if(job.has("receipt"))job.remove("reconciling");
       advance(s);
       return null;
     });

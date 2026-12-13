@@ -93,15 +93,23 @@ final class MappingWorker implements LotRuntime.Owner {
     var lot=slot.lot();
     var state=journal.read(LotJournal.partition(lot));
     boolean activated=lot.equals(state.path("lot"));
-    if(activated && (!slot.complete() || !state.path("finished").booleanValue()))return;
+    if(!slot.complete() && (activated || !installation.periodicEnabled()))return;
     if(slot.complete() && !activated)throw invalid();
+    if(slot.complete() && !state.path("finished").booleanValue()){
+      runtime.reconcileCheckpoint(lot,(current,proof)->{
+        require(slot.outcome().equals(str(current.required("outcome"),"outcomeHash")));
+        var grant=call(()->installation.closingGrant(slot,proof));
+        return commit->installation.authority.commit(grant,commit);
+      });
+      return;
+    }
     var key=arr().add(slot.complete()?"periodic-close":"periodic-start").add(h(slot.request()));
     attempt(key,slot.request(),fence->{
       if(!slot.complete()){
         var grant=installation.install(slot);
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
         fence.accept(()->{
-          installation.start(grant);
+          installation.start(slot,grant);
           runtime.activateAuthorized(lot,true);
         });
         return;
@@ -110,9 +118,8 @@ final class MappingWorker implements LotRuntime.Owner {
           && slot.outcome().equals(str(state.required("outcome"),"outcomeHash")));
       String proof=LotRuntime.checkpointProof(state);
       require(proof.equals(str(state.at("/jobs/checkpoint"),"receipt")));
-      installation.authorize(lot,LotRuntime.READ);
-      var grant=installation.authority.run(lot,LotRuntime.READ);
-      var receipt=installation.receipt(slot,grant,proof);
+      var grant=installation.closingGrant(slot,proof);
+      var receipt=installation.receipt(slot);
       require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
       fence.accept(()->journal.update(LotJournal.partition(lot),current->{
         require(!current.has("revoked") && current.equals(state));
@@ -158,13 +165,19 @@ final class MappingWorker implements LotRuntime.Owner {
         }));
         return null;
       });
-      journal.control(key,s->{if(token.equals(s.path("token").asText()))s.put("done",h(request));return null;});
+      journal.control(key,s->{
+        if(token.equals(s.path("token").asText()))s.put("done",h(request)).remove("reconciling");
+        return null;
+      });
     }catch(RuntimeException failure){
       journal.control(key,s->{
         if(!token.equals(s.path("token").asText()))return null;
         long at=Clock.systemUTC().instant().getEpochSecond();
-        if(failure instanceof LotRuntime.Transient retry){
-          long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,retry.after);
+        boolean ambiguous=request.has("dueAt") && PeriodicRunRepository.transientSql(failure);
+        if(failure instanceof LotRuntime.Transient || ambiguous){
+          if(ambiguous)s.put("reconciling",true);
+          long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,
+              failure instanceof LotRuntime.Transient retry?retry.after:null);
           if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
             s.put("stop","EXHAUSTED");
           else s.put("due",at+delay);

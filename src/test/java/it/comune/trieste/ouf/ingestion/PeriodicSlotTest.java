@@ -140,7 +140,7 @@ class PeriodicSlotTest {
 
   @Test
   @EnabledIfEnvironmentVariable(named="OUF_PERIODIC_SLOT_FIXTURE",matches="synthetic")
-  void populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart() throws Exception {
+  void populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
     var ds = new DriverManagerDataSource(env("OUF_ING_DB_URL"),env("OUF_ING_DB_USER"),env("OUF_ING_DB_PASSWORD"));
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("31").load().migrate();
     var db = JdbcClient.create(ds);
@@ -265,9 +265,69 @@ class PeriodicSlotTest {
     assertThrows(IllegalArgumentException.class,() -> reservations.predecessorChecksums(""));
     assertTrue(tx.execute(status -> replica.claim("open")).isEmpty());
 
-    // Simulate only the downstream checkpoint boundary (tasks 62/63).
-    String outcome = h(JSON.getNodeFactory().textNode("synthetic-outcome"));
-    tx.executeWithoutResult(status -> completedFixture(db,saved,outcome));
+    // Real PULL snapshot, V30 trigger, leases and checkpoint transaction. Only the external owners are synthetic.
+    var execution = new RunExecutionRepository(db,JSON){
+      @Override void completePeriodic(Claim claim){
+        assertEquals("VERTICAL_DRAINING",db.sql("select state from ouf_ingestion.ing_run where run_id=:run")
+            .param("run",claim.runId()).query(String.class).single());
+        super.completePeriodic(claim);
+      }
+    };
+    var consumer = new PeriodicRunRepository(db){
+      @Override public void start(JsonNode grant){tx.executeWithoutResult(status -> super.start(grant));}
+      @Override public void reconcile(JsonNode grant,String proof,String outcome,JsonNode receipt){
+        tx.executeWithoutResult(status -> super.reconcile(grant,proof,outcome,receipt));
+      }
+    };
+    var cursors = new VerticalCursorRepository(db,null,null,JSON,execution){
+      @Override public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String worker,Lease prior){
+        return tx.execute(status -> super.claimLot(lot,grant,bundle,worker,prior));
+      }
+      @Override public void commitLot(JsonNode state,JsonNode grant,ExecutionBundle bundle,String proof,Lease lease){
+        tx.executeWithoutResult(status -> super.commitLot(state,grant,bundle,proof,lease));
+        if(lease!=null)throw PeriodicWorkerFixture.disconnected();
+      }
+    };
+    var f = new PeriodicWorkerFixture(dir,saved,p,publication.execution());
+    f.crashAfterFiles=true;
+    var interrupted=f.worker(true,consumer,cursors);
+    assertThrows(PeriodicWorkerFixture.Crash.class,interrupted::poll);
+    assertTrue(Files.exists(dir.resolve(h(f.lot).substring(7)+".activation")));
+    assertEquals("PREFLIGHT",consumer.read(run).state());
+    f.elapse("periodic-start");
+    var worker=f.worker(true,consumer,cursors);
+    worker.poll();
+    assertEquals("RUNNING",consumer.read(run).state());
+    assertTrue(f.journal().at("/jobs/verify").has("receipt"));
+    var outage=reservations.beginVerification(p).orElseThrow();
+    tx.executeWithoutResult(status -> schedules.failed(publication,p,outage,new LotRuntime.Transient(Duration.ofHours(2))));
+    worker.poll();
+    assertEquals(0,f.reads);
+    assertTrue(f.journal().at("/jobs/read").has("notBefore") && !f.journal().at("/jobs/read").has("stop"));
+    db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where source_id=:s")
+        .param("s",source).update();
+    var recovered=reservations.beginVerification(p).orElseThrow();
+    tx.executeWithoutResult(status -> schedules.reconcile(publication,p,recovered,until));
+    f.retryJob("read");
+    for(int i=0;i<8 && !cursors.recordedLot(f.lot);i++)worker.poll();
+    var committed=consumer.read(run);
+    assertTrue(committed.complete() && !f.journal().has("finished"));
+    assertTrue(f.journal().at("/jobs/checkpoint/reconciling").asBoolean());
+    String outcome=committed.outcome();
+    var state=f.journal();
+    String proof=LotRuntime.checkpointProof(state);
+    cursors.commitLot(state,f.grant,publication.execution(),proof,null);
+    assertThrows(IllegalArgumentException.class,() -> consumer.prove(committed,f.grant,h(arr())));
+    assertEquals(1,db.sql("select count(*) from ouf_ingestion.checkpoint_history where run_id=:run")
+        .param("run",run).query(Integer.class).single());
+    f.retryJob("checkpoint");
+    var restarted=f.worker(true,consumer,cursors);
+    restarted.poll();
+    assertTrue(f.journal().path("finished").asBoolean());
+    assertEquals(run,id(f.journal().required("lot"),"ingestionRunId"));
+    assertEquals(1,f.grants);
+    assertEquals(1,f.reads);
+
     // A changed bundle, scope UUID and fresh due time cannot buy K another sequence 1.
     assertThrows(org.springframework.dao.DataIntegrityViolationException.class,() -> tx.executeWithoutResult(status -> {
       PeriodicScheduleRepository.enableWorker(db);
@@ -289,8 +349,17 @@ class PeriodicSlotTest {
     }));
     assertEquals(1,count(db,source));
     assertTrue(tx.execute(status -> slots.claim("no-receipt")).isEmpty());
-    db.sql("update ouf_ingestion.periodic_slot set receipt_ack_at=clock_timestamp() where run_id=:run")
-        .param("run",run).update();
+    f.loseAck=true;
+    restarted.poll();
+    assertTrue(f.db().has("accepted") && consumer.closing(publication));
+    assertTrue(tx.execute(status -> slots.claim("missing-ack")).isEmpty());
+    f.elapse("periodic-close");
+    f.worker(false,consumer,cursors).poll();
+    assertEquals(2,f.receipts);
+    assertEquals(PeriodicAssent.receipt(saved,committed.checkpoint()),f.db().required("accepted"));
+    assertTrue(!consumer.closing(publication));
+    assertTrue(db.sql("select reconciled_at is not null and receipt_ack_at is not null from ouf_ingestion.periodic_slot where run_id=:run")
+        .param("run",run).query(Boolean.class).single());
     var successor = tx.execute(status -> slots.claim("successor")).orElseThrow();
     assertThrows(IllegalArgumentException.class,() -> tx.executeWithoutResult(status ->
         slots.prepare(successor,p,verified))); // old zero is no longer an admissible response
@@ -312,44 +381,24 @@ class PeriodicSlotTest {
         """).param("first",run).param("second",second).query(Boolean.class).single());
   }
 
-  private static void completedFixture(JdbcClient db,JsonNode request,String outcome) {
-    var lot = request.required("lot");
-    UUID run = id(lot,"ingestionRunId"), scope = id(request,"scopeId");
-    db.sql("""
-        insert into ouf_ingestion.api_cursor(scope_id,tenant_id,source_id,collection,epoch,binding_ref,
-            confirmed_page,last_page,snapshot_generation,snapshot_completed_at)
-        select :scope,tenant_id,source_id,'synthetic','epoch-a','gateway://sources/synthetic',2,2,1,clock_timestamp()
-        from ouf_ingestion.ing_run where run_id=:r
-        """).param("scope",scope).param("r",run).update();
-    db.sql("""
-        insert into ouf_ingestion.api_snapshot(scope_id,generation,epoch,publication_ref,state,base_page,applied_page,delta_mode)
-        values(:scope,1,'epoch-a',:ref,'COMPLETE',0,2,'SNAPSHOT')
-        """).param("scope",scope).param("ref",str(lot.required("scope"),"bundleRef")).update();
-    db.sql("""
-        insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
-        values(:id,:run,'default',1,cast(:proof as jsonb))
-        """).param("id",UUID.randomUUID()).param("run",run).param("proof",obj().put("scopeId",scope.toString())
-        .put("page",2).put("lotHash",h(lot)).toString()).update();
-    db.sql("update ouf_ingestion.ing_run set state='SUCCEEDED' where run_id=:r").param("r",run).update();
-    db.sql("update ouf_ingestion.ing_partition set state='SUCCEEDED' where run_id=:r").param("r",run).update();
-    db.sql("update ouf_ingestion.api_time_zero set checkpoint_ref=:ref,completed_at=clock_timestamp() where run_id=:r")
-        .param("ref","api-position:"+scope+"/2").param("r",run).update();
-    db.sql("update ouf_ingestion.periodic_slot set outcome_hash=:h,reconciled_at=clock_timestamp() where run_id=:r")
-        .param("h",outcome).param("r",run).update();
-  }
-
   private static PublishedActivation publication(PeriodicPreflight p) {
     var pub = UUID.randomUUID();
     String source = str(p.scope(),"sourceId");
-    var execution = Map.of("acquisitionMode",VerticalSourceAdapter.MODE,
-        "readParameters",Map.of("api",Map.of("collection","synthetic")));
-    var extraction = Map.of("runtime",Map.of("execution",execution),"sync",Map.of("epoch","epoch-a"));
-    var sync = Map.of("pollInterval","PT1M","bootstrap","FULL_SNAPSHOT");
+    var read = Map.of("api",Map.of("collection","synthetic","deltaMode","SNAPSHOT","pageSize",10,
+        "schemaVersion","1","fieldsSha256","a".repeat(64)));
+    var execution = Map.of("acquisitionMode",VerticalSourceAdapter.MODE,"readParameters",read);
+    var extraction = Map.of("runtime",Map.of("execution",execution),"sync",Map.of("epoch","epoch-a",
+        "mode","SNAPSHOT","deltaModes",List.of("SNAPSHOT"),"bootstrap","SNAPSHOT","deletions","EXPLICIT",
+        "retention","PT6H","maxLateness","PT1M","pageSize",10));
+    var sync = Map.of("pollInterval","PT1M","bootstrap","FULL_SNAPSHOT","incremental","SNAPSHOT_DIFF",
+        "pageSize",10,"operationalPolicy",Map.of("sourceTimeoutSeconds",10));
     var nativeBundle = Map.of("extractionProfile",extraction,"syncProfile",sync,
         "source",Map.of("sourceKind","EXTERNAL_API","acquisitionMode","PULL"),
         "semanticMapping",Map.of("sourceType",Map.of("typeCode","Sportello")));
     var config = Map.<String,Object>of("extractionProfile",extraction,"syncProfile",sync,"publishedBundle",nativeBundle,
-        "publicationId",pub.toString(),"publicationSequence",1L);
+        "publicationId",pub.toString(),"publicationSequence",1L,"readParameters",read,"adapterId",VerticalSourceAdapter.ID,
+        "adapterProfileRef","adapter://vertical-source/1","identityFields",List.of("id"),
+        "changeRepresentationProfile",Map.of("mode","FULL_SNAPSHOT"));
     var bundle = new ExecutionBundle("bundle-a","1",p.checksum(),source,"PULL","gateway://sources/synthetic",config);
     return new PublishedActivation(pub,1,source,str(p.scope(),"tenant"),true,false,60,bundle,UUID.randomUUID());
   }

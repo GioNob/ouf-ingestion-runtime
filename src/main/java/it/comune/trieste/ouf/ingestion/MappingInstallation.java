@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
-final class MappingInstallation implements MappingWorker.Installation {
+class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
   private final ExecutionGatewayClient gateway;
@@ -28,19 +28,23 @@ final class MappingInstallation implements MappingWorker.Installation {
   private PeriodicReservationRepository reservations;
   private MappingServiceIdentity periodicIdentity;
   private boolean periodicEnabled;
-  @Value("${ouf.ingestion.mapping-bundle.fetch-scope:}")
+  private boolean periodicConfigured;
   private String fetchScope="";
-  @Autowired private PeriodicRunRepository periodicRuns;
+  private PeriodicRunRepository periodicRuns;
 
   Optional<UUID> next(UUID after){
-    if(!periodicEnabled || !fetchScope.matches("[a-z][a-z0-9.-]+"))return Optional.empty();
-    return periodicRuns.next(periodicProfile,after);
+    if(!periodicConfigured)return Optional.empty();
+    return periodicRuns.next(periodicProfile,after,!periodicEnabled);
+  }
+
+  boolean verifyDiscovery(PublishedActivation activation){
+    return periodicEnabled || periodicConfigured && periodicRuns.closing(activation);
   }
 
   PeriodicRunRepository.Slot slot(UUID run){return periodicRuns.read(run);}
 
   PeriodicPreflight periodicProof(JsonNode scope){
-    require(periodicEnabled && periodicProfile.assigned(scope) && fetchScope.matches("[a-z][a-z0-9.-]+"));
+    require(periodicEnabled && periodicProfile.assigned(scope));
     var proof=reservations.read(scope,true);
     checkPeriodicAuthority(proof);
     return proof;
@@ -56,27 +60,36 @@ final class MappingInstallation implements MappingWorker.Installation {
     });
     require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
     var grant=authority.project(proof,slot.request(),pair,fetchScope);
-    var plan=resolve(lot);
+    var plan=verify(lot);
     require(!plan.csv && plan.bundle.at("/model/revision").equals(lot.required("revision")));
     authority.installed(lot,grant);
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     return grant;
   }
 
-  void start(JsonNode grant){
+  void start(PeriodicRunRepository.Slot slot,JsonNode grant){
     authority.commit(grant,()->{
-      try{periodicRuns.start(grant);}
-      catch(org.springframework.dao.DataAccessResourceFailureException ambiguous){
-        // A lost reply can only be accepted by reading the same consumed command.
-        periodicRuns.active(grant,false);
-      }
+      if("RUNNING".equals(slot.state()))periodicRuns.active(grant,false);
+      else periodicRuns.start(grant);
     });
+  }
+
+  // Only for the immutable result of a committed run. Never authorizes source reads or a new grant.
+  JsonNode closingGrant(PeriodicRunRepository.Slot slot,String proof){
+    require(slot.complete() && periodicConfigured && periodicProfile.assigned(slot.lot().required("scope")));
+    var lot=slot.lot();
+    var grant=authority.run(lot,LotRuntime.READ);
+    var p=slot.preflight();
+    checkPeriodicAuthority(p);
+    require(fetchScope.equals(str(grant,"sourceCapability")));
+    authority.installed(lot,grant);
+    periodicRuns.prove(slot,grant,proof);
+    return grant;
   }
 
   JsonNode head(JsonNode lot){return publications.lotHead(lot.required("scope"),credentials);}
 
-  JsonNode receipt(PeriodicRunRepository.Slot slot,JsonNode grant,String proof){
-    periodicRuns.prove(slot,grant,proof);
+  JsonNode receipt(PeriodicRunRepository.Slot slot){
     if(!slot.first())return null;
     var receipt=PeriodicAssent.receipt(slot.request(),slot.checkpoint());
     publications.receipt(str(slot.lot().required("scope"),"sourceId"),receipt,credentials);
@@ -89,9 +102,10 @@ final class MappingInstallation implements MappingWorker.Installation {
 
   private void periodicGrant(JsonNode lot,JsonNode grant,boolean reconciliation){
     var scope=lot.required("scope");
+    var slot=slot(PeriodicAssent.id(lot,"ingestionRunId"));
     var p=periodicProof(scope);
     require(grant.has("dueAt") && str(grant,"sourceCapability").equals(fetchScope)
-        && p.hash().equals(slot(PeriodicAssent.id(lot,"ingestionRunId")).preflightHash()));
+        && p.hash().equals(slot.preflightHash()));
     authority.installed(lot,grant);
     periodicRuns.active(grant,reconciliation);
   }
@@ -118,12 +132,17 @@ final class MappingInstallation implements MappingWorker.Installation {
 
   @Autowired
   void configurePeriodic(PeriodicProfile profile,PeriodicReservationRepository repository,MappingServiceIdentity identity,
+      PeriodicRunRepository runs,@Value("${ouf.ingestion.mapping-bundle.fetch-scope:}") String fetchScope,
       @Value("${ouf.ingestion.mapping-bundle.periodic-enabled:false}") boolean enabled,
       @Value("${ouf.ingestion.execution.enabled:false}") boolean executionEnabled){
     periodicProfile=profile;
+    periodicRuns=runs;
+    this.fetchScope=fetchScope;
     reservations=repository;
     periodicIdentity=identity;
-    periodicEnabled=enabled && vertical && executionEnabled && fetchScope.matches("[a-z][a-z0-9.-]+");
+    periodicConfigured=vertical && executionEnabled && repository!=null && identity!=null && runs!=null
+        && fetchScope.matches("[a-z][a-z0-9.-]+");
+    periodicEnabled=enabled && periodicConfigured;
   }
 
   boolean periodicEnabled(){return periodicEnabled;}
@@ -205,7 +224,14 @@ final class MappingInstallation implements MappingWorker.Installation {
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private JsonNode get(String path){return publications.mappingDocument(path,credentials,LotRuntime.READ);}
   private MappingPlan resolve(JsonNode lot){
-    var periodic=periodicScope(lot.required("scope"))?periodicProof(lot.required("scope")):null;
+    PeriodicPreflight periodic=null;
+    if(periodicScope(lot.required("scope"))){
+      require(periodicEnabled && periodicProfile.assigned(lot.required("scope")));
+      var current=slot(PeriodicAssent.id(lot,"ingestionRunId"));
+      require(lot.equals(current.lot()));
+      periodic=current.preflight();
+      checkPeriodicAuthority(periodic);
+    }
     var grant=authority.run(lot,MappingAuthority.EVIDENCE);
     require(grant.has("dueAt")==(periodic!=null));
     var scope=lot.required("scope");
@@ -258,7 +284,7 @@ final class MappingInstallation implements MappingWorker.Installation {
     return proof;
   }
   Instant verifyPeriodicPublication(PublishedActivation discovery,PeriodicPreflight proof){
-    require(periodicEnabled && periodicProfile.matches(discovery,proof.scope()));
+    require(verifyDiscovery(discovery) && periodicProfile.matches(discovery,proof.scope()));
     checkPeriodicAuthority(proof);
     var scope=proof.scope();
     String ref=escape(str(scope,"bundleRef"));
@@ -293,7 +319,7 @@ final class MappingInstallation implements MappingWorker.Installation {
     require((plan.csv || vertical) && plan.csv==activation.once()
         && activation.tenantId().equals(str(scope,"tenant")) && nativeBundle.sourceId().equals(str(scope,"sourceId"))
         && (periodic==null?MappingReservation.reserved(checksums,nativeBundle.checksum())
-            :periodicEnabled && !plan.csv && periodicProfile.matches(activation,scope)
+            :verifyDiscovery(activation) && !plan.csv && periodicProfile.matches(activation,scope)
                 && periodic.checksum().equals(nativeBundle.checksum()))
         && CanonicalRecordPipeline.bundleRef(nativeBundle).equals(str(scope,"bundleRef"))
         && nativeBundle.bundleVersion().equals(str(scope,"bundleVersion")));

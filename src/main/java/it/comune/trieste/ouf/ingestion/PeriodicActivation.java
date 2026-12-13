@@ -28,7 +28,7 @@ final class PeriodicActivation {
       var scope=profile.scope(publication);
       reservations.observe(publication,scope);
       var installation=installations.getIfAvailable();
-      if(installation!=null && installation.periodicEnabled() && publication.enabled()
+      if(installation!=null && publication.enabled() && installation.verifyDiscovery(publication)
           && publication.timeZeroReceipt()!=null && profile.matches(publication,scope)) {
         PeriodicPreflight proof;
         try{proof=reservations.read(scope,true);}
