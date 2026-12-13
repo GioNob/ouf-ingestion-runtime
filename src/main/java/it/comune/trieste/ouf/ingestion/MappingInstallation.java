@@ -68,9 +68,19 @@ final class MappingInstallation implements MappingWorker.Installation {
   }
 
   private void checkPeriodicAuthority(PeriodicPreflight proof){
+    checkPeriodicIdentity(proof);
+    authority.preventive(proof);
+  }
+
+  void commitPeriodic(PeriodicPreflight proof,Runnable commit){
+    require(periodicEnabled && periodicProfile.assigned(proof.scope()));
+    checkPeriodicIdentity(proof);
+    authority.commitPeriodic(proof,commit);
+  }
+
+  private void checkPeriodicIdentity(PeriodicPreflight proof){
     MappingAuthority.service(proof.scope(),proof.body(),periodicIdentity.tenant,periodicIdentity.onboarding,
         Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
-    authority.preventive(proof);
   }
 
   private boolean periodicScope(JsonNode scope){
@@ -186,9 +196,13 @@ final class MappingInstallation implements MappingWorker.Installation {
     String base="/api/onboarding/v1/runtime/publications/";
     var active=runtimeEnvelope(base+escape(discovery.sourceId())+"/active");
     var historical=runtimeEnvelope(base+"resolve?bundleRef="+ref);
-    require("ENABLED".equals(str(active,"sourceStatus")) && discovery.timeZeroReceipt()!=null
-        && discovery.equals(publications.mappingPublication(active))
-        && discovery.equals(publications.mappingPublication(historical)));
+    require(discovery.enabled() && discovery.timeZeroReceipt()!=null && discovery.publicationId()!=null
+        && !UNPUBLISHED.equals(discovery.publicationId()));
+    for(var envelope:List.of(active,historical)){
+      require("ENABLED".equals(str(envelope,"sourceStatus"))
+          && discovery.publicationId().toString().equals(str(envelope,"publicationId"))
+          && discovery.equals(publications.mappingPublication(envelope)));
+    }
     var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
         credentials,MappingAuthority.EVIDENCE);
     var archive=MappingAuthority.archive(doc,proof.body());

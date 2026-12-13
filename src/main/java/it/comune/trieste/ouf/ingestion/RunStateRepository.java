@@ -17,10 +17,11 @@ public class RunStateRepository {
   private String mappingChecksums="";
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
   private boolean periodicEnabled;
+  private PeriodicCommit periodicCommit;
   public RunStateRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
 
   @org.springframework.beans.factory.annotation.Autowired
-  void configurePeriodic(PeriodicProfile profile,
+  void configurePeriodic(PeriodicProfile profile,PeriodicCommit commits,
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.periodic-enabled:false}") boolean enabled,
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.enabled:false}") boolean mapping,
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.controls-enabled:false}") boolean controls,
@@ -29,6 +30,7 @@ public class RunStateRepository {
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.execution.enabled:false}") boolean execution,
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
     periodicProfile=profile;
+    periodicCommit=commits;
     periodicEnabled=enabled && mapping && controls && iam && activation && execution && vertical;
   }
 
@@ -52,9 +54,9 @@ public class RunStateRepository {
 
   record PeriodicClaim(ScheduleClaim schedule) {}
 
-  @Transactional public Optional<PeriodicClaim> claimPeriodicDue(String worker,Duration lease){
+  public Optional<PeriodicClaim> claimPeriodicDue(String worker,Duration lease){
     if(!periodicEnabled)return Optional.empty();
-    return claimDue(worker,lease,true).map(PeriodicClaim::new);
+    return periodicCommit.claim(()->claimDue(worker,lease,true)).map(PeriodicClaim::new);
   }
 
   private Optional<ScheduleClaim> claimDue(String worker,Duration lease,boolean periodic){
