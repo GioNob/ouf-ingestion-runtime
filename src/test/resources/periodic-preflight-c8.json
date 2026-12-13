@@ -1,0 +1,25 @@
+{
+  "P": {
+    "scope": {
+      "tenant": "10000000-0000-4000-8000-000000000001",
+      "sourceId": "fonte-a",
+      "typeCode": "Sportello",
+      "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+      "bundleVersion": "1"
+    },
+    "withdrawalSequence": 0,
+    "expiresAt": "2026-01-15T10:00:00Z",
+    "attestationExpiresAt": "2026-01-15T10:00:00Z",
+    "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+    "generation": "g-a",
+    "reserved": true,
+    "policyVerified": true,
+    "historyVerified": true,
+    "newPractice": true,
+    "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+    "evidenceHash": "sha256:edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+    "onboardingClient": "client-test-o",
+    "gatewayCertificateSha256": "sha256:b370219313dee4fef49f69282057c9efceb6a452922dd677b456d2aff0a0650e"
+  },
+  "preflightHash": "sha256:e418a8c708b78c45011e6b1690e5c2b88110abcf4a082b143e95becde2c41b7b"
+}

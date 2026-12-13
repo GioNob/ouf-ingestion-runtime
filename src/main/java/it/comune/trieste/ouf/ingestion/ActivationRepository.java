@@ -11,9 +11,15 @@ public class ActivationRepository {
  private final JdbcClient db;private final ObjectMapper json;
  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
  private String mappingChecksums="";
+ private PeriodicProfile periodicProfile=PeriodicProfile.empty();
+ @org.springframework.beans.factory.annotation.Autowired
+ void configurePeriodic(PeriodicProfile profile){periodicProfile=profile;}
  public ActivationRepository(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
  @Transactional public void reconcile(PublishedActivation a){
-  if(MappingReservation.reserved(mappingChecksums,a.execution().checksum()))return;
+  if(MappingReservation.reserved(mappingChecksums,a.execution().checksum())
+      || periodicProfile.contains(a.tenantId(),a.sourceId())
+      || db.sql("select ouf_ingestion.periodic_reserved(:t,:s,:h)")
+        .param("t",a.tenantId()).param("s",a.sourceId()).param("h",a.execution().checksum()).query(Boolean.class).single())return;
   String collection=a.verticalCollection();
   boolean enabled=a.enabled();
   if(collection!=null){

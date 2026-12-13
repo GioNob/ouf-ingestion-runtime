@@ -10,14 +10,12 @@ import org.springframework.stereotype.Service;
 @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name="ouf.ingestion.activation.enabled",havingValue="true")
 public class RunCoordinator {
   private static final Logger LOG=LoggerFactory.getLogger(RunCoordinator.class);
-  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
-  private String mappingChecksums="";
   private final RunStateRepository state;private final RuntimePorts.ActiveBundlePort bundles;private final RuntimePorts.SemanticPort semantic;
   public RunCoordinator(RunStateRepository state,RuntimePorts.ActiveBundlePort bundles,RuntimePorts.SemanticPort semantic){this.state=state;this.bundles=bundles;this.semantic=semantic;}
   public Optional<UUID> dispatchOne(String worker){
     var claim=state.claimDue(worker,Duration.ofMinutes(2));if(claim.isEmpty())return Optional.empty();var c=claim.orElseThrow();UUID run=null;
     try{
-      if(MappingReservation.reserved(mappingChecksums,c.publicationChecksum())){
+      if(state.legacyReserved(c.tenantId(),c.sourceId(),c.publicationChecksum())){
         state.releaseSchedule(c,false);
         return Optional.empty();
       }
@@ -25,7 +23,7 @@ public class RunCoordinator {
         run=state.prepareManaged(c);if(run==null)return Optional.empty();
       }
       ExecutionBundle b=bundles.loadAndVerify(c);
-      if(MappingReservation.reserved(mappingChecksums,b.checksum())){
+      if(state.legacyReserved(c.tenantId(),c.sourceId(),b.checksum())){
         state.releaseSchedule(c,false);
         return Optional.empty();
       }

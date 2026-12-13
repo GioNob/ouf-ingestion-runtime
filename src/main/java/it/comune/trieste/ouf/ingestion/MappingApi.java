@@ -26,9 +26,28 @@ final class MappingApi {
   }
   private JsonNode authorize(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attributes){
     identity.verify(request,scope,capability,attributes,false);
-    var grant=capability.equals(MappingAuthority.CHECK)?installation.authority.preventive(scope):installation.authority.valid(scope);
+    var grant=capability.equals(MappingAuthority.CHECK)?installation.preventive(scope):installation.authority.valid(scope);
     MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
     return grant;
+  }
+  @PostMapping(value="/lot-preflights",consumes="application/json",produces="application/json")
+  ResponseEntity<JsonNode> preflight(HttpServletRequest request)throws IOException{
+    if(!installation.periodicEnabled())return preflightError(404);
+    if(request.getQueryString()!=null)return preflightError(400);
+    var bytes=request.getInputStream().readNBytes(PeriodicPreflight.MAX_BYTES+1);
+    if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
+    PeriodicPreflight proof;
+    try{proof=PeriodicPreflight.parseWire(bytes);}
+    catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
+    identity.verifyPreflight(request,proof);
+    try{if(!installation.receive(proof))return preflightError(409);}
+    catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
+      return preflightError(503);
+    }
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
+  }
+  private static ResponseEntity<JsonNode> preflightError(int status){
+    return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).build();
   }
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{

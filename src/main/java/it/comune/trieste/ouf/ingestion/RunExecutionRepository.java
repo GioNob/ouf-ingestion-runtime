@@ -15,8 +15,19 @@ public class RunExecutionRepository {
   public RunExecutionRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
   private String mappingChecksums="";
+  private PeriodicProfile periodicProfile=PeriodicProfile.empty();
+  @org.springframework.beans.factory.annotation.Autowired
+  void configurePeriodic(PeriodicProfile profile){periodicProfile=profile;}
   private String reserved(){
-    return String.join(",",Arrays.stream(mappingChecksums.split(",")).map(String::strip).filter(s->!s.isEmpty()).toList());
+    return String.join(",",MappingReservation.checksums(mappingChecksums));
+  }
+  boolean legacyReserved(UUID run,ExecutionBundle snapshot){
+    return MappingReservation.reserved(mappingChecksums,snapshot.checksum()) || sql.sql("""
+        select ouf_ingestion.periodic_reserved(tenant_id,source_id,:checksum)
+          or (tenant_id=:tenant and jsonb_exists(cast(:sources as jsonb),source_id))
+        from ouf_ingestion.ing_run where run_id=:run
+        """).param("checksum",snapshot.checksum()).param("tenant",periodicProfile.tenant())
+        .param("sources",periodicProfile.assignments()).param("run",run).query(Boolean.class).single();
   }
   // This lane can only take an already activated first snapshot. Never create or reactivate a run here.
   Claim claimLot(UUID run,String partition,String worker,ExecutionBundle bundle){
@@ -29,6 +40,7 @@ public class RunExecutionRepository {
         from ouf_ingestion.ing_run r
         where p.run_id=r.run_id and r.run_id=:r and p.partition_key=:pk and %s
           and r.phase='FULL_SNAPSHOT' and r.bundle_checksum=:checksum and r.source_id=:source
+          and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
           and (p.lease_until is null or p.lease_until<=clock_timestamp())
           and p.retry_at is null and p.retry_started_at is null and not %s
           and not exists(select 1 from ouf_ingestion.source_health sh where sh.source_id=r.source_id
@@ -62,6 +74,8 @@ public class RunExecutionRepository {
         left join ouf_ingestion.source_health sh on sh.source_id=r.source_id
         where %s and (p.retry_at is null or %s<=clock_timestamp())
           and not coalesce(r.bundle_checksum=any(string_to_array(:reserved,',')),false)
+          and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
+          and not (r.tenant_id=:periodic_tenant and jsonb_exists(cast(:periodic_sources as jsonb),r.source_id))
           and not exists(select 1 from ouf_ingestion.api_cursor c where c.retry_run=r.run_id
             and c.block_code is distinct from 'RETRY_EXHAUSTED' and c.retry_at>clock_timestamp()
             and c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()
@@ -84,7 +98,8 @@ public class RunExecutionRepository {
                 c.publication_id is not null and (p.retry_at is not null or exists(
                   select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id))
       """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,CURRENT_PUBLICATION,FRESH_DISCOVERY))
-    .param("reserved",reserved()).param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
+    .param("reserved",reserved()).param("periodic_tenant",periodicProfile.tenant()).param("periodic_sources",periodicProfile.assignments())
+    .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
     if(claimed.isPresent()){
       var c=claimed.orElseThrow();
       // A worker can die between the POST and defer(). Re-enter the finite partition

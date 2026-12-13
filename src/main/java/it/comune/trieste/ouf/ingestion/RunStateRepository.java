@@ -13,15 +13,53 @@ import static it.comune.trieste.ouf.ingestion.RecoveryPredicates.*;
 public class RunStateRepository {
   private static final int CIRCUIT_THRESHOLD=5;
   private final JdbcClient sql;private final ObjectMapper json;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
+  private String mappingChecksums="";
+  private PeriodicProfile periodicProfile=PeriodicProfile.empty();
+  private boolean periodicEnabled;
   public RunStateRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configurePeriodic(PeriodicProfile profile,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.periodic-enabled:false}") boolean enabled,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.enabled:false}") boolean mapping,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.controls-enabled:false}") boolean controls,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.iam.enabled:false}") boolean iam,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.activation.enabled:false}") boolean activation,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.execution.enabled:false}") boolean execution,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
+    periodicProfile=profile;
+    periodicEnabled=enabled && mapping && controls && iam && activation && execution && vertical;
+  }
 
   static void enableTimeZeroWorker(JdbcClient db){
     db.sql("select set_config('ouf_ingestion.time_zero_worker','on',true)").query(String.class).single();
   }
 
+  static void lockAdmission(JdbcClient db){
+    db.sql("select pg_advisory_xact_lock(hashtextextended('ouf-ingestion-admission',0))").query().singleRow();
+  }
+
+  boolean legacyReserved(String tenant,String source,String checksum){
+    return MappingReservation.reserved(mappingChecksums,checksum) || periodicProfile.contains(tenant,source)
+        || sql.sql("select ouf_ingestion.periodic_reserved(:t,:s,:h)")
+          .param("t",tenant).param("s",source).param("h",checksum,java.sql.Types.VARCHAR).query(Boolean.class).single();
+  }
+
   @Transactional public Optional<ScheduleClaim> claimDue(String worker,Duration lease){
-    enableTimeZeroWorker(sql);
-    sql.sql("select pg_advisory_xact_lock(hashtextextended('ouf-ingestion-admission',0))").query().singleRow();
+    return claimDue(worker,lease,false);
+  }
+
+  record PeriodicClaim(ScheduleClaim schedule) {}
+
+  @Transactional public Optional<PeriodicClaim> claimPeriodicDue(String worker,Duration lease){
+    if(!periodicEnabled)return Optional.empty();
+    return claimDue(worker,lease,true).map(PeriodicClaim::new);
+  }
+
+  private Optional<ScheduleClaim> claimDue(String worker,Duration lease,boolean periodic){
+    if(periodic)PeriodicScheduleRepository.enableWorker(sql);else enableTimeZeroWorker(sql);
+    lockAdmission(sql);
     String pressure=refreshPressure();
     Optional<ScheduleClaim> claimed=sql.sql("""
       with policy as (
@@ -35,6 +73,27 @@ public class RunStateRepository {
         select distinct on(tenant_id) schedule_id,tenant_id,next_run_at,last_dispatched_at,workload_class
         from ouf_ingestion.ing_schedule s
         where %s
+          and s.periodic_owned=:periodic
+          and case when :periodic then
+            s.tenant_id=:periodic_tenant and jsonb_exists(cast(:periodic_sources as jsonb),s.source_id)
+            and s.discovered_bundle->>'bindingRef'=(cast(:periodic_sources as jsonb)->s.source_id)->>'bindingRef'
+            and s.discovered_bundle#>>'{configuration,extractionProfile,runtime,execution,readParameters,api,collection}'
+                =(cast(:periodic_sources as jsonb)->s.source_id)->>'collection'
+            and s.discovered_bundle#>>'{configuration,publishedBundle,semanticMapping,sourceType,typeCode}'
+                =(cast(:periodic_sources as jsonb)->s.source_id)->>'typeCode'
+            and s.publication_enabled and s.periodic_verified_until>clock_timestamp()
+            and exists(select 1 from ouf_ingestion.periodic_reservation pr
+              where pr.tenant_id=s.tenant_id and pr.source_id=s.source_id and pr.checksum=s.publication_checksum
+                and pr.checked_at is not null and pr.conflict_hash is null and pr.expires_at>clock_timestamp()
+                and pr.verification_block_code is null and not pr.observed_disabled
+                and not exists(select 1 from ouf_ingestion.periodic_reservation other
+                  where other.tenant_id=pr.tenant_id and other.source_id=pr.source_id and other.checksum<>pr.checksum
+                    and other.observed_sequence>=pr.observed_sequence))
+          else
+            not (s.tenant_id=:periodic_tenant and jsonb_exists(cast(:periodic_sources as jsonb),s.source_id))
+            and not coalesce(s.publication_checksum=any(string_to_array(:reserved,',')),false)
+            and not ouf_ingestion.periodic_reserved(s.tenant_id,s.source_id,s.publication_checksum)
+          end
           and (publication_id is null or discovery_verified_at>transaction_timestamp()-interval '5 minutes')
           and next_run_at<=clock_timestamp() and (lease_until is null or lease_until<transaction_timestamp())
           and not exists(select 1 from ouf_ingestion.api_time_zero z join ouf_ingestion.ing_run first_run on first_run.run_id=z.run_id
@@ -49,7 +108,7 @@ public class RunStateRepository {
               and (h.retry_not_before>transaction_timestamp() or h.circuit_open_until>transaction_timestamp()
                    or h.recovery_probe_until>transaction_timestamp()))
           and %s
-        order by tenant_id,case workload_class when 'DELTA_ORDINARY' then 0 when 'DELTA_RECOVERY' then 1 else 2 end,next_run_at
+        order by tenant_id,case workload_class when 'DELTA_ORDINARY' then 0 when 'DELTA_RECOVERY' then 1 else 2 end,next_run_at,s.schedule_id
       ), candidate as (
         select s.schedule_id from ouf_ingestion.ing_schedule s join tenant_head h using(schedule_id)
         order by case h.workload_class when 'DELTA_ORDINARY' then 0 when 'DELTA_RECOVERY' then 1 else 2 end,
@@ -59,6 +118,8 @@ public class RunStateRepository {
         last_dispatched_at=transaction_timestamp(),lock_version=lock_version+1 from candidate c where s.schedule_id=c.schedule_id
       returning s.schedule_id,s.tenant_id,s.source_id,s.interval_seconds,s.publication_id,s.publication_checksum,s.next_run_at,s.lock_version
       """.formatted(SCHEDULE_ACTIVE,SCHEDULE_INCIDENT,SCHEDULE_NO_ACTIVE_RUN))
+      .param("periodic",periodic).param("periodic_tenant",periodicProfile.tenant()).param("periodic_sources",periodicProfile.assignments())
+      .param("reserved",String.join(",",MappingReservation.checksums(mappingChecksums)))
       .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new ScheduleClaim(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),worker,rs.getObject(5,UUID.class),rs.getString(6),rs.getObject(7,OffsetDateTime.class),rs.getLong(8))).optional();
     claimed.ifPresent(c->sql.sql("update ouf_ingestion.source_health set recovery_probe_owner=:w,recovery_probe_until=transaction_timestamp()+(:ms*interval '1 millisecond') where source_id=:s and status='PAUSED' and circuit_open_until<=transaction_timestamp() and (recovery_probe_until is null or recovery_probe_until<=transaction_timestamp())").param("w",worker).param("ms",lease.toMillis()).param("s",c.sourceId()).update());
     return claimed;
@@ -160,7 +221,7 @@ public class RunStateRepository {
       .param("attempts",attempts).param("first",first).param("blocked",!retry).param("state",retry?"ACTIVE":"PAUSED").param("delay",Math.max(1,delay)).param("id",c.scheduleId()).update();
     sql.sql("insert into ouf_ingestion.source_health(source_id,status,last_error_code) values(:s,'DEGRADED',:code) on conflict(source_id) do update set status='DEGRADED',last_error_code=:code,updated_at=transaction_timestamp()").param("s",c.sourceId()).param("code",safe(failure.code())).update();
   }
-  private void checkLease(ScheduleClaim c){if(c.generation()<0)return;boolean valid=sql.sql("select 1 from ouf_ingestion.ing_schedule where schedule_id=:i and lease_owner=:w and lock_version=:g and lease_until>transaction_timestamp() for no key update").param("i",c.scheduleId()).param("w",c.worker()).param("g",c.generation()).query(Integer.class).optional().isPresent();if(!valid)throw new IllegalStateException("ING_SCHEDULE_LEASE_LOST");}
+  private void checkLease(ScheduleClaim c){if(c.generation()<0)return;boolean valid=sql.sql("select 1 from ouf_ingestion.ing_schedule where schedule_id=:i and lease_owner=:w and lock_version=:g and lease_until>transaction_timestamp() and not periodic_owned and not ouf_ingestion.periodic_reserved(tenant_id,source_id,publication_checksum) for no key update").param("i",c.scheduleId()).param("w",c.worker()).param("g",c.generation()).query(Integer.class).optional().isPresent();if(!valid)throw new IllegalStateException("ING_SCHEDULE_LEASE_LOST");}
 
 
   @Transactional public UUID createPreflightRun(ScheduleClaim claim,ExecutionBundle b,String correlation){checkLease(claim);if(!claim.sourceId().equals(b.sourceId()))throw new IllegalArgumentException("ING_BUNDLE_SOURCE_MISMATCH");
