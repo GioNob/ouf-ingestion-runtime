@@ -10,6 +10,7 @@ import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyState;
+import org.springframework.boot.origin.OriginLookup;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -141,8 +142,10 @@ class IngestionInstallConfiguration {
     for (var source : ConfigurationPropertySources.get(env)) {
       var property = source.getConfigurationProperty(key);
       if (property == null) continue;
+      // Respect relaxed binding precedence, but require the literal key's own ConfigData origin
+      // on that same source. Never search lower sources for a matching value or origin.
       if (!(property.getValue() instanceof String value)) throw new IllegalArgumentException();
-      check(property.getOrigin() instanceof TextResourceOrigin origin
+      check(OriginLookup.getOrigin(source.getUnderlyingSource(), name) instanceof TextResourceOrigin origin
           && Files.isSameFile(file, origin.getResource().getFile().toPath())
           && !value.isBlank() && !value.contains("${") && value.equals(env.getProperty(name)));
       return value;

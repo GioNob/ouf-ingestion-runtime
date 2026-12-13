@@ -47,6 +47,38 @@ class IngestionEmptyStartTest {
   private final AtomicInteger response = new AtomicInteger(503);
   private final UUID handoff = UUID.randomUUID();
 
+  @Test void configDataMustLoadThePrivatePasswordAndRejectAnIdenticalOverride(CapturedOutput output)
+      throws Exception {
+    String field = "spring.datasource.password";
+    try (var profile = offlineProfile();
+         var context = new GenericApplicationContext()) {
+      initialize(context, profile);
+      var env = context.getEnvironment();
+      // Check ConfigData separately from validation, without rendering either value on failure.
+      assertThat(env.getActiveProfiles()).contains("install");
+      assertThat(env.containsProperty(field)).as("private property loaded").isTrue();
+      assertThat(password.equals(env.getProperty(field))).as("effective private value").isTrue();
+      IngestionInstallConfiguration.validate(env);
+
+      env.getPropertySources().addFirst(new MapPropertySource("shadow", Map.of(field, password)));
+      assertRejected(context, field, password);
+      env.getPropertySources().remove("shadow");
+      IngestionInstallConfiguration.validate(env);
+
+      // Changing the declared location after bootstrap must not reattribute the loaded values.
+      Path copy = Files.copy(profile.settings, directory.resolve("copy.properties"));
+      try {
+        assertThat(copy.toFile().setReadOnly()).isTrue();
+        profile.bindings.put("SPRING_CONFIG_ADDITIONAL_LOCATION", copy.toUri().toString());
+        profile.applyBindings(env);
+        assertRejected(context, field, password);
+      } finally {
+        assertThat(copy.toFile().setWritable(true, true)).isTrue();
+      }
+      assertFalse(output.getAll().contains(password));
+    }
+  }
+
   @Test void hikariDriverOptionsCannotBypassTheJdbcAllowlist(CapturedOutput output) throws Exception {
     String marker = "SYNTHETIC_DRIVER_MARKER";
     String field = "spring.datasource.hikari.data-source-properties";
@@ -57,6 +89,7 @@ class IngestionEmptyStartTest {
       var env = context.getEnvironment();
       assertRejected(context, field, marker);
       profile.bindings.remove("SPRING_DATASOURCE_HIKARI_DATASOURCEPROPERTIES_SSLPASSWORD");
+      profile.applyBindings(env);
       IngestionInstallConfiguration.validate(env);
       for (String option : List.of(field + ".sslpassword", field + ".unknown",
           "spring.datasource.hikari.dataSourceProperties[sslpassword]", field)) {
@@ -86,6 +119,7 @@ class IngestionEmptyStartTest {
         initialize(context, profile);
         assertRejected(context, field, password);
         profile.bindings.remove(variable);
+        profile.applyBindings(context.getEnvironment());
         IngestionInstallConfiguration.validate(context.getEnvironment());
         context.getEnvironment().getPropertySources().addFirst(new SimpleCommandLinePropertySource(
             "--" + field + "=" + value));
@@ -140,20 +174,21 @@ class IngestionEmptyStartTest {
     try (var profile = new EmptyStartProfile(directory, "https://gateway.example.invalid",
         database, "fixture", password);
          var context = new GenericApplicationContext()) {
-      context.setEnvironment(profile.environment());
-      new ConfigDataApplicationContextInitializer().initialize(context);
+      initialize(context, profile);
       var env = context.getEnvironment();
       for (String query : List.of("sslpassword=" + marker, "user=" + marker, "password=" + marker,
           "sslmode=verify-full&sslpassword=" + marker, "ssl%70assword=" + marker, "unknown=" + marker,
           "sslmode=verify-full&sslmode=verify-full", "sslmode=verify-full%26password%3D" + marker,
           "sslmode=disable", "sslmode=" + marker)) {
         profile.bindings.put("OUF_ING_DB_URL", database + "?" + query);
+        profile.applyBindings(env);
         assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
             .isInstanceOf(BeanInitializationException.class)
             .hasMessage("ING_INSTALL_BINDINGS_INVALID field=spring.datasource.url")
             .hasNoCause().satisfies(error -> assertPrivateTrace(error, marker));
       }
       profile.bindings.put("OUF_ING_DB_URL", database + "?sslmode=verify-full");
+      profile.applyBindings(env);
       IngestionInstallConfiguration.validate(env);
       var gateway = new HashMap<String, Object>();
       env.getPropertySources().addFirst(new MapPropertySource("gateway", gateway));
@@ -199,18 +234,20 @@ class IngestionEmptyStartTest {
     try (var profile = new EmptyStartProfile(directory, "https://gateway.example.invalid",
         "jdbc:postgresql://db.example.invalid:5432/fixture", "fixture", password);
          var context = new GenericApplicationContext()) {
-      context.setEnvironment(profile.environment());
-      new ConfigDataApplicationContextInitializer().initialize(context);
+      initialize(context, profile);
       var env = context.getEnvironment();
       IngestionInstallConfiguration.validate(env);
       for (String field : List.of("OUF_ING_DB_URL", "OUF_ING_DB_USER", "SERVER_PORT", "OUF_ING_IAM_ISSUER",
           "OUF_ING_IAM_AUDIENCE", "OUF_ING_GATEWAY_READ_ISSUER", "OUF_ING_GATEWAY_READ_AUDIENCE",
           "OUF_ING_GATEWAY_READ_WORKLOAD", "OUF_ING_GATEWAY_READ_KEY_FILE", "SPRING_CONFIG_ADDITIONAL_LOCATION")) {
         Object original = profile.bindings.remove(field);
+        profile.applyBindings(env);
         assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env)).as(field)
             .isInstanceOf(BeanInitializationException.class).hasMessageStartingWith("ING_INSTALL_BINDINGS_INVALID field=");
         profile.bindings.put(field, original);
       }
+      profile.applyBindings(env);
+      IngestionInstallConfiguration.validate(env);
       var overrides = new HashMap<String, Object>();
       env.getPropertySources().addFirst(new MapPropertySource("overrides", overrides));
       Map.ofEntries(

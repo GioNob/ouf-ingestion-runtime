@@ -26,6 +26,7 @@ import java.util.UUID;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.core.type.classreading.MetadataReader;
@@ -104,10 +105,14 @@ final class EmptyStartProfile implements AutoCloseable {
 
   StandardServletEnvironment environment() {
     var env = new StandardServletEnvironment();
-    String name = StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME;
-    // Do not inherit the regression suite's datasource or other host bindings.
-    env.getPropertySources().replace(name, new SystemEnvironmentPropertySource(name, bindings));
+    applyBindings(env);
     return env;
+  }
+
+  void applyBindings(ConfigurableEnvironment env) {
+    String name = StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME;
+    // Boot can cache the names of system environment properties. Give each projection its own source.
+    env.getPropertySources().replace(name, new SystemEnvironmentPropertySource(name, Map.copyOf(bindings)));
   }
 
   ConfigurableApplicationContext start() {
