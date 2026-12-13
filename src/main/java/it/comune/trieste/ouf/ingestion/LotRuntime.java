@@ -58,15 +58,25 @@ final class LotRuntime {
     require(enabled);
     CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
     owner.authorize(lot,READ);
-    activateAuthorized(lot,false);
+    activateAuthorized(lot,null,()->{});
   }
-  void activateAuthorized(JsonNode lot,boolean periodic){
+  void activatePeriodic(JsonNode grant,Runnable consume){
+    activateAuthorized(grant.required("lot"),grant,consume);
+  }
+  private void activateAuthorized(JsonNode lot,JsonNode grant,Runnable consume){
+    boolean periodic=grant!=null;
     require(enabled && (!periodic || vertical));
     String id=LotJournal.partition(lot);
     store.update(id,s->{
+      if(s.path("lot").equals(lot)){
+        require(periodic==s.path("periodic").booleanValue());
+        if(periodic)require(h(grant).equals(str(s,"grantHash")));
+        return null;
+      }
+      var assigned=periodic?PeriodicGeneration.next(grant,s):null;
+      store.requireUnused(lot);
       if(s.has("lot")){
-        if(s.path("lot").equals(lot))return null;
-        require(s.path("finished").asBoolean() && !s.has("revoked")
+        require(periodic==s.path("periodic").booleanValue() && s.path("finished").asBoolean() && !s.has("revoked")
             && !str(s.path("lot"),"lotId").equals(str(lot,"lotId"))
             && lot.path("sequenceNo").longValue()==s.at("/lot/sequenceNo").longValue()+1);
         String priorSnapshot=periodic?str(s.at("/pages/0/position/snapshot"),"snapshotId"):null;
@@ -75,8 +85,10 @@ final class LotRuntime {
         if(periodic)s.put("priorSnapshot",priorSnapshot);
       }
       else require(lot.path("sequenceNo").longValue()==1);
+      consume.run();
       s.set("lot",lot.deepCopy());
-      if(periodic)s.put("periodic",true);
+      if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
+          .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       s.putObject("jobs").putObject("verify");
       s.putArray("rows");
       s.putArray("handoffs");
@@ -202,9 +214,9 @@ final class LotRuntime {
           owner.authorize(lot,WRITE);
           owner.authorize(lot,UDP_WRITE);
           owner.authorize(lot,ONBOARDING_WRITE);
-          long base=s.path("periodic").booleanValue()?owner.basePage(lot):0;
+          if(s.path("periodic").booleanValue())
+            require(!plan.csv && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
           return (state,job)->{
-            if(state.path("periodic").booleanValue())state.put("basePage",base);
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);
@@ -312,6 +324,12 @@ final class LotRuntime {
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
     var page=owner.read(lot,plan,from);
+    if(s.path("periodic").booleanValue()){
+      var assigned=PeriodicGeneration.saved(s);
+      assigned.header(page.position.required("snapshot"));
+      PeriodicGeneration.page(assigned.basePage(),s.required("pages").size());
+      require(s.path("pages").isEmpty() || s.at("/pages/0/position/snapshot").equals(page.position.required("snapshot")));
+    }
     if(s.has("priorSnapshot"))require(!str(s,"priorSnapshot").equals(str(page.position.required("snapshot"),"snapshotId")));
     require(page.closed ? page.next==null : page.next!=null && !page.next.isBlank() && !page.next.equals(from));
     if(page.next!=null)for(var prior:s.path("pages"))require(!page.next.equals(prior.path("next").textValue()));
@@ -375,13 +393,11 @@ final class LotRuntime {
     require(plan.bundle.equals(s.path("bundle")));
     var work=row.deepCopy();
     work.set("position",page.required("position"));
-    // LotSource uses a zero-based native page to derive the absolute occurrence reference.
+    // Keep the journal index relative, including on the working copy passed to the RAW owner.
     if(s.path("periodic").booleanValue()){
       long base=LotFeed.position(s.required("basePage"));
       require(base==owner.basePage(lot));
-      long nativeIndex=Math.addExact(base,LotFeed.position(row.required("page")));
-      require(nativeIndex<Integer.MAX_VALUE);
-      work.put("page",nativeIndex);
+      work.put("basePage",base);
     }
     var n=owner.metadata(lot,i,work,contribution.deepCopy());
     var entry=LotHandoff.build(plan,lot,row,contribution,n);

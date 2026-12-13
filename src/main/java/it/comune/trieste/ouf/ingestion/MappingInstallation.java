@@ -28,6 +28,8 @@ final class MappingInstallation implements MappingWorker.Installation {
   private PeriodicReservationRepository reservations;
   private MappingServiceIdentity periodicIdentity;
   private boolean periodicEnabled;
+  @Value("${ouf.ingestion.activation.enabled:false}")
+  private boolean activationEnabled;
   @Value("${ouf.ingestion.mapping-bundle.fetch-scope:}")
   private String fetchScope="";
   @Autowired private PeriodicRunRepository periodicRuns;
@@ -55,6 +57,9 @@ final class MappingInstallation implements MappingWorker.Installation {
       return publications.grant(slot.request(),credentials);
     });
     require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
+    var previous=journal.read(LotJournal.partition(lot));
+    PeriodicGeneration.next(slot.request(),previous);
+    if(!slot.first())periodicRuns.provePrevious(previous);
     var grant=authority.project(proof,slot.request(),pair,fetchScope);
     var plan=resolve(lot);
     require(!plan.csv && plan.bundle.at("/model/revision").equals(lot.required("revision")));
@@ -123,7 +128,8 @@ final class MappingInstallation implements MappingWorker.Installation {
     periodicProfile=profile;
     reservations=repository;
     periodicIdentity=identity;
-    periodicEnabled=enabled && vertical && executionEnabled && fetchScope.matches("[a-z][a-z0-9.-]+");
+    periodicEnabled=enabled && activationEnabled && vertical && executionEnabled && profile.configured()
+        && fetchScope.matches("[a-z][a-z0-9.-]+");
   }
 
   boolean periodicEnabled(){return periodicEnabled;}
@@ -244,7 +250,14 @@ final class MappingInstallation implements MappingWorker.Installation {
       UUID.fromString(str(grant,"scopeId"));
       long generation=LotFeed.position(grant.required("snapshotGeneration"));
       long sequence=LotFeed.position(lot.required("sequenceNo"));
-      require(periodic==null?generation==1 && sequence==1:generation>0 && sequence>0);
+      if(periodic==null)require(generation==1 && sequence==1 && lot.required("baseVisibleHash").isNull());
+      else {
+        require(generation>0 && sequence>0 && grant.required("lot").equals(lot));
+        if(sequence==1)PeriodicGeneration.successor(grant,
+            new PeriodicSlot.Checkpoint(PeriodicAssent.id(grant,"scopeId"),0,0,null,null,null));
+        else require(generation>1 && LotFeed.position(grant.at("/base/sequenceNo"))==sequence-1
+            && str(grant.required("base"),"visibleHash").equals(str(lot,"baseVisibleHash")));
+      }
     }
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     authority.verify(doc,grant,published.publicationId());
@@ -354,6 +367,8 @@ final class MappingInstallation implements MappingWorker.Installation {
     require(plan.execution!=null);
     var grant=authority.run(lot,LotRuntime.READ);
     authority.installed(lot,grant);
+    // Only the read phase expects the predecessor. Checkpoint reconciliation expects the promoted lot.
+    if(grant.has("dueAt"))require(h(head(lot)).equals(h(grant.required("base"))));
     require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
     if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,credentials);

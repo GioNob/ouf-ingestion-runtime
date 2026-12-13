@@ -109,6 +109,24 @@ class PeriodicRunRepository {
     require("RUNNING".equals(slot.state) || reconciliation && slot.complete());
   }
 
+  // The head alone cannot prove that the local journal and SQL contain the same committed prefix.
+  void provePrevious(JsonNode previous){
+    var receipt=PeriodicGeneration.saved(previous).receipt(previous,str(previous.at("/jobs/checkpoint"),"receipt"));
+    require(db.sql("""
+        select exists(select 1 from ouf_ingestion.checkpoint_history h
+          join ouf_ingestion.periodic_slot l on l.run_id=h.run_id and l.partition_key=h.partition_key
+            and l.sequence_no=h.sequence_no
+          join ouf_ingestion.api_cursor c on c.scope_id=l.scope_id and c.snapshot_generation=l.snapshot_generation
+          join ouf_ingestion.api_snapshot x on x.scope_id=l.scope_id and x.generation=l.snapshot_generation
+          where l.run_id=:run and l.reconciled_at is not null and h.checkpoint_json=cast(:receipt as jsonb)
+            and h.checkpoint_json->>'page'=c.confirmed_page::text and c.last_page=c.confirmed_page
+            and h.checkpoint_json->>'basePage'=x.base_page::text and x.applied_page=c.confirmed_page
+            and x.state='COMPLETE' and x.snapshot_id=:snapshot and x.snapshot_at=:at)
+        """).param("run",id(previous.required("lot"),"ingestionRunId")).param("receipt",receipt.toString())
+        .param("snapshot",str(previous.at("/pages/0/position/snapshot"),"snapshotId"))
+        .param("at",str(previous.at("/pages/0/position/snapshot"),"snapshotAt")).query(Boolean.class).single());
+  }
+
   void prove(Slot slot,JsonNode grant,String proof){
     require(slot.complete() && slot.equals(fence(db,grant,false)));
     var head=PeriodicAssent.result(slot.lot(),slot.outcome);
@@ -121,12 +139,17 @@ class PeriodicRunRepository {
           join ouf_ingestion.api_page p on p.run_id=l.run_id and p.scope_id=c.scope_id and p.page_no=c.confirmed_page
           where h.run_id=:run and h.checkpoint_json->>'grantHash'=:grant and h.checkpoint_json->>'proof'=:proof
             and h.checkpoint_json->'head'=cast(:head as jsonb) and h.checkpoint_json->>'page'=c.confirmed_page::text
+            and h.checkpoint_json->>'basePage'=x.base_page::text
+            and h.checkpoint_json->>'snapshotGeneration'=x.generation::text
+            and h.checkpoint_json->>'scopeId'=c.scope_id::text and h.checkpoint_json->>'lotHash'=:lot
             and c.block_code is null and c.notice_id is null and c.incident_id is null
             and c.last_page=c.confirmed_page and x.state='COMPLETE' and x.applied_page=c.confirmed_page
+            and x.epoch=c.epoch and p.snapshot_generation=x.generation and p.position_mode='SNAPSHOT'
+            and p.publication_ref=x.publication_ref and p.next_index=p.item_count and p.quarantine_id is null
             and p.confirmed_at is not null and not p.has_more and not p.cancelled
             and (l.sequence_no>1 or :ref='api-position:'||c.scope_id||'/'||c.confirmed_page))
         """).param("run",id(slot.lot(),"ingestionRunId")).param("grant",h(grant)).param("proof",proof)
-        .param("head",head.toString()).param("ref",slot.checkpoint).query(Boolean.class).single());
+        .param("head",head.toString()).param("lot",h(slot.lot())).param("ref",slot.checkpoint).query(Boolean.class).single());
   }
 
   @Transactional

@@ -51,6 +51,9 @@ final class MappingInput {
       return new LotRuntime.Page(records,offset==count?null:Long.toString(offset),offset==count,position);
     }
     var profile=VerticalSourceAdapter.profile(bundle);
+    long generation=LotFeed.position(grant.required("snapshotGeneration"));
+    require(generation>0 && generation<=PeriodicSlot.MAX && (grant.has("dueAt") || generation==1));
+    if(grant.has("dueAt"))require(grant.required("lot").equals(lot));
     var parameters=new LinkedHashMap<String,Object>();
     parameters.put("resource","ITEMS");
     parameters.put("collection",profile.collection());
@@ -72,7 +75,6 @@ final class MappingInput {
         && page.path("snapshotComplete").isBoolean() && page.path("snapshotComplete").booleanValue()==(next==null));
     var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
         .put("revisionFromTime",profile.revisionFromTime());
-    require(LotFeed.position(grant.required("snapshotGeneration"))>0);
     snapshot.set("generation",grant.required("snapshotGeneration"));
     for(String k:List.of("collection","epoch","schemaVersion","fieldsSha256","snapshotId","snapshotAt"))
       snapshot.put(k,str(page,k));

@@ -107,8 +107,9 @@ final class LotSource {
       change.put("eventSequence",generation);
       wire="api:"+h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")).add(str(snapshot,"collection"))
           .add(epoch).add(kind).add(object).add(revision).add(generation).add(str(scope,"bundleRef"))).substring(7);
-      ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+(row.required("page").intValue()+1)
-          +"/"+row.required("offset").intValue();
+      long base=row.has("basePage")?LotFeed.position(row.required("basePage")):0;
+      long page=PeriodicGeneration.page(base,LotFeed.position(row.required("page")));
+      ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+page+"/"+LotFeed.position(row.required("offset"));
     }
     String expected=digest(raw);
     var receipt=lake.persist(type,object,raw,"raw:"+key.substring(7));

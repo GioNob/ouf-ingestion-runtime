@@ -326,10 +326,18 @@ class PeriodicSlotTest {
         values(:scope,1,'epoch-a',:ref,'COMPLETE',0,2,'SNAPSHOT')
         """).param("scope",scope).param("ref",str(lot.required("scope"),"bundleRef")).update();
     db.sql("""
+        insert into ouf_ingestion.api_page(scope_id,page_no,run_id,publication_ref,next_cursor,has_more,item_count,
+          page_body,rendered_schema,fields_sha256,confirmed_at,position_mode,snapshot_generation)
+        select :scope,n,:run,:ref,case when n=1 then 'tail' else '' end,n=1,0,
+          :body,'schema-a',:fields,clock_timestamp(),'SNAPSHOT',1 from generate_series(1,2) n
+        """).param("scope",scope).param("run",run).param("ref",str(lot.required("scope"),"bundleRef"))
+        .param("body",canonical(obj())).param("fields","a".repeat(64)).update();
+    db.sql("""
         insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
         values(:id,:run,'default',1,cast(:proof as jsonb))
         """).param("id",UUID.randomUUID()).param("run",run).param("proof",obj().put("scopeId",scope.toString())
-        .put("page",2).put("lotHash",h(lot)).toString()).update();
+        .put("basePage",0).put("snapshotGeneration",1).put("page",2).put("lotHash",h(lot))
+        .set("head",PeriodicAssent.result(lot,outcome)).toString()).update();
     db.sql("update ouf_ingestion.ing_run set state='SUCCEEDED' where run_id=:r").param("r",run).update();
     db.sql("update ouf_ingestion.ing_partition set state='SUCCEEDED' where run_id=:r").param("r",run).update();
     db.sql("update ouf_ingestion.api_time_zero set checkpoint_ref=:ref,completed_at=clock_timestamp() where run_id=:r")
@@ -342,7 +350,7 @@ class PeriodicSlotTest {
     var pub = UUID.randomUUID();
     String source = str(p.scope(),"sourceId");
     var execution = Map.of("acquisitionMode",VerticalSourceAdapter.MODE,
-        "readParameters",Map.of("api",Map.of("collection","synthetic")));
+        "readParameters",Map.of("api",Map.of("collection","synthetic","schemaVersion","schema-a","fieldsSha256","a".repeat(64))));
     var extraction = Map.of("runtime",Map.of("execution",execution),"sync",Map.of("epoch","epoch-a"));
     var sync = Map.of("pollInterval","PT1M","bootstrap","FULL_SNAPSHOT");
     var nativeBundle = Map.of("extractionProfile",extraction,"syncProfile",sync,

@@ -101,8 +101,7 @@ final class MappingWorker implements LotRuntime.Owner {
         var grant=installation.install(slot);
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
         fence.accept(()->{
-          installation.start(grant);
-          runtime.activateAuthorized(lot,true);
+          runtime.activatePeriodic(grant,()->installation.start(grant));
         });
         return;
       }
@@ -211,7 +210,13 @@ final class MappingWorker implements LotRuntime.Owner {
     return cursors.state(lease).confirmed();
   }
   @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
-    return call(()->installation.page(lot,plan,after));
+    var before=leases.get(LotJournal.partition(lot));
+    var page=call(()->installation.page(lot,plan,after));
+    if(!plan.csv && installation.periodicScope(lot.required("scope"))){
+      require(before!=null && cursors.liveLot(before));
+      if(after==null)cursors.requireNewSnapshot(before,str(page.position().required("snapshot"),"snapshotId"));
+    }
+    return page;
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
     return call(()->installation.metadata(lot,ordinal,row,contribution));
@@ -240,11 +245,12 @@ final class MappingWorker implements LotRuntime.Owner {
     boolean replay=cursors.recordedLot(lot);
     var lease=replay?null:claim(lot,grant,plan.execution);
     if(grant.has("dueAt")){
-      require(state.path("periodic").booleanValue());
+      require(state.path("periodic").booleanValue() && h(grant).equals(str(state,"grantHash")));
       var head=call(()->installation.head(lot));
       PeriodicAssent.promoted(grant,state.required("outcome"),head);
       require(grant.equals(call(()->installation.authority.run(lot,LotRuntime.WRITE))));
-      if(!replay)lease=claim(lot,grant,plan.execution);
+      // Do not turn a lease lost during the head/decision calls into a fresh acquisition.
+      if(!replay)require(lease.equals(cursors.claimLot(lot,grant,plan.execution,worker,lease)));
     }
     var currentLease=lease;
     // No HTTP under a journal lock. Recheck the operation token and local veto at the SQL boundary.

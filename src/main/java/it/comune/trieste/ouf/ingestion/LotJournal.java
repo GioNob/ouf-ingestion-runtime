@@ -115,8 +115,15 @@ final class LotJournal {
   private Path history(JsonNode lot){
     return directory.resolve(partition(lot)+"-"+h(lot.required("lotId")).substring(7)+".history");
   }
-  void archive(ObjectNode old,JsonNode next){
+  void requireUnused(JsonNode next){
     require(Files.notExists(history(next)));
+  }
+  void archive(ObjectNode old,JsonNode next){
+    var prior=old.required("lot");
+    require(old.path("finished").booleanValue() && !old.has("revoked")
+        && partition(prior).equals(partition(next)) && !str(prior,"lotId").equals(str(next,"lotId"))
+        && LotFeed.position(next.required("sequenceNo"))==LotFeed.position(prior.required("sequenceNo"))+1);
+    requireUnused(next);
     Path target=history(old.path("lot"));
     try{
       if(Files.notExists(target))write(target,old);
