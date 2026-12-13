@@ -63,7 +63,8 @@ class IngestionInstallConfiguration {
       URI database = URI.create(url.substring("jdbc:".length()));
       check(database.getHost() != null && database.getUserInfo() == null && database.getFragment() == null
           && database.getPort() > 0 && database.getPort() <= 65535 && database.getPath().length() > 1
-          && (database.getQuery() == null || !("&" + database.getQuery()).matches("(?is).*&(user|password)=.*")));
+          // Match the entire wire query. No extra, duplicate or encoded driver options.
+          && (database.getRawQuery() == null || "sslmode=verify-full".equals(database.getRawQuery())));
       field = "spring.datasource.username";
       projected(env, field, "OUF_ING_DB_USER");
       for (String override : List.of("OUF_ING_DB_PASSWORD", "spring.datasource.hikari.password",
@@ -102,6 +103,12 @@ class IngestionInstallConfiguration {
         if ("reference-batch-items".equals(limit)) check(value <= 1000);
       }
       if (env.containsProperty(PREFIX + "gateway.base-url")) {
+        field = PREFIX + "gateway.base-url";
+        URI gateway = URI.create(required(env, field));
+        check(("http".equals(gateway.getScheme()) || "https".equals(gateway.getScheme()))
+            && gateway.getHost() != null && gateway.getUserInfo() == null
+            && gateway.getRawQuery() == null && gateway.getFragment() == null
+            && gateway.getPort() != 0 && gateway.getPort() <= 65535);
         for (String limit : List.of("connect-timeout-ms", "request-timeout-ms", "max-response-bytes")) {
           field = PREFIX + "gateway." + limit;
           positive(env, field);

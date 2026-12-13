@@ -2,15 +2,26 @@ package it.comune.trieste.ouf.ingestion;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
+import it.comune.trieste.ouf.authorization.PrincipalContext;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
 import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.TypeExcludeFilter;
@@ -25,7 +36,7 @@ import org.springframework.web.context.support.StandardServletEnvironment;
 final class EmptyStartProfile implements AutoCloseable {
   final Map<String, Object> bindings = new HashMap<>();
   final String bearer = UUID.randomUUID().toString();
-  final Path key, token, settings;
+  final Path key, token, settings, policy;
   final int port;
   final java.security.KeyPair signing = IngestionIamHttpBoundaryTest.key();
 
@@ -36,7 +47,9 @@ final class EmptyStartProfile implements AutoCloseable {
     key = Files.write(directory.resolve("owner.key"), GatewayReadReceiptVerifierTest.KEY);
     token = Files.writeString(directory.resolve("activation.token"), bearer);
     settings = directory.resolve("private.properties");
+    policy = directory.resolve("authorization.json");
     var properties = new Properties();
+    writeAuthorizationPolicy(properties);
     properties.setProperty("spring.datasource.password", password);
     properties.setProperty("ouf.ingestion.activation.token-file", token.toString());
     properties.setProperty("ouf.ingestion.activation.gateway-url", gateway);
@@ -52,7 +65,7 @@ final class EmptyStartProfile implements AutoCloseable {
     try (var out = Files.newOutputStream(settings)) {
       properties.store(out, null);
     }
-    for (Path file : new Path[]{settings, key, token}) assertTrue(file.toFile().setReadOnly());
+    for (Path file : new Path[]{settings, key, token, policy}) assertTrue(file.toFile().setReadOnly());
     bindings.put("SPRING_PROFILES_ACTIVE", "install");
     bindings.put("SPRING_CONFIG_ADDITIONAL_LOCATION", settings.toUri().toString());
     bindings.put("SERVER_ADDRESS", InetAddress.getLoopbackAddress().getHostAddress());
@@ -65,6 +78,28 @@ final class EmptyStartProfile implements AutoCloseable {
     bindings.put("OUF_ING_GATEWAY_READ_AUDIENCE", "gateway");
     bindings.put("OUF_ING_GATEWAY_READ_WORKLOAD", "workload");
     bindings.put("OUF_ING_GATEWAY_READ_KEY_FILE", key.toString());
+  }
+
+  private void writeAuthorizationPolicy(Properties properties) throws IOException {
+    String scope = GatewayReadReceiptVerifier.SCOPE;
+    var now = Instant.now();
+    var descriptor = new CapabilityDescriptor(scope, "READ", scope, Set.of(PrincipalContext.ActorType.HUMAN));
+    var grant = new Grant("grant", scope, "tenant-a", "human-a", null, null, now.minusSeconds(60), now.plusSeconds(300),
+        new GrantConstraints("ALLOW", "ouf:viewer", "operational", null, Map.of(), Set.of(),
+            Set.of("TENANT_OPERATIONAL"), null, Set.of(), null));
+    var bundle = new PolicyBundle("owner-read", 1, now, List.of(descriptor), List.of(grant));
+    byte[] bytes = new ObjectMapper().registerModule(new JavaTimeModule())
+        .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).writeValueAsBytes(bundle);
+    Files.write(policy, bytes);
+    properties.setProperty("ouf.authorization.bundle-file", policy.toString());
+    properties.setProperty("ouf.authorization.bundle-id", bundle.bundleId());
+    properties.setProperty("ouf.authorization.bundle-version", Long.toString(bundle.version()));
+    try {
+      properties.setProperty("ouf.authorization.bundle-sha256",
+          HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+    } catch (NoSuchAlgorithmException unavailable) {
+      throw new IllegalStateException(unavailable);
+    }
   }
 
   StandardServletEnvironment environment() {
@@ -100,7 +135,7 @@ final class EmptyStartProfile implements AutoCloseable {
   }
 
   @Override public void close() {
-    for (Path file : new Path[]{settings, key, token}) {
+    for (Path file : new Path[]{settings, key, token, policy}) {
       if (Files.exists(file)) assertTrue(file.toFile().setWritable(true, true));
     }
   }

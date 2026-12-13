@@ -5,10 +5,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import com.sun.net.httpserver.HttpServer;
-import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import it.comune.trieste.ouf.authorization.LocalAuthorization;
-import it.comune.trieste.ouf.authorization.PrincipalContext;
-import it.comune.trieste.ouf.authorization.TestAuthorization;
 import java.net.*;
 import java.net.http.*;
 import java.nio.file.*;
@@ -40,6 +37,67 @@ class IngestionEmptyStartTest {
   private final List<String> requests = new CopyOnWriteArrayList<>();
   private final AtomicInteger response = new AtomicInteger(503);
   private final UUID handoff = UUID.randomUUID();
+
+  @Test void onlyExplicitJdbcOptionsAreAllowedAndInvalidEndpointsStayPrivate(CapturedOutput output) throws Exception {
+    String database = "jdbc:postgresql://db.example.invalid:5432/fixture";
+    String marker = "SYNTHETIC_PRIVATE_MARKER";
+    try (var profile = new EmptyStartProfile(directory, "https://gateway.example.invalid",
+        database, "fixture", password);
+         var context = new GenericApplicationContext()) {
+      context.setEnvironment(profile.environment());
+      new ConfigDataApplicationContextInitializer().initialize(context);
+      var env = context.getEnvironment();
+      for (String query : List.of("sslpassword=" + marker, "user=" + marker, "password=" + marker,
+          "sslmode=verify-full&sslpassword=" + marker, "ssl%70assword=" + marker, "unknown=" + marker,
+          "sslmode=verify-full&sslmode=verify-full", "sslmode=verify-full%26password%3D" + marker,
+          "sslmode=disable", "sslmode=" + marker)) {
+        profile.bindings.put("OUF_ING_DB_URL", database + "?" + query);
+        assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
+            .isInstanceOf(BeanInitializationException.class)
+            .hasMessage("ING_INSTALL_BINDINGS_INVALID field=spring.datasource.url")
+            .hasNoCause().satisfies(error -> assertPrivateTrace(error, marker));
+      }
+      profile.bindings.put("OUF_ING_DB_URL", database + "?sslmode=verify-full");
+      IngestionInstallConfiguration.validate(env);
+      var gateway = new HashMap<String, Object>();
+      env.getPropertySources().addFirst(new MapPropertySource("gateway", gateway));
+      for (String limit : List.of("connect-timeout-ms", "request-timeout-ms", "max-response-bytes")) {
+        gateway.put("ouf.ingestion.gateway." + limit, "1000");
+      }
+      for (String endpoint : List.of("https://gateway.example.invalid/" + marker + " bad",
+          "https://" + marker + "@gateway.example.invalid", "https://gateway.example.invalid?" + marker,
+          "https://gateway.example.invalid#" + marker, "file:///" + marker,
+          "https://gateway.example.invalid:65536/" + marker)) {
+        gateway.put("ouf.ingestion.gateway.base-url", endpoint);
+        assertThatThrownBy(() -> IngestionInstallConfiguration.validate(env))
+            .isInstanceOf(BeanInitializationException.class)
+            .hasMessage("ING_INSTALL_BINDINGS_INVALID field=ouf.ingestion.gateway.base-url")
+            .hasNoCause().satisfies(error -> assertPrivateTrace(error, marker));
+      }
+      assertFalse(output.getAll().contains(marker));
+    }
+  }
+
+  private static void assertPrivateTrace(Throwable error, String marker) {
+    var trace = new java.io.StringWriter();
+    error.printStackTrace(new java.io.PrintWriter(trace));
+    assertFalse(trace.toString().contains(marker));
+  }
+
+  @Test void onlyTheModuleCiLoopbackServiceHasAPredefinedAdminFixture() throws Exception {
+    var local = new URI("postgresql", null, InetAddress.getLoopbackAddress().getHostAddress(),
+        5432, "/ouf_ingestion", null, null);
+    String job = "java21-postgresql17";
+    var admin = EmptyStartDatabase.adminFile(null, job, local);
+    assertThat(admin).isRegularFile();
+    assertFalse(Files.readString(admin).isBlank());
+    Path explicit = directory.resolve("admin");
+    assertThat(EmptyStartDatabase.adminFile(explicit.toString(), job, local)).isEqualTo(explicit);
+    assertThat(EmptyStartDatabase.adminFile(null, null, local)).isNull();
+    assertThat(EmptyStartDatabase.adminFile(null, job, URI.create("postgresql://db.example.invalid:5432/ouf_ingestion")))
+        .isNull();
+    assertThat(EmptyStartDatabase.adminFile(null, job, local.resolve("/other"))).isNull();
+  }
 
   @Test void installationRequiresTheEffectivePrivateFileAndExplicitBindings(CapturedOutput output) throws Exception {
     try (var profile = new EmptyStartProfile(directory, "https://gateway.example.invalid",
@@ -158,6 +216,7 @@ class IngestionEmptyStartTest {
         try (var second = profile.start()) {
           var sql = second.getBean(JdbcTemplate.class);
           verifyBoot(second, sql, db.application, listener);
+          verifyOwnerRead(second, profile, listener);
           assertThat(sql.queryForList(HISTORY)).isEqualTo(history);
           assertThat(pending(sql)).isEqualTo(pending);
           var repository = second.getBean(DurablePipelineRepository.class);
@@ -299,12 +358,10 @@ class IngestionEmptyStartTest {
       throws Exception {
     String scope = GatewayReadReceiptVerifier.SCOPE;
     var now = Instant.now();
-    var descriptor = new CapabilityDescriptor(scope, "READ", scope, Set.of(PrincipalContext.ActorType.HUMAN));
-    var grant = new Grant("grant", scope, "tenant-a", "human-a", null, null, now.minusSeconds(60), now.plusSeconds(300),
-        new GrantConstraints("ALLOW", "ouf:viewer", "operational", null, Map.of(), Set.of(),
-            Set.of("TENANT_OPERATIONAL"), null, Set.of(), null));
-    TestAuthorization.install(app.getBean(LocalAuthorization.class),
-        new PolicyBundle("fixture", 1, now, List.of(descriptor), List.of(grant)));
+    var snapshot = app.getBean(LocalAuthorization.class).currentSnapshot();
+    assertThat(snapshot.sha256()).isEqualTo(app.getEnvironment().getRequiredProperty("ouf.authorization.bundle-sha256"));
+    assertThat(snapshot.bundle().capabilities()).singleElement()
+        .satisfies(capability -> assertThat(capability.capabilityId()).isEqualTo(scope));
     for (String mismatch : List.of("", "audience", "workload", "issuer")) {
       var claims = receipt();
       long epoch = Instant.now().getEpochSecond();

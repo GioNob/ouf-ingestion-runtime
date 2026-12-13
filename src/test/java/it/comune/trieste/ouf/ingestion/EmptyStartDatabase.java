@@ -2,7 +2,9 @@ package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
@@ -23,6 +25,16 @@ final class EmptyStartDatabase implements AutoCloseable {
   JdbcTemplate owner;
   String url;
 
+  // The module CI service has a public dummy credential. Never inherit the suite's password ENV.
+  static Path adminFile(String explicit, String job, URI address) throws URISyntaxException {
+    if (explicit != null) return Path.of(explicit);
+    if (!"java21-postgresql17".equals(job)) return null;
+    URI local = new URI("postgresql", null, InetAddress.getLoopbackAddress().getHostAddress(),
+        5432, "/ouf_ingestion", null, null);
+    if (!local.equals(address)) return null;
+    return Path.of(EmptyStartDatabase.class.getResource("/installer/module-ci-admin.txt").toURI());
+  }
+
   void prepare(String password) throws Exception {
     String endpoint = System.getenv("OUF_ING_DB_URL");
     assertThat(endpoint != null && endpoint.startsWith("jdbc:postgresql://")).isTrue();
@@ -33,8 +45,9 @@ final class EmptyStartDatabase implements AutoCloseable {
     assertThat(adminRole != null && !adminRole.isBlank()).isTrue();
     cluster.setUrl(endpoint);
     cluster.setUser(adminRole);
-    String adminFile = System.getenv("OUF_ING_TEST_ADMIN_FILE");
-    if (adminFile != null) cluster.setPassword(Files.readString(Path.of(adminFile)).strip());
+    String job = "true".equals(System.getenv("GITHUB_ACTIONS")) ? System.getenv("GITHUB_JOB") : null;
+    Path adminFile = adminFile(System.getenv("OUF_ING_TEST_ADMIN_FILE"), job, address);
+    if (adminFile != null) cluster.setPassword(Files.readString(adminFile).strip());
     assertThat(admin.queryForObject("show server_version_num", Integer.class)).isBetween(170000, 179999);
 
     admin.execute("CREATE ROLE " + migration + " NOLOGIN");
