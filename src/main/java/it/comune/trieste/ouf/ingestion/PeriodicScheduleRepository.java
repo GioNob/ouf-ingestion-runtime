@@ -111,7 +111,9 @@ class PeriodicScheduleRepository {
         where ing_schedule.tenant_id=excluded.tenant_id and
           (not ing_schedule.periodic_owned or
             (ing_schedule.publication_id=excluded.publication_id and ing_schedule.publication_checksum=excluded.publication_checksum
-             and ing_schedule.publication_sequence=excluded.publication_sequence))
+             and ing_schedule.publication_sequence=excluded.publication_sequence
+             and ing_schedule.interval_seconds=excluded.interval_seconds
+             and ing_schedule.discovered_bundle=excluded.discovered_bundle))
         """).param("id",UUID.randomUUID()).param("t",activation.tenantId()).param("s",activation.sourceId())
         .param("cadence",activation.intervalSeconds()).param("t0",timeZero.orElseThrow()).param("p",activation.publicationId())
         .param("seq",activation.sequence()).param("h",execution.checksum()).param("until",validity.orElseThrow())

@@ -82,10 +82,26 @@ public class RunStateRepository {
             and s.discovered_bundle#>>'{configuration,publishedBundle,semanticMapping,sourceType,typeCode}'
                 =(cast(:periodic_sources as jsonb)->s.source_id)->>'typeCode'
             and s.publication_enabled and s.periodic_verified_until>clock_timestamp()
+            and not exists(select 1 from ouf_ingestion.source_health paused
+              where paused.source_id=s.source_id and paused.status='PAUSED' and paused.circuit_open_until is null)
+            and not s.activation_blocked and s.periodic_block_code is null
+            and coalesce(s.periodic_retry_at,'-infinity')<=clock_timestamp()
+            and exists(select 1 from ouf_ingestion.api_time_zero z
+              where z.tenant_id=s.tenant_id and z.source_id=s.source_id and z.publication_id=s.publication_id
+                and z.periodic_t0 is not null and z.receipt_id is not null
+                and (z.run_id is null or (z.completed_at is not null and z.checkpoint_ref is not null
+                  and exists(select 1 from ouf_ingestion.periodic_slot initial_slot
+                    where initial_slot.run_id=z.run_id and initial_slot.reconciled_at is not null
+                      and initial_slot.receipt_ack_at is not null))))
+            and not exists(select 1 from ouf_ingestion.periodic_slot slot
+              where slot.schedule_id=s.schedule_id and slot.reconciled_at is null)
+            and not exists(select 1 from ouf_ingestion.ing_run prior where prior.source_id=s.source_id
+              and prior.state not in ('SUCCEEDED','COMPLETED_WITH_WARNINGS'))
             and exists(select 1 from ouf_ingestion.periodic_reservation pr
               where pr.tenant_id=s.tenant_id and pr.source_id=s.source_id and pr.checksum=s.publication_checksum
                 and pr.checked_at is not null and pr.conflict_hash is null and pr.expires_at>clock_timestamp()
                 and pr.verification_block_code is null and not pr.observed_disabled
+                and pr.observed_publication=s.publication_id and pr.observed_sequence=s.publication_sequence
                 and not exists(select 1 from ouf_ingestion.periodic_reservation other
                   where other.tenant_id=pr.tenant_id and other.source_id=pr.source_id and other.checksum<>pr.checksum
                     and other.observed_sequence>=pr.observed_sequence))
@@ -241,10 +257,18 @@ public class RunStateRepository {
       }
     }
     if(claim.publicationId()!=null){var existing=sql.sql("select run_id,state,bundle_checksum from ouf_ingestion.ing_run where schedule_id=:s and (schedule_due_at=:d or (:managed and publication_id=:pub and state='PREFLIGHT'))").param("s",claim.scheduleId()).param("d",claim.dueAt()).param("managed",claim.intervalSeconds()==0).param("pub",claim.publicationId()).query().listOfRows().stream().findFirst();if(existing.isPresent()){var row=existing.orElseThrow();if(!"PREFLIGHT".equals(row.get("state"))||!b.checksum().equals(row.get("bundle_checksum")))throw new IllegalStateException("ING_SCHEDULE_SLOT_ALREADY_USED");return (UUID)row.get("run_id");}}
-    UUID run=UUID.randomUUID();String phase=phase(b.acquisitionMode());sql.sql("insert into ouf_ingestion.ing_run(run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,state,correlation_id,tenant_id,phase,schedule_id,schedule_due_at,publication_id,admission_pending) values(:r,:s,:b,:v,:h,:m,'PREFLIGHT',:c,:t,:p,:schedule,:due,:pub,:pending)").param("r",run).param("s",claim.sourceId()).param("b",b.bundleId()).param("v",b.bundleVersion()).param("h",b.checksum()).param("m",mode(phase)).param("c",correlation).param("t",claim.tenantId()).param("p",phase).param("pending",claim.publicationId()!=null && claim.intervalSeconds()==0).param("pub",claim.publicationId(),java.sql.Types.OTHER).param("schedule",claim.publicationId()==null?null:claim.scheduleId(),java.sql.Types.OTHER).param("due",claim.publicationId()==null?null:claim.dueAt(),java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();sql.sql("insert into ouf_ingestion.runtime_configuration_snapshot(snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json) values(:i,:r,:b,:v,:h,cast(:j as jsonb))").param("i",UUID.randomUUID()).param("r",run).param("b",b.bundleId()).param("v",b.bundleVersion()).param("h",b.checksum()).param("j",encode(b)).update();sql.sql("insert into ouf_ingestion.ing_partition(run_id,partition_key,state) values(:r,'default','PREFLIGHT')").param("r",run).update();
+    UUID run=UUID.randomUUID();
+    insertPreflight(claim,b,correlation,run);
     if(first.isPresent())sql.sql("update ouf_ingestion.api_time_zero set run_id=:r where tenant_id=:t and source_id=:s and publication_id=:p")
       .param("r",run).param("t",claim.tenantId()).param("s",claim.sourceId()).param("p",claim.publicationId()).update();
     return run;
+  }
+  // Caller owns the fenced schedule and the surrounding transaction.
+  void insertPreflight(ScheduleClaim claim,ExecutionBundle b,String correlation,UUID run){
+    String phase=phase(b.acquisitionMode());
+    sql.sql("insert into ouf_ingestion.ing_run(run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,state,correlation_id,tenant_id,phase,schedule_id,schedule_due_at,publication_id,admission_pending) values(:r,:s,:b,:v,:h,:m,'PREFLIGHT',:c,:t,:p,:schedule,:due,:pub,:pending)").param("r",run).param("s",claim.sourceId()).param("b",b.bundleId()).param("v",b.bundleVersion()).param("h",b.checksum()).param("m",mode(phase)).param("c",correlation).param("t",claim.tenantId()).param("p",phase).param("pending",claim.publicationId()!=null && claim.intervalSeconds()==0).param("pub",claim.publicationId(),java.sql.Types.OTHER).param("schedule",claim.publicationId()==null?null:claim.scheduleId(),java.sql.Types.OTHER).param("due",claim.publicationId()==null?null:claim.dueAt(),java.sql.Types.TIMESTAMP_WITH_TIMEZONE).update();
+    sql.sql("insert into ouf_ingestion.runtime_configuration_snapshot(snapshot_id,run_id,bundle_id,bundle_version,bundle_checksum,snapshot_json) values(:i,:r,:b,:v,:h,cast(:j as jsonb))").param("i",UUID.randomUUID()).param("r",run).param("b",b.bundleId()).param("v",b.bundleVersion()).param("h",b.checksum()).param("j",encode(b)).update();
+    sql.sql("insert into ouf_ingestion.ing_partition(run_id,partition_key,state) values(:r,'default','PREFLIGHT')").param("r",run).update();
   }
   @Transactional public void preflightSucceeded(UUID run){transition(run,"PREFLIGHT","RUNNING",null);sql.sql("update ouf_ingestion.ing_partition set state='RUNNING' where run_id=:r and state='PREFLIGHT'").param("r",run).update();}
   @Transactional public void preflightFailed(UUID run,String code){transition(run,"PREFLIGHT","FAILED",safe(code));sql.sql("update ouf_ingestion.ing_partition set state='FAILED' where run_id=:r and state='PREFLIGHT'").param("r",run).update();}

@@ -13,10 +13,13 @@ public class ActivationLoop {
  private static final Logger LOG=LoggerFactory.getLogger(ActivationLoop.class);
  private final PublicationGatewayClient gateway;private final ActivationRepository publications;private final RunCoordinator coordinator;
  private PeriodicActivation periodic;
+ private PeriodicSlotDispatcher slots;
  private final String worker="activation-"+UUID.randomUUID();private String cursor="";
  public ActivationLoop(PublicationGatewayClient gateway,ActivationRepository publications,RunCoordinator coordinator){this.gateway=gateway;this.publications=publications;this.coordinator=coordinator;}
  @org.springframework.beans.factory.annotation.Autowired
  void configurePeriodic(PeriodicActivation periodic){this.periodic=periodic;}
+ @org.springframework.beans.factory.annotation.Autowired
+ void configureSlots(PeriodicSlotDispatcher slots){this.slots=slots;}
  @Scheduled(fixedDelayString="${ouf.ingestion.activation.poll-ms:10000}",initialDelayString="${ouf.ingestion.activation.initial-delay-ms:1000}")
  public void tick(){
   try{
@@ -29,5 +32,6 @@ public class ActivationLoop {
   }
   catch(RuntimeException unavailable){LOG.warn("ING_ACTIVATION_DISCOVERY_UNAVAILABLE");return;}
   try{coordinator.dispatchOne(worker);}catch(RuntimeException failure){LOG.warn("ING_ACTIVATION_DISPATCH_FAILED");}
+  try{if(slots!=null)slots.dispatch(worker);}catch(RuntimeException failure){LOG.warn("ING_PERIODIC_SLOT_RECOVERY_REQUIRED");}
  }
 }

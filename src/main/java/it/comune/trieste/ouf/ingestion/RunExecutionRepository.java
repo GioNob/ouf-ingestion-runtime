@@ -196,9 +196,9 @@ public class RunExecutionRepository {
         update ouf_ingestion.api_time_zero z set completed_at=clock_timestamp()
         from ouf_ingestion.ing_run r where z.run_id=r.run_id and z.completed_at is null and z.checkpoint_ref is not null
           and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
-        returning r.schedule_id,z.publication_id,z.tenant_id
+        returning r.schedule_id,z.publication_id,z.tenant_id,z.periodic_t0
       )
-      update ouf_ingestion.ing_schedule s set next_run_at=clock_timestamp()+s.interval_seconds*interval '1 second'
+      update ouf_ingestion.ing_schedule s set next_run_at=coalesce(f.periodic_t0,clock_timestamp())+s.interval_seconds*interval '1 second'
       from finished f where s.schedule_id=f.schedule_id and s.publication_id=f.publication_id and s.tenant_id=f.tenant_id
       """).update();
     return completed;
