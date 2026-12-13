@@ -9,6 +9,7 @@ import org.springframework.beans.factory.BeanInitializationException;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.boot.context.properties.source.ConfigurationPropertyState;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -74,6 +75,13 @@ class IngestionInstallConfiguration {
         field = override;
         check(!env.containsProperty(override));
       }
+      // The URL is the only approved channel for driver options. Do not resolve or log map entries.
+      field = "spring.datasource.hikari.data-source-properties";
+      var driverOptions = ConfigurationPropertyName.of(field);
+      for (var source : ConfigurationPropertySources.get(env)) {
+        check(source.getConfigurationProperty(driverOptions) == null
+            && source.containsDescendantOf(driverOptions) != ConfigurationPropertyState.PRESENT);
+      }
 
       field = "spring.config.additional-location";
       URI location = URI.create(projected(env, field, "SPRING_CONFIG_ADDITIONAL_LOCATION"));
@@ -83,6 +91,14 @@ class IngestionInstallConfiguration {
       fromFile(env, PASSWORD, settings);
       field = TOKEN;
       fromFile(env, TOKEN, settings);
+      field = "ouf.authorization.bundle-file";
+      readOnly(Path.of(fromFile(env, field, settings)));
+      field = "ouf.authorization.bundle-id";
+      fromFile(env, field, settings);
+      field = "ouf.authorization.bundle-version";
+      check(Long.parseLong(fromFile(env, field, settings)) > 0);
+      field = "ouf.authorization.bundle-sha256";
+      check(fromFile(env, field, settings).matches("[a-f0-9]{64}"));
       field = PREFIX + "gateway-read.key-file";
       Path key = readOnly(Path.of(projected(env, field, "OUF_ING_GATEWAY_READ_KEY_FILE")));
       check(!Files.isSameFile(settings, key));
@@ -120,16 +136,16 @@ class IngestionInstallConfiguration {
     }
   }
 
-  private static void fromFile(ConfigurableEnvironment env, String name, Path file) throws IOException {
+  private static String fromFile(ConfigurableEnvironment env, String name, Path file) throws IOException {
     var key = ConfigurationPropertyName.of(name);
     for (var source : ConfigurationPropertySources.get(env)) {
       var property = source.getConfigurationProperty(key);
       if (property == null) continue;
+      if (!(property.getValue() instanceof String value)) throw new IllegalArgumentException();
       check(property.getOrigin() instanceof TextResourceOrigin origin
           && Files.isSameFile(file, origin.getResource().getFile().toPath())
-          && property.getValue() instanceof String value && !value.isBlank()
-          && !value.contains("${") && value.equals(env.getProperty(name)));
-      return;
+          && !value.isBlank() && !value.contains("${") && value.equals(env.getProperty(name)));
+      return value;
     }
     throw new IllegalArgumentException();
   }

@@ -17,13 +17,17 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.BeanInitializationException;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.SimpleCommandLinePropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -37,6 +41,93 @@ class IngestionEmptyStartTest {
   private final List<String> requests = new CopyOnWriteArrayList<>();
   private final AtomicInteger response = new AtomicInteger(503);
   private final UUID handoff = UUID.randomUUID();
+
+  @Test void hikariDriverOptionsCannotBypassTheJdbcAllowlist(CapturedOutput output) throws Exception {
+    String marker = "SYNTHETIC_DRIVER_MARKER";
+    String field = "spring.datasource.hikari.data-source-properties";
+    try (var profile = offlineProfile();
+         var context = new GenericApplicationContext()) {
+      profile.bindings.put("SPRING_DATASOURCE_HIKARI_DATASOURCEPROPERTIES_SSLPASSWORD", marker);
+      initialize(context, profile);
+      var env = context.getEnvironment();
+      assertRejected(context, field, marker);
+      profile.bindings.remove("SPRING_DATASOURCE_HIKARI_DATASOURCEPROPERTIES_SSLPASSWORD");
+      IngestionInstallConfiguration.validate(env);
+      for (String option : List.of(field + ".sslpassword", field + ".unknown",
+          "spring.datasource.hikari.dataSourceProperties[sslpassword]", field)) {
+        var args = new SimpleCommandLinePropertySource("--" + option + "=" + marker);
+        env.getPropertySources().addFirst(args);
+        assertRejected(context, field, marker);
+        env.getPropertySources().remove(args.getName());
+      }
+      assertFalse(output.getAll().contains(marker));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"file", "id", "version", "sha256"})
+  void eachPolicyBindingIsMandatoryAndOnlyAcceptedFromThePrivateFile(String suffix) throws Exception {
+    String field = "ouf.authorization.bundle-" + suffix;
+    try (var profile = offlineProfile()) {
+      var settings = new Properties();
+      try (var in = Files.newInputStream(profile.settings)) {
+        settings.load(in);
+      }
+      String value = settings.getProperty(field);
+      String variable = "OUF_AUTHORIZATION_BUNDLE" + suffix.toUpperCase(Locale.ROOT);
+      // Even an identical value supplied by a higher-priority source has the wrong origin.
+      profile.bindings.put(variable, value);
+      try (var context = new GenericApplicationContext()) {
+        initialize(context, profile);
+        assertRejected(context, field, password);
+        profile.bindings.remove(variable);
+        IngestionInstallConfiguration.validate(context.getEnvironment());
+        context.getEnvironment().getPropertySources().addFirst(new SimpleCommandLinePropertySource(
+            "--" + field + "=" + value));
+        assertRejected(context, field, password);
+      }
+      settings.remove(field);
+      assertThat(profile.settings.toFile().setWritable(true, true)).isTrue();
+      try (var out = Files.newOutputStream(profile.settings)) {
+        settings.store(out, null);
+      }
+      assertThat(profile.settings.toFile().setReadOnly()).isTrue();
+      try (var context = new GenericApplicationContext()) {
+        initialize(context, profile);
+        assertRejected(context, field, password);
+      }
+    }
+  }
+
+  @Test void authorizationPolicyMustExistAndBeReadOnly() throws Exception {
+    try (var profile = offlineProfile();
+         var context = new GenericApplicationContext()) {
+      initialize(context, profile);
+      IngestionInstallConfiguration.validate(context.getEnvironment());
+      assertThat(profile.policy.toFile().setWritable(true, true)).isTrue();
+      assertRejected(context, "ouf.authorization.bundle-file", password);
+      Files.delete(profile.policy);
+      assertRejected(context, "ouf.authorization.bundle-file", password);
+    }
+  }
+
+  private EmptyStartProfile offlineProfile() throws Exception {
+    return new EmptyStartProfile(directory, "https://gateway.example.invalid",
+        "jdbc:postgresql://db.example.invalid:5432/fixture", "fixture", password);
+  }
+
+  private static void initialize(GenericApplicationContext context, EmptyStartProfile profile) {
+    context.setEnvironment(profile.environment());
+    ConfigurationPropertySources.attach(context.getEnvironment());
+    new ConfigDataApplicationContextInitializer().initialize(context);
+  }
+
+  private static void assertRejected(GenericApplicationContext context, String field, String marker) {
+    assertThatThrownBy(() -> IngestionInstallConfiguration.validate(context.getEnvironment()))
+        .isInstanceOf(BeanInitializationException.class)
+        .hasMessage("ING_INSTALL_BINDINGS_INVALID field=" + field)
+        .hasNoCause().satisfies(error -> assertPrivateTrace(error, marker));
+  }
 
   @Test void onlyExplicitJdbcOptionsAreAllowedAndInvalidEndpointsStayPrivate(CapturedOutput output) throws Exception {
     String database = "jdbc:postgresql://db.example.invalid:5432/fixture";
@@ -196,7 +287,7 @@ class IngestionEmptyStartTest {
               "api_cursor", "api_page", "api_delivery", "api_schema_notice")) {
             assertThat(sql.queryForObject("select count(*) from ouf_ingestion." + table, Integer.class)).isZero();
           }
-          verifyOwnerRead(first, profile, listener);
+          verifyOwnerRead(first, profile, listener, run, false);
           assertThat(requests).isEmpty();
 
           // A separate synthetic, already admitted non-vertical job. No discovery or activation.
@@ -216,7 +307,7 @@ class IngestionEmptyStartTest {
         try (var second = profile.start()) {
           var sql = second.getBean(JdbcTemplate.class);
           verifyBoot(second, sql, db.application, listener);
-          verifyOwnerRead(second, profile, listener);
+          verifyOwnerRead(second, profile, listener, run, true);
           assertThat(sql.queryForList(HISTORY)).isEqualTo(history);
           assertThat(pending(sql)).isEqualTo(pending);
           var repository = second.getBean(DurablePipelineRepository.class);
@@ -354,16 +445,18 @@ class IngestionEmptyStartTest {
         context.getBean(IngestionMetrics.class));
   }
 
-  private static void verifyOwnerRead(ConfigurableApplicationContext app, EmptyStartProfile profile, URI listener)
-      throws Exception {
+  private static void verifyOwnerRead(ConfigurableApplicationContext app, EmptyStartProfile profile, URI listener,
+      UUID run, boolean persisted) throws Exception {
     String scope = GatewayReadReceiptVerifier.SCOPE;
     var now = Instant.now();
     var snapshot = app.getBean(LocalAuthorization.class).currentSnapshot();
     assertThat(snapshot.sha256()).isEqualTo(app.getEnvironment().getRequiredProperty("ouf.authorization.bundle-sha256"));
     assertThat(snapshot.bundle().capabilities()).singleElement()
         .satisfies(capability -> assertThat(capability.capabilityId()).isEqualTo(scope));
+    byte[] body = JSON.writeValueAsBytes(Map.of("sourceId", "fixture-" + run, "limit", 10));
     for (String mismatch : List.of("", "audience", "workload", "issuer")) {
       var claims = receipt();
+      claims.put("bodyHash", hash(body));
       long epoch = Instant.now().getEpochSecond();
       claims.put("iat", epoch);
       claims.put("exp", epoch + 30);
@@ -371,9 +464,19 @@ class IngestionEmptyStartTest {
       var request = HttpRequest.newBuilder(listener.resolve(PATH))
           .header("Content-Type", "application/json").header(GatewayReadReceiptVerifier.HEADER, sign(claims))
           .header("X-Correlation-ID", "corr").header("X-Tool-Attempt-ID", claims.get("attemptId").toString())
-          .header("Idempotency-Key", "idem").POST(HttpRequest.BodyPublishers.ofByteArray(BODY));
+          .header("Idempotency-Key", "idem").POST(HttpRequest.BodyPublishers.ofByteArray(body));
       var result = send(request, mismatch.isEmpty() ? 200 : 401);
-      if (mismatch.isEmpty()) assertThat(JSON.readTree(result).path("authorization").asText()).isEqualTo("AUTHORIZED");
+      if (mismatch.isEmpty()) {
+        var envelope = JSON.readTree(result);
+        assertThat(envelope.path("authorization").asText()).isEqualTo("AUTHORIZED");
+        var items = envelope.path("items");
+        assertThat(items.isArray()).isTrue();
+        assertThat(items.size()).isEqualTo(persisted ? 1 : 0);
+        if (persisted) {
+          assertThat(items.get(0).path("source_ref").asText()).isEqualTo("fixture-" + run);
+          assertThat(items.get(0).path("job_ref").asText()).isEqualTo(run.toString());
+        }
+      }
     }
     var env = app.getEnvironment();
     var decoder = app.getBean(org.springframework.security.oauth2.jwt.JwtDecoder.class);
