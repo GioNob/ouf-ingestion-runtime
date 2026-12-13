@@ -1,7 +1,12 @@
 package it.comune.trieste.ouf.ingestion;
 
-import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.*;
-import static org.assertj.core.api.Assertions.*;
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.JSON;
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.PATH;
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.hash;
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.receipt;
+import static it.comune.trieste.ouf.ingestion.GatewayReadReceiptVerifierTest.sign;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import com.sun.net.httpserver.HttpServer;
