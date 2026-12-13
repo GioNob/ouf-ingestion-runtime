@@ -1,0 +1,323 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.LotVectors.*;
+import static it.comune.trieste.ouf.ingestion.LotRuntime.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class PeriodicAssentTest {
+  private static final Instant NOW=Instant.parse("2026-01-15T09:03:00Z");
+  private static final Clock CLOCK=Clock.fixed(NOW,ZoneOffset.UTC);
+  private static JsonNode data(String name){
+    try(var in=PeriodicAssentTest.class.getResourceAsStream("/periodic-"+name+"-c8.json")){
+      return parse(Objects.requireNonNull(in).readAllBytes());
+    }catch(Exception e){throw new AssertionError(e);}
+  }
+  private final JsonNode fixture=data("assent"),pins=fixture.required("pins");
+  private final PeriodicPreflight p=PeriodicPreflight.of(data("preflight").required("P"));
+  private final JsonNode first=fixture.required("first"),request=first.required("request"),lot=request.required("lot");
+  private ObjectNode pair(JsonNode req){
+    ObjectNode grant=first.required("grant").deepCopy();
+    req.properties().forEach(e->grant.set(e.getKey(),e.getValue().deepCopy()));
+    var result=obj();
+    result.set("grant",grant);
+    result.putObject("command").set("lot",req.required("lot"));
+    return result;
+  }
+
+  @Test void threeSlotsAndBothDecisionsMatchPins(){
+    int index=0;
+    for(String name:List.of("first","second","third")){
+      var req=data("slot").required("slots").required(index++).required("request");
+      var grant=PeriodicAssent.validate(p,req,pair(req),"test.fetch",NOW);
+      check(h(grant).equals(str(pins,name+".grant")));
+      for(String owner:List.of("O","A")){
+        ObjectNode reply=first.required(owner).deepCopy();
+        check(h(reply.put("grantHash",h(grant))).equals(str(pins,name+"."+owner)));
+      }
+      String outcome=h(JSON.getNodeFactory().textNode("outcome-"+index));
+      var head=PeriodicAssent.result(req.required("lot"),outcome);
+      check(h(head).equals(str(pins,name+".result")));
+    }
+    check(h(fixture.required("deny")).equals(str(pins,"deny")));
+  }
+
+  @Test void switchOffAndMissingFetchBindingCannotConsume(@TempDir Path dir){
+    var installation=new MappingInstallation(null,null,dir.toString(),2000000,dir.toString(),dir.toString(),
+        digest(new byte[]{1}),"",str(p.scope(),"tenant"),"reader-i","reader-u",
+        "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
+    check(!installation.periodicEnabled() && installation.next(UUID.randomUUID()).isEmpty());
+    var profile=new PeriodicProfile(str(p.scope(),"tenant"),obj().set(str(p.scope(),"sourceId"),
+        obj().put("typeCode",str(p.scope(),"typeCode")).put("collection","synthetic")
+            .put("bindingRef","gateway://sources/synthetic")).toString());
+    installation.configurePeriodic(profile,null,null,true,true);
+    check(!installation.periodicEnabled() && installation.next(UUID.randomUUID()).isEmpty());
+    rejects(()->installation.authorize(lot,READ));
+  }
+
+  @Test void closedPairRejectsPartialMutatedUninstalledAndIncompleteProfile(){
+    for(String key:List.of("udpInstalled","receiptId","base","attestationRefs","events","sourceCapability")){
+      var partial=pair(request);
+      partial.withObject("/grant").remove(key);
+      rejects(()->PeriodicAssent.validate(p,request,partial,"test.fetch",NOW));
+    }
+    var changed=pair(request);
+    var g=changed.withObject("/grant");
+    g.put("udpInstalled",false);
+    rejects(()->PeriodicAssent.validate(p,request,changed,"test.fetch",NOW));
+    g.put("udpInstalled",true).put("dueAt",NOW.toString());
+    rejects(()->PeriodicAssent.validate(p,request,changed,"test.fetch",NOW));
+    g.set("dueAt",request.required("dueAt"));
+    g.withArray("capabilities").remove(2);
+    rejects(()->PeriodicAssent.validate(p,request,changed,"test.fetch",NOW));
+    rejects(()->PeriodicAssent.validate(p,request,pair(request),"",NOW));
+    rejects(()->PeriodicAssent.validate(p,request,pair(request),"test.fetch",p.expiresAt()));
+    check(!PeriodicProfile.empty().assigned(p.scope()));
+  }
+
+  private MappingAuthority owner(Path dir,MappingDecisions.Reader reader){
+    return new MappingAuthority(dir,new LotJournal(dir,2000000),CLOCK,str(p.scope(),"tenant"),"reader-i","reader-u",reader);
+  }
+  private JsonNode yes(String producer,JsonNode scope){
+    check(scope.equals(p.scope()));
+    return first.required("ONBOARDING".equals(producer)?"O":"A").deepCopy();
+  }
+  private void controls(MappingAuthority owner){
+    for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
+      var projected=first.at("/grant/events/"+producer+"/0");
+      String ref=str(p.scope(),"bundleRef");
+      boolean publish="ONBOARDING".equals(producer);
+      var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
+          .put("operation",publish?"PUBLISH":"MAPPING_READ")
+          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("reader-i").toString())
+          .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
+          .put("version","20000000-0000-4000-8000-000000000001").put("configRevision",1)
+          .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",p.expiresAt().toString());
+      owner.withdrawals.exchange(producer,true,false,wire,str(wire,"eventId"));
+    }
+  }
+
+  @Test void crashBeforeDbRecoversSameProjectionAndRefusesChangedHash(@TempDir Path dir)throws Exception{
+    var a=owner(dir,this::yes);
+    controls(a);
+    var grant=a.project(p,request,pair(request),"test.fetch");
+    var file=dir.resolve(h(p.scope()).substring(7)+".json");
+    var activation=dir.resolve(h(lot).substring(7)+".activation");
+    check(Arrays.equals(canonical(grant),Files.readAllBytes(file)));
+    Files.move(activation,dir.resolve("interrupted"));
+    var restarted=owner(dir,this::yes);
+    check(grant.equals(restarted.project(p,request,restarted.pinned(request).orElseThrow(),"test.fetch")));
+    check(h(restarted.command(activation)).equals(str(request,"commandHash")));
+    check(grant.equals(owner(dir,this::yes).project(p,request,pair(request),"test.fetch")));
+    rejects(()->restarted.installed(lot,grant));
+    var other=pair(request);
+    other.withObject("/grant/listChanges").put("/field","ref:changed");
+    var changed=owner(dir,(producer,scope)->((ObjectNode)yes(producer,scope)).put("grantHash",h(other.required("grant"))));
+    rejects(()->changed.project(p,request,other,"test.fetch"));
+    check(grant.equals(restarted.run(lot,READ)));
+    var next=data("slot").at("/slots/1/request");
+    rejects(()->restarted.project(p,next,pair(next),"test.fetch"));
+    check(Arrays.equals(canonical(grant),Files.readAllBytes(file)));
+  }
+
+  @Test void successorNeedsFinishedJournalAndCannotRegress(@TempDir Path dir){
+    var a=owner(dir,this::yes);
+    controls(a);
+    a.project(p,request,pair(request),"test.fetch");
+    var store=new LotJournal(dir,2000000);
+    var outcome=obj().put("status","COMPLETE").put("handoffCount",0).put("handoffsHash",h(arr()));
+    outcome.set("lot",lot);
+    outcome.put("outcomeHash",h(outcome));
+    var second=data("slot").at("/slots/1/request");
+    var prior=new PeriodicSlot.Checkpoint(PeriodicAssent.id(request,"scopeId"),1,1,
+        PeriodicAssent.id(lot,"lotId"),PeriodicAssent.id(lot,"ingestionRunId"),str(outcome,"outcomeHash"));
+    var next=PeriodicSlot.request(p,PeriodicAssent.id(request,"publicationId"),PeriodicAssent.id(request,"receiptId"),
+        Instant.parse(str(second,"dueAt")),2,prior,prior.base(p.scope()),PeriodicAssent.id(second.required("lot"),"lotId"),
+        PeriodicAssent.id(second.required("lot"),"ingestionRunId"));
+    var nextPair=pair(next);
+    var b=owner(dir,(producer,scope)->((ObjectNode)yes(producer,scope)).put("grantHash",h(nextPair.required("grant"))));
+    String key=LotJournal.partition(lot);
+    store.update(key,s->{
+      s.set("lot",lot);
+      s.set("outcome",outcome);
+      s.put("closed",true).put("periodic",true).put("prefix",0).put("after",0).put("basePage",0);
+      s.putArray("rows");
+      s.putArray("handoffs");
+      s.putArray("pages").addObject().put("prepared",true);
+      s.putObject("checkpoint").put("page",1);
+      for(String target:List.of("onboarding","udp"))s.withObject("/jobs/"+target).put("receipt",target);
+      s.withObject("/jobs/checkpoint").put("receipt",LotRuntime.checkpointProof(s));
+      return null;
+    });
+    rejects(()->b.project(p,next,nextPair,"test.fetch"));
+    store.update(key,s->s.put("finished",true));
+    check(b.project(p,next,nextPair,"test.fetch").equals(nextPair.required("grant")));
+    rejects(()->a.project(p,request,pair(request),"test.fetch"));
+    rejects(()->a.pinned(request));
+    check(h(b.run(next.required("lot"),READ)).equals(h(nextPair.required("grant"))));
+  }
+
+  @Test void gatewayTimeoutPreservesBothKeysAndHasNoImplicitRetry(@TempDir Path dir)throws Exception{
+    for(String scope:List.of("ouf.onboarding.lot-grant.request","ouf.source.api.run-receipt.report"))
+      Files.writeString(dir.resolve(scope),"synthetic");
+    var calls=new ArrayList<java.net.http.HttpRequest>();
+    var gateway=new PublicationGatewayClient(JSON,"https://gateway.invalid",dir.toString(),str(p.scope(),"tenant"),
+        (http,handler)->{
+          calls.add(http);
+          return java.util.concurrent.CompletableFuture.failedFuture(new java.net.http.HttpTimeoutException("synthetic"));
+        });
+    var credentials=new LotCredentials(dir,digest(new byte[]{1}));
+    for(int n=0;n<2;n++){
+      rejects(()->gateway.grant(request,credentials));
+      rejects(()->gateway.receipt(str(p.scope(),"sourceId"),fixture.required("receipt"),credentials));
+    }
+    check(calls.size()==4);
+    for(int i=0;i<4;i++){
+      var http=calls.get(i);
+      check(http.method().equals("POST") && http.uri().getRawQuery()==null);
+      check(http.uri().getPath().endsWith(i%2==0?"/lot-grants":"/run-receipts/"+str(p.scope(),"sourceId")));
+      check(http.headers().firstValue("Idempotency-Key").orElseThrow().equals(h(i%2==0?request:fixture.required("receipt"))));
+    }
+  }
+
+  @Test void splitOwnersMissingInboxAndInFlightVetoDenyEvenAfterRestart(@TempDir Path dir){
+    var good=owner(dir,this::yes);
+    rejects(()->good.project(p,request,pair(request),"test.fetch"));
+    controls(good);
+    var split=owner(dir,(producer,scope)->{
+      var answer=(ObjectNode)yes(producer,scope);
+      if("AUTHORIZATION".equals(producer))answer.put("grantHash",str(pins,"second.grant"));
+      return answer;
+    });
+    rejects(()->split.project(p,request,pair(request),"test.fetch"));
+    var denied=owner(dir,(producer,scope)->"ONBOARDING".equals(producer)?yes(producer,scope):
+        ((ObjectNode)fixture.required("deny").deepCopy()).put("grantHash",str(pins,"first.grant")));
+    var late=owner(dir,(producer,scope)->{
+      if("AUTHORIZATION".equals(producer))rejects(()->denied.project(p,request,pair(request),"test.fetch"));
+      return yes(producer,scope);
+    });
+    rejects(()->late.project(p,request,pair(request),"test.fetch"));
+    rejects(()->owner(dir,this::yes).project(p,request,pair(request),"test.fetch"));
+    check(Files.notExists(dir.resolve(h(lot).substring(7)+".activation")));
+  }
+
+  @Test void promotedResultMustMatchRunSequenceAndOutcome(){
+    var head=first.required("result");
+    var outcome=obj().put("status","COMPLETE").put("outcomeHash",str(head,"outcomeHash"));
+    outcome.set("lot",lot);
+    var grant=first.required("grant");
+    PeriodicAssent.promoted(grant,outcome,head);
+    rejects(()->PeriodicAssent.promoted(grant,outcome,request.required("base")));
+    for(String key:List.of("lotId","ingestionRunId","partitionKey","sequenceNo","outcomeHash","visibleHash"))
+      rejects(()->PeriodicAssent.promoted(grant,outcome,((ObjectNode)head.deepCopy()).put(key,"other")));
+    rejects(()->PeriodicAssent.promoted(grant,outcome,outcome.put("status","BLOCKED")));
+  }
+
+  @Test void firstReceiptHasStableIdentityAfterLostAck(){
+    var expected=fixture.required("receipt");
+    var effects=new HashMap<String,JsonNode>();
+    for(int i=0;i<2;i++){
+      var receipt=PeriodicAssent.receipt(request,str(expected,"confirmedCheckpointRef"));
+      check(receipt.equals(expected) && h(receipt).equals(str(pins,"receipt")));
+      if(effects.putIfAbsent(h(receipt),receipt)==null)continue;
+      var ack=obj().put("positionConfirmed",true).put("runId",str(receipt,"runId"))
+          .put("publicationId",str(receipt,"publicationId"));
+      PeriodicAssent.acknowledged(receipt,ack);
+      rejects(()->PeriodicAssent.acknowledged(receipt,ack.put("runId",str(request,"publicationId"))));
+    }
+    check(effects.size()==1);
+    rejects(()->PeriodicAssent.receipt(data("slot").at("/slots/1/request"),str(expected,"confirmedCheckpointRef")));
+  }
+
+  @Test void statusBeforeRunAndNoInheritedPosition(){
+    var row=new HashMap<String,Object>();
+    row.put("publication_id",str(request,"publicationId"));
+    row.put("publication_ref",str(p.scope(),"bundleRef"));
+    row.put("source_ref",str(p.scope(),"sourceId"));
+    var waiting=OperationalAwarenessService.periodicDecision(row,false);
+    check(!waiting.containsKey("runId") && "SOURCE_API_TIME_ZERO_RUNNING".equals(waiting.get("reasonCode")));
+    row.put("job_ref",str(lot,"ingestionRunId"));
+    row.put("scope_id",str(request,"scopeId"));
+    row.put("page","2");
+    row.put("run_state","SUCCEEDED");
+    row.put("confirmed",true);
+    check(Boolean.TRUE.equals(OperationalAwarenessService.periodicDecision(row,false).get("positionConfirmed")));
+    row.put("confirmed",false);
+    row.put("sequence_no",2L);
+    var pending=OperationalAwarenessService.periodicDecision(row,true);
+    check(!pending.containsKey("confirmedCheckpointRef") && Boolean.FALSE.equals(pending.get("definitive")));
+    row.put("confirmed",true);
+    check("SOURCE_API_DELTA_COMPLETE".equals(OperationalAwarenessService.periodicDecision(row,true).get("workflowState")));
+    row.put("block_code","POSITION_LOST");
+    check(!OperationalAwarenessService.periodicDecision(row,true).containsKey("confirmedCheckpointRef"));
+  }
+
+  @Test void emptyManifestLostAckForEachOwnerAndRepeatedCheckpoint(@TempDir Path directory){
+    var store=new LotJournal(directory,2000000);
+    var nativeLot=fixture("esempi/esito").required("lot");
+    var key=LotJournal.partition(nativeLot);
+    var effects=new HashMap<String,JsonNode>();
+    var commits=new HashSet<String>();
+    var peer=new Owner(){
+      public void authorize(JsonNode l,String capability){check(l.equals(nativeLot));}
+      public MappingPlan verify(JsonNode l){return plan("attesa");}
+      public Page read(JsonNode l,MappingPlan plan,String cursor){
+        return new Page(List.of(),null,true,MappingExchange.position(plan,l));
+      }
+      public LotHandoff.Native metadata(JsonNode l,int i,ObjectNode row,JsonNode c){throw new AssertionError();}
+      public LotQuality.Evidence evidence(JsonNode l){return new LotQuality.Evidence("a","b","c","d","e");}
+      public JsonNode send(String route,JsonNode doc,String id,String file){
+        check(Set.of(UDP,ONBOARDING).contains(route) && id.equals(str(doc,"outcomeHash")));
+        var previous=effects.putIfAbsent(route,doc);
+        if(previous==null)throw new Transient(Duration.ofHours(2));
+        check(doc.equals(previous));
+        return obj().put("receiptRef","receipt:"+route).put("duplicate",true).put("outcomeHash",id);
+      }
+      public JsonNode outcomes(JsonNode l,String after){throw new AssertionError();}
+      public JsonNode conclusions(JsonNode l,String id){throw new AssertionError();}
+      public void checkpoint(JsonNode state,String proof){
+        check(state.required("handoffs").isEmpty() && state.at("/jobs/udp").has("receipt")
+            && state.at("/jobs/onboarding").has("receipt") && proof.equals(LotRuntime.checkpointProof(state)));
+        if(commits.add(proof))throw new Transient(null);
+      }
+    };
+    var disabled=new LotRuntime(store,peer,CLOCK,false,true);
+    rejects(()->disabled.activate(nativeLot));
+    var rt=new LotRuntime(store,peer,LotRecovery.clock(0),true,true);
+    rt.activateAuthorized(nativeLot,true);
+    LotRecovery.drain(rt,key);
+    check(effects.size()==2 && commits.isEmpty() && !store.read(key).has("finished"));
+    LotRecovery.drain(new LotRuntime(store,peer,LotRecovery.clock(3),true,true),key);
+    check(commits.size()==1 && !store.read(key).has("finished"));
+    LotRecovery.drain(new LotRuntime(new LotJournal(directory,2000000),peer,LotRecovery.clock(4),true,true),key);
+    var state=store.read(key);
+    check(state.path("finished").booleanValue() && commits.size()==1 && effects.size()==2);
+    for(String op:List.of("udp","onboarding","checkpoint"))check(state.at("/jobs/"+op+"/attempts").asInt()==2);
+    rejects(()->LotRuntime.checkpointProof(without(state,"jobs")));
+  }
+
+  @Test void missingContributionAndDiscardBlockCommit(@TempDir Path dir){
+    var state=LotRecovery.ready(fixture("esempi/esito").required("lot"),dir);
+    state.put("periodic",true).put("basePage",0);
+    LotRuntime.checkpointProof(state);
+    state.put("basePage",3);
+    rejects(()->LotRuntime.checkpointProof(state));
+    for(var row:state.required("rows"))for(var item:row.required("items")){
+      var part=state.withObject("/jobs/item-"+item.asInt());
+      part.put("occurrenceRef",str(part,"occurrenceRef").replaceFirst("/[0-9]+/","/"+(4+row.path("page").intValue())+"/"));
+    }
+    LotRuntime.checkpointProof(state);
+    var job=state.withObject("/jobs/item-0");
+    job.put("discard",true);
+    rejects(()->LotRuntime.checkpointProof(state));
+    job.remove(List.of("discard","definitive"));
+    rejects(()->LotRuntime.checkpointProof(state));
+  }
+}

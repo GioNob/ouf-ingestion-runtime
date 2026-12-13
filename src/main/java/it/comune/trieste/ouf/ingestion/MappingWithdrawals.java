@@ -152,7 +152,10 @@ final class MappingWithdrawals {
       require(counts.equals(heads));
       require(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
       for(var stream:streams.values())require(stream.lastKey()==stream.size());
-      if(grant!=null)project(grant,streams);
+      if(grant!=null){
+        if(grant.has("dueAt"))require(withdrawals.size()==expected);
+        project(grant,streams);
+      }
       commit.run();
       return null;
     });
@@ -167,6 +170,8 @@ final class MappingWithdrawals {
       for(int i=0;i<events.size();i++){
         var wire=stream.get(i+1L);
         var event=events.get(i);
+        require(owner.equals(str(wire,"producer")) && grant.required("scope").equals(event.required("scope"))
+            && reader.equals(readerOf(wire)) && wire.path("allowed").booleanValue());
         for(String k:List.of("eventId","sequence","tenant","sourceId","effectiveAt"))
           require(wire.required(k).equals(event.required(k)));
         require(wire.required("authorityVersion").equals(event.required("version"))

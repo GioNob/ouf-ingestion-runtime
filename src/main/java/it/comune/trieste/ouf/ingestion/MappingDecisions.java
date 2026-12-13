@@ -46,16 +46,28 @@ final class MappingDecisions {
         journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
         throw invalid();
       }
+      answers.put(owner,answer);
+    }
+    // A changed positive from the first producer must not mask a veto from the second.
+    for(var entry:answers.entrySet()){
+      String owner=entry.getKey();
+      var answer=entry.getValue();
+      long seq=LotFeed.position(answer.required("sequence"));
+      long version=LotFeed.position(answer.required("version"));
       var at=Instant.parse(str(answer,"effectiveAt"));
       var until=Instant.parse(str(answer,"expiresAt"));
       require(!at.isAfter(clock.instant()) && clock.instant().isBefore(until)
           && !until.isAfter(at.plusSeconds(86400)) && !Instant.parse(str(grant,"expiresAt")).isAfter(until));
       var events=grant.required("events").required(owner);
+      if(grant.has("dueAt"))require(str(grant,"expiresAt").equals(str(answer,"expiresAt"))
+          && str(events.required(events.size()-1),"effectiveAt").equals(str(answer,"effectiveAt")));
       require(seq==events.size() && version==LotFeed.position(events.required(events.size()-1).required("version"))
           && at.equals(Instant.parse(str(events.required(events.size()-1),"effectiveAt")))
           && hash.equals(str(answer,"grantHash")));
-      answers.put(owner,answer);
     }
-    for(var answer:answers.values())require(clock.instant().isBefore(Instant.parse(str(answer,"expiresAt"))));
+    var now=clock.instant();
+    for(var answer:answers.values())require(now.isBefore(Instant.parse(str(answer,"expiresAt")))
+        && !now.isBefore(Instant.parse(str(answer,"effectiveAt"))));
+    require(journal.control(scope,s->!s.has("revoked")));
   }
 }

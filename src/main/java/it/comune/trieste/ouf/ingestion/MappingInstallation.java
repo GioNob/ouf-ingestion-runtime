@@ -28,6 +28,73 @@ final class MappingInstallation implements MappingWorker.Installation {
   private PeriodicReservationRepository reservations;
   private MappingServiceIdentity periodicIdentity;
   private boolean periodicEnabled;
+  @Value("${ouf.ingestion.mapping-bundle.fetch-scope:}")
+  private String fetchScope="";
+  @Autowired private PeriodicRunRepository periodicRuns;
+
+  Optional<UUID> next(UUID after){
+    if(!periodicEnabled || !fetchScope.matches("[a-z][a-z0-9.-]+"))return Optional.empty();
+    return periodicRuns.next(periodicProfile,after);
+  }
+
+  PeriodicRunRepository.Slot slot(UUID run){return periodicRuns.read(run);}
+
+  PeriodicPreflight periodicProof(JsonNode scope){
+    require(periodicEnabled && periodicProfile.assigned(scope) && fetchScope.matches("[a-z][a-z0-9.-]+"));
+    var proof=reservations.read(scope,true);
+    checkPeriodicAuthority(proof);
+    return proof;
+  }
+
+  JsonNode install(PeriodicRunRepository.Slot slot){
+    var lot=slot.lot();
+    var proof=periodicProof(lot.required("scope"));
+    require(proof.hash().equals(slot.preflightHash()) && slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
+    var pair=authority.pinned(slot.request()).orElseGet(()->{
+      require("PREFLIGHT".equals(slot.state()));
+      return publications.grant(slot.request(),credentials);
+    });
+    require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
+    var grant=authority.project(proof,slot.request(),pair,fetchScope);
+    var plan=resolve(lot);
+    require(!plan.csv && plan.bundle.at("/model/revision").equals(lot.required("revision")));
+    authority.installed(lot,grant);
+    require(grant.equals(authority.run(lot,LotRuntime.READ)));
+    return grant;
+  }
+
+  void start(JsonNode grant){
+    authority.commit(grant,()->{
+      try{periodicRuns.start(grant);}
+      catch(org.springframework.dao.DataAccessResourceFailureException ambiguous){
+        // A lost reply can only be accepted by reading the same consumed command.
+        periodicRuns.active(grant,false);
+      }
+    });
+  }
+
+  JsonNode head(JsonNode lot){return publications.lotHead(lot.required("scope"),credentials);}
+
+  JsonNode receipt(PeriodicRunRepository.Slot slot,JsonNode grant,String proof){
+    periodicRuns.prove(slot,grant,proof);
+    if(!slot.first())return null;
+    var receipt=PeriodicAssent.receipt(slot.request(),slot.checkpoint());
+    publications.receipt(str(slot.lot().required("scope"),"sourceId"),receipt,credentials);
+    return receipt;
+  }
+
+  void reconcile(JsonNode grant,String proof,String outcome,JsonNode receipt){
+    authority.commit(grant,()->periodicRuns.reconcile(grant,proof,outcome,receipt));
+  }
+
+  private void periodicGrant(JsonNode lot,JsonNode grant,boolean reconciliation){
+    var scope=lot.required("scope");
+    var p=periodicProof(scope);
+    require(grant.has("dueAt") && str(grant,"sourceCapability").equals(fetchScope)
+        && p.hash().equals(slot(PeriodicAssent.id(lot,"ingestionRunId")).preflightHash()));
+    authority.installed(lot,grant);
+    periodicRuns.active(grant,reconciliation);
+  }
 
   MappingInstallation(PublicationGatewayClient publications,ExecutionGatewayClient gateway,
       @Value("${ouf.ingestion.mapping-bundle.directory}") String directory,
@@ -56,7 +123,7 @@ final class MappingInstallation implements MappingWorker.Installation {
     periodicProfile=profile;
     reservations=repository;
     periodicIdentity=identity;
-    periodicEnabled=enabled && vertical && executionEnabled;
+    periodicEnabled=enabled && vertical && executionEnabled && fetchScope.matches("[a-z][a-z0-9.-]+");
   }
 
   boolean periodicEnabled(){return periodicEnabled;}
@@ -73,7 +140,7 @@ final class MappingInstallation implements MappingWorker.Installation {
     authority.preventive(proof);
   }
 
-  private boolean periodicScope(JsonNode scope){
+  boolean periodicScope(JsonNode scope){
     String tenant=str(scope,"tenant"),source=str(scope,"sourceId");
     return periodicProfile.contains(tenant,source)
         || reservations!=null && reservations.reserved(tenant,source,PeriodicPreflight.nativeChecksum(scope));
@@ -88,9 +155,12 @@ final class MappingInstallation implements MappingWorker.Installation {
   }
 
   @Override public void authorize(JsonNode lot,String capability){
-    require(!periodicScope(lot.required("scope")));
+    boolean periodic=periodicScope(lot.required("scope"));
+    if(periodic)require(periodicEnabled);
     var grant=authority.run(lot,capability);
-    if(!LotRuntime.READ.equals(capability))authority.installed(lot,grant);
+    require(periodic==grant.has("dueAt"));
+    if(periodic)periodicGrant(lot,grant,true);
+    else if(!LotRuntime.READ.equals(capability))authority.installed(lot,grant);
   }
   @Override public void verifyHumanGrant(JsonNode lot,String operation,LotRuntime.Renewal renewal){
     var grant=authority.run(lot,LotRuntime.READ).required("recovery");
@@ -135,8 +205,9 @@ final class MappingInstallation implements MappingWorker.Installation {
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private JsonNode get(String path){return publications.mappingDocument(path,credentials,LotRuntime.READ);}
   private MappingPlan resolve(JsonNode lot){
-    require(!periodicScope(lot.required("scope")));
+    var periodic=periodicScope(lot.required("scope"))?periodicProof(lot.required("scope")):null;
     var grant=authority.run(lot,MappingAuthority.EVIDENCE);
+    require(grant.has("dueAt")==(periodic!=null));
     var scope=lot.required("scope");
     String ref=escape(str(scope,"bundleRef"));
     var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
@@ -157,7 +228,13 @@ final class MappingInstallation implements MappingWorker.Installation {
     require(h(candidate).equals(str(grant,"candidateHash")));
     require("datalake.write".equals(str(grant,"lakeCapability")));
     authority.withdrawals.binding(scope,doc);
-    var verified=check(published,mapping,archive,null);
+    if(periodic!=null){
+      require(published.timeZeroReceipt()!=null && published.timeZeroReceipt().toString().equals(str(grant,"receiptId"))
+          && fetchScope.equals(str(grant,"sourceCapability")) && "ENABLED".equals(str(publication,"sourceStatus")));
+      require(!Instant.parse(str(grant,"expiresAt")).isAfter(authority.verifyPeriodicAttestations(doc,periodic)));
+    }
+    var verified=check(published,mapping,archive,periodic);
+    if(periodic!=null)grant.required("listChanges").fieldNames().forEachRemaining(k->require(verified.fields.containsKey(k)));
     require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
     require(grant.equals(authority.run(lot,str(grant,"lakeCapability"))));
     require(grant.path("listChanges").isObject());
@@ -165,7 +242,9 @@ final class MappingInstallation implements MappingWorker.Installation {
       fileProof(verified,grant);
     }else{
       UUID.fromString(str(grant,"scopeId"));
-      require(LotFeed.position(grant.required("snapshotGeneration"))==1 && LotFeed.position(lot.required("sequenceNo"))==1);
+      long generation=LotFeed.position(grant.required("snapshotGeneration"));
+      long sequence=LotFeed.position(lot.required("sequenceNo"));
+      require(periodic==null?generation==1 && sequence==1:generation>0 && sequence>0);
     }
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     authority.verify(doc,grant,published.publicationId());
@@ -272,10 +351,11 @@ final class MappingInstallation implements MappingWorker.Installation {
   }
   @Override public MappingPlan verify(JsonNode lot){return resolve(lot);}
   @Override public LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor){
-    require(plan.execution!=null && !periodicScope(lot.required("scope")));
+    require(plan.execution!=null);
     var grant=authority.run(lot,LotRuntime.READ);
     authority.installed(lot,grant);
     require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
+    if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,credentials);
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
@@ -291,6 +371,7 @@ final class MappingInstallation implements MappingWorker.Installation {
       }
       String scope=str(grant,"lakeCapability");
       require(grant.equals(authority.run(lot,scope)));
+      if(grant.has("dueAt"))periodicGrant(lot,grant,false);
       return gateway.lotRaw(lot,type,object,bytes,key,credentials,scope);
     });
   }

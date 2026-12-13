@@ -51,6 +51,22 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    LotJson.require(query.length<=4096);
    return LotJson.JSON.valueToTree(exchange("/api/internal/v1/udp/lot-head/INGESTION",query,200,65536,credentials,HEAD_SCOPE));
  }
+ private static final String GRANT="ouf.onboarding.lot-grant.request", RECEIPT="ouf.source.api.run-receipt.report";
+
+ com.fasterxml.jackson.databind.JsonNode grant(com.fasterxml.jackson.databind.JsonNode request,LotCredentials credentials){
+   return periodicWrite("/api/internal/v1/onboarding/lot-grants",request,credentials,GRANT);
+ }
+ void receipt(String source,com.fasterxml.jackson.databind.JsonNode body,LotCredentials credentials){
+   LotJson.require(!source.isBlank() && !source.equals(".") && !source.equals("..") && !source.contains("/"));
+   PeriodicAssent.acknowledged(body,periodicWrite("/api/internal/v1/onboarding/source-api/run-receipts/"+escape(source),
+       body,credentials,RECEIPT));
+ }
+ private com.fasterxml.jackson.databind.JsonNode periodicWrite(String path,com.fasterxml.jackson.databind.JsonNode body,
+     LotCredentials credentials,String scope){
+   byte[] bytes=LotJson.canonical(body);
+   LotJson.require(bytes.length<=PeriodicPreflight.MAX_BYTES);
+   return LotJson.JSON.valueToTree(exchange(path,bytes,200,1048576,credentials,scope));
+ }
  private static final int MAX_RESPONSE_BYTES=2*1024*1024;
  private static final int MAX_CONFIGURATION_RESPONSE_BYTES=3*1024*1024;
  private static final int MAX_PUBLICATION_PAGE_SIZE=20;
@@ -196,6 +212,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   try{String token=WorkloadTokenFile.read(credentials==null?tokenFile:credentials.token(gateway,scope));
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
+   boolean writing=GRANT.equals(scope)||RECEIPT.equals(scope);
+   boolean periodic=writing || HEAD_SCOPE.equals(scope) || reads!=null
+       || scope!=null && scope.endsWith(".ingestion-decision.read");
+   if(writing)builder.header("Idempotency-Key",LotJson.digest((byte[])body));
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var pending=transport.send(builder.build(),info->info.statusCode()==expected?new BoundedBody(maxResponseBytes):batch && info.statusCode()==413?new BoundedBody(8192):HttpResponse.BodySubscribers.replacing(new byte[0]));HttpResponse<byte[]> response;
    try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
@@ -208,7 +228,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean retry=(reads==null?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
+   boolean retry=(!periodic?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
@@ -220,13 +240,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(status!=expected){
     var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-    if(retry && reads!=null && response.headers().firstValue("Retry-After").isPresent()){
+    if(retry && periodic && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }
     throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_GATEWAY_"+status,type,wait);
    }
-   if(HEAD_SCOPE.equals(scope))PeriodicPreflight.parseObject(response.body());
+   if(periodic && credentials!=null)PeriodicPreflight.parseObject(response.body());
    if(batch){
     try{
      Map<String,Object> decoded=json.readerFor(Map.class)

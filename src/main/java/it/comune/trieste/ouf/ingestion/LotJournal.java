@@ -127,8 +127,12 @@ final class LotJournal {
   private void write(Path target,ObjectNode value)throws IOException{
     byte[] data=canonical(value.deepCopy().put("checksum",h(value)));
     require(data.length<=limit);
+    publish(target,data);
+  }
+  static void publish(Path target,byte[] data)throws IOException{
+    var directory=target.getParent();
     var pending=target.resolveSibling(target.getFileName()+".pending");
-    try(var file=FileChannel.open(pending,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE)){
+    try(var file=FileChannel.open(pending,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)){
       var buffer=ByteBuffer.wrap(data);
       while(buffer.hasRemaining())file.write(buffer);
       file.force(true);

@@ -39,7 +39,7 @@ final class LotFeed {
         require(UUID.fromString(uuid).toString().equalsIgnoreCase(uuid));
       }
       Integer i=indices.get(id);
-      if(i==null)continue;
+      if(i==null){require(!state.path("periodic").booleanValue());continue;}
       var msg=state.path("handoffs").get(i);
       var identity=msg.at("/payload/sourceIdentity");
       require(id.equals(msg.at("/payload/handoffId").textValue()) && object.equals(str(identity,"sourceObjectId"))
@@ -139,7 +139,9 @@ final class LotFeed {
         && str(identity,"sourceRevision").equals(str(decision,"sourceRevision"))
         && OUTCOMES.contains(str(decision,"outcome")) && p>0 && p<=position(state.required("after")));
     var page=state.required("pages").required(row.required("page").intValue());
-    var ref="api-page:"+str(page.at("/position/snapshot"),"scopeId")+"/"+(row.path("page").intValue()+1)+"/"+row.path("offset").intValue();
+    long base=state.path("periodic").booleanValue()?position(state.required("basePage")):0;
+    long absolute=Math.addExact(base,position(row.required("page"))+1);
+    var ref="api-page:"+str(page.at("/position/snapshot"),"scopeId")+"/"+absolute+"/"+row.path("offset").intValue();
     var raw=Base64.getDecoder().decode(str(row,"raw"));
     require(digest(raw).equals(str(row,"rawHash")) && ref.equals(str(job,"occurrenceRef"))
         && VerticalSourceAdapter.itemDigest(LotSource.tree(raw)).equals(str(payload.required("apiObservation"),"itemSha256")));

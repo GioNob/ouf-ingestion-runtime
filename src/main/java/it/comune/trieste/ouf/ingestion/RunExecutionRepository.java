@@ -29,9 +29,13 @@ public class RunExecutionRepository {
         """).param("checksum",snapshot.checksum()).param("tenant",periodicProfile.tenant())
         .param("sources",periodicProfile.assignments()).param("run",run).query(Boolean.class).single();
   }
-  // This lane can only take an already activated first snapshot. Never create or reactivate a run here.
+  // Only an already activated snapshot may acquire these leases.
   Claim claimLot(UUID run,String partition,String worker,ExecutionBundle bundle){
-    RunStateRepository.enableTimeZeroWorker(sql);
+    return claimLot(run,partition,worker,bundle,false);
+  }
+  Claim claimLot(UUID run,String partition,String worker,ExecutionBundle bundle,boolean periodic){
+    if(periodic)PeriodicScheduleRepository.enableWorker(sql);
+    else RunStateRepository.enableTimeZeroWorker(sql);
     String pressure=sql.sql("select ouf_ingestion.refresh_pressure_state()").query(String.class).single();
     if(Set.of("HARD_PRESSURE","RECOVERY").contains(pressure))throw new LotRuntime.Transient(null);
     return sql.sql("""
@@ -40,7 +44,7 @@ public class RunExecutionRepository {
         from ouf_ingestion.ing_run r
         where p.run_id=r.run_id and r.run_id=:r and p.partition_key=:pk and %s
           and r.phase='FULL_SNAPSHOT' and r.bundle_checksum=:checksum and r.source_id=:source
-          and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
+          and ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)=:periodic
           and (p.lease_until is null or p.lease_until<=clock_timestamp())
           and p.retry_at is null and p.retry_started_at is null and not %s
           and not exists(select 1 from ouf_ingestion.source_health sh where sh.source_id=r.source_id
@@ -49,7 +53,7 @@ public class RunExecutionRepository {
             and other.partition_key<>:pk)
         returning p.lease_generation
         """.formatted(ACQUISITION_LANE,PENDING_LAKE_WRITE))
-        .param("w",worker).param("r",run).param("pk",partition).param("checksum",bundle.checksum())
+        .param("periodic",periodic).param("w",worker).param("r",run).param("pk",partition).param("checksum",bundle.checksum())
         .param("source",bundle.sourceId()).query((rs,n)->new Claim(run,partition,Map.of(),rs.getLong(1),worker))
         .optional().orElseThrow(()->new IllegalStateException("ING_PARTITION_UNAVAILABLE"));
   }
@@ -188,13 +192,29 @@ public class RunExecutionRepository {
       sql.sql("update ouf_ingestion.run_recovery_session set state='EXHAUSTED' where run_id=:r and state='ACTIVE'").param("r",c.runId()).update();
     if("ING_RECOVERY_BUDGET_EXHAUSTED".equals(code))RunRecoveryBudget.exhausted(sql,c.runId());owned(c,"update ouf_ingestion.ing_partition set state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='PAUSED',failure_code=:c,updated_at=transaction_timestamp() where run_id=:r and state='RUNNING'").param("c",safe(code)).param("r",c.runId()).update();}
   @Transactional public void inputExhausted(Claim c){owned(c,"update ouf_ingestion.ing_partition set state='DRAINING',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='DRAINING',updated_at=transaction_timestamp() where run_id=:r and state='RUNNING' and not exists(select 1 from ouf_ingestion.ing_partition where run_id=:r and state<>'DRAINING')").param("r",c.runId()).update();}
-  @Transactional public int completeDrained(){sql.sql("update ouf_ingestion.ing_partition p set state='SUCCEEDED' where p.state='DRAINING' and exists(select 1 from ouf_ingestion.ing_run r where r.run_id=p.run_id and r.state in ('DRAINING','VERTICAL_DRAINING')) and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.partition_key=p.partition_key and h.state<>'ACKED') and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id and d.receipt_ref is null)").update();int completed=sql.sql("update ouf_ingestion.ing_run r set state=case when exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and not q.blocking) or exists(select 1 from ouf_ingestion.runtime_issue i where i.run_id=r.run_id and i.severity='WARNING' and i.status='OPEN') then 'COMPLETED_WITH_WARNINGS' else 'SUCCEEDED' end,updated_at=transaction_timestamp() where r.state in ('DRAINING','VERTICAL_DRAINING') and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED') and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))").update();
+  // Inside commitLot only, with the checkpoint and both leases fenced in the same transaction.
+  void completePeriodic(Claim c){
+    LotJson.require(sql.sql("""
+        update ouf_ingestion.ing_partition p set state='SUCCEEDED'
+        where p.run_id=:run and p.partition_key=:pk and p.state='DRAINING' and p.lease_generation=:generation
+          and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.state<>'ACKED')
+          and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id and d.receipt_ref is null)
+        """).param("run",c.runId()).param("pk",c.partitionKey()).param("generation",c.generation()).update()==1);
+    LotJson.require(sql.sql("""
+        update ouf_ingestion.ing_run r set state='SUCCEEDED',updated_at=clock_timestamp()
+        where r.run_id=:run and r.state='DRAINING'
+          and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED')
+          and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking
+            and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))
+        """).param("run",c.runId()).update()==1);
+  }
+  @Transactional public int completeDrained(){sql.sql("update ouf_ingestion.ing_partition p set state='SUCCEEDED' where p.state='DRAINING' and exists(select 1 from ouf_ingestion.ing_run r where r.run_id=p.run_id and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum) and r.state in ('DRAINING','VERTICAL_DRAINING')) and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.partition_key=p.partition_key and h.state<>'ACKED') and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id and d.receipt_ref is null)").update();int completed=sql.sql("update ouf_ingestion.ing_run r set state=case when exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and not q.blocking) or exists(select 1 from ouf_ingestion.runtime_issue i where i.run_id=r.run_id and i.severity='WARNING' and i.status='OPEN') then 'COMPLETED_WITH_WARNINGS' else 'SUCCEEDED' end,updated_at=transaction_timestamp() where r.state in ('DRAINING','VERTICAL_DRAINING') and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum) and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state<>'SUCCEEDED') and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and q.blocking and q.lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING'))").update();
     sql.sql("update ouf_ingestion.run_recovery_session s set state='COMPLETED' from ouf_ingestion.ing_run r where s.run_id=r.run_id and s.state='ACTIVE' and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')").update();
     sql.sql("update ouf_ingestion.runtime_issue i set status='RESOLVED',resolution_reason='RECOVERY_COMPLETED',resolved_at=clock_timestamp(),lock_version=lock_version+1 from ouf_ingestion.ing_run r where i.run_id=r.run_id and i.issue_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED') and i.status='OPEN' and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')").update();
     sql.sql("""
       with finished as (
         update ouf_ingestion.api_time_zero z set completed_at=clock_timestamp()
-        from ouf_ingestion.ing_run r where z.run_id=r.run_id and z.completed_at is null and z.checkpoint_ref is not null
+        from ouf_ingestion.ing_run r where z.run_id=r.run_id and z.periodic_t0 is null and z.completed_at is null and z.checkpoint_ref is not null
           and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
         returning r.schedule_id,z.publication_id,z.tenant_id,z.periodic_t0
       )

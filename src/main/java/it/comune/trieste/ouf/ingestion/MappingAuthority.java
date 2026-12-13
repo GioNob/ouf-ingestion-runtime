@@ -91,16 +91,88 @@ final class MappingAuthority {
     });
     require(observed==expected);
   }
+  Optional<JsonNode> pinned(JsonNode request){
+    var lot=request.required("lot");
+    var scope=lot.required("scope");
+    return journal.control(scope,state->{
+      require(!state.has("revoked"));
+      var pin=state.path("lotGrants").path(h(lot));
+      if(pin.isMissingNode())return Optional.empty();
+      require(h(request).equals(str(pin,"request")) && h(lot).equals(str(state,"activeLot")));
+      var archive=directory.resolve(h(lot).substring(7)+".grant");
+      if(Files.notExists(archive))return Optional.empty();
+      var grant=load(archive);
+      require(h(grant).equals(str(pin,"grant")));
+      var pair=obj();
+      pair.set("grant",grant);
+      pair.putObject("command").set("lot",lot);
+      return Optional.of(pair);
+    });
+  }
+
+  // Pin H durably before either file. Recovery can only finish this same pair.
+  JsonNode project(PeriodicPreflight preflight,JsonNode request,JsonNode pair,String fetchScope){
+    preventive(preflight);
+    var grant=PeriodicAssent.validate(preflight,request,pair,fetchScope,clock.instant());
+    var lot=request.required("lot");
+    var scope=preflight.scope();
+    var previous=journal.read(LotJournal.partition(lot));
+    require(!previous.has("lot") || !h(lot).equals(h(previous.required("lot"))));
+    if(LotFeed.position(lot.required("sequenceNo"))>1){
+      var base=request.required("base");
+      require(previous.path("finished").booleanValue() && !previous.has("revoked")
+          && checkpointMatches(previous,base));
+    }else require(previous.isEmpty());
+    verified(scope,grant,request);
+    journal.control(scope,state->{
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
+          && clock.instant().isBefore(preflight.expiresAt()));
+      withdrawals.fenced(grant,()->{
+        var target=directory.resolve(h(scope).substring(7)+".json");
+        var activation=directory.resolve(h(lot).substring(7)+".activation");
+        var archive=directory.resolve(h(lot).substring(7)+".grant");
+        try{
+          if(Files.notExists(archive))LotJournal.publish(archive,canonical(grant));
+          require(h(load(archive)).equals(h(grant)));
+          if(!Files.notExists(target)){
+            String existing=h(load(target));
+            require(existing.equals(h(grant)) || existing.equals(state.path("priorGrant").textValue()));
+          }
+          if(!Files.notExists(activation))require(h(load(activation)).equals(str(request,"commandHash")));
+          LotJournal.publish(target,canonical(grant));
+          require(h(load(target)).equals(h(grant)));
+          if(Files.notExists(activation))LotJournal.publish(activation,canonical(pair.required("command")));
+          require(h(command(activation)).equals(str(request,"commandHash")));
+        }catch(IOException unavailable){throw new IllegalStateException("ING_PERIODIC_PROJECTION_UNAVAILABLE");}
+      });
+      return null;
+    });
+    return grant;
+  }
+
+  private static boolean checkpointMatches(JsonNode previous,JsonNode base){
+    return h(PeriodicAssent.result(previous.required("lot"),str(previous.required("outcome"),"outcomeHash"))).equals(h(base))
+        && LotRuntime.checkpointProof(previous).equals(str(previous.at("/jobs/checkpoint"),"receipt"));
+  }
+
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));
+    if(grant.has("dueAt")){
+      String stem=h(grant.required("lot")).substring(7);
+      require(h(load(directory.resolve(stem+".grant"))).equals(h(grant))
+          && h(command(directory.resolve(stem+".activation"))).equals(str(grant,"commandHash")));
+    }
+    return verified(scope,grant,null);
+  }
+  private JsonNode verified(JsonNode scope,JsonNode grant,JsonNode request){
     require(scope.equals(grant.required("scope")));
     exactFields(grant.required("events"),"ONBOARDING","AUTHORIZATION");
     var keys=Set.of("scope","expiresAt","newPractice","policyVerified","historyVerified","reserved","generation",
         "bundleHash","candidateHash","evidenceHash","attestationExpiresAt","onboardingClient","gatewayCertificateSha256",
         "events","withdrawalSequence","publicationId","attestationRefs","udpInstalled","lot","capabilities","sourceCapability",
         "lakeCapability","listChanges","scopeId","snapshotGeneration","reviewLots","reviewFields","recovery","fileProof",
-        "commandHash");
+        "commandHash","receiptId","base","dueAt");
     grant.fieldNames().forEachRemaining(k->require(keys.contains(k)));
     long sourceSequence=LotFeed.position(grant.required("withdrawalSequence"));
     withdrawals.check(scope,sourceSequence);
@@ -141,7 +213,24 @@ final class MappingAuthority {
         }
       }
       String hash=h(grant);
-      require(progressed || !state.has("grantHash") || hash.equals(str(state,"grantHash")));
+      if(grant.has("dueAt")){
+        var lot=grant.required("lot");
+        String lotHash=h(lot);
+        if(!lotHash.equals(state.path("activeLot").textValue())){
+          require(request!=null && !state.withObject("/lotGrants").has(lotHash));
+          long sequence=LotFeed.position(lot.required("sequenceNo"));
+          require(sequence==state.path("activeSequence").asLong()+1);
+          if(sequence>1){
+            require(str(request.required("base"),"lotId").equals(str(state,"activeLotId")));
+            state.put("priorGrant",str(state,"grantHash"));
+          }else require(!state.has("grantHash"));
+          state.put("activeLot",lotHash).put("activeSequence",sequence).put("activeLotId",str(lot,"lotId"));
+          state.withObject("/lotGrants").putObject(lotHash).put("grant",hash).put("request",h(request));
+        }
+        var pin=state.required("lotGrants").required(lotHash);
+        require(hash.equals(str(pin,"grant")) && (request==null || h(request).equals(str(pin,"request"))));
+      }else require(!state.has("activeLot") && !grant.has("receiptId") && !grant.has("base")
+          && (progressed || !state.has("grantHash") || hash.equals(str(state,"grantHash"))));
       state.put("grantHash",hash);
       return state.has("revoked")?null:grant;
     });
@@ -159,7 +248,7 @@ final class MappingAuthority {
   JsonNode run(JsonNode lot,String capability){
     var g=valid(lot.required("scope"));
     // Both live producers attest H(grant), including U's installation state and these exact bindings.
-    require(g.path("udpInstalled").booleanValue() && lot.equals(g.required("lot"))
+    require(g.path("udpInstalled").booleanValue() && h(lot).equals(h(g.required("lot")))
         && !uuid(g,"publicationId").equals(new UUID(0,0).toString())
         && str(g.required("attestationRefs"),"INGESTION_RUNTIME").equals("ingestion:"+str(g,"candidateHash").substring(7))
         && !str(g.required("attestationRefs"),"UDP").equals(str(g.required("attestationRefs"),"INGESTION_RUNTIME"))
@@ -273,7 +362,8 @@ final class MappingAuthority {
   }
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
-    verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
+    var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
+    if(grant.has("dueAt"))require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
   }
   Instant verifyPeriodicAttestations(JsonNode doc,PeriodicPreflight preflight){
     var refs=obj();
