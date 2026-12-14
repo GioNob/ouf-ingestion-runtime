@@ -3,8 +3,13 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.IngestionReadinessHealthIndicator.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +40,17 @@ class IngestionReadinessHistoryTest {
     var health = historyHealth(170000, rows);
     assertThat(health.getStatus()).isEqualTo(Status.DOWN);
     assertThat(health.getDetails()).containsOnlyKeys("reason").containsEntry("reason", "ING_SCHEMA_COMPATIBILITY_FAILED");
+  }
+
+  @Test void releaseCoversEveryVersionedSqlScriptInFlywayOrder() throws IOException {
+    try (var files = Files.list(Path.of("src/main/resources/db/migration"))) {
+      var scripts = files.map(path -> path.getFileName().toString())
+          .filter(name -> name.startsWith("V") && name.endsWith(".sql"))
+          .sorted(Comparator.comparing(name -> MigrationVersion.fromVersion(name.substring(1, name.indexOf("__")))))
+          .toList();
+      assertThat(scripts).isNotEmpty();
+      assertThat(EXPECTED).extracting(Migration::script).containsExactlyElementsOf(scripts);
+    }
   }
 
   @Test void exactHistoryWithOrWithoutSchemaMarker() {

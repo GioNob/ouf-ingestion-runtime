@@ -1,11 +1,18 @@
 package it.comune.trieste.ouf.ingestion;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.*;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
 import javax.sql.DataSource;
 import org.flywaydb.core.api.MigrationVersion;
 import org.springframework.boot.health.contributor.*;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.stereotype.Component;
 
 /** Compatibility observation only: no migrate, repair, schema creation or application writes. */
@@ -19,37 +26,42 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
   }
   private static final int MAX_FUTURE_MIGRATIONS = 16;
   private static final Pattern NUMERIC_VERSION = Pattern.compile("[0-9]+(?:[._][0-9]+)*");
-  // Release-owned SQL resource contract. CI compares every checksum with native Flyway.
-  static final List<Migration> EXPECTED=List.of(
-      new Migration("1","V1__ingestion_runtime_core.sql",28809713),
-      new Migration("2","V2__durable_ack_and_replay.sql",-1190230229),
-      new Migration("3","V3__trusted_operations.sql",1677862093),
-      new Migration("4","V4__scheduler_and_source_health.sql",960152441),
-      new Migration("5","V5__replay_execution_lifecycle.sql",-2033393121),
-      new Migration("6","V6__protected_operational_log.sql",-2023917644),
-      new Migration("7","V7__execution_worker_and_snapshot.sql",-848911848),
-      new Migration("8","V8__schema_surveillance.sql",-61585214),
-      new Migration("9","V9__runtime_issue_governance.sql",-1413097987),
-      new Migration("10","V10__quarantine_lifecycle.sql",1627974653),
-      new Migration("11","V11__classified_source_resilience.sql",-1835304128),
-      new Migration("12","V12__governed_lifecycle_and_historical_replay.sql",-1198212964),
-      new Migration("13","V13__pressure_admission_retry_budget.sql",1850262212),
-      new Migration("14","V14__published_activation_schedule.sql",-1324686996),
-      new Migration("15","V15__human_recovery_sessions.sql",-1837994869),
-      new Migration("16","V16__incident_observation_time.sql",-405299983),
-      new Migration("17","V17__incident_publication_and_cursor.sql",-1241321010),
-      new Migration("18","V18__incident_publication_bookmarks.sql",1281376280),
-      new Migration("21","V21__repeatable_managed_publication.sql",-1354813991),
-      new Migration("22","V22__lake_reconciliation.sql",-1453192261),
-      new Migration("23","V23__human_decision_pause_time.sql",-334574814),
-      new Migration("24","V24__isolate_row_handoff_delivery.sql",-1307696493),
-      new Migration("25","V25__fence_row_acquisition_on_rollback.sql",1611290604),
-      new Migration("26","V26__vertical_cursor.sql",1315531867),
-      new Migration("27","V27__vertical_page_geometry.sql",1561962495),
-      new Migration("28","V28__vertical_time_zero.sql",-1986767280),
-      new Migration("29","V29__vertical_delta_rev4.sql",-1394413772),
-      new Migration("30","V30__vertical_schema_change.sql",1051341237),
-      new Migration("31","V31__periodic_publication_reservation.sql",1715731211));
+  // Only the SQL shipped by this release defines the prefix, never the database or extra Flyway locations.
+  static final List<Migration> EXPECTED = releaseMigrations();
+
+  private static List<Migration> releaseMigrations() {
+    var migrations = new TreeMap<MigrationVersion, Migration>();
+    var resolver = new PathMatchingResourcePatternResolver(IngestionReadinessHealthIndicator.class.getClassLoader());
+    try {
+      for (Resource resource : resolver.getResources("classpath:db/migration/V*.sql")) {
+        String script = resource.getFilename();
+        int separator = script.indexOf("__");
+        if (separator <= 1 || !NUMERIC_VERSION.matcher(script.substring(1, separator)).matches()) return List.of();
+        var version = MigrationVersion.fromVersion(script.substring(1, separator));
+        var migration = new Migration(version.getVersion(), script, checksum(resource));
+        if (migrations.putIfAbsent(version, migration) != null) return List.of();
+      }
+      return List.copyOf(migrations.values());
+    } catch (IOException unreadable) {
+      // Never accept a partial release as a shorter prefix with a compatible future tail.
+      return List.of();
+    }
+  }
+
+  // Flyway versioned SQL uses CRC32 over UTF-8 lines without the initial BOM or line endings.
+  private static int checksum(Resource resource) throws IOException {
+    CRC32 crc = new CRC32();
+    try (var reader = new BufferedReader(new InputStreamReader(resource.getInputStream(), StandardCharsets.UTF_8))) {
+      String line = reader.readLine();
+      if (line != null && line.startsWith("\uFEFF")) line = line.substring(1);
+      while (line != null) {
+        crc.update(line.getBytes(StandardCharsets.UTF_8));
+        line = reader.readLine();
+      }
+    }
+    return (int) crc.getValue();
+  }
+
   private final DataSource source;
   public IngestionReadinessHealthIndicator(DataSource source){this.source=source;}
 
@@ -86,6 +98,7 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
   }
 
   static Health historyHealth(int postgres, List<HistoryRow> history) {
+    if (EXPECTED.isEmpty()) return incompatible();
     int start = !history.isEmpty() && history.getFirst().isSchemaMarker() ? 1 : 0;
     int sqlCount = history.size() - start;
     int futureCount = sqlCount - EXPECTED.size();
