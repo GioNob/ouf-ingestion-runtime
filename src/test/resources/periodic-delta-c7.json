@@ -1,0 +1,21 @@
+{
+  "normalized": [
+    ["synthetic-1",2,[["/sigla",[],"M01"],["/tono",[],"urn:fixture:toni:blu"],["/codice",[],"E01"],["/nome",[],"Alfa aggiornata"]]],
+    ["synthetic-3",1,[["/sigla",[],"M03"],["/tono",[],"urn:fixture:toni:blu"],["/codice",[],"E03"],["/nome",[],"Gamma"]]]
+  ],
+  "rows": [
+    ["synthetic-1",2,"sha256:382fd1cb7f084b35504f8edab60541fcb5aa034c2f9bc8586a61dc14b59b25de"],
+    ["synthetic-3",1,"sha256:58e36d189c26a67b209476a33130bf3d665eb42ab20bc9bbb36f066419cdad7f"]
+  ],
+  "tombstones": [
+    ["synthetic-2",2]
+  ],
+  "coverage": [
+    ["synthetic-1",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+    ["synthetic-2",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+    ["synthetic-3",1,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]]
+  ],
+  "rowsHash": "sha256:b5d412ed7627bc52b553fcfc11079752448094c728e675b281b0b24987cbe175",
+  "tombstonesHash": "sha256:dffd33443d79103e6147d986423eb833a25b143aff0567dce420eea5a37f19e8",
+  "coverageHash": "sha256:12653a7f789382de03c0c987db84c86892241bccfac5c6412f7a1213f2acab58"
+}
