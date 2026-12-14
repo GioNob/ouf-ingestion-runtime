@@ -1,0 +1,606 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.PeriodicAssent.id;
+import static it.comune.trieste.ouf.ingestion.PeriodicPeers.Cut.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.BooleanSupplier;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.*;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** Mandatory in the standard suite. The return drill uses the same class on a populated V30 database. */
+@SpringBootTest
+class PeriodicWorkersPostgresTest {
+  @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
+  @Autowired JdbcClient db;
+  @Autowired TransactionTemplate tx;
+  @Autowired PeriodicReservationRepository reservations;
+  @Autowired PeriodicScheduleRepository schedules;
+  @Autowired PeriodicRunRepository runs;
+  @Autowired ActivationRepository legacy;
+  private Path dir;
+  private PeriodicPeers peers;
+  private UUID schedule;
+  private int commits;
+  private final List<JsonNode> requests=new ArrayList<>();
+  private final Clock clock=new Clock(){
+    public Instant instant(){return now;}
+    public ZoneId getZone(){return ZoneOffset.UTC;}
+    public Clock withZone(ZoneId zone){return Clock.fixed(now,zone);}
+  };
+  private Instant now=Instant.now();
+
+  private final class Replica {
+    final ActivationLoop loop;
+    final MappingInstallation installation;
+    final MappingWorker worker;
+    final PeriodicSlotRepository slots;
+    final VerticalCursorRepository cursors;
+    PeriodicSlotRepository.Attempt attempt;
+    VerticalCursorRepository.Lease lease;
+    Runnable afterClaim=()->{};
+
+    Replica(boolean enabled,String fetch){
+      var gateway=peers.gateway();
+      var execution=peers.execution();
+      var p=peers.proof.body();
+      var identity=new MappingServiceIdentity(null,str(p,"onboardingClient"),"synthetic-auth",
+          str(p,"gatewayCertificateSha256"),peers.tenant);
+      String root=dir.toString();
+      installation=new MappingInstallation(gateway,execution,root,2000000,root,root,digest(new byte[]{1}),"",
+          peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
+          "/api/internal/v1/authorization/ingestion-decision",true){
+        @Override public MappingPlan verify(JsonNode lot){
+          peers.interrupt(GRANT); // project() already returned, SQL start has not run
+          return super.verify(lot);
+        }
+      };
+      installation.configurePeriodic(peers.profile,reservations,identity,runs,fetch,enabled,true,true);
+      var provider=new ObjectProvider<MappingInstallation>(){
+        @Override public MappingInstallation getObject(){return installation;}
+        @Override public MappingInstallation getIfAvailable(){return installation;}
+      };
+      var state=new RunStateRepository(db,JSON);
+      state.configurePeriodic(peers.profile,enabled,true,true,true,true,true,true);
+      slots=new PeriodicSlotRepository(db,state,JSON){
+        @Override public Optional<Attempt> claim(String owner){
+          var claimed=tx.execute(status->super.claim(owner));
+          claimed.ifPresent(a->{attempt=a;afterClaim.run();});
+          return claimed;
+        }
+        @Override public Instant renew(Attempt a,PeriodicPreflight p){
+          return tx.execute(status->super.renew(a,p));
+        }
+        @Override public UUID prepare(Attempt a,PeriodicPreflight p,PublicationGatewayClient.VerifiedSlot v){
+          return tx.execute(status->super.prepare(a,p,v));
+        }
+        @Override public void failed(Attempt a,RuntimeException failure){
+          tx.executeWithoutResult(status->super.failed(a,failure));
+        }
+      };
+      // The unscoped v1 scheduler must not dispatch other tests' sources from this shared database.
+      var coordinator=new RunCoordinator(state,gateway,gateway){
+        @Override public Optional<UUID> dispatchOne(String owner){return Optional.empty();}
+      };
+      loop=new ActivationLoop(gateway,legacy,coordinator);
+      loop.configurePeriodic(new PeriodicActivation(peers.profile,reservations,schedules,provider));
+      loop.configureSlots(new PeriodicSlotDispatcher(peers.profile,reservations,slots,gateway,provider));
+      cursors=new VerticalCursorRepository(db,null,null,JSON,new RunExecutionRepository(db,JSON)){
+        @Override public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String owner,Lease prior){
+          lease=tx.execute(status->super.claimLot(lot,grant,bundle,owner,prior));
+          return lease;
+        }
+        @Override public void commitLot(JsonNode journal,JsonNode grant,ExecutionBundle bundle,String hash,Lease current){
+          tx.executeWithoutResult(status->super.commitLot(journal,grant,bundle,hash,current));
+          commits++;
+          peers.interrupt(COMMIT);
+        }
+      };
+      worker=new MappingWorker(installation,execution,cursors,true,clock);
+    }
+  }
+
+  private Replica restart(){return new Replica(true,"test.fetch");}
+  private int count(String sql){
+    return db.sql(sql).param("s",peers.source).query(Integer.class).single();
+  }
+  private int runsCount(){return count("select count(*) from ouf_ingestion.ing_run where source_id=:s");}
+  private int checkpoints(){
+    return count("""
+        select count(*) from ouf_ingestion.checkpoint_history join ouf_ingestion.ing_run using(run_id)
+        where source_id=:s
+        """);
+  }
+
+  @Test @Timeout(300)
+  void publicationRaceRestartsAndVeto(@TempDir Path temporary) throws Exception {
+    assertEquals(17,db.sql("select current_setting('server_version_num')::int/10000").query(Integer.class).single());
+    assertEquals(3,db.sql("""
+        select count(*) from ouf_ingestion.flyway_schema_history where success and version in ('30','31','32')
+        """).query(Integer.class).single());
+    String retained=System.getProperty("ouf.test.periodic-journal");
+    if(retained!=null){
+      assertEquals("synthetic",System.getenv("OUF_LOT_RETURN_FIXTURE"));
+      dir=Files.createDirectory(Path.of(retained));
+    }else dir=temporary;
+    peers=new PeriodicPeers(dir);
+    var first=restart();
+    peers.publish(first.installation);
+    for(var off:List.of(new Replica(false,"test.fetch"),new Replica(true,""))){
+      assertFalse(off.installation.periodicEnabled());
+      assertThrows(IllegalArgumentException.class,()->off.installation.receive(peers.proof));
+      off.loop.tick();
+      off.worker.poll();
+      assertNull(off.attempt);
+      assertEquals(0,runsCount());
+      assertTrue(peers.grants.isEmpty() && peers.pages.isEmpty());
+    }
+    int limit=db.sql("select global_running_limit from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'")
+        .query(Integer.class).single();
+    try {
+      // Other standard tests can leave a one-source cap and unrelated active runs.
+      capacity(128);
+      claimRace(first);
+      for(int generation=1;generation<=3;generation++){
+        if(generation>1){
+          awaitDue();
+          restart().loop.tick();
+        }
+        assertEquals(generation,runsCount());
+        var request=restart().slots.pending(schedule).orElseThrow();
+        assertEquals(generation,request.path("snapshotGeneration").asInt());
+        assertEquals(generation,request.at("/lot/sequenceNo").asInt());
+        assertEquals(peers.head,request.required("base"));
+        requests.add(request);
+        consume(request,generation);
+        audit(generation);
+      }
+      assertThrows(IllegalArgumentException.class,()->reservations.predecessorChecksums(""));
+      awaitDue();
+      veto();
+      audit(3);
+      assertEquals(3,commits);
+      assertEquals(2,peers.receiptCalls);
+      assertTrue(peers.discoveries>=7);
+      assertTrue(reservations.predecessorChecksums("").contains(peers.proof.checksum()));
+      for(var request:requests)reportSlot(request);
+      if(retained!=null)returnProbes(temporary);
+    } finally {
+      capacity(limit);
+    }
+  }
+
+  private void reportSlot(JsonNode request){
+    var lot=request.required("lot");
+    var state=new LotJournal(dir,2000000).evidence(lot);
+    int n=lot.required("sequenceNo").asInt();
+    var report=obj().put("sequenceNo",n).put("requestHash",h(request)).put("lotHash",h(lot))
+        .put("grantHash",str(state,"grantHash")).put("commandHash",str(request,"commandHash"))
+        .put("outcomeHash",str(state.required("outcome"),"outcomeHash"))
+        .put("checkpointProof",LotRuntime.checkpointProof(state));
+    if(n==1)report.put("receiptHash",h(peers.receipt));
+    var positions=report.putArray("positions");
+    for(int i=0;i<2;i++){
+      var position=positions.addObject().put("page",2*(n-1)+i+1).put("index",0)
+          .put("pageHash",h(peers.pages.get(n+"/"+i))).put("rawHash",str(state.required("rows").required(i),"rawHash"));
+      var handoffs=position.putArray("handoffs");
+      for(var index:state.required("rows").required(i).required("items")){
+        var job=state.at("/jobs/item-"+index.asInt());
+        handoffs.addObject().put("hash",h(state.required("handoffs").required(index.asInt())))
+            .put("ackHash",h(job.required("receipt"))).put("definitiveHash",h(job.required("definitive")));
+      }
+    }
+    System.out.println("PERIODIC_SLOT_EVIDENCE="+report);
+  }
+
+  // Only synthetic public envelopes cross the Maven/Node boundary. No grant, identity or token files.
+  private void returnProbes(Path temporary) throws Exception {
+    var observed=new PeriodicPeers(Files.createDirectory(temporary.resolve("observed")));
+    var configured=new PeriodicPeers(Files.createDirectory(temporary.resolve("configured")));
+    var control=new PeriodicPeers(Files.createDirectory(temporary.resolve("control")));
+    var gateway=observed.gateway();
+    var publication=gateway.decode(gateway.discover("").items().getFirst());
+    reservations.observe(publication,observed.profile.scope(publication));
+    var checksums=reservations.predecessorChecksums(configured.proof.checksum());
+    gateway.mappingPublication(configured.envelope);
+    gateway.mappingPublication(control.envelope);
+    assertEquals(3,checksums.size());
+    assertTrue(checksums.containsAll(List.of(peers.proof.checksum(),observed.proof.checksum(),configured.proof.checksum())));
+    var probe=obj().put("checksums",String.join(",",checksums));
+    probe.putArray("items").add(peers.envelope).add(observed.envelope).add(configured.envelope)
+        .add(control.envelope.put("sourceStatus","DISABLED"));
+    System.out.println("PERIODIC_RETURN="+Base64.getEncoder().encodeToString(canonical(probe)));
+  }
+
+  private void capacity(int limit){
+    db.sql("update ouf_ingestion.runtime_pressure_policy set global_running_limit=:n where policy_key='GLOBAL'")
+        .param("n",limit).update();
+  }
+
+  private void claimRace(Replica stale) throws Exception {
+    // Let discovery publish the calendar first. Age it once before any worker can debit a claim.
+    var discovery=restart();
+    discovery.loop.configureSlots(null);
+    discovery.loop.tick();
+    schedule=db.sql("select schedule_id from ouf_ingestion.ing_schedule where source_id=:s and periodic_owned")
+        .param("s",peers.source).query(UUID.class).single();
+    tx.executeWithoutResult(status->{
+      assertEquals(1,db.sql("""
+          update ouf_ingestion.api_time_zero set periodic_t0=periodic_t0-interval '80 seconds'
+          where source_id=:s and run_id is null
+          """).param("s",peers.source).update());
+      assertEquals(1,db.sql("""
+          update ouf_ingestion.ing_schedule set next_run_at=next_run_at-interval '80 seconds'
+          where schedule_id=:id and periodic_attempts=0 and lease_owner is null
+          """).param("id",schedule).update());
+    });
+    var crashed=restart();
+    crashed.afterClaim=()->{throw new PeriodicPeers.Crash();};
+    assertThrows(PeriodicPeers.Crash.class,crashed.loop::tick);
+    assertEquals(schedule,crashed.attempt.claim().scheduleId());
+    assertEquals(1,crashed.attempt.number());
+    assertEquals(0,runsCount());
+    expireClaim(crashed);
+    var held=new CountDownLatch(1);
+    var release=new CountDownLatch(1);
+    stale.afterClaim=()->{
+      held.countDown();
+      try {assertTrue(release.await(30,TimeUnit.SECONDS));}
+      catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
+    };
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var late=pool.submit(stale.loop::tick);
+      try {
+        assertTrue(held.await(20,TimeUnit.SECONDS));
+        assertEquals(2,stale.attempt.number());
+        assertEquals(crashed.attempt.claim().dueAt(),stale.attempt.claim().dueAt());
+        var replacement=restart();
+        replacement.loop.tick();
+        assertNull(replacement.attempt);
+        assertEquals(0,runsCount());
+        expireClaim(stale);
+        replacement.loop.tick();
+        assertEquals(3,replacement.attempt.number());
+        assertEquals(stale.attempt.claim().dueAt(),replacement.attempt.claim().dueAt());
+        assertNotEquals(stale.attempt.claim().worker(),replacement.attempt.claim().worker());
+        assertTrue(replacement.attempt.claim().generation()>stale.attempt.claim().generation());
+        assertEquals(1,runsCount());
+      } finally {release.countDown();}
+      late.get(15,TimeUnit.SECONDS);
+      assertThrows(IllegalStateException.class,()->stale.slots.renew(stale.attempt,peers.proof));
+      assertEquals(1,runsCount());
+      assertTrue(stale.installation.authority.commands().isEmpty());
+    }
+  }
+
+  private void expireClaim(Replica replica){
+    tx.executeWithoutResult(status->{
+      PeriodicScheduleRepository.enableWorker(db);
+      assertEquals(1,db.sql("""
+          update ouf_ingestion.ing_schedule set lease_until=clock_timestamp()-interval '1 second'
+          where schedule_id=:id and lease_owner=:w and lock_version=:v
+          """).param("id",schedule).param("w",replica.attempt.claim().worker())
+          .param("v",replica.attempt.claim().generation()).update());
+    });
+  }
+
+  // The SQL scheduler and grant validators use wall time. Wait only for the actual remaining cadence,
+  // outside all locks. Journal deadlines below use the controlled clock and require no sleeping.
+  private void awaitDue() throws InterruptedException {
+    long ms=db.sql("""
+        select greatest(0,ceil(extract(epoch from next_run_at-clock_timestamp())*1000))::bigint
+        from ouf_ingestion.ing_schedule where schedule_id=:id
+        """).param("id",schedule).query(Long.class).single();
+    assertTrue(ms<=60000);
+    if(ms>0)Thread.sleep(ms+5);
+  }
+
+  private ObjectNode journal(JsonNode lot){
+    return new LotJournal(dir,2000000).read(LotJournal.partition(lot));
+  }
+  private ObjectNode attempt(JsonNode request,String stage){
+    return new LotJournal(dir,2000000).control(arr().add(stage).add(h(request)),ObjectNode::deepCopy);
+  }
+  private void resume(JsonNode job){
+    assertTrue(job.has("token") && !job.has("stop"));
+    now=Instant.ofEpochSecond(job.required("due").longValue());
+  }
+  private void expire(VerticalCursorRepository.Lease lease){
+    assertEquals(1,db.sql("""
+        update ouf_ingestion.ing_partition set lease_until=clock_timestamp()-interval '1 second'
+        where run_id=:run and lease_generation=:g and lease_owner=:w
+        """).param("run",lease.claim().runId()).param("g",lease.claim().generation())
+        .param("w",lease.claim().worker()).update());
+    assertEquals(1,db.sql("""
+        update ouf_ingestion.api_cursor set lease_until=clock_timestamp()-interval '1 second'
+        where scope_id=:s and generation=:g and writer_run=:run
+        """).param("s",lease.scope()).param("g",lease.generation()).param("run",lease.claim().runId()).update());
+  }
+
+  private void pollUntil(Replica replica,BooleanSupplier done){
+    for(int i=0;i<36 && !done.getAsBoolean();i++)replica.worker.poll();
+    assertTrue(done.getAsBoolean());
+  }
+
+  private void consume(JsonNode request,int n) throws Exception {
+    var lot=request.required("lot");
+    var run=id(lot,"ingestionRunId");
+    if(n==1){
+      for(var fault:List.of(REQUEST,GRANT)){
+        var owner=restart();
+        peers.cut=fault;
+        if(fault==REQUEST)raceRequest(owner,request);
+        else assertThrows(PeriodicPeers.Crash.class,owner.worker::poll);
+        assertEquals("PREFLIGHT",runs.read(run).state());
+        assertEquals(fault==REQUEST?0:1,owner.installation.authority.commands().size());
+        var paused=attempt(request,"periodic-start");
+        restart().worker.poll();
+        assertEquals(paused,attempt(request,"periodic-start"));
+        assertTrue(journal(lot).isEmpty());
+        resume(paused);
+      }
+    }
+    var owner=restart();
+    owner.worker.poll();
+    assertEquals("RUNNING",runs.read(run).state());
+    assertEquals(n==1?3:1,attempt(request,"periodic-start").path("attempts").asInt());
+    assertEquals(n==1?2:1,peers.calls.get(h(request)).intValue());
+    assertTrue(owner.cursors.liveLot(owner.lease));
+    if(n==1){
+      var stale=owner.lease;
+      var bundle=owner.installation.verify(lot).execution;
+      var competitor=restart();
+      var busy=assertThrows(IllegalStateException.class,()->competitor.cursors.claimLot(lot,peers.grant,bundle,"other",null));
+      assertEquals("ING_PARTITION_UNAVAILABLE",busy.getMessage());
+      pollUntil(owner,()->journal(lot).at("/jobs/item-0").has("receipt"));
+      assertFalse(journal(lot).at("/jobs/item-1").has("receipt"));
+      assertEquals(1,peers.sent.size());
+      assertEquals(0,checkpoints());
+      // The first ACK survived. The second effect survives only at the remote owner.
+      expire(stale);
+      peers.cut=HANDOFF;
+      assertThrows(PeriodicPeers.Crash.class,competitor.worker::poll);
+      var replacement=competitor.lease;
+      assertTrue(replacement.generation()>stale.generation());
+      assertTrue(replacement.claim().generation()>stale.claim().generation());
+      assertNotEquals(stale.claim().worker(),replacement.claim().worker());
+      assertThrows(IllegalStateException.class,()->competitor.cursors.checkLot(lot,peers.grant,bundle,stale));
+      assertEquals(2,peers.sent.size());
+      var pending=journal(lot);
+      assertFalse(pending.at("/jobs/item-1").has("receipt"));
+      restart().worker.poll();
+      assertEquals(pending,journal(lot));
+      expire(replacement);
+      resume(pending.at("/jobs/item-1"));
+      owner=restart();
+    }
+    if(n==3){
+      var interrupted=owner;
+      peers.cut=HANDOFF;
+      assertThrows(PeriodicPeers.Crash.class,()->pollUntil(interrupted,()->journal(lot).has("finished")));
+      var pending=journal(lot);
+      for(int i=0;i<4;i++)assertFalse(pending.at("/jobs/item-"+i).has("receipt"));
+      assertEquals(2,checkpoints());
+      assertEquals(2,peers.promotions.size());
+      expire(owner.lease);
+      resume(pending.at("/jobs/item-0"));
+      owner=restart();
+    }
+    if(n==2){
+      peers.cut=PROMOTION;
+      var interrupted=owner;
+      assertThrows(PeriodicPeers.Crash.class,()->pollUntil(interrupted,()->journal(lot).has("finished")));
+      assertEquals(2,peers.promotions.size());
+      assertEquals(1,checkpoints());
+      expire(owner.lease);
+      resume(journal(lot).at("/jobs/feed"));
+      owner=restart();
+    }
+    if(n==1){
+      peers.cut=COMMIT;
+      var interrupted=owner;
+      assertThrows(PeriodicPeers.Crash.class,()->pollUntil(interrupted,()->journal(lot).has("finished")));
+      assertTrue(runs.read(run).complete());
+      assertEquals(1,checkpoints());
+      assertFalse(journal(lot).has("finished"));
+      assertNull(peers.receipt);
+      resume(journal(lot).at("/jobs/checkpoint"));
+      owner=new Replica(false,"test.fetch");
+      owner.worker.poll();
+      assertTrue(journal(lot).path("finished").asBoolean());
+      peers.cut=RECEIPT;
+      assertThrows(PeriodicPeers.Crash.class,owner.worker::poll);
+      assertEquals(1,peers.receiptCalls);
+      assertEquals(1,count("""
+          select count(*) from ouf_ingestion.periodic_slot where source_id=:s and receipt_ack_at is null
+            and reconciled_at is null and outcome_hash is not null
+          """));
+      assertTrue(restart().slots.claim("unacknowledged").isEmpty());
+      resume(attempt(request,"periodic-close"));
+      owner=new Replica(false,"test.fetch");
+    }else pollUntil(owner,()->journal(lot).path("finished").asBoolean());
+    owner.worker.poll();
+    assertEquals(h(request),attempt(request,"periodic-close").required("done").asText());
+    assertEquals(n,commits);
+    assertEquals(n,checkpoints());
+  }
+
+  private void raceRequest(Replica owner,JsonNode request) throws Exception {
+    var other=restart();
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var interrupted=pool.submit(()->{assertThrows(PeriodicPeers.Crash.class,owner.worker::poll);});
+      try{
+        assertTrue(peers.requested.await(15,TimeUnit.SECONDS));
+        var claim=attempt(request,"periodic-start");
+        other.worker.poll();
+        assertEquals(claim,attempt(request,"periodic-start"));
+        assertEquals(1,peers.calls.get(h(request)).intValue());
+        assertTrue(other.installation.authority.commands().isEmpty());
+      }finally{peers.requestRelease.countDown();}
+      interrupted.get(15,TimeUnit.SECONDS);
+    }
+  }
+
+  private void veto() throws Exception {
+    var a=restart();
+    var b=restart();
+    var lot=peers.grant.required("lot");
+    var expiry=Instant.parse(str(peers.grant,"expiresAt"));
+    var expired=new MappingAuthority(dir,a.installation.journal,Clock.fixed(expiry,ZoneOffset.UTC),
+        peers.tenant,"reader-i","reader-u",MappingDecisions.gateway(peers.gateway(),a.installation.credentials,
+            "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision"));
+    assertThrows(IllegalArgumentException.class,()->expired.run(lot,LotRuntime.READ));
+    assertEquals(peers.grant,a.installation.authority.run(lot,LotRuntime.READ));
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var late=pool.submit(()->{
+        peers.late=Thread.currentThread();
+        assertThrows(IllegalArgumentException.class,()->a.installation.authority.run(lot,LotRuntime.READ));
+      });
+      try {
+        assertTrue(peers.positive.await(10,TimeUnit.SECONDS));
+        peers.deny=true;
+        assertThrows(IllegalArgumentException.class,()->b.installation.authority.run(lot,LotRuntime.READ));
+        peers.deny=false;
+      } finally {peers.release.countDown();}
+      late.get(10,TimeUnit.SECONDS);
+    }
+    assertTrue(a.installation.journal.control(peers.scope,s->s.has("denial") && s.path("revoked").asBoolean()).booleanValue());
+    for(var replica:List.of(a,b,restart())){
+      replica.loop.tick();
+      replica.worker.poll();
+      assertThrows(IllegalArgumentException.class,()->replica.installation.authority.run(lot,LotRuntime.READ));
+    }
+    assertEquals(1,count("""
+        select count(*) from ouf_ingestion.ing_schedule where source_id=:s and periodic_owned
+        and not publication_enabled and lease_owner is null and next_run_at<=clock_timestamp()
+        """));
+  }
+
+  private void audit(int n) throws Exception {
+    assertEquals(n,runsCount());
+    assertEquals(n,checkpoints());
+    assertEquals(n,peers.grants.size());
+    assertEquals(n,peers.promotions.size());
+    assertEquals(2*n,peers.outcomes.size());
+    assertEquals(2*n,peers.pages.size());
+    assertEquals(4*n,peers.sent.size());
+    assertEquals(4*n,peers.raw.size());
+    var store=new LotJournal(dir,2000000);
+    assertEquals(n,store.control(peers.scope,s->s.required("lotGrants").size()).intValue());
+    assertEquals(n,count("select count(*) from ouf_ingestion.periodic_slot where source_id=:s"));
+    assertEquals(n,count("select count(*) from ouf_ingestion.ing_partition join ouf_ingestion.ing_run using(run_id) where source_id=:s"));
+    assertEquals(n,count("select count(*) from ouf_ingestion.api_snapshot join ouf_ingestion.api_cursor using(scope_id) where source_id=:s"));
+    assertEquals(2*n,count("select count(*) from ouf_ingestion.api_page join ouf_ingestion.api_cursor using(scope_id) where source_id=:s"));
+    assertEquals(2*n,count("select count(*) from ouf_ingestion.api_occurrence join ouf_ingestion.api_cursor using(scope_id) where source_id=:s"));
+    assertEquals(2*n,count("select count(*) from ouf_ingestion.api_delivery join ouf_ingestion.ing_run using(run_id) where source_id=:s"));
+    assertEquals(n,count("""
+        select count(*) from ouf_ingestion.periodic_slot l join ouf_ingestion.ing_run r using(run_id)
+        join ouf_ingestion.ing_partition p using(run_id) join ouf_ingestion.api_snapshot x
+          on x.scope_id=l.scope_id and x.generation=l.snapshot_generation
+        where l.source_id=:s and r.state='SUCCEEDED' and p.state='SUCCEEDED' and p.lease_owner is null
+          and x.state='COMPLETE' and x.base_page=(l.sequence_no-1)*2 and x.applied_page=l.sequence_no*2
+          and l.reconciled_at is not null and (l.receipt_ack_at is not null)=(l.sequence_no=1)
+        """));
+    assertEquals(2*n,count("select confirmed_page from ouf_ingestion.api_cursor where source_id=:s and writer_run is null"));
+    assertEquals(2*n,count("select count(*) from ouf_ingestion.api_event join ouf_ingestion.api_cursor using(scope_id) where source_id=:s"));
+    String initial=db.sql("select checkpoint_ref from ouf_ingestion.api_time_zero where source_id=:s and completed_at is not null")
+        .param("s",peers.source).query(String.class).single();
+    assertEquals("api-position:"+str(requests.getFirst(),"scopeId")+"/2",initial);
+    assertEquals(PeriodicAssent.receipt(requests.getFirst(),initial),peers.receipt);
+    for(var request:requests){
+      var lot=request.required("lot");
+      var run=id(lot,"ingestionRunId");
+      int sequence=lot.required("sequenceNo").asInt();
+      var state=store.evidence(lot);
+      var proof=LotRuntime.checkpointProof(state);
+      var grant=peers.grants.get(h(request));
+      JsonNode pin=store.control(peers.scope,s->s.required("lotGrants").required(h(lot)).deepCopy());
+      assertEquals(h(request),str(pin,"request"));
+      assertEquals(h(grant),str(pin,"grant"));
+      String stem=h(lot).substring(7);
+      assertEquals(h(grant),str(state,"grantHash"));
+      assertArrayEquals(canonical(grant),Files.readAllBytes(dir.resolve(stem+".grant")));
+      assertEquals(str(request,"commandHash"),digest(Files.readAllBytes(dir.resolve(stem+".activation"))));
+      assertEquals(proof,str(state.at("/jobs/checkpoint"),"receipt"));
+      var receipt=PeriodicGeneration.journal(state).receipt(state,proof);
+      assertEquals(peers.promotions.get(h(lot)),receipt.required("head"));
+      assertEquals(sequence==2?2:1,peers.calls.get(h(lot)).intValue());
+      assertTrue(runs.reconciled(request,proof,str(state.required("outcome"),"outcomeHash")));
+      assertArrayEquals(canonical(request),db.sql("""
+          select l.request_body from ouf_ingestion.periodic_slot l join ouf_ingestion.checkpoint_history c using(run_id)
+          where l.run_id=:r and l.request_hash=:hash and l.command_hash=:cmd and c.sequence_no=l.sequence_no
+            and c.checkpoint_json=cast(:receipt as jsonb)
+          """).param("r",run).param("hash",h(request)).param("cmd",str(request,"commandHash"))
+          .param("receipt",receipt.toString()).query(byte[].class).single());
+      assertEquals(2,state.required("pages").size());
+      assertEquals(2,state.required("rows").size());
+      assertEquals(4,state.required("handoffs").size());
+      var positions=db.sql("""
+          select p.page_no,p.page_body,o.item_sha256,e.first_envelope::text,l.evidence_json::text,d.receipt_ref
+          from ouf_ingestion.api_page p join ouf_ingestion.api_occurrence o using(scope_id,page_no)
+          join ouf_ingestion.api_event e on e.handoff_id=o.original_handoff and e.item_sha256=o.item_sha256
+          join ouf_ingestion.api_delivery d on d.handoff_id=e.handoff_id and d.owner_run=p.run_id
+          join ouf_ingestion.ing_lineage l on l.lineage_id=e.lineage_id and l.run_id=p.run_id
+          where p.run_id=:r and p.next_index=1 and p.item_count=1 and o.item_index=0 and not o.rejected
+            and p.confirmed_at is not null and d.sequence_no=p.page_no*1024 and e.outcome='APPLIED'
+          order by p.page_no
+          """).param("r",run).query((rs,i)->{
+            long absolute=(sequence-1)*2L+i+1;
+            assertEquals(absolute,rs.getLong(1));
+            var page=peers.pages.get(sequence+"/"+i);
+            assertEquals(h(page),h(parse(rs.getBytes(2))));
+            var row=state.required("rows").required(i);
+            assertEquals(i,row.required("page").intValue());
+            assertEquals(0,row.required("offset").intValue());
+            var item=page.at("/items/0");
+            assertEquals(h(item),str(row,"rawHash"));
+            assertEquals(VerticalSourceAdapter.itemDigest(item),rs.getString(3));
+            var lineage=parse(rs.getBytes(5));
+            assertEquals(proof,str(lineage,"proof"));
+            assertEquals(2,lineage.required("contributions").size());
+            int roots=0;
+            for(int j=0;j<2;j++){
+              int index=i*2+j;
+              var msg=state.required("handoffs").required(index);
+              var job=state.at("/jobs/item-"+index);
+              String key=str(job,"key");
+              assertEquals(h(msg),h(peers.sent.get(key)));
+              boolean lostAck=sequence==1 && index==1 || sequence==3 && index==0;
+              assertEquals(lostAck?2:1,peers.calls.get(key).intValue());
+              assertEquals("ack:"+key,str(job,"receipt"));
+              assertEquals("api-page:"+str(request,"scopeId")+"/"+absolute+"/0",str(job,"occurrenceRef"));
+              var payload=msg.required("payload");
+              var occurrence=payload.required("lotOccurrence");
+              var unit=state.required("pages").required(i).required("position").required("unitProfileRef");
+              String raw="raw:"+LotHandoff.key(lot,unit,occurrence).substring(7);
+              assertEquals(str(row,"rawHash"),peers.raw.get(raw));
+              var part=lineage.required("contributions").required(j);
+              assertEquals(msg.required("item"),part.required("item"));
+              for(String k:List.of("rawReceipt","definitive","receipt"))assertEquals(job.required(k),part.required(k));
+              if("record".equals(str(occurrence,"node"))){
+                roots++;
+                assertEquals(h(payload),h(parse(rs.getBytes(4))));
+                assertEquals(str(job,"receipt"),rs.getString(6));
+              }
+            }
+            assertEquals(1,roots);
+            return absolute;
+          }).list();
+      assertEquals(2,positions.size());
+    }
+  }
+}
