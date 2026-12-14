@@ -149,6 +149,7 @@ class PeriodicWorkersPostgresTest {
     for(var off:List.of(new Replica(false,"test.fetch"),new Replica(true,""))){
       assertFalse(off.installation.periodicEnabled());
       new PeriodicIngress(peers,off.installation).assertDisabled();
+      assertThrows(IllegalArgumentException.class,()->off.installation.receive(peers.proof));
       off.loop.tick();
       off.worker.poll();
       assertNull(off.attempt);
