@@ -17,12 +17,17 @@ import org.springframework.test.context.*;
   @Autowired JdbcTemplate admin;
 
   @Test void readinessRequiresAuthenticatedPostgresAndSuccessfulFlyway() {
+    var versions = admin.queryForList("""
+        SELECT version FROM ouf_ingestion.flyway_schema_history
+        WHERE type = 'SQL' ORDER BY installed_rank
+        """, String.class);
     var health = readiness.health();
     assertThat(health.getStatus()).isEqualTo(Status.UP);
-    assertThat(health.getDetails()).containsEntry("schemaVersion", "31").containsEntry("schemaCompatibility", "EXACT")
+    assertThat(health.getDetails()).containsEntry("schemaVersion", versions.getLast())
+        .containsEntry("sqlMigrations", versions.size()).containsEntry("schemaCompatibility", "EXACT")
         .containsEntry("futureMigrations", 0).containsEntry("transactionReadOnly", true);
     assertThat((Integer) health.getDetails().get("postgresVersion")).isBetween(170000, 179999);
-    assertThat((Integer) health.getDetails().get("flywayRank")).isGreaterThanOrEqualTo(13);
+    assertThat((Integer) health.getDetails().get("flywayRank")).isGreaterThanOrEqualTo(versions.size());
   }
 
   @Test void checksTheWholePrefixAndBoundedTailOnPostgres() {
@@ -45,7 +50,9 @@ import org.springframework.test.context.*;
           SELECT max(installed_rank) + 1, ?, 'CI probe', 'SQL', 'probe.sql', 42, current_user, 0, true
           FROM ouf_ingestion.flyway_schema_history
           """;
-      String release = (String) probe.health().getDetails().get("schemaVersion");
+      var migrated = probe.health().getDetails();
+      assertThat(migrated).containsEntry("schemaCompatibility", "EXACT").containsEntry("futureMigrations", 0);
+      String release = (String) migrated.get("schemaVersion");
       assertThat(release).isNotBlank();
       String future = release + ".1";
       sql.update(insertFuture, future);
