@@ -342,11 +342,27 @@ class PeriodicAssentTest {
       check(calls+1==f.selections+f.slotReads && paused.path("attempts").asInt()==i+1
           && paused.path("reconciling").asBoolean() && !paused.has("stop") && !paused.has("done"));
     }
-    check(f.store.control(key,s->s.path("due").asLong()-s.path("start").asLong())>=7200);
+    var outage=f.store.control(key,ObjectNode::deepCopy);
+    check(outage.path("due").asLong()-outage.path("start").asLong()>=7200);
+    // PostgreSQL returns before ActivationLoop can refresh the last successful discovery.
     f.databaseDown=false;
+    f.staleDiscovery=true;
+    f.elapse("periodic-start");
+    int calls=f.slotReads;
+    f.poll(true);
+    var waiting=f.store.control(key,ObjectNode::deepCopy);
+    check(waiting.path("attempts").asInt()==15 && waiting.path("start").equals(outage.path("start"))
+        && waiting.path("due").asLong()>=outage.path("due").asLong()+900
+        && waiting.path("reconciling").asBoolean() && !waiting.has("stop") && !waiting.has("done"));
+    check(f.slotReads==calls+1 && f.selections==1 && f.journal().isEmpty() && f.reads==0
+        && f.grants==1 && f.db().path("starts").asInt()==1);
+    f.staleDiscovery=false;
+    f.poll(true);
+    check(f.slotReads==calls+1 && waiting.equals(f.store.control(key,ObjectNode::deepCopy)));
     f.elapse("periodic-start");
     f.poll(true);
-    check(f.store.control(key,s->h(f.request).equals(s.path("done").asText()) && s.path("attempts").asInt()==15)
+    check(f.store.control(key,s->h(f.request).equals(s.path("done").asText()) && s.path("attempts").asInt()==16)
+        && f.journal().path("lot").equals(f.lot) && f.selections==1
         && f.db().path("starts").asInt()==1 && f.grants==1 && f.journal().at("/jobs/verify").has("receipt"));
   }
 
@@ -456,7 +472,14 @@ class PeriodicAssentTest {
     f.retryJob("read");
     f.poll(true);
     check(f.reads==1 && f.journal().at("/jobs/read/attempts").asInt()==2);
-    try{PeriodicRunRepository.requireReady(false,null);throw new AssertionError();}
+  }
+
+  @Test void discoveryCannotOverrideDenialOrMissingEvidence(){
+    for(Boolean fresh:Arrays.asList(true,false,null)){
+      try{PeriodicRunRepository.requireReady(false,fresh,null);throw new AssertionError();}
+      catch(IllegalArgumentException expected){}
+    }
+    try{PeriodicRunRepository.requireReady(true,null,null);throw new AssertionError();}
     catch(IllegalArgumentException expected){}
   }
 

@@ -24,7 +24,7 @@ final class PeriodicWorkerFixture {
   final PeriodicPreflight proof;
   final MappingPlan plan;
   boolean crashAfterFiles, loseStart, loseCheckpoint, loseAck, drift, offline, veto, unreadable;
-  boolean databaseDown, rollbackCheckpoint, loseClose;
+  boolean databaseDown, staleDiscovery, rollbackCheckpoint, loseClose;
   long startLatency,checkpointLatency,elapsed;
   final Clock clock=new Clock(){
     public ZoneId getZone(){return ZoneOffset.UTC;}
@@ -102,7 +102,7 @@ final class PeriodicWorkerFixture {
       slotReads++;
       if(databaseDown)throw disconnected();
       check(run.equals(id));
-      if(offline)PeriodicRunRepository.requireReady(false,OffsetDateTime.now().plusHours(2));
+      PeriodicRunRepository.requireReady(!offline,!staleDiscovery,offline?OffsetDateTime.now().plusHours(2):null);
       var state=db();
       return new Slot(request,str(state,"state"),proof,state.path("outcome").textValue(),
           state.path("checkpoint").textValue());

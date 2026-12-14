@@ -76,8 +76,13 @@ class PeriodicRunRepository {
 
   Slot read(UUID run){return read(db,run,false);}
 
-  static void requireReady(boolean ready,OffsetDateTime retry){
-    if(ready)return;
+  static void requireReady(boolean verified,Boolean discoveryFresh,OffsetDateTime retry){
+    if(verified){
+      // ActivationLoop may refresh after DB recovery. Missing evidence is not a stale observation.
+      require(discoveryFresh!=null);
+      if(!discoveryFresh)throw new LotRuntime.Transient(null);
+      return;
+    }
     require(retry!=null);
     var remaining=Duration.between(Instant.now(),retry.toInstant());
     throw new LotRuntime.Transient(remaining.isNegative()?Duration.ZERO:remaining);
@@ -89,8 +94,8 @@ class PeriodicRunRepository {
           l.sequence_no,l.due_at,l.tenant_id,l.source_id,l.type_code,l.partition_key,r.publication_id,
           z.receipt_id,z.publication_ref,r.state,pr.preflight_hash,l.outcome_hash,z.checkpoint_ref,
           pr.preflight_json::text,
-          s.publication_enabled and s.periodic_verified_until>clock_timestamp()
-            and s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as ready,
+          s.publication_enabled and s.periodic_verified_until>clock_timestamp() as verified,
+          s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as discovery_fresh,
           case when not s.publication_enabled and s.periodic_verified_until is null
             and pr.verification_attempts>0 then pr.verification_retry_at end as retry_at
         from ouf_ingestion.periodic_slot l
@@ -145,7 +150,8 @@ class PeriodicRunRepository {
               && str(scope,"bundleRef").equals(rs.getString(15)));
           var proof=PeriodicPreflight.parseWire(rs.getString(20).getBytes(java.nio.charset.StandardCharsets.UTF_8));
           require(proof.hash().equals(rs.getString(17)) && proof.scope().equals(scope));
-          requireReady(rs.getBoolean(21),rs.getObject(22,OffsetDateTime.class));
+          requireReady(rs.getBoolean("verified"),rs.getObject("discovery_fresh",Boolean.class),
+              rs.getObject("retry_at",OffsetDateTime.class));
           return new Slot(request,rs.getString(16),proof,rs.getString(18),rs.getString(19));
         }).single();
   }
