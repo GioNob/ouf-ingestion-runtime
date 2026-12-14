@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.file.*;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.*;
 import java.util.*;
@@ -36,6 +37,9 @@ final class PeriodicPeers {
   final String binding="gateway://sources/synthetic", collection="synthetic";
   final String endpoint="https://gateway.invalid";
   final PeriodicPreflight proof;
+  final MappingServiceIdentity identity;
+  final X509Certificate gatewayCertificate,ingestionCertificate;
+  final String ingestionFingerprint;
   final PeriodicProfile profile;
   final ObjectNode envelope=obj(), candidate=obj(), semantic=obj();
   final JsonNode first=data("assent").required("first");
@@ -58,9 +62,11 @@ final class PeriodicPeers {
     var c8=data("preflight");
     assertEquals(str(c8,"preflightHash"),h(c8.required("P")));
     assertEquals(str(data("assent").required("pins"),"first.grant"),h(template));
-    var certificate=mock(X509Certificate.class);
-    when(certificate.getEncoded()).thenReturn(new byte[]{1});
-    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{certificate});
+    gatewayCertificate=certificate("gateway");
+    ingestionCertificate=certificate("ingestion");
+    ingestionFingerprint=digest(ingestionCertificate.getEncoded());
+    assertNotEquals(ingestionFingerprint,digest(gatewayCertificate.getEncoded()));
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{ingestionCertificate});
     for (String token:List.of(READ,MappingAuthority.EVIDENCE,"ouf.onboarding.ingestion-decision.read",
         "ouf.authorization.ingestion-decision.read","ouf.udp.lot.ingestion.head.read",
         "ouf.onboarding.lot-grant.request","ouf.source.api.run-receipt.report"))
@@ -85,7 +91,10 @@ final class PeriodicPeers {
     body.set("scope",scope);
     body.put("expiresAt",expiry).put("attestationExpiresAt",expiry).put("generation",str(mapping,"generation"))
         .put("bundleHash",str(mapping,"bundleHash")).put("candidateHash",h(candidate)).put("evidenceHash",h(doc));
+    body.put("gatewayCertificateSha256",digest(gatewayCertificate.getEncoded()));
     proof=PeriodicPreflight.of(body);
+    identity=new MappingServiceIdentity(PeriodicIngress.DECODER,str(body,"onboardingClient"),PeriodicIngress.AUTHORIZATION,
+        digest(gatewayCertificate.getEncoded()),tenant);
     template.setAll(body);
     template.put("expiresAt",now.plusSeconds(18000).toString());
     template.withObject("/attestationRefs").put("INGESTION_RUNTIME","ingestion:"+h(candidate).substring(7));
@@ -95,6 +104,13 @@ final class PeriodicPeers {
     profile=new PeriodicProfile(tenant,obj().set(source,obj().put("typeCode",str(scope,"typeCode"))
         .put("collection",collection).put("bindingRef",binding)).toString());
     head=parse(canonical(new PeriodicSlot.Checkpoint(UUID.randomUUID(),0,0,null,null,null).base(scope)));
+  }
+
+  private static X509Certificate certificate(String role) throws Exception {
+    try(var input=PeriodicPeers.class.getResourceAsStream("/periodic-"+role+".pem")){
+      assertNotNull(input);
+      return (X509Certificate)CertificateFactory.getInstance("X.509").generateCertificate(input);
+    }
   }
 
   private static String uuid(){return UUID.randomUUID().toString();}
@@ -177,7 +193,7 @@ final class PeriodicPeers {
     return doc;
   }
 
-  void publish(MappingInstallation installation) {
+  void publishDecisions(PeriodicIngress ingress) throws Exception {
     for (String producer:List.of("ONBOARDING","AUTHORIZATION")){
       var projected=template.at("/events/"+producer+"/0");
       String ref=str(scope,"bundleRef");
@@ -188,10 +204,13 @@ final class PeriodicPeers {
           .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
           .put("version",str(mapping,"onboardingVersionId")).put("configRevision",mapping.required("configRevision").asInt())
           .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",proof.expiresAt().toString());
-      installation.authority.withdrawals.exchange(producer,true,false,wire,str(wire,"eventId"));
+      ingress.decision(producer,wire);
     }
-    assertTrue(installation.receive(proof));
-    var local=installation.compatibility(candidate,proof.body());
+  }
+
+  void attest(JsonNode local) {
+    assertTrue(local.required("compatible").booleanValue());
+    assertEquals("INGESTION_RUNTIME",str(local,"consumer"));
     ObjectNode doc=candidate.required("evidence").deepCopy();
     ObjectNode udp=local.deepCopy();
     doc.putArray("attestations").add(local).add(udp.put("consumer","UDP")

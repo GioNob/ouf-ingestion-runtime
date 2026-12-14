@@ -9,12 +9,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startFixture } from './ci/predecessor-fixture.mjs';
+import { verifyImages } from '../src/test/js/lot-return-provenance.mjs';
 
 const exec = promisify(execFile);
 const env = process.env;
 assert.equal(env.OUF_LOT_RETURN_FIXTURE, 'synthetic');
 for (const k of ['PGHOST','PGPORT','PGUSER','PGDATABASE','PGPASSWORD','LOT_TEST_PORT','LOT_TEST_NAME',
-                 'LOT_PREDECESSOR_IMAGE','LOT_CANDIDATE_IMAGE']) assert.ok(env[k], k);
+                 'LOT_PREDECESSOR_IMAGE','LOT_CANDIDATE_IMAGE','LOT_PREDECESSOR_MANIFEST','LOT_CANDIDATE_MANIFEST'])
+  assert.ok(env[k], k);
 const network=env.LOT_TEST_NETWORK ?? 'host';
 assert.match(network,/^(host|container:[a-z][a-z0-9-]+)$/);
 assert.match(env.LOT_TEST_NAME, /^[a-z][a-z0-9-]+$/);
@@ -30,22 +32,23 @@ const command = async (bin,args,extra={}) => {
 const docker = (...args) => command('docker',args,dbEnv);
 const sql = query => command('psql',['-XqAt','-v','ON_ERROR_STOP=1','-c',query],
   {PGOPTIONS:'-c default_transaction_read_only=on -c search_path=ouf_ingestion,public'});
-assert.equal(await sql("select current_setting('server_version_num')::int/10000=17 and to_regnamespace('ouf_ingestion') is null"),'t');
-const old=env.LOT_PREDECESSOR_IMAGE, candidate=env.LOT_CANDIDATE_IMAGE;
-const predecessor='05ec4f69a2b5f216e45b2dd1403c34d75da576c8';
-const ids=new Map();
-assert.notEqual(old,candidate);
-for(const image of [old,candidate]){
-  assert.match(image,/^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$/);
-  const id=await docker('image','inspect','--format','{{.Id}}',image);
-  assert.match(id,/^sha256:[a-f0-9]{64}$/);
-  ids.set(image,id);
+async function inspected(image,path){
+  // docker load of the CI archive may have no registry digest. Never resolve a mutable tag.
+  assert.match(image,/^(?:[a-zA-Z0-9][a-zA-Z0-9._:/-]*@)?sha256:[a-f0-9]{64}$/);
+  const manifest=JSON.parse(await readFile(path,'utf8'));
+  const [id,revision]=JSON.parse(await docker('image','inspect','--format',
+      '[{{json .Id}},{{json (index .Config.Labels "org.opencontainers.image.revision")}}]',image));
+  return {manifest,id,revision};
 }
-assert.notEqual(ids.get(old),ids.get(candidate));
-const revision=image=>docker('image','inspect','--format','{{index .Config.Labels "org.opencontainers.image.revision"}}',image);
-assert.equal(await revision(old),predecessor);
-assert.equal(await revision(candidate),await command('git',['rev-parse','HEAD']));
-assert.notEqual(await revision(candidate),predecessor);
+const previous=await inspected(env.LOT_PREDECESSOR_IMAGE,env.LOT_PREDECESSOR_MANIFEST);
+const nextImage=await inspected(env.LOT_CANDIDATE_IMAGE,env.LOT_CANDIDATE_MANIFEST);
+verifyImages(previous,nextImage,{
+  head:await command('git',['rev-parse','HEAD']),
+  tree:await command('git',['rev-parse','HEAD^{tree}']),
+  reviewed:env.LOT_CANDIDATE_REVIEWED_SOURCE_COMMIT
+});
+const old=previous.id, candidate=nextImage.id;
+assert.equal(await sql("select current_setting('server_version_num')::int/10000=17 and to_regnamespace('ouf_ingestion') is null"),'t');
 const dir=await mkdtemp(join(tmpdir(),'lot-return-'));
 const journal=join(dir,'journal');
 const fixture=await startFixture(join(dir,'fixture'));
@@ -73,7 +76,7 @@ async function start(role,image,{port=fixture.port,tenant,checksums=''}={}){
       ...fixture.args.map(arg=>tenant && arg.startsWith('--ouf.ingestion.activation.tenant-id=')
           ?'--ouf.ingestion.activation.tenant-id='+tenant:arg));
   created.push(id);
-  assert.equal(await docker('inspect','--format','{{.Image}}',id),ids.get(image));
+  assert.equal(await docker('inspect','--format','{{.Image}}',id),image);
   await until(async()=>await docker('inspect','--format','{{.State.Running}}',id)==='true');
   await until(async()=>{
     const r=await fetch(base+'/actuator/health/readiness',{signal:AbortSignal.timeout(2000)}).catch(()=>null);

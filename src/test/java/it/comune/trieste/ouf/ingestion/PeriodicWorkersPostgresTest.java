@@ -54,22 +54,15 @@ class PeriodicWorkersPostgresTest {
     VerticalCursorRepository.Lease lease;
     Runnable afterClaim=()->{};
 
-    Replica(boolean enabled,String fetch){
+    Replica(boolean enabled,String fetch){this(PeriodicWorkersPostgresTest.this.peers,enabled,fetch);}
+    Replica(PeriodicPeers peers,boolean enabled,String fetch){
       var gateway=peers.gateway();
       var execution=peers.execution();
-      var p=peers.proof.body();
-      var identity=new MappingServiceIdentity(null,str(p,"onboardingClient"),"synthetic-auth",
-          str(p,"gatewayCertificateSha256"),peers.tenant);
-      String root=dir.toString();
-      installation=new MappingInstallation(gateway,execution,root,2000000,root,root,digest(new byte[]{1}),"",
+      String root=peers.dir.toString();
+      installation=new MappingInstallation(gateway,execution,root,2000000,root,root,peers.ingestionFingerprint,"",
           peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
-          "/api/internal/v1/authorization/ingestion-decision",true){
-        @Override public MappingPlan verify(JsonNode lot){
-          peers.interrupt(GRANT); // project() already returned, SQL start has not run
-          return super.verify(lot);
-        }
-      };
-      installation.configurePeriodic(peers.profile,reservations,identity,runs,fetch,enabled,true,true);
+          "/api/internal/v1/authorization/ingestion-decision",true);
+      installation.configurePeriodic(peers.profile,reservations,peers.identity,runs,fetch,enabled,true,true);
       var provider=new ObjectProvider<MappingInstallation>(){
         @Override public MappingInstallation getObject(){return installation;}
         @Override public MappingInstallation getIfAvailable(){return installation;}
@@ -139,10 +132,23 @@ class PeriodicWorkersPostgresTest {
     }else dir=temporary;
     peers=new PeriodicPeers(dir);
     var first=restart();
-    peers.publish(first.installation);
+    var ingress=new PeriodicIngress(peers,first.installation);
+    String reserved="select count(*) from ouf_ingestion.periodic_reservation where source_id=:s";
+    for(var fault:PeriodicIngress.Fault.values()){
+      ingress.rejectPreflight(fault);
+      assertEquals(0,count(reserved),fault.name());
+    }
+    assertEquals(peers.proof.hash(),ingress.preflight());
+    assertEquals(1,count(reserved));
+    assertEquals(peers.proof.hash(),reservations.read(peers.scope,false).hash());
+    ingress.rejectCompatibility();
+    assertEquals(0,count(reserved+" and checked_at is not null"));
+    peers.attest(ingress.compatibility());
+    assertEquals(peers.proof.hash(),reservations.read(peers.scope,true).hash());
+    peers.publishDecisions(ingress);
     for(var off:List.of(new Replica(false,"test.fetch"),new Replica(true,""))){
       assertFalse(off.installation.periodicEnabled());
-      assertThrows(IllegalArgumentException.class,()->off.installation.receive(peers.proof));
+      new PeriodicIngress(peers,off.installation).assertDisabled();
       off.loop.tick();
       off.worker.poll();
       assertNull(off.attempt);
@@ -213,8 +219,9 @@ class PeriodicWorkersPostgresTest {
     var configured=new PeriodicPeers(Files.createDirectory(temporary.resolve("configured")));
     var control=new PeriodicPeers(Files.createDirectory(temporary.resolve("control")));
     var gateway=observed.gateway();
-    var publication=gateway.decode(gateway.discover("").items().getFirst());
-    reservations.observe(publication,observed.profile.scope(publication));
+    new Replica(observed,false,"test.fetch").loop.tick();
+    assertEquals(1,observed.discoveries);
+    assertTrue(reservations.reserved(observed.tenant,observed.source,observed.proof.checksum()));
     var checksums=reservations.predecessorChecksums(configured.proof.checksum());
     gateway.mappingPublication(configured.envelope);
     gateway.mappingPublication(control.envelope);
@@ -339,17 +346,33 @@ class PeriodicWorkersPostgresTest {
   private void consume(JsonNode request,int n) throws Exception {
     var lot=request.required("lot");
     var run=id(lot,"ingestionRunId");
+    String stem=h(lot).substring(7);
+    var archive=dir.resolve(stem+".grant");
+    var activation=dir.resolve(stem+".activation");
+    var current=dir.resolve(h(peers.scope).substring(7)+".json");
     if(n==1){
       for(var fault:List.of(REQUEST,GRANT)){
         var owner=restart();
         peers.cut=fault;
         if(fault==REQUEST)raceRequest(owner,request);
-        else assertThrows(PeriodicPeers.Crash.class,owner.worker::poll);
+        else crashAfterGrant(owner,archive);
         assertEquals("PREFLIGHT",runs.read(run).state());
-        assertEquals(fault==REQUEST?0:1,owner.installation.authority.commands().size());
+        assertTrue(owner.installation.authority.commands().isEmpty());
+        assertTrue(Files.notExists(activation) && Files.notExists(current));
+        assertEquals(1,peers.grants.size());
+        assertEquals(fault==REQUEST?1:2,peers.calls.get(h(request)).intValue());
+        if(fault==REQUEST)assertTrue(Files.notExists(archive));
+        else{
+          assertArrayEquals(canonical(peers.grant),Files.readAllBytes(archive));
+          var pinned=restart().installation.authority.pinned(request).orElseThrow();
+          assertEquals(peers.grant,pinned.required("grant"));
+          assertEquals(str(request,"commandHash"),h(pinned.required("command")));
+        }
         var paused=attempt(request,"periodic-start");
         restart().worker.poll();
         assertEquals(paused,attempt(request,"periodic-start"));
+        assertTrue(Files.notExists(activation) && Files.notExists(current));
+        assertEquals("PREFLIGHT",runs.read(run).state());
         assertTrue(journal(lot).isEmpty());
         resume(paused);
       }
@@ -359,13 +382,18 @@ class PeriodicWorkersPostgresTest {
     assertEquals("RUNNING",runs.read(run).state());
     assertEquals(n==1?3:1,attempt(request,"periodic-start").path("attempts").asInt());
     assertEquals(n==1?2:1,peers.calls.get(h(request)).intValue());
+    assertArrayEquals(canonical(peers.grant),Files.readAllBytes(archive));
+    assertArrayEquals(canonical(peers.grant),Files.readAllBytes(current));
+    assertEquals(str(request,"commandHash"),digest(Files.readAllBytes(activation)));
     assertTrue(owner.cursors.liveLot(owner.lease));
     if(n==1){
       var stale=owner.lease;
       var bundle=owner.installation.verify(lot).execution;
       var competitor=restart();
-      var busy=assertThrows(IllegalStateException.class,()->competitor.cursors.claimLot(lot,peers.grant,bundle,"other",null));
-      assertEquals("ING_PARTITION_UNAVAILABLE",busy.getMessage());
+      assertThrows(LotRuntime.Transient.class,()->competitor.cursors.claimLot(lot,peers.grant,bundle,"other",null));
+      assertNull(competitor.lease);
+      // Re-read writer_run, owner, both generations and both deadlines from PostgreSQL.
+      assertTrue(competitor.cursors.liveLot(stale));
       pollUntil(owner,()->journal(lot).at("/jobs/item-0").has("receipt"));
       assertFalse(journal(lot).at("/jobs/item-1").has("receipt"));
       assertEquals(1,peers.sent.size());
@@ -437,6 +465,19 @@ class PeriodicWorkersPostgresTest {
     assertEquals(h(request),attempt(request,"periodic-close").required("done").asText());
     assertEquals(n,commits);
     assertEquals(n,checkpoints());
+  }
+
+  private void crashAfterGrant(Replica owner,Path archive){
+    // Thread-local fault only. Let the real atomic move and directory sync finish first.
+    try(var hook=org.mockito.Mockito.mockStatic(LotJournal.class,invocation->{
+      var result=invocation.callRealMethod();
+      if("publish".equals(invocation.getMethod().getName()) && archive.equals(invocation.getArgument(0)))
+        peers.interrupt(GRANT);
+      return result;
+    })){
+      assertThrows(PeriodicPeers.Crash.class,owner.worker::poll);
+    }
+    assertNull(peers.cut);
   }
 
   private void raceRequest(Replica owner,JsonNode request) throws Exception {
