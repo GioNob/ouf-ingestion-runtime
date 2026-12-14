@@ -87,6 +87,13 @@ final class LotQuality {
       require(lot.equals(msg.required("lot")) && h(msg.required("payload")).equals(str(item,"payloadHash"))
           && manifest.put(str(item,"handoffId"),item)==null);
     }
+    return measureVerified(bundle,lot,rows,manifest,refs,evidence);
+  }
+
+  // Pure closure shared with the isolated bench. There the verified items retain their
+  // acquisition lots, including the previous lot for unchanged rows. Never reissue them.
+  static ObjectNode measureVerified(JsonNode bundle,JsonNode lot,JsonNode rows,
+                                    TreeMap<String,JsonNode> manifest,Evidence refs,ObjectNode evidence){
     var out=obj().put("contract",MappingPlan.PROFILE.get(2)).put("rows",rows.size())
         .put("handoffCount",manifest.size()).put("handoffsHash",h(JSON.valueToTree(manifest.values())));
     out.set("lot",lot);

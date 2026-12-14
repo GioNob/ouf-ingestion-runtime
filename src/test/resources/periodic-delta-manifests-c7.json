@@ -1,0 +1,138 @@
+{
+  "status": "COMPLETE",
+  "ruleDifferences": {},
+  "REBUILT": {
+    "index": {
+      "profileHash": "sha256:3d305709be3d898662e0d482dc548ac30e898a8713574ac82c06d473bce1b641",
+      "scopeId": "10000000-0000-4000-8000-000000000003",
+      "sequenceNo": 2,
+      "baseVisibleHash": "sha256:ed0497bbec678e24b5339c85bdd365f7d480dd3475f0d74816c9ab2f25b25fdf",
+      "mode": "REBUILT",
+      "rowsHash": "sha256:b5d412ed7627bc52b553fcfc11079752448094c728e675b281b0b24987cbe175",
+      "tombstonesHash": "sha256:dffd33443d79103e6147d986423eb833a25b143aff0567dce420eea5a37f19e8",
+      "coverageHash": "sha256:12653a7f789382de03c0c987db84c86892241bccfac5c6412f7a1213f2acab58",
+      "measuresHash": "sha256:5f08e33a262e0ae04cbc9c007edbe9b3cba6dfd4f3e7a5b1eb59a1d6d47127b9"
+    },
+    "status": "COMPLETE",
+    "coverage": [
+      ["synthetic-1",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+      ["synthetic-2",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+      ["synthetic-3",1,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]]
+    ],
+    "rows": [
+      ["synthetic-1",2,"sha256:382fd1cb7f084b35504f8edab60541fcb5aa034c2f9bc8586a61dc14b59b25de"],
+      ["synthetic-3",1,"sha256:58e36d189c26a67b209476a33130bf3d665eb42ab20bc9bbb36f066419cdad7f"]
+    ],
+    "tombstones": [
+      ["synthetic-2",2]
+    ],
+    "captureHash": "sha256:34c6b6013cafadcce2c2462d623d827d92d8db839aa9d63c61691cea3235d903",
+    "grantHash": "sha256:924f4848a5ab0a18cb332441d1ee211ae4eb85bdafdab69bafae6e706213234c",
+    "lotHash": "sha256:2986a6717bf4ce169ad0709232f4634adbccb8e5abd93a01d9f588941c6ffc7a",
+    "outcomeHash": "sha256:ae15e399df72abd76a8644d14f9adb422c5ca2ea427cdf549b39732530c64e53",
+    "manifest": [
+      {
+        "handoffId": "api:1e704a431869063fb6ed23d799bc376059bfeb84bdedd769910a3f51bb872da4",
+        "lineageId": "7b0eda35-599a-39e0-9feb-9f338abfd363",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-2",
+        "payloadHash": "sha256:53f632d0380379ba7f76571c5d8cc687ab76fadf103222aa6507c5ce1324f679"
+      },
+      {
+        "handoffId": "api:41c12c33520a3b5c8b496b0e11018694e70fd54bede05ed15338be6fa53d5a6c",
+        "lineageId": "e119cd99-c0e6-3287-8c6b-ea7628cb7b51",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-3",
+        "payloadHash": "sha256:cf91123703ebeb11db998bfcf66cb839e27e4575adf18a9ee8267912b6f4022d"
+      },
+      {
+        "handoffId": "api:940c4bbb6c70542ad825f22e47333f0c430c8e2e0f619e2f2f81b5864e288c13",
+        "lineageId": "30227518-38b6-3afe-94d5-21a6f1b02083",
+        "typeCode": "ente1",
+        "sourceObjectId": "sha256:11837d271641f0d5bb9dbef6f25fab1f99cddecf361e808b102127a6e92f61b2",
+        "payloadHash": "sha256:c5d454e902e3618a9c90ef83f58332fa5a746dc65fedde6531fdd8698d09f098"
+      },
+      {
+        "handoffId": "api:cb6c51afb5a6e1bc96bb00dc9b1e1bc466b6a9164225092e3a821176e625fcee",
+        "lineageId": "7ef1e374-2447-308d-97dc-1a22a6f48ba4",
+        "typeCode": "ente1",
+        "sourceObjectId": "sha256:8b0aa567eb091455813fd5357f05703d55cef35afb75211b8c0e4bddb7fc54b6",
+        "payloadHash": "sha256:14c63e5f8c3207f8992d5fbbc23e31b4114b00e562738eea4fa27b021b2de599"
+      },
+      {
+        "handoffId": "api:f3de77ad769be66f026211871d39f2ed294ba3f02b110f1b1c0bb6b3eb12e8e7",
+        "lineageId": "74ed8dc3-0f3b-3d93-96cc-aeb9a229f607",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-1",
+        "payloadHash": "sha256:f4421757429558cb838d6a0373e11b57497675a05496484a1450eb43607fba15"
+      }
+    ]
+  },
+  "FULL_SNAPSHOT": {
+    "index": {
+      "profileHash": "sha256:3d305709be3d898662e0d482dc548ac30e898a8713574ac82c06d473bce1b641",
+      "scopeId": "10000000-0000-4000-8000-000000000003",
+      "sequenceNo": 2,
+      "baseVisibleHash": "sha256:ed0497bbec678e24b5339c85bdd365f7d480dd3475f0d74816c9ab2f25b25fdf",
+      "mode": "FULL_SNAPSHOT",
+      "rowsHash": "sha256:b5d412ed7627bc52b553fcfc11079752448094c728e675b281b0b24987cbe175",
+      "tombstonesHash": "sha256:dffd33443d79103e6147d986423eb833a25b143aff0567dce420eea5a37f19e8",
+      "coverageHash": "sha256:12653a7f789382de03c0c987db84c86892241bccfac5c6412f7a1213f2acab58",
+      "measuresHash": "sha256:5f08e33a262e0ae04cbc9c007edbe9b3cba6dfd4f3e7a5b1eb59a1d6d47127b9"
+    },
+    "status": "COMPLETE",
+    "coverage": [
+      ["synthetic-1",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+      ["synthetic-2",2,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]],
+      ["synthetic-3",1,["sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256","sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8","sha256:ce618a77fbbde211c787b6dbfee85bc75b3ac63b234dc737e74fdc9252bd4ddb","sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3"]]
+    ],
+    "rows": [
+      ["synthetic-1",2,"sha256:382fd1cb7f084b35504f8edab60541fcb5aa034c2f9bc8586a61dc14b59b25de"],
+      ["synthetic-3",1,"sha256:58e36d189c26a67b209476a33130bf3d665eb42ab20bc9bbb36f066419cdad7f"]
+    ],
+    "tombstones": [
+      ["synthetic-2",2]
+    ],
+    "captureHash": "sha256:86b6187e22df5528be05d75d41bb2505d9abc5accdc6d00d1c122f46b7a572b0",
+    "grantHash": "sha256:4550f5bf550271088da7ceced52ce129cd89c9e0cbede94ff6910bb46feebf75",
+    "lotHash": "sha256:db3ddd166ffb5f5082e2631c91f0bb8d28b84a0717e490d66652080b8c99ffd6",
+    "outcomeHash": "sha256:fbbae2f8e43457756980cf986183c5f6d32716238912ed85477fc6475f232353",
+    "manifest": [
+      {
+        "handoffId": "api:0d59eb78d8c4c1c8ae10916d61a02154b5fc4a4ab51360f0f203b04811ace6b2",
+        "lineageId": "4ac5e81f-2bc3-3f9d-9128-9ab247906b02",
+        "typeCode": "ente1",
+        "sourceObjectId": "sha256:e65e57429854683cdc6b7baef4f641b364b96b571e167ed6aec60959388b37a3",
+        "payloadHash": "sha256:049723e17a472cdeea5e5bae9bbd36ec0efa35d0a83373d2bc33e0b7b009db93"
+      },
+      {
+        "handoffId": "api:1cbb6a75d4025959740f70caa33cbe8d3210437b36ef68a89397edeccbf3ff75",
+        "lineageId": "f0d070ef-4ee8-330d-96a3-ce88467384ca",
+        "typeCode": "ente1",
+        "sourceObjectId": "sha256:423eb998a2563219bf3eb3ecbb0d0a2325f7727a931e85302c7cf26551dc9e6e",
+        "payloadHash": "sha256:19a83d14c604d068fb47d759b82735db9ed9d6d9fcbe3b93bafef81e5c0ff0cc"
+      },
+      {
+        "handoffId": "api:1e704a431869063fb6ed23d799bc376059bfeb84bdedd769910a3f51bb872da4",
+        "lineageId": "0493ec4e-fba1-3106-9289-a6868c911c4b",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-2",
+        "payloadHash": "sha256:e41674a618270e22591dbcf07f307d9cc952c657e93d48a608d843c83890f87c"
+      },
+      {
+        "handoffId": "api:7f472112738eedc68f4c055a66b955e1215ea8053bde266a0dc23979e24ccf5f",
+        "lineageId": "71f1ff6c-6d8f-3b4a-9186-56fbadd1f6d4",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-3",
+        "payloadHash": "sha256:fe194d9c864e892e8b1dc6f1044e2c65084159d4e3b041c32b3c24dbdcac3778"
+      },
+      {
+        "handoffId": "api:f3de77ad769be66f026211871d39f2ed294ba3f02b110f1b1c0bb6b3eb12e8e7",
+        "lineageId": "23b6b53a-7cf4-359e-a7e5-28331527e961",
+        "typeCode": "MOD",
+        "sourceObjectId": "synthetic-1",
+        "payloadHash": "sha256:1da626d0fed2d5c4879c55b5ad2d56614fac609f6a85bc4d770d4340404c4807"
+      }
+    ]
+  }
+}
