@@ -1,5 +1,70 @@
 # Registro della configurazione di Ingestion
 
+## Primo avvio con profilo `install`
+
+Il generatore seleziona `install` in `SPRING_PROFILES_ACTIVE`. Proietta un solo URI assoluto
+`file:` in `SPRING_CONFIG_ADDITIONAL_LOCATION`, senza `optional:`. Montare il file privato
+in sola lettura. Il servizio verifica la leggibilità e l'assenza di accesso in scrittura
+per il processo. La verifica del mount effettivo, della radice, dei permessi e di UID/GID
+rimane in carico all'installatore. Il processo deve essere eseguito senza privilegi.
+
+| Binding e contenuto | Responsabile e segreti | Cattura, ripristino e prova D-065 |
+|---|---|---|
+| File Spring privato ro con `spring.datasource.password` e `ouf.ingestion.activation.token-file` letterali. Entrambe le proprietà effettive devono provenire da quel file. | Custode e amministratore PostgreSQL. Contiene la password applicativa e il solo percorso del bearer. | Conservare nel profilo privato riferimenti, destinazioni e permessi. Escludere il file materializzato da Git, log e snapshot. Rimaterializzare dal custode, verificare origine, ruolo effettivo e accesso allo storico. Provare anche sovrascrittura e file scrivibile. |
+| `OUF_ING_DB_URL` JDBC PostgreSQL con host, porta e database espliciti, senza credenziali. È ammessa soltanto la query facoltativa `sslmode=verify-full`. In `install` sono vietate la mappa `spring.datasource.hikari.data-source-properties` e tutte le sue voci. Esplicitare `OUF_ING_DB_USER` e `server.port` (anche `SERVER_PORT`). | Installatore e amministratore PostgreSQL. Nessun segreto. | Catturare i riferimenti a endpoint, DB e ruolo applicativo. Rigenerare dalla stessa revisione e confrontare identità SQL, schema e sonde sul listener. Provare il rifiuto di opzioni driver da ambiente e argomenti Spring. |
+| `OUF_ING_IAM_ISSUER`, `OUF_ING_IAM_AUDIENCE`, `OUF_ING_GATEWAY_READ_ISSUER`, `OUF_ING_GATEWAY_READ_AUDIENCE`, `OUF_ING_GATEWAY_READ_WORKLOAD`. | Responsabili IAM e Gateway. Identificativi privati senza credenziali. | Conservare le due associazioni distinte nella proiezione privata. Ripristinare gli issuer HTTPS e le audience dal provider selezionato, gestito o preesistente. Verificare firma, claim, lettura autorizzata e dinieghi per identità diversa. |
+| `OUF_ING_GATEWAY_READ_KEY_FILE` assoluto, ro, separato dal bearer e dal file Spring. | Gateway e custode. Chiave segreta di verifica delle ricevute. | Catturare solo riferimento custodito, versione e metadati del bind. Riallineare con il firmatario, rimontare e riavviare il verificatore. Riprovare una ricevuta valida e il caso senza chiave. |
+| Policy locale SDK per le letture. I quattro valori effettivi devono provenire come letterali dal file Spring privato. `ouf.authorization.bundle-file` è il percorso assoluto del JSON leggibile e in sola lettura. `ouf.authorization.bundle-id`, `ouf.authorization.bundle-version` (intero positivo) e `ouf.authorization.bundle-sha256` (64 cifre esadecimali minuscole) identificano la versione autorizzata. | Responsabile autorizzazioni e custode. Grant e identità riservati, nessuna credenziale. | Registrare riferimento, versione, SHA-256 dei byte e permessi. Ripristinare la policy ancora autorizzata e verificare digest e validità dei grant. Provare il rifiuto di omissioni, sovrascritture e file assenti o scrivibili. Verificare lettura e dinieghi a entrambi gli avvii e il riferimento al run dopo il riavvio. Il bundle ACTIVE di Ingestion resta separato. |
+| Parametri `ouf.ingestion.gateway.*` sotto elencati e flag di avvio. | Responsabile Ingestion. Nessun segreto. | Catturare valori tipizzati nel profilo. Riproiettare gli otto limiti del worker, tutti obbligatori. Se si configura il client sorgenti `gateway.base-url`, usare HTTP(S) senza credenziali, query o frammento, con HTTPS fra host. Esplicitare anche `connect-timeout-ms`, `request-timeout-ms` e `max-response-bytes` sotto lo stesso prefisso. Verificare attesa finita e assenza di worker. |
+
+**Solo banco di test.** Il responsabile del banco configura `OUF_ING_DB_URL` e
+`OUF_ING_DB_USER` su PostgreSQL 17 isolato. Per la sola preparazione può indicare
+un ruolo distinto con `OUF_ING_TEST_ADMIN_USER` (altrimenti si usa `OUF_ING_DB_USER`).
+`OUF_ING_TEST_ADMIN_FILE` indica il file privato con la password sintetica di quel ruolo.
+Conservare solo i riferimenti e rigenerare il file a ogni esecuzione, fuori da Git e
+dagli artefatti. Verificare il ripristino creando un database da `template0`, migrandolo
+con Flyway e riavviando il servizio con il ruolo applicativo sullo stesso database.
+Il job `java21-postgresql17` genera credenziali distinte per amministrazione e regressioni
+e rimuove il file temporaneo all'uscita dallo step Maven.
+
+Il custode del workload gestisce il bearer descritto nella tabella seguente. Il percorso
+è obbligatorio nel file privato anche a worker spenti. La mancanza del bearer impedisce la
+chiamata uscente. La lettura entrante usa la chiave Gateway e le decisioni locali di
+autorizzazione. L'origine `ouf.ingestion.activation.gateway-url` e il tenant
+`ouf.ingestion.activation.tenant-id` provengono dal profilo per l'eventuale attivazione.
+Il servizio non deduce il provider dall'issuer né richiede coabitazione fra Gateway e MCP.
+
+**Migrazione (23).** Prima dello sblocco usare il ruolo di migrazione con le risorse
+Flyway dell'immagine approvata su PostgreSQL 17 UTF-8. Registrare per `ouf_ingestion`
+versioni, checksum ed esiti dello storico nativo, incluse le discontinuità previste.
+Il ruolo applicativo necessita di USAGE sullo schema, SELECT sullo storico e dei
+permessi sulle risorse operative, inclusi i trigger. Non assegnargli DDL o scrittura
+sullo storico. In `install` Flyway e l'inizializzazione SQL automatica sono disabilitati.
+Verificare `/actuator/health/liveness` e `/actuator/health/readiness` separatamente.
+Al primo avvio esigere `ingestionReadiness` UP con compatibilità `EXACT` nella ricevuta
+privata. La compatibilità con versioni successive per il ritorno resta distinta.
+Un processo pronto può avere zero run. Le sonde non attestano un run READY.
+
+**Attivazione (27).** Il profilo rifiuta attivazione, esecuzione e i tre flag
+`OUF_ING_VERTICAL_ENABLED`, `OUF_INGESTION_VERTICAL_SCHEMA_CHANGE_ENABLED` e
+`OUF_ING_PROVENANCE_ROW_ENABLED` accesi. Per uscire da questa fase serve un profilo
+approvato separato. Per la verticale verificare prima esiti definitivi UDP e tutte
+le rotte elencate sotto per lo specifico workload. Per ROW serve anche la ricevuta
+D-080. Nessuna sonda sostituisce un bundle ACTIVE e l'autorità di attivazione.
+
+**Prova prevista.** `IngestionEmptyStartTest` usa file temporanei sintetici e due
+contesti sullo stesso DB isolato. Il supporto richiede un cluster di test con privilegi
+per creare database e ruoli. Solo in locale l'assenza di URL, utente o percorso del
+file amministrativo consente di saltare la prova PostgreSQL. Un file indicato ma
+illeggibile o vuoto è un errore. In CI la configurazione è obbligatoria e dopo
+`clean verify` il job verifica nel report Surefire l'esecuzione di
+`emptyPostgresThenRestartWithPendingDelivery` e l'assenza di skip nell'intera classe.
+Controllare nuovamente i bind dopo rimaterializzazione e ripetere sul banco la prova
+di ripristino con custodia, discovery IAM e Gateway effettivi. Nessun nuovo archivio
+persistente. Storico, checkpoint e outbox rimangono nel backup PostgreSQL coerente.
+
+## Risorse operative
+
 | Risorsa | Tipo e contenuto | Segreti | Cattura e ripristino |
 |---|---|---|---|
 | `ouf.ingestion.activation.token-file` | File montato con il bearer del workload usato per Gateway. Il percorso proviene dal profilo di installazione. | S? | Acquisire il riferimento al mount, il proprietario, i permessi e la configurazione del servizio emittente. Escludere il bearer da backup, log e snapshot. Al ripristino, ristabilire il mount e far emettere una credenziale fresca. |
