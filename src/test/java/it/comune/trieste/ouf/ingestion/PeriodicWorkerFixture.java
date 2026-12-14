@@ -24,7 +24,14 @@ final class PeriodicWorkerFixture {
   final PeriodicPreflight proof;
   final MappingPlan plan;
   boolean crashAfterFiles, loseStart, loseCheckpoint, loseAck, drift, offline, veto, unreadable;
-  int reads, grants, receipts;
+  boolean databaseDown, staleDiscovery, rollbackCheckpoint, loseClose;
+  long startLatency,checkpointLatency,elapsed;
+  final Clock clock=new Clock(){
+    public ZoneId getZone(){return ZoneOffset.UTC;}
+    public Clock withZone(ZoneId zone){return Clock.offset(Clock.system(zone),Duration.ofSeconds(elapsed));}
+    public Instant instant(){return Instant.now().plusSeconds(elapsed);}
+  };
+  int reads, grants, receipts, selections, slotReads;
   boolean excludedItem;
 
   static void excludeSecond(MappingPlan plan){
@@ -73,29 +80,37 @@ final class PeriodicWorkerFixture {
   ObjectNode db(){return store.control(dbKey,ObjectNode::deepCopy);}
   ObjectNode journal(){return store.read(key);}
   JsonNode control(String stage){return arr().add(stage).add(h(request));}
-  // Age the persisted attempt, including the origin of its budget, without waiting in real time.
-  private static Void age(ObjectNode job){
-    long elapsed=Math.max(0,job.path("due").asLong()-Instant.now().getEpochSecond());
-    for(String field:List.of("due","start","notBefore"))if(job.has(field))job.put(field,job.path(field).asLong()-elapsed);
-    return null;
+  // All restarted workers share the simulated timeline. Leave persisted budgets intact.
+  private void advanceToDue(JsonNode job){
+    elapsed+=Math.max(0,job.required("due").asLong()-clock.instant().getEpochSecond());
   }
   void elapse(String stage){
-    store.control(control(stage),PeriodicWorkerFixture::age);
+    advanceToDue(store.control(control(stage),ObjectNode::deepCopy));
   }
   void retryJob(String job){
-    store.update(key,s->age(s.withObject("/jobs/"+job)));
+    advanceToDue(journal().at("/jobs/"+job));
   }
   static RuntimeException disconnected(){
     return new IllegalStateException(new java.sql.SQLTransientConnectionException("synthetic","08006"));
   }
   final class Runs extends PeriodicRunRepository {
     Runs(){super(null);}
-    @Override Optional<UUID> next(PeriodicProfile profile,UUID after,boolean closeOnly){
-      return db().has("reconciled") || closeOnly && !db().has("checkpoint")?Optional.empty():Optional.of(run);
+    @Override Optional<JsonNode> next(PeriodicProfile.Source source,boolean closeOnly){
+      check(source.matches(scope));
+      selections++;
+      if(databaseDown)throw disconnected();
+      return db().has("reconciled") || closeOnly && !db().has("checkpoint")?Optional.empty():Optional.of(request);
+    }
+    @Override boolean reconciled(JsonNode req,String digest,String outcome){
+      if(databaseDown)throw disconnected();
+      check(request.equals(req) && digest.equals(str(db(),"proof")) && outcome.equals(str(db(),"outcome")));
+      return db().has("reconciled");
     }
     @Override Slot read(UUID id){
+      slotReads++;
+      if(databaseDown)throw disconnected();
       check(run.equals(id));
-      if(offline)PeriodicRunRepository.requireReady(false,OffsetDateTime.now().plusHours(2));
+      PeriodicRunRepository.requireReady(!offline,!staleDiscovery,offline?OffsetDateTime.now().plusHours(2):null);
       var state=db();
       return new Slot(request,str(state,"state"),proof,state.path("outcome").textValue(),
           state.path("checkpoint").textValue(),0,null);
@@ -106,6 +121,7 @@ final class PeriodicWorkerFixture {
         if("PREFLIGHT".equals(str(s,"state")))s.put("state","RUNNING").put("starts",s.path("starts").asInt()+1);
         return null;
       });
+      elapsed+=startLatency;
       if(loseStart){loseStart=false;throw PeriodicWorkerFixture.disconnected();}
     }
     @Override void active(JsonNode g,boolean replay){
@@ -121,6 +137,7 @@ final class PeriodicWorkerFixture {
       prove(read(run),g,digest);
       check(outcome.equals(str(db(),"outcome")) && receipt.equals(db().required("accepted")));
       store.control(dbKey,s->s.put("reconciled",true));
+      if(loseClose){loseClose=false;throw disconnected();}
     }
   }
   final class Cursors extends VerticalCursorRepository {
@@ -135,6 +152,7 @@ final class PeriodicWorkerFixture {
     @Override boolean recordedLot(JsonNode l){check(lot.equals(l));return db().has("checkpoint");}
     @Override public void commitLot(JsonNode state,JsonNode g,ExecutionBundle b,String digest,Lease lease){
       check(grant.equals(g) && digest.equals(LotRuntime.checkpointProof(state)));
+      if(rollbackCheckpoint){rollbackCheckpoint=false;throw disconnected();}
       store.control(dbKey,s->{
         if(s.has("checkpoint")){
           require(lease==null && digest.equals(str(s,"proof")));
@@ -145,6 +163,7 @@ final class PeriodicWorkerFixture {
         }
         return null;
       });
+      elapsed+=checkpointLatency;
       if(loseCheckpoint){loseCheckpoint=false;throw PeriodicWorkerFixture.disconnected();}
     }
   }
@@ -234,7 +253,7 @@ final class PeriodicWorkerFixture {
         str(grant,"gatewayCertificateSha256"),tenant);
     installation.configurePeriodic(profile,reservations,identity,runs,"test.fetch",enabled,true,true);
     if(!store.control(scope,s->s.has("activeLot")))controls(installation.authority,grant,proof.expiresAt());
-    return new MappingWorker(installation,execution,cursors,true);
+    return new MappingWorker(installation,execution,cursors,true,clock);
   }
 
   void throughCheckpoint()throws Exception{

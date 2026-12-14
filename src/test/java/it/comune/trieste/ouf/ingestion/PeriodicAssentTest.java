@@ -53,12 +53,12 @@ class PeriodicAssentTest {
     var installation=new MappingInstallation(null,null,dir.toString(),2000000,dir.toString(),dir.toString(),
         digest(new byte[]{1}),"",str(p.scope(),"tenant"),"reader-i","reader-u",
         "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
-    check(!installation.periodicEnabled() && installation.next(UUID.randomUUID()).isEmpty());
+    check(!installation.periodicEnabled() && installation.periodicSources().isEmpty());
     var profile=new PeriodicProfile(str(p.scope(),"tenant"),obj().set(str(p.scope(),"sourceId"),
         obj().put("typeCode",str(p.scope(),"typeCode")).put("collection","synthetic")
             .put("bindingRef","gateway://sources/synthetic")).toString());
     installation.configurePeriodic(profile,null,null,null,"",true,true,true);
-    check(!installation.periodicEnabled() && installation.next(UUID.randomUUID()).isEmpty());
+    check(!installation.periodicEnabled() && installation.periodicSources().isEmpty());
     rejects(()->installation.authorize(lot,READ));
   }
 
@@ -284,6 +284,155 @@ class PeriodicAssentTest {
         && f.db().path("commits").asInt()==1 && f.run.equals(PeriodicAssent.id(f.journal().required("lot"),"ingestionRunId")));
   }
 
+  private static PeriodicWorkerFixture lateCheckpoint(Path dir,boolean lost,long seconds)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.checkpointLatency=seconds;
+    f.loseCheckpoint=lost;
+    f.throughCheckpoint();
+    check("SUCCEEDED".equals(str(f.db(),"state")) && !f.journal().has("finished"));
+    return f;
+  }
+
+  @Test void lostCheckpointAfterTokenExpiryReconcilesUnderFreshClaim(@TempDir Path dir)throws Exception{
+    var f=lateCheckpoint(dir,true,91);
+    var job=f.journal().at("/jobs/checkpoint");
+    check(!job.has("stop") && !job.has("token") && !job.has("receipt") && job.path("reconciling").asBoolean());
+    check(job.path("attempts").asInt()==1 && job.path("due").asLong()-job.path("start").asLong()>=96);
+    f.databaseDown=true;
+    int calls=f.selections+f.slotReads;
+    f.poll(false);
+    check(calls==f.selections+f.slotReads && job.equals(f.journal().at("/jobs/checkpoint")));
+    f.retryJob("checkpoint");
+    f.poll(false);
+    check(f.journal().at("/jobs/checkpoint/attempts").asInt()==2 && calls+1==f.selections+f.slotReads);
+    f.databaseDown=false;
+    f.retryJob("checkpoint");
+    f.poll(false);
+    check(f.journal().at("/jobs/checkpoint/attempts").asInt()==3 && f.journal().path("finished").asBoolean()
+        && str(f.db(),"proof").equals(f.journal().at("/jobs/checkpoint/receipt").asText())
+        && f.db().path("commits").asInt()==1 && f.reads==1 && f.receipts==0);
+  }
+
+  @Test void lateSuccessCannotPublishAndFullDeadlineStillStops(@TempDir Path dir)throws Exception{
+    var f=lateCheckpoint(Files.createDirectory(dir.resolve("late")),false,91);
+    var job=f.journal().at("/jobs/checkpoint");
+    check(!job.has("receipt") && !job.has("stop") && job.path("reconciling").asBoolean());
+    f.retryJob("checkpoint");
+    f.poll(true);
+    check(f.journal().path("finished").asBoolean() && f.db().path("commits").asInt()==1);
+    var spent=lateCheckpoint(Files.createDirectory(dir.resolve("spent")),true,RetryPolicy.SECONDS);
+    check("EXHAUSTED".equals(spent.journal().at("/jobs/checkpoint/stop").asText()));
+  }
+
+  @Test void activationOutageChargesEachRereadOnlyWhenDueAcrossRestarts(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseStart=true;
+    f.poll(true);
+    var key=f.control("periodic-start");
+    check(f.store.control(key,s->s.path("reconciling").asBoolean()) && f.journal().isEmpty());
+    f.databaseDown=true;
+    for(int i=1;i<=13;i++){
+      var before=f.store.control(key,ObjectNode::deepCopy);
+      int calls=f.selections+f.slotReads;
+      f.poll(true);
+      check(calls==f.selections+f.slotReads && before.equals(f.store.control(key,ObjectNode::deepCopy)));
+      f.elapse("periodic-start");
+      f.poll(true);
+      var paused=f.store.control(key,ObjectNode::deepCopy);
+      check(calls+1==f.selections+f.slotReads && paused.path("attempts").asInt()==i+1
+          && paused.path("reconciling").asBoolean() && !paused.has("stop") && !paused.has("done"));
+    }
+    var outage=f.store.control(key,ObjectNode::deepCopy);
+    check(outage.path("due").asLong()-outage.path("start").asLong()>=7200);
+    // PostgreSQL returns before ActivationLoop can refresh the last successful discovery.
+    f.databaseDown=false;
+    f.staleDiscovery=true;
+    f.elapse("periodic-start");
+    int calls=f.slotReads;
+    f.poll(true);
+    var waiting=f.store.control(key,ObjectNode::deepCopy);
+    check(waiting.path("attempts").asInt()==15 && waiting.path("start").equals(outage.path("start"))
+        && waiting.path("due").asLong()>=outage.path("due").asLong()+900
+        && waiting.path("reconciling").asBoolean() && !waiting.has("stop") && !waiting.has("done"));
+    check(f.slotReads==calls+1 && f.selections==1 && f.journal().isEmpty() && f.reads==0
+        && f.grants==1 && f.db().path("starts").asInt()==1);
+    f.staleDiscovery=false;
+    f.poll(true);
+    check(f.slotReads==calls+1 && waiting.equals(f.store.control(key,ObjectNode::deepCopy)));
+    f.elapse("periodic-start");
+    f.poll(true);
+    check(f.store.control(key,s->h(f.request).equals(s.path("done").asText()) && s.path("attempts").asInt()==16)
+        && f.journal().path("lot").equals(f.lot) && f.selections==1
+        && f.db().path("starts").asInt()==1 && f.grants==1 && f.journal().at("/jobs/verify").has("receipt"));
+  }
+
+  @Test void spentActivationCannotRediscoverRun(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseStart=true;
+    f.poll(true);
+    var key=f.control("periodic-start");
+    f.store.control(key,s->s.put("attempts",RetryPolicy.ATTEMPTS).put("due",0));
+    int calls=f.selections+f.slotReads;
+    f.poll(true);
+    f.poll(true);
+    check(calls==f.selections+f.slotReads && f.journal().isEmpty()
+        && f.store.control(key,s->"EXHAUSTED".equals(s.path("stop").asText())));
+  }
+
+  @Test void activationRecoveryHonorsVetoDuringPause(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.loseStart=true;
+    f.poll(true);
+    f.veto=true;
+    f.elapse("periodic-start");
+    f.poll(true);
+    check(f.store.control(f.control("periodic-start"),s->"INTERVENTION_REQUIRED".equals(s.path("stop").asText()))
+        && f.journal().isEmpty() && f.reads==0 && f.db().path("starts").asInt()==1);
+  }
+
+  @Test void lateActivationNeedsFreshClaimBeforePublishingLot(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.startLatency=91;
+    f.poll(true);
+    var key=f.control("periodic-start");
+    check(f.journal().isEmpty() && f.db().path("starts").asInt()==1
+        && f.store.control(key,s->!s.has("stop") && !s.has("done") && s.path("reconciling").asBoolean()));
+    f.elapse("periodic-start");
+    f.poll(true);
+    check(f.journal().at("/jobs/verify").has("receipt") && f.grants==1 && f.db().path("starts").asInt()==1);
+  }
+
+  @Test void rolledBackCheckpointNeedsEnabledWriteAfterReconciliation(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.rollbackCheckpoint=true;
+    for(int i=0;i<10 && !f.journal().at("/jobs/checkpoint/reconciling").asBoolean();i++)f.poll(true);
+    check(f.journal().at("/jobs/checkpoint/reconciling").asBoolean() && !f.db().has("checkpoint"));
+    f.retryJob("checkpoint");
+    f.poll(false);
+    var job=f.journal().at("/jobs/checkpoint");
+    check(!job.has("receipt") && !job.has("reconciling") && job.path("attempts").asInt()==2);
+    f.poll(false);
+    check(job.equals(f.journal().at("/jobs/checkpoint")) && !f.db().has("checkpoint"));
+    f.poll(true);
+    check(f.journal().path("finished").asBoolean() && f.db().path("commits").asInt()==1
+        && f.journal().at("/jobs/checkpoint/attempts").asInt()==3 && f.reads==1);
+  }
+
+  @Test void lostClosingCommitUsesDurableAckWithoutAnotherReceipt(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.throughCheckpoint();
+    f.loseClose=true;
+    f.poll(false);
+    var key=f.control("periodic-close");
+    check(f.db().has("reconciled") && f.store.control(key,s->s.path("reconciling").asBoolean()));
+    f.elapse("periodic-close");
+    f.poll(false);
+    check(f.receipts==1 && f.store.control(key,s->h(f.request).equals(s.path("done").asText())));
+    int calls=f.selections;
+    f.poll(false);
+    check(f.selections==calls+1 && f.grants==1 && f.reads==1);
+  }
+
   @Test void exhaustedCheckpointStaysPausedAndIntegrityFailureIsTerminal(@TempDir Path dir)throws Exception{
     check(!PeriodicRunRepository.transientSql(new IllegalStateException(new java.sql.SQLException("synthetic","23505"))));
     check(!PeriodicRunRepository.transientSql(new IllegalStateException()));
@@ -323,7 +472,14 @@ class PeriodicAssentTest {
     f.retryJob("read");
     f.poll(true);
     check(f.reads==1 && f.journal().at("/jobs/read/attempts").asInt()==2);
-    try{PeriodicRunRepository.requireReady(false,null);throw new AssertionError();}
+  }
+
+  @Test void discoveryCannotOverrideDenialOrMissingEvidence(){
+    for(Boolean fresh:Arrays.asList(true,false,null)){
+      try{PeriodicRunRepository.requireReady(false,fresh,null);throw new AssertionError();}
+      catch(IllegalArgumentException expected){}
+    }
+    try{PeriodicRunRepository.requireReady(true,null,null);throw new AssertionError();}
     catch(IllegalArgumentException expected){}
   }
 

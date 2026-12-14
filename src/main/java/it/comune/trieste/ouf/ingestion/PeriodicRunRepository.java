@@ -41,14 +41,34 @@ class PeriodicRunRepository {
     boolean complete(){return "SUCCEEDED".equals(state);}
   }
 
-  Optional<UUID> next(PeriodicProfile profile,UUID after,boolean closeOnly){
+  // Discovery only supplies the immutable identity. Read live state under the operation's claim.
+  Optional<JsonNode> next(PeriodicProfile.Source source,boolean closeOnly){
     return db.sql("""
-        select run_id from ouf_ingestion.periodic_slot
-        where reconciled_at is null and tenant_id=:tenant and jsonb_exists(cast(:sources as jsonb),source_id)
+        select request_body,request_hash,run_id from ouf_ingestion.periodic_slot
+        where reconciled_at is null and tenant_id=:tenant and source_id=:source
+          and type_code=:type and partition_key=:partition
           and (not :closeOnly or outcome_hash is not null)
-        order by run_id<=:after,run_id limit 1
-        """).param("tenant",profile.tenant()).param("sources",profile.assignments())
-        .param("after",after).param("closeOnly",closeOnly).query(UUID.class).optional();
+        """).param("tenant",source.tenant()).param("source",source.id()).param("type",source.typeCode())
+        .param("partition",PeriodicSlot.PARTITION).param("closeOnly",closeOnly).<JsonNode>query((rs,n)->{
+          byte[] bytes=rs.getBytes(1);
+          var request=PeriodicPreflight.parseObject(bytes);
+          require(Arrays.equals(bytes,canonical(request)) && digest(bytes).equals(rs.getString(2))
+              && id(request.required("lot"),"ingestionRunId").equals(rs.getObject(3,UUID.class)));
+          return request;
+        }).optional();
+  }
+
+  // A committed close is no longer returned by read(). Absence alone is never an ACK.
+  boolean reconciled(JsonNode request,String proof,String outcome){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.periodic_slot l
+          join ouf_ingestion.checkpoint_history c on c.run_id=l.run_id
+            and c.partition_key=l.partition_key and c.sequence_no=l.sequence_no
+          where l.run_id=:run and l.request_hash=:hash and l.outcome_hash=:outcome
+            and c.checkpoint_json->>'proof'=:proof and l.reconciled_at is not null
+            and (l.sequence_no>1 or l.receipt_ack_at is not null))
+        """).param("run",id(request.required("lot"),"ingestionRunId")).param("hash",h(request))
+        .param("outcome",outcome).param("proof",proof).query(Boolean.class).single();
   }
 
   boolean closing(PublishedActivation publication){
@@ -63,8 +83,13 @@ class PeriodicRunRepository {
 
   Slot read(UUID run){return read(db,run,false);}
 
-  static void requireReady(boolean ready,OffsetDateTime retry){
-    if(ready)return;
+  static void requireReady(boolean verified,Boolean discoveryFresh,OffsetDateTime retry){
+    if(verified){
+      // ActivationLoop may refresh after DB recovery. Missing evidence is not a stale observation.
+      require(discoveryFresh!=null);
+      if(!discoveryFresh)throw new LotRuntime.Transient(null);
+      return;
+    }
     require(retry!=null);
     var remaining=Duration.between(Instant.now(),retry.toInstant());
     throw new LotRuntime.Transient(remaining.isNegative()?Duration.ZERO:remaining);
@@ -76,8 +101,8 @@ class PeriodicRunRepository {
           l.sequence_no,l.due_at,l.tenant_id,l.source_id,l.type_code,l.partition_key,r.publication_id,
           z.receipt_id,z.publication_ref,r.state,pr.preflight_hash,l.outcome_hash,z.checkpoint_ref,
           pr.preflight_json::text,
-          s.publication_enabled and s.periodic_verified_until>clock_timestamp()
-            and s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as ready,
+          s.publication_enabled and s.periodic_verified_until>clock_timestamp() as verified,
+          s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as discovery_fresh,
           case when not s.publication_enabled and s.periodic_verified_until is null
             and pr.verification_attempts>0 then pr.verification_retry_at end as retry_at,
           predecessor.applied_page,predecessor.snapshot_id
@@ -135,9 +160,10 @@ class PeriodicRunRepository {
               && str(scope,"bundleRef").equals(rs.getString(15)));
           var proof=PeriodicPreflight.parseWire(rs.getString(20).getBytes(java.nio.charset.StandardCharsets.UTF_8));
           require(proof.hash().equals(rs.getString(17)) && proof.scope().equals(scope));
-          requireReady(rs.getBoolean(21),rs.getObject(22,OffsetDateTime.class));
+          requireReady(rs.getBoolean("verified"),rs.getObject("discovery_fresh",Boolean.class),
+              rs.getObject("retry_at",OffsetDateTime.class));
           return new Slot(request,rs.getString(16),proof,rs.getString(18),rs.getString(19),
-              rs.getLong(23),rs.getString(24));
+              rs.getLong("applied_page"),rs.getString("snapshot_id"));
         }).single();
   }
 

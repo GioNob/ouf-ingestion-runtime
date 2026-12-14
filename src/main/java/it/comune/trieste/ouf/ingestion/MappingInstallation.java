@@ -25,6 +25,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private final boolean vertical;
   private final String checksums;
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
+  private List<PeriodicProfile.Source> periodicSources=List.of();
   private PeriodicReservationRepository reservations;
   private MappingServiceIdentity periodicIdentity;
   private boolean periodicEnabled;
@@ -32,9 +33,17 @@ class MappingInstallation implements MappingWorker.Installation {
   private String fetchScope="";
   private PeriodicRunRepository periodicRuns;
 
-  Optional<UUID> next(UUID after){
+  List<PeriodicProfile.Source> periodicSources(){
+    return periodicSources;
+  }
+
+  Optional<JsonNode> next(PeriodicProfile.Source source){
     if(!periodicConfigured)return Optional.empty();
-    return periodicRuns.next(periodicProfile,after,!periodicEnabled);
+    return periodicRuns.next(source,!periodicEnabled);
+  }
+
+  boolean reconciled(JsonNode request,String proof,String outcome){
+    return periodicRuns.reconciled(request,proof,outcome);
   }
 
   boolean verifyDiscovery(PublishedActivation activation){
@@ -70,10 +79,20 @@ class MappingInstallation implements MappingWorker.Installation {
     return grant;
   }
 
-  void start(PeriodicRunRepository.Slot slot,JsonNode grant){
-    authority.commit(grant,()->{
-      if("RUNNING".equals(slot.state()))periodicRuns.active(grant,false);
-      else periodicRuns.start(grant);
+  void start(PeriodicRunRepository.Slot slot,JsonNode grant,Runnable checkDeadline){
+    var lot=slot.lot();
+    // Validate the predecessor under the partition lock before consuming the command.
+    // Publication rechecks the same generation after the SQL result is known.
+    journal.update(LotJournal.partition(lot),previous->{
+      PeriodicGeneration.next(grant,previous);
+      journal.requireUnused(lot);
+      if(previous.has("lot"))journal.archive(previous,lot);
+      authority.commit(grant,()->{
+        checkDeadline.run();
+        if("RUNNING".equals(slot.state()))periodicRuns.active(grant,false);
+        else periodicRuns.start(grant);
+      });
+      return null;
     });
   }
 
@@ -150,6 +169,7 @@ class MappingInstallation implements MappingWorker.Installation {
     periodicConfigured=vertical && executionEnabled && profile.configured() && repository!=null && identity!=null && runs!=null
         && fetchScope.matches("[a-z][a-z0-9.-]+");
     periodicEnabled=enabled && activationEnabled && periodicConfigured;
+    periodicSources=periodicConfigured?profile.sources():List.of();
   }
 
   boolean periodicEnabled(){return periodicEnabled;}

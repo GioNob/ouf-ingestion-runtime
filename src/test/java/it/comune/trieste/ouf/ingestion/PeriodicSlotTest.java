@@ -268,7 +268,11 @@ class PeriodicSlotTest {
     // Real PULL snapshot, V30 trigger, leases and checkpoint transaction. Only the external owners are synthetic.
     var execution = new RunExecutionRepository(db,JSON);
     var consumer = new PeriodicRunRepository(db){
-      @Override public void start(JsonNode grant){tx.executeWithoutResult(status -> super.start(grant));}
+      @Override public void start(JsonNode grant){
+        tx.executeWithoutResult(status -> super.start(grant));
+        // Lose only the first run's RUNNING reply. The successor starts normally.
+        if(run.equals(id(grant.required("lot"),"ingestionRunId")))throw PeriodicWorkerFixture.disconnected();
+      }
       @Override public void reconcile(JsonNode grant,String proof,String outcome,JsonNode receipt){
         tx.executeWithoutResult(status -> super.reconcile(grant,proof,outcome,receipt));
       }
@@ -293,6 +297,25 @@ class PeriodicSlotTest {
     var worker=f.worker(true,consumer,cursors);
     worker.poll();
     assertEquals("RUNNING",consumer.read(run).state());
+    assertTrue(f.journal().isEmpty());
+    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()-interval '2 hours' where schedule_id=:id")
+        .param("id",schedule).update();
+    assertThrows(LotRuntime.Transient.class,() -> consumer.read(run));
+    tx.executeWithoutResult(status -> {
+      db.sql("update ouf_ingestion.ing_schedule set periodic_verified_until=clock_timestamp() where schedule_id=:id")
+          .param("id",schedule).update();
+      assertThrows(IllegalArgumentException.class,() -> consumer.read(run));
+      status.setRollbackOnly();
+    });
+    f.elapse("periodic-start");
+    worker.poll();
+    assertTrue(f.journal().isEmpty() && f.reads==0 && f.grants==1);
+    var refresh=reservations.beginVerification(p).orElseThrow();
+    tx.executeWithoutResult(status -> schedules.reconcile(publication,p,refresh,until));
+    f.elapse("periodic-start");
+    worker.poll();
+    assertEquals(saved,consumer.read(run).request());
+    assertEquals(1,f.grants);
     assertTrue(f.journal().at("/jobs/verify").has("receipt"));
     // V30 must be active. Roll back this probe before exercising the full checkpoint transaction.
     tx.executeWithoutResult(status -> {

@@ -128,7 +128,7 @@ final class LotRuntime {
       return null;
     });
   }
-  private record Claim(String name,String token,long deadline,ObjectNode snapshot){}
+  private record Claim(String name,String token,long tokenExpiry,long deadline,ObjectNode snapshot){}
   private long now(){return clock.instant().getEpochSecond();}
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
@@ -153,8 +153,9 @@ final class LotRuntime {
       }
       if(job.path("due").asLong()>now)continue;
       String token=UUID.randomUUID().toString();
-      job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",Math.min(end,now+90));
-      return new Claim(name,token,end,s.deepCopy());
+      long tokenExpiry=Math.min(end,now+90);
+      job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",tokenExpiry);
+      return new Claim(name,token,tokenExpiry,end,s.deepCopy());
     }
     return null;
   }
@@ -166,7 +167,8 @@ final class LotRuntime {
     return tick(id,null,null);
   }
   @FunctionalInterface interface CheckpointVerifier {
-    java.util.function.Consumer<Runnable> verify(JsonNode state,String proof);
+    // Empty only for a proven RUNNING slot. A normal, enabled claim must do the write.
+    Optional<java.util.function.Consumer<Runnable>> verify(JsonNode state,String proof);
   }
   void reconcileCheckpoint(JsonNode lot,CheckpointVerifier verify){
     tick(LotJournal.partition(lot),lot,verify);
@@ -180,7 +182,8 @@ final class LotRuntime {
       return claim;
     });
     if(c==null)return false;
-    Commit result;
+    Commit result=null;
+    RuntimeException error=null;
     boolean checkingJournal=true;
     try{
       var state=c.snapshot;
@@ -195,44 +198,54 @@ final class LotRuntime {
         var fence=verify.verify(c.snapshot,proof);
         result=(s,job)->{
           require(proof.equals(checkpointProof(s)));
-          fence.accept(()->job.put("receipt",proof));
+          if(fence.isPresent())fence.get().accept(()->job.put("receipt",proof));
+          else {
+            job.remove("reconciling");
+            job.put("due",now());
+          }
         };
       }else{
         result=perform(c);
+        if(now()>=c.tokenExpiry)throw new Transient(null);
         owner.authorize(c.snapshot.required("lot"),READ);
       }
     }
-    catch(RuntimeException failure){
-      boolean ambiguous=c.snapshot.path("periodic").booleanValue() && PeriodicRunRepository.transientSql(failure);
-      if(!(failure instanceof Transient) && !ambiguous){
-        boolean invalidJournal=checkingJournal;
-        result=(s,job)->{
-          job.put("stop","INTERVENTION_REQUIRED");
-          if(invalidJournal)s.put("reconciliationRequired",true);
-        };
-      }
-      else result=(s,job)->{
-        if(ambiguous && "checkpoint".equals(c.name))job.put("reconciling",true);
-        Duration after=failure instanceof Transient retry?retry.after:null;
-        int attempts=job.path("attempts").asInt();
-        long delay=RetryPolicy.delay(attempts,0,after);
-        if(after!=null)job.put("notBefore",now()+Math.min(Long.MAX_VALUE-now(),RetryPolicy.seconds(after)));
-        if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-now())job.put("stop","EXHAUSTED");
-        else job.put("due",now()+delay);
-      };
-    }
+    catch(RuntimeException failure){error=failure;}
     final Commit commit=result;
+    final RuntimeException failure=error;
+    final boolean invalidJournal=checkingJournal;
     store.update(id,s->{
       if(!current(s,c))return null;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       job.remove("token");
-      if(now()>=c.deadline || now()>=job.path("due").asLong())job.put("stop","EXHAUSTED");
-      else commit.apply(s,job);
+      long at=now();
+      // Only a live claim may publish. A late reply can still require reconciliation.
+      if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong()){
+        pause(c,job,failure,at);
+        if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
+          s.put("reconciliationRequired",true);
+      }else commit.apply(s,job);
       if(job.has("receipt"))job.remove("reconciling");
       if(!s.has("reconciliationRequired"))advance(s);
       return null;
     });
     return true;
+  }
+  private static void pause(Claim c,ObjectNode job,RuntimeException failure,long at){
+    boolean periodic=c.snapshot.path("periodic").booleanValue();
+    boolean sql=periodic && failure!=null && PeriodicRunRepository.transientSql(failure);
+    if(failure!=null && !(failure instanceof Transient) && !sql){
+      job.put("stop","INTERVENTION_REQUIRED");
+      return;
+    }
+    if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
+    Duration after=failure instanceof Transient retry?retry.after:null;
+    int attempts=job.path("attempts").asInt();
+    long delay=RetryPolicy.delay(attempts,0,after);
+    if(after!=null)job.put("notBefore",at+Math.min(Long.MAX_VALUE-at,RetryPolicy.seconds(after)));
+    if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-at)
+      job.put("stop","EXHAUSTED");
+    else job.put("due",at+delay);
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))
