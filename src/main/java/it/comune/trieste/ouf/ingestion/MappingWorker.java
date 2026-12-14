@@ -8,6 +8,7 @@ import java.time.Clock;
 import java.util.*;
 import java.util.function.Supplier;
 import org.slf4j.*;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -34,17 +35,23 @@ final class MappingWorker implements LotRuntime.Owner {
   private final ExecutionGatewayClient gateway;
   private final LotJournal journal;
   private final LotRuntime runtime;
-  private int next,command;
-  private UUID after=new UUID(0,0);
+  private int next,command,sourceIndex;
   private final String worker=UUID.randomUUID().toString();
   private final Map<String,VerticalCursorRepository.Lease> leases=new HashMap<>();
   private final VerticalCursorRepository cursors;
+  private final Clock clock;
+  @Autowired
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
+    this(installation,gateway,cursors,vertical,Clock.systemUTC());
+  }
+  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
+      boolean vertical,Clock clock){
+    this.clock=clock;
     this.cursors=cursors;
     this.installation=installation;this.gateway=gateway;
     journal=installation.journal;
-    runtime=new LotRuntime(journal,this,Clock.systemUTC(),true,vertical);
+    runtime=new LotRuntime(journal,this,clock,true,vertical);
   }
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
@@ -54,7 +61,10 @@ final class MappingWorker implements LotRuntime.Owner {
 
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
   void poll(){
-    try{installation.next(after).ifPresent(run->{after=run;periodic(installation.slot(run));});}
+    try{
+      var sources=installation.periodicSources();
+      if(!sources.isEmpty())periodic(sources.get(Math.floorMod(sourceIndex++,sources.size())));
+    }
     catch(RuntimeException denied){LOG.warn("ING_PERIODIC_SLOT_UNAVAILABLE");}
     // Only the legacy lane consumes commands from a directory scan.
     try{
@@ -82,42 +92,74 @@ final class MappingWorker implements LotRuntime.Owner {
       for(int i=0;i<ids.size();i++){
         var id=ids.get(Math.floorMod(next++,ids.size()));
         try{
-          if(journal.read(id).path("periodic").booleanValue() && !installation.periodicEnabled())continue;
+          var state=journal.read(id);
+          if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
           if(runtime.tick(id))return;
         }
         catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
       }
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
   }
-  private void periodic(PeriodicRunRepository.Slot slot){
-    var lot=slot.lot();
+  private static boolean pendingCheckpoint(JsonNode state){
+    var job=state.at("/jobs/checkpoint");
+    return job.has("token") || job.path("reconciling").asBoolean();
+  }
+
+  // Persist the lookup before the first effect. A restarted worker must find the same
+  // operation and its budget even when PostgreSQL cannot answer a discovery query.
+  private void periodic(PeriodicProfile.Source source){
+    var index=arr().add("periodic-current").add(source.tenant()).add(source.id()).add(source.typeCode());
+    var before=journal.control(index,ObjectNode::deepCopy);
+    JsonNode request;
+    if(!before.has("request")){
+      var selected=installation.next(source);
+      if(selected.isEmpty())return;
+      var candidate=selected.get();
+      require(source.matches(candidate.at("/lot/scope")));
+      request=journal.control(index,s->{
+        require(before.equals(s));
+        s.set("request",candidate);
+        return s.required("request");
+      });
+    }else request=before.required("request");
+    var lot=request.required("lot");
+    require(source.matches(lot.required("scope")));
     var state=journal.read(LotJournal.partition(lot));
     boolean activated=lot.equals(state.path("lot"));
-    if(!slot.complete() && (activated || !installation.periodicEnabled()))return;
-    if(slot.complete() && !activated)throw invalid();
-    if(slot.complete() && !state.path("finished").booleanValue()){
-      runtime.reconcileCheckpoint(lot,(current,proof)->{
-        require(slot.outcome().equals(str(current.required("outcome"),"outcomeHash")));
+    if(activated && !state.path("finished").booleanValue()){
+      if(!pendingCheckpoint(state))return;
+      runtime.reconcileCheckpoint(lot,(snapshot,proof)->{
+        var slot=readSlot(request);
+        if(!slot.complete()){
+          require("RUNNING".equals(slot.state()));
+          return Optional.empty();
+        }
+        require(slot.outcome().equals(str(snapshot.required("outcome"),"outcomeHash")));
         var grant=call(()->installation.closingGrant(slot,proof));
-        return commit->installation.authority.commit(grant,commit);
+        return Optional.of(commit->installation.authority.commit(grant,commit));
       });
       return;
     }
-    var key=arr().add(slot.complete()?"periodic-close":"periodic-start").add(h(slot.request()));
-    attempt(key,slot.request(),fence->{
-      if(!slot.complete()){
+    if(!activated && !installation.periodicEnabled())return;
+    var key=arr().add(activated?"periodic-close":"periodic-start").add(h(request));
+    attempt(key,request,fence->{
+      if(!activated){
+        var slot=readSlot(request);
+        require(!slot.complete());
         var grant=installation.install(slot);
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
-        fence.accept(()->{
-          installation.start(slot,grant);
-          runtime.activateAuthorized(lot,true);
-        });
+        fence.accept(()->installation.start(slot,grant));
+        // SQL may have returned after expiry. Recheck both the token and local veto.
+        fence.accept(()->installation.authority.commit(grant,()->runtime.activateAuthorized(lot,true)));
         return;
       }
-      require(state.path("periodic").booleanValue() && !state.has("revoked")
-          && slot.outcome().equals(str(state.required("outcome"),"outcomeHash")));
+      require(state.path("periodic").booleanValue() && !state.has("revoked"));
       String proof=LotRuntime.checkpointProof(state);
       require(proof.equals(str(state.at("/jobs/checkpoint"),"receipt")));
+      String outcome=str(state.required("outcome"),"outcomeHash");
+      if(installation.reconciled(request,proof,outcome))return;
+      var slot=readSlot(request);
+      require(slot.complete() && slot.outcome().equals(outcome));
       var grant=installation.closingGrant(slot,proof);
       var receipt=installation.receipt(slot);
       require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
@@ -127,6 +169,17 @@ final class MappingWorker implements LotRuntime.Owner {
         return null;
       }));
     });
+    if(activated && journal.control(key,s->h(request).equals(s.path("done").asText())))
+      journal.control(index,s->{
+        if(request.equals(s.path("request")))s.put("lastClosed",h(request)).remove("request");
+        return null;
+      });
+  }
+
+  private PeriodicRunRepository.Slot readSlot(JsonNode request){
+    var slot=installation.slot(PeriodicAssent.id(request.required("lot"),"ingestionRunId"));
+    require(request.equals(slot.request()));
+    return slot;
   }
 
   // Admission has no lot file yet. Fence and charge its own attempt before either owner call.
@@ -142,7 +195,7 @@ final class MappingWorker implements LotRuntime.Owner {
 
   private void attempt(JsonNode key,JsonNode request,java.util.function.Consumer<java.util.function.Consumer<Runnable>> work){
     String token=UUID.randomUUID().toString();
-    long now=Clock.systemUTC().instant().getEpochSecond();
+    long now=clock.instant().getEpochSecond();
     boolean acquired=journal.control(key,s->{
       if(s.has("stop") || s.has("done") || s.path("due").asLong()>now)return false;
       long start=s.path("start").asLong(now);
@@ -158,24 +211,27 @@ final class MappingWorker implements LotRuntime.Owner {
     try{
       call(()->{
         work.accept(commit->journal.control(key,s->{
-          require(token.equals(s.path("token").asText()) && !s.has("stop") && !s.has("done")
-              && Clock.systemUTC().instant().getEpochSecond()<s.path("due").asLong());
+          require(token.equals(s.path("token").asText()) && !s.has("stop") && !s.has("done"));
+          checkDeadline(s);
           commit.run();
           return null;
         }));
         return null;
       });
       journal.control(key,s->{
-        if(token.equals(s.path("token").asText()))s.put("done",h(request)).remove("reconciling");
+        if(token.equals(s.path("token").asText())){
+          if(request.has("dueAt"))checkDeadline(s);
+          s.put("done",h(request)).remove("reconciling");
+        }
         return null;
       });
     }catch(RuntimeException failure){
       journal.control(key,s->{
         if(!token.equals(s.path("token").asText()))return null;
-        long at=Clock.systemUTC().instant().getEpochSecond();
+        long at=clock.instant().getEpochSecond();
         boolean ambiguous=request.has("dueAt") && PeriodicRunRepository.transientSql(failure);
         if(failure instanceof LotRuntime.Transient || ambiguous){
-          if(ambiguous)s.put("reconciling",true);
+          if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())s.put("reconciling",true);
           long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,
               failure instanceof LotRuntime.Transient retry?retry.after:null);
           if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
@@ -186,6 +242,10 @@ final class MappingWorker implements LotRuntime.Owner {
       });
       throw failure;
     }
+  }
+  private void checkDeadline(JsonNode attempt){
+    if(clock.instant().getEpochSecond()>=LotFeed.position(attempt.required("due")))
+      throw new LotRuntime.Transient(null);
   }
   private static <T> T call(Supplier<T> request){
     try{return request.get();}
@@ -264,8 +324,8 @@ final class MappingWorker implements LotRuntime.Owner {
     journal.update(key,current->{
       var job=current.at("/jobs/checkpoint");
       require(!current.has("revoked") && str(job,"token").equals(str(state.at("/jobs/checkpoint"),"token"))
-          && Clock.systemUTC().instant().getEpochSecond()<LotFeed.position(job.required("due"))
           && proof.equals(LotRuntime.checkpointProof(current)));
+      checkDeadline(job);
       installation.authority.commit(grant,()->cursors.commitLot(current,grant,plan.execution,proof,currentLease));
       return null;
     });

@@ -25,6 +25,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private final boolean vertical;
   private final String checksums;
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
+  private List<PeriodicProfile.Source> periodicSources=List.of();
   private PeriodicReservationRepository reservations;
   private MappingServiceIdentity periodicIdentity;
   private boolean periodicEnabled;
@@ -32,9 +33,17 @@ class MappingInstallation implements MappingWorker.Installation {
   private String fetchScope="";
   private PeriodicRunRepository periodicRuns;
 
-  Optional<UUID> next(UUID after){
+  List<PeriodicProfile.Source> periodicSources(){
+    return periodicSources;
+  }
+
+  Optional<JsonNode> next(PeriodicProfile.Source source){
     if(!periodicConfigured)return Optional.empty();
-    return periodicRuns.next(periodicProfile,after,!periodicEnabled);
+    return periodicRuns.next(source,!periodicEnabled);
+  }
+
+  boolean reconciled(JsonNode request,String proof,String outcome){
+    return periodicRuns.reconciled(request,proof,outcome);
   }
 
   boolean verifyDiscovery(PublishedActivation activation){
@@ -143,6 +152,7 @@ class MappingInstallation implements MappingWorker.Installation {
     periodicConfigured=vertical && executionEnabled && repository!=null && identity!=null && runs!=null
         && fetchScope.matches("[a-z][a-z0-9.-]+");
     periodicEnabled=enabled && periodicConfigured;
+    periodicSources=periodicConfigured?profile.sources():List.of();
   }
 
   boolean periodicEnabled(){return periodicEnabled;}

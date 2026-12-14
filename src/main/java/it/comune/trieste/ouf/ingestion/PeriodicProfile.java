@@ -63,5 +63,17 @@ final class PeriodicProfile {
 
   String tenant() { return tenant; }
 
+  record Source(String tenant,String id,String typeCode) {
+    boolean matches(JsonNode scope){
+      return tenant.equals(str(scope,"tenant")) && id.equals(str(scope,"sourceId"))
+          && typeCode.equals(str(scope,"typeCode"));
+    }
+  }
+
+  java.util.List<Source> sources(){
+    return sources.properties().stream()
+        .map(e->new Source(tenant,e.getKey(),str(e.getValue(),"typeCode"))).toList();
+  }
+
   String assignments() { return sources.toString(); }
 }
