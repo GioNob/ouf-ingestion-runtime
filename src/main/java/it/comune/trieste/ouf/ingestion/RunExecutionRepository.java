@@ -194,12 +194,24 @@ public class RunExecutionRepository {
   @Transactional public void inputExhausted(Claim c){owned(c,"update ouf_ingestion.ing_partition set state='DRAINING',lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");sql.sql("update ouf_ingestion.ing_run set state='DRAINING',updated_at=transaction_timestamp() where run_id=:r and state='RUNNING' and not exists(select 1 from ouf_ingestion.ing_partition where run_id=:r and state<>'DRAINING')").param("r",c.runId()).update();}
   // Inside commitLot only, with the checkpoint and both leases fenced in the same transaction.
   void completePeriodic(Claim c){
+    // Keep ownership through DRAINING. Both clocks must still be live when positions are published.
+    owned(c,"""
+        update ouf_ingestion.ing_partition set state='DRAINING'
+        where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g
+          and lease_until>clock_timestamp() and state='RUNNING' and retry_started_at is null and retry_at is null
+        """);
     LotJson.require(sql.sql("""
-        update ouf_ingestion.ing_partition p set state='SUCCEEDED'
+        update ouf_ingestion.ing_run set state='DRAINING',updated_at=clock_timestamp()
+        where run_id=:run and state='RUNNING'
+        """).param("run",c.runId()).update()==1);
+    LotJson.require(sql.sql("""
+        update ouf_ingestion.ing_partition p set state='SUCCEEDED',lease_owner=null,lease_until=null
         where p.run_id=:run and p.partition_key=:pk and p.state='DRAINING' and p.lease_generation=:generation
+          and p.lease_owner=:worker and p.lease_until>clock_timestamp()
           and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=p.run_id and h.state<>'ACKED')
           and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id and d.receipt_ref is null)
-        """).param("run",c.runId()).param("pk",c.partitionKey()).param("generation",c.generation()).update()==1);
+        """).param("run",c.runId()).param("pk",c.partitionKey()).param("generation",c.generation())
+        .param("worker",c.worker()).update()==1);
     LotJson.require(sql.sql("""
         update ouf_ingestion.ing_run r set state='SUCCEEDED',updated_at=clock_timestamp()
         where r.run_id=:run and r.state in ('DRAINING','VERTICAL_DRAINING')

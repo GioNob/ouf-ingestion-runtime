@@ -180,13 +180,15 @@ class PeriodicSlotRepository {
           select * from ouf_ingestion.periodic_slot where schedule_id=:id order by due_at desc limit 1
         )
         select c.scope_id,c.snapshot_generation,l.sequence_no,l.lot_id,l.run_id,l.outcome_hash,
-          l.request_body,l.request_hash,h.checkpoint_json->>'lotHash'
+          l.request_body,l.request_hash,h.checkpoint_json->>'lotHash',(h.checkpoint_json->'head')::text
         from last_slot l
         join ouf_ingestion.ing_run r on r.run_id=l.run_id
         join ouf_ingestion.checkpoint_history h on h.run_id=l.run_id
           and h.partition_key=l.partition_key and h.sequence_no=l.sequence_no
         join ouf_ingestion.api_cursor c on c.scope_id=l.scope_id
         join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.generation=c.snapshot_generation
+        join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.confirmed_page
+        join ouf_ingestion.ing_schedule s on s.schedule_id=l.schedule_id
         join ouf_ingestion.periodic_slot first_slot on first_slot.run_id=:first and first_slot.schedule_id=l.schedule_id
         join ouf_ingestion.api_time_zero z on z.run_id=first_slot.run_id
         where l.tenant_id=:t and l.source_id=:s and l.type_code=:type and l.partition_key=:pk
@@ -205,8 +207,18 @@ class PeriodicSlotRepository {
           and c.confirmed_page=c.last_page and c.confirmed_page>0
           and c.block_code is null and c.notice_id is null and c.incident_id is null and c.retry_run is null
           and c.exhausted_run is null and not c.bootstrap_pending and not c.recovery_snapshot
+          and c.retry_started_at is null and c.retry_at is null and c.recovery_session is null
+          and not exists(select 1 from ouf_ingestion.api_page later
+            where later.scope_id=c.scope_id and later.page_no>c.confirmed_page)
+          and p.run_id=l.run_id and p.snapshot_generation=x.generation and p.position_mode='SNAPSHOT'
+          and p.publication_ref=x.publication_ref and not p.has_more and not p.cancelled
+          and p.next_index=p.item_count and p.quarantine_id is null and p.confirmed_at is not null
+          and p.rendered_schema=s.discovered_bundle#>>'{configuration,extractionProfile,runtime,execution,readParameters,api,schemaVersion}'
+          and p.fields_sha256=s.discovered_bundle#>>'{configuration,extractionProfile,runtime,execution,readParameters,api,fieldsSha256}'
           and (c.lease_until is null or c.lease_until<=clock_timestamp())
           and x.state='COMPLETE' and x.publication_ref=:ref and x.epoch=c.epoch and x.applied_page=c.confirmed_page
+          and h.checkpoint_json->>'basePage'=x.base_page::text
+          and h.checkpoint_json->>'snapshotGeneration'=x.generation::text
           and h.checkpoint_json->>'scopeId'=c.scope_id::text and h.checkpoint_json->>'page'=c.confirmed_page::text
           and not exists(select 1 from ouf_ingestion.api_snapshot pending where pending.scope_id=c.scope_id
             and pending.state in ('READING','VALIDATED'))
@@ -226,7 +238,8 @@ class PeriodicSlotRepository {
               && str(request,"scopeId").equals(rs.getString(1))
               && LotFeed.position(request.required("snapshotGeneration"))==rs.getLong(2)
               && LotFeed.position(lot.required("sequenceNo"))==rs.getLong(3)
-              && str(lot,"lotId").equals(rs.getString(4)) && str(lot,"ingestionRunId").equals(rs.getString(5)));
+              && str(lot,"lotId").equals(rs.getString(4)) && str(lot,"ingestionRunId").equals(rs.getString(5))
+              && rs.getString(10)!=null && h(PeriodicAssent.result(lot,rs.getString(6))).equals(h(parse(rs.getBytes(10)))));
           return new PeriodicSlot.Checkpoint(rs.getObject(1,UUID.class),rs.getLong(2),rs.getLong(3),
               rs.getObject(4,UUID.class),rs.getObject(5,UUID.class),rs.getString(6));
         }).optional().orElseThrow(() -> new IllegalStateException("ING_PERIODIC_CHECKPOINT_UNPROVEN"));

@@ -31,6 +31,8 @@ final class PeriodicProfile {
 
   static PeriodicProfile empty() { return new PeriodicProfile("", ""); }
 
+  boolean configured() { return !sources.isEmpty(); }
+
   boolean contains(String tenantId, String sourceId) {
     return tenant.equals(tenantId) && sources.has(sourceId);
   }

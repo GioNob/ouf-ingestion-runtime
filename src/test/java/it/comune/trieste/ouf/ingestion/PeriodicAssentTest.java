@@ -57,7 +57,7 @@ class PeriodicAssentTest {
     var profile=new PeriodicProfile(str(p.scope(),"tenant"),obj().set(str(p.scope(),"sourceId"),
         obj().put("typeCode",str(p.scope(),"typeCode")).put("collection","synthetic")
             .put("bindingRef","gateway://sources/synthetic")).toString());
-    installation.configurePeriodic(profile,null,null,null,"",true,true);
+    installation.configurePeriodic(profile,null,null,null,"",true,true,true);
     check(!installation.periodicEnabled() && installation.periodicSources().isEmpty());
     rejects(()->installation.authorize(lot,READ));
   }
@@ -556,15 +556,22 @@ class PeriodicAssentTest {
 
   @Test void emptyManifestLostAckForEachOwnerAndRepeatedCheckpoint(@TempDir Path directory){
     var store=new LotJournal(directory,2000000);
-    var nativeLot=fixture("esempi/esito").required("lot");
+    var nativeLot=((ObjectNode)fixture("esempi/esito").required("lot")).put("partitionKey",PeriodicSlot.PARTITION);
     var key=LotJournal.partition(nativeLot);
     var effects=new HashMap<String,JsonNode>();
     var commits=new HashSet<String>();
+    var origin=new PeriodicSlot.Checkpoint(PeriodicAssent.id(nativeLot,"ingestionRunId"),0,0,null,null,null);
+    var activation=obj().put("scopeId",origin.scopeId().toString()).put("snapshotGeneration",1);
+    activation.set("lot",nativeLot);
+    activation.set("base",origin.base(nativeLot.required("scope")));
     var peer=new Owner(){
+      public void verifyJournal(JsonNode state,PeriodicGeneration assigned){assigned.bind(state,activation);}
       public void authorize(JsonNode l,String capability){check(l.equals(nativeLot));}
       public MappingPlan verify(JsonNode l){return plan("attesa");}
       public Page read(JsonNode l,MappingPlan plan,String cursor){
-        return new Page(List.of(),null,true,MappingExchange.position(plan,l));
+        var pos=MappingExchange.position(plan,l);
+        pos.withObject("/snapshot").put("snapshotId","empty");
+        return new Page(List.of(),null,true,pos);
       }
       public LotHandoff.Native metadata(JsonNode l,int i,ObjectNode row,JsonNode c){throw new AssertionError();}
       public LotQuality.Evidence evidence(JsonNode l){return new LotQuality.Evidence("a","b","c","d","e");}
@@ -586,7 +593,7 @@ class PeriodicAssentTest {
     var disabled=new LotRuntime(store,peer,CLOCK,false,true);
     rejects(()->disabled.activate(nativeLot));
     var rt=new LotRuntime(store,peer,LotRecovery.clock(0),true,true);
-    rt.activateAuthorized(nativeLot,true);
+    rt.activatePeriodic(activation,()->{});
     LotRecovery.drain(rt,key);
     check(effects.size()==2 && commits.isEmpty() && !store.read(key).has("finished"));
     LotRecovery.drain(new LotRuntime(store,peer,LotRecovery.clock(3),true,true),key);

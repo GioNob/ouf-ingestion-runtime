@@ -36,6 +36,7 @@ final class LotRuntime {
     JsonNode send(String route,JsonNode document,String key,String fileHash);
     JsonNode outcomes(JsonNode lot,String after);
     JsonNode conclusions(JsonNode lot,String id);
+    default void verifyJournal(JsonNode state,PeriodicGeneration assigned){require(assigned==null);}
     default void lease(JsonNode lot){}
     default long basePage(JsonNode lot){return 0;}
     void checkpoint(JsonNode state,String proof);
@@ -58,15 +59,25 @@ final class LotRuntime {
     require(enabled);
     CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
     owner.authorize(lot,READ);
-    activateAuthorized(lot,false);
+    activateAuthorized(lot,null,()->{});
   }
-  void activateAuthorized(JsonNode lot,boolean periodic){
+  void activatePeriodic(JsonNode grant,Runnable consume){
+    activateAuthorized(grant.required("lot"),grant,consume);
+  }
+  private void activateAuthorized(JsonNode lot,JsonNode grant,Runnable consume){
+    boolean periodic=grant!=null;
     require(enabled && (!periodic || vertical));
     String id=LotJournal.partition(lot);
     store.update(id,s->{
+      if(s.path("lot").equals(lot)){
+        require(periodic==s.path("periodic").booleanValue());
+        if(periodic)PeriodicGeneration.journal(s).bind(s,grant);
+        return null;
+      }
+      var assigned=periodic?PeriodicGeneration.next(grant,s):null;
+      store.requireUnused(lot);
       if(s.has("lot")){
-        if(s.path("lot").equals(lot))return null;
-        require(s.path("finished").asBoolean() && !s.has("revoked")
+        require(periodic==s.path("periodic").booleanValue() && s.path("finished").asBoolean() && !s.has("revoked")
             && !str(s.path("lot"),"lotId").equals(str(lot,"lotId"))
             && lot.path("sequenceNo").longValue()==s.at("/lot/sequenceNo").longValue()+1);
         String priorSnapshot=periodic?str(s.at("/pages/0/position/snapshot"),"snapshotId"):null;
@@ -75,8 +86,10 @@ final class LotRuntime {
         if(periodic)s.put("priorSnapshot",priorSnapshot);
       }
       else require(lot.path("sequenceNo").longValue()==1);
+      consume.run();
       s.set("lot",lot.deepCopy());
-      if(periodic)s.put("periodic",true);
+      if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
+          .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       s.putObject("jobs").putObject("verify");
       s.putArray("rows");
       s.putArray("handoffs");
@@ -118,7 +131,7 @@ final class LotRuntime {
   private record Claim(String name,String token,long tokenExpiry,long deadline,ObjectNode snapshot){}
   private long now(){return clock.instant().getEpochSecond();}
   private Claim claim(ObjectNode s){
-    if(s.isEmpty() || s.has("revoked") || s.path("finished").asBoolean())return null;
+    if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
@@ -171,7 +184,15 @@ final class LotRuntime {
     if(c==null)return false;
     Commit result=null;
     RuntimeException error=null;
+    boolean checkingJournal=true;
     try{
+      var state=c.snapshot;
+      boolean periodic=state.path("periodic").booleanValue();
+      require(periodic || !state.has("grantHash") && !state.has("snapshotGeneration")
+          && !state.has("scopeId") && !state.has("basePage"));
+      var assigned=periodic?PeriodicGeneration.journal(state):null;
+      if(verify==null)owner.verifyJournal(state,assigned);
+      checkingJournal=false;
       if(verify!=null){
         String proof=checkpointProof(c.snapshot);
         var fence=verify.verify(c.snapshot,proof);
@@ -192,16 +213,20 @@ final class LotRuntime {
     catch(RuntimeException failure){error=failure;}
     final Commit commit=result;
     final RuntimeException failure=error;
+    final boolean invalidJournal=checkingJournal;
     store.update(id,s->{
       if(!current(s,c))return null;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       job.remove("token");
       long at=now();
       // Only a live claim may publish. A late reply can still require reconciliation.
-      if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong())pause(c,job,failure,at);
-      else commit.apply(s,job);
+      if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong()){
+        pause(c,job,failure,at);
+        if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
+          s.put("reconciliationRequired",true);
+      }else commit.apply(s,job);
       if(job.has("receipt"))job.remove("reconciling");
-      advance(s);
+      if(!s.has("reconciliationRequired"))advance(s);
       return null;
     });
     return true;
@@ -232,7 +257,14 @@ final class LotRuntime {
     var lot=s.required("lot");
     var jobs=(ObjectNode)s.required("jobs");
     String name=c.name;
-    if(s.path("vertical").booleanValue() && !Set.of("read","prepare","checkpoint").contains(name))owner.lease(lot);
+    if(s.path("vertical").booleanValue() && !Set.of("read","prepare","checkpoint").contains(name)){
+      if(s.path("periodic").booleanValue()){
+        var plan=owner.verify(lot);
+        require(!plan.csv && plan.bundle.equals(s.required("bundle"))
+            && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
+        if("measure".equals(name))PeriodicGeneration.verifyExclusions(s,plan);
+      }else owner.lease(lot);
+    }
     switch(name){
       case "verify","read" -> {
         owner.authorize(lot,READ);
@@ -243,9 +275,9 @@ final class LotRuntime {
           owner.authorize(lot,WRITE);
           owner.authorize(lot,UDP_WRITE);
           owner.authorize(lot,ONBOARDING_WRITE);
-          long base=s.path("periodic").booleanValue()?owner.basePage(lot):0;
+          if(s.path("periodic").booleanValue())
+            require(!plan.csv && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
           return (state,job)->{
-            if(state.path("periodic").booleanValue())state.put("basePage",base);
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);
@@ -353,6 +385,12 @@ final class LotRuntime {
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
     var page=owner.read(lot,plan,from);
+    if(s.path("periodic").booleanValue()){
+      var assigned=PeriodicGeneration.saved(s);
+      assigned.header(page.position.required("snapshot"));
+      PeriodicGeneration.page(assigned.basePage(),s.required("pages").size());
+      require(s.path("pages").isEmpty() || s.at("/pages/0/position/snapshot").equals(page.position.required("snapshot")));
+    }
     if(s.has("priorSnapshot"))require(!str(s,"priorSnapshot").equals(str(page.position.required("snapshot"),"snapshotId")));
     require(page.closed ? page.next==null : page.next!=null && !page.next.isBlank() && !page.next.equals(from));
     if(page.next!=null)for(var prior:s.path("pages"))require(!page.next.equals(prior.path("next").textValue()));
@@ -416,13 +454,11 @@ final class LotRuntime {
     require(plan.bundle.equals(s.path("bundle")));
     var work=row.deepCopy();
     work.set("position",page.required("position"));
-    // LotSource uses a zero-based native page to derive the absolute occurrence reference.
+    // Keep the journal index relative, including on the working copy passed to the RAW owner.
     if(s.path("periodic").booleanValue()){
       long base=LotFeed.position(s.required("basePage"));
       require(base==owner.basePage(lot));
-      long nativeIndex=Math.addExact(base,LotFeed.position(row.required("page")));
-      require(nativeIndex<Integer.MAX_VALUE);
-      work.put("page",nativeIndex);
+      work.put("basePage",base);
     }
     var n=owner.metadata(lot,i,work,contribution.deepCopy());
     var entry=LotHandoff.build(plan,lot,row,contribution,n);
@@ -518,6 +554,7 @@ final class LotRuntime {
       require(LotFeed.position(row.required("ordinal"))==ordinal++);
       require(!row.has("block") && row.required("items").size()==row.path("contributions").size()
           && (row.has("excluded") || !row.path("items").isEmpty()));
+      if(s.path("periodic").booleanValue() && row.has("excluded"))entries.add(PeriodicGeneration.exclusion(s,row));
       int contribution=0;
       for(var id:row.required("items")){
         require(LotFeed.position(id)==index);

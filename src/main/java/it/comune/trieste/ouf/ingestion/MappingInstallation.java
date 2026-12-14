@@ -63,6 +63,9 @@ class MappingInstallation implements MappingWorker.Installation {
     var lot=slot.lot();
     var proof=periodicProof(lot.required("scope"));
     require(proof.hash().equals(slot.preflightHash()) && slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
+    var previous=journal.read(LotJournal.partition(lot));
+    PeriodicGeneration.next(slot.request(),previous);
+    if(!slot.first())periodicRuns.provePrevious(previous);
     var pair=authority.pinned(slot.request()).orElseGet(()->{
       require("PREFLIGHT".equals(slot.state()));
       return publications.grant(slot.request(),credentials);
@@ -76,18 +79,31 @@ class MappingInstallation implements MappingWorker.Installation {
     return grant;
   }
 
-  void start(PeriodicRunRepository.Slot slot,JsonNode grant){
-    authority.commit(grant,()->{
-      if("RUNNING".equals(slot.state()))periodicRuns.active(grant,false);
-      else periodicRuns.start(grant);
+  void start(PeriodicRunRepository.Slot slot,JsonNode grant,Runnable checkDeadline){
+    var lot=slot.lot();
+    // Validate the predecessor under the partition lock before consuming the command.
+    // Publication rechecks the same generation after the SQL result is known.
+    journal.update(LotJournal.partition(lot),previous->{
+      PeriodicGeneration.next(grant,previous);
+      journal.requireUnused(lot);
+      if(previous.has("lot"))journal.archive(previous,lot);
+      authority.commit(grant,()->{
+        checkDeadline.run();
+        if("RUNNING".equals(slot.state()))periodicRuns.active(grant,false);
+        else periodicRuns.start(grant);
+      });
+      return null;
     });
   }
 
   // Only for the immutable result of a committed run. Never authorizes source reads or a new grant.
-  JsonNode closingGrant(PeriodicRunRepository.Slot slot,String proof){
+  JsonNode closingGrant(PeriodicRunRepository.Slot slot,String proof,JsonNode state){
     require(slot.complete() && periodicConfigured && periodicProfile.assigned(slot.lot().required("scope")));
     var lot=slot.lot();
+    var assigned=PeriodicGeneration.journal(state);
+    slot.checkJournal(state,assigned);
     var grant=authority.run(lot,LotRuntime.READ);
+    assigned.bind(state,grant);
     var p=slot.preflight();
     checkPeriodicAuthority(p);
     require(fetchScope.equals(str(grant,"sourceCapability")));
@@ -143,15 +159,16 @@ class MappingInstallation implements MappingWorker.Installation {
   void configurePeriodic(PeriodicProfile profile,PeriodicReservationRepository repository,MappingServiceIdentity identity,
       PeriodicRunRepository runs,@Value("${ouf.ingestion.mapping-bundle.fetch-scope:}") String fetchScope,
       @Value("${ouf.ingestion.mapping-bundle.periodic-enabled:false}") boolean enabled,
+      @Value("${ouf.ingestion.activation.enabled:false}") boolean activationEnabled,
       @Value("${ouf.ingestion.execution.enabled:false}") boolean executionEnabled){
     periodicProfile=profile;
     periodicRuns=runs;
     this.fetchScope=fetchScope;
     reservations=repository;
     periodicIdentity=identity;
-    periodicConfigured=vertical && executionEnabled && repository!=null && identity!=null && runs!=null
+    periodicConfigured=vertical && executionEnabled && profile.configured() && repository!=null && identity!=null && runs!=null
         && fetchScope.matches("[a-z][a-z0-9.-]+");
-    periodicEnabled=enabled && periodicConfigured;
+    periodicEnabled=enabled && activationEnabled && periodicConfigured;
     periodicSources=periodicConfigured?profile.sources():List.of();
   }
 
@@ -280,7 +297,14 @@ class MappingInstallation implements MappingWorker.Installation {
       UUID.fromString(str(grant,"scopeId"));
       long generation=LotFeed.position(grant.required("snapshotGeneration"));
       long sequence=LotFeed.position(lot.required("sequenceNo"));
-      require(periodic==null?generation==1 && sequence==1:generation>0 && sequence>0);
+      if(periodic==null)require(generation==1 && sequence==1 && lot.required("baseVisibleHash").isNull());
+      else {
+        require(generation>0 && sequence>0 && grant.required("lot").equals(lot));
+        if(sequence==1)PeriodicGeneration.successor(grant,
+            new PeriodicSlot.Checkpoint(PeriodicAssent.id(grant,"scopeId"),0,0,null,null,null));
+        else require(generation>1 && LotFeed.position(grant.at("/base/sequenceNo"))==sequence-1
+            && str(grant.required("base"),"visibleHash").equals(str(lot,"baseVisibleHash")));
+      }
     }
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
     authority.verify(doc,grant,published.publicationId());
@@ -390,6 +414,8 @@ class MappingInstallation implements MappingWorker.Installation {
     require(plan.execution!=null);
     var grant=authority.run(lot,LotRuntime.READ);
     authority.installed(lot,grant);
+    // Only the read phase expects the predecessor. Checkpoint reconciliation expects the promoted lot.
+    if(grant.has("dueAt"))require(h(head(lot)).equals(h(grant.required("base"))));
     require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
     if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,credentials);

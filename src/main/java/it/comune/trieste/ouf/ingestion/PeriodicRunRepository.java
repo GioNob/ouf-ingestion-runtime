@@ -27,7 +27,14 @@ class PeriodicRunRepository {
     return failure instanceof org.springframework.dao.DataAccessResourceFailureException;
   }
 
-  record Slot(JsonNode request,String state,PeriodicPreflight preflight,String outcome,String checkpoint) {
+  record Slot(JsonNode request,String state,PeriodicPreflight preflight,String outcome,String checkpoint,
+              long basePage,String priorSnapshot) {
+    void checkJournal(JsonNode journal,PeriodicGeneration assigned){
+      require(lot().equals(journal.required("lot")) && assigned.basePage()==basePage
+          && Objects.equals(priorSnapshot,journal.path("priorSnapshot").textValue())
+          && assigned.scopeId().equals(id(request,"scopeId"))
+          && assigned.generation()==LotFeed.position(request.required("snapshotGeneration")));
+    }
     String preflightHash(){return preflight.hash();}
     JsonNode lot(){return request.required("lot");}
     boolean first(){return LotFeed.position(lot().required("sequenceNo"))==1;}
@@ -97,7 +104,8 @@ class PeriodicRunRepository {
           s.publication_enabled and s.periodic_verified_until>clock_timestamp() as verified,
           s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as discovery_fresh,
           case when not s.publication_enabled and s.periodic_verified_until is null
-            and pr.verification_attempts>0 then pr.verification_retry_at end as retry_at
+            and pr.verification_attempts>0 then pr.verification_retry_at end as retry_at,
+          predecessor.applied_page,predecessor.snapshot_id
         from ouf_ingestion.periodic_slot l
         join ouf_ingestion.ing_run r on r.run_id=l.run_id and r.schedule_id=l.schedule_id
           and r.schedule_due_at=l.due_at and r.source_id=l.source_id and r.tenant_id=l.tenant_id
@@ -111,6 +119,8 @@ class PeriodicRunRepository {
           and pr.observed_sequence=s.publication_sequence
         join ouf_ingestion.api_time_zero z on z.publication_id=r.publication_id
           and z.tenant_id=l.tenant_id and z.source_id=l.source_id
+        left join ouf_ingestion.api_snapshot predecessor on l.sequence_no>1 and predecessor.scope_id=l.scope_id
+          and predecessor.generation=l.snapshot_generation-1 and predecessor.state='COMPLETE'
         where l.run_id=:run and l.reconciled_at is null and r.phase='FULL_SNAPSHOT'
           and r.state=p.state and r.state in ('PREFLIGHT','RUNNING','SUCCEEDED')
           and (l.outcome_hash is not null)=(r.state='SUCCEEDED')
@@ -152,7 +162,8 @@ class PeriodicRunRepository {
           require(proof.hash().equals(rs.getString(17)) && proof.scope().equals(scope));
           requireReady(rs.getBoolean("verified"),rs.getObject("discovery_fresh",Boolean.class),
               rs.getObject("retry_at",OffsetDateTime.class));
-          return new Slot(request,rs.getString(16),proof,rs.getString(18),rs.getString(19));
+          return new Slot(request,rs.getString(16),proof,rs.getString(18),rs.getString(19),
+              rs.getLong("applied_page"),rs.getString("snapshot_id"));
         }).single();
   }
 
@@ -165,6 +176,24 @@ class PeriodicRunRepository {
   void active(JsonNode grant,boolean reconciliation){
     var slot=fence(db,grant,false);
     require("RUNNING".equals(slot.state) || reconciliation && slot.complete());
+  }
+
+  // The head alone cannot prove that the local journal and SQL contain the same committed prefix.
+  void provePrevious(JsonNode previous){
+    var receipt=PeriodicGeneration.saved(previous).receipt(previous,str(previous.at("/jobs/checkpoint"),"receipt"));
+    require(db.sql("""
+        select exists(select 1 from ouf_ingestion.checkpoint_history h
+          join ouf_ingestion.periodic_slot l on l.run_id=h.run_id and l.partition_key=h.partition_key
+            and l.sequence_no=h.sequence_no
+          join ouf_ingestion.api_cursor c on c.scope_id=l.scope_id and c.snapshot_generation=l.snapshot_generation
+          join ouf_ingestion.api_snapshot x on x.scope_id=l.scope_id and x.generation=l.snapshot_generation
+          where l.run_id=:run and l.reconciled_at is not null and h.checkpoint_json=cast(:receipt as jsonb)
+            and h.checkpoint_json->>'page'=c.confirmed_page::text and c.last_page=c.confirmed_page
+            and h.checkpoint_json->>'basePage'=x.base_page::text and x.applied_page=c.confirmed_page
+            and x.state='COMPLETE' and x.snapshot_id=:snapshot and x.snapshot_at=:at)
+        """).param("run",id(previous.required("lot"),"ingestionRunId")).param("receipt",receipt.toString())
+        .param("snapshot",str(previous.at("/pages/0/position/snapshot"),"snapshotId"))
+        .param("at",str(previous.at("/pages/0/position/snapshot"),"snapshotAt")).query(Boolean.class).single());
   }
 
   void prove(Slot slot,JsonNode grant,String proof){
@@ -180,10 +209,11 @@ class PeriodicRunRepository {
           where h.run_id=:run and h.checkpoint_json=jsonb_build_object(
             'schema','ouf.delta-position.v1','scopeId',l.scope_id::text,'lotHash',cast(:lotHash as text),
             'grantHash',cast(:grant as text),'proof',cast(:proof as text),'head',cast(:head as jsonb),
-            'page',c.confirmed_page)
-            and p.snapshot_generation=l.snapshot_generation and p.position_mode='SNAPSHOT'
+            'page',c.confirmed_page,'basePage',x.base_page,'snapshotGeneration',x.generation)
             and c.block_code is null and c.notice_id is null and c.incident_id is null
             and c.last_page=c.confirmed_page and x.state='COMPLETE' and x.applied_page=c.confirmed_page
+            and x.epoch=c.epoch and p.snapshot_generation=x.generation and p.position_mode='SNAPSHOT'
+            and p.publication_ref=x.publication_ref and p.next_index=p.item_count and p.quarantine_id is null
             and p.confirmed_at is not null and not p.has_more and not p.cancelled
             and (l.sequence_no>1 or :ref='api-position:'||c.scope_id||'/'||c.confirmed_page))
         """).param("run",id(slot.lot(),"ingestionRunId")).param("grant",h(grant)).param("proof",proof)

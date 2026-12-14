@@ -266,17 +266,12 @@ class PeriodicSlotTest {
     assertTrue(tx.execute(status -> replica.claim("open")).isEmpty());
 
     // Real PULL snapshot, V30 trigger, leases and checkpoint transaction. Only the external owners are synthetic.
-    var execution = new RunExecutionRepository(db,JSON){
-      @Override void completePeriodic(Claim claim){
-        assertEquals("VERTICAL_DRAINING",db.sql("select state from ouf_ingestion.ing_run where run_id=:run")
-            .param("run",claim.runId()).query(String.class).single());
-        super.completePeriodic(claim);
-      }
-    };
+    var execution = new RunExecutionRepository(db,JSON);
     var consumer = new PeriodicRunRepository(db){
       @Override public void start(JsonNode grant){
         tx.executeWithoutResult(status -> super.start(grant));
-        throw PeriodicWorkerFixture.disconnected(); // Lost response after the RUNNING commit.
+        // Lose only the first run's RUNNING reply. The successor starts normally.
+        if(run.equals(id(grant.required("lot"),"ingestionRunId")))throw PeriodicWorkerFixture.disconnected();
       }
       @Override public void reconcile(JsonNode grant,String proof,String outcome,JsonNode receipt){
         tx.executeWithoutResult(status -> super.reconcile(grant,proof,outcome,receipt));
@@ -292,6 +287,7 @@ class PeriodicSlotTest {
       }
     };
     var f = new PeriodicWorkerFixture(dir,saved,p,publication.execution());
+    PeriodicWorkerFixture.excludeSecond(f.plan);
     f.crashAfterFiles=true;
     var interrupted=f.worker(true,consumer,cursors);
     assertThrows(PeriodicWorkerFixture.Crash.class,interrupted::poll);
@@ -321,6 +317,14 @@ class PeriodicSlotTest {
     assertEquals(saved,consumer.read(run).request());
     assertEquals(1,f.grants);
     assertTrue(f.journal().at("/jobs/verify").has("receipt"));
+    // V30 must be active. Roll back this probe before exercising the full checkpoint transaction.
+    tx.executeWithoutResult(status -> {
+      PeriodicScheduleRepository.enableWorker(db);
+      assertEquals("VERTICAL_DRAINING",db.sql("""
+          update ouf_ingestion.ing_run set state='DRAINING' where run_id=:run returning state
+          """).param("run",run).query(String.class).single());
+      status.setRollbackOnly();
+    });
     var outage=reservations.beginVerification(p).orElseThrow();
     tx.executeWithoutResult(status -> schedules.failed(publication,p,outage,new LotRuntime.Transient(Duration.ofHours(2))));
     worker.poll();
@@ -401,6 +405,36 @@ class PeriodicSlotTest {
         from ouf_ingestion.periodic_slot l join ouf_ingestion.api_time_zero z using(tenant_id,source_id)
         where l.run_id=:second
         """).param("first",run).param("second",second).query(Boolean.class).single());
+
+    // Same authority history, second snapshot. An EXCLUDE consumes a native position only.
+    var delta=new PeriodicWorkerFixture(dir,next,p,publication.execution());
+    delta.grant.set("events",f.grant.required("events"));
+    delta.excludedItem=true;
+    PeriodicWorkerFixture.excludeSecond(delta.plan);
+    var nextWorker=delta.worker(true,consumer,cursors);
+    for(int i=0;i<10 && !cursors.recordedLot(delta.lot);i++)nextWorker.poll();
+    assertTrue(consumer.read(second).complete());
+    assertEquals("out of scope",delta.journal().at("/rows/0/excluded").textValue());
+    assertTrue(delta.journal().required("handoffs").isEmpty());
+    assertTrue(db.sql("""
+        select exists(select 1 from ouf_ingestion.api_page p
+          join ouf_ingestion.api_cursor c using(scope_id)
+          join ouf_ingestion.checkpoint_history h on h.run_id=p.run_id
+          where p.run_id=:run and p.page_no=2 and p.snapshot_generation=2
+            and p.next_index=1 and p.item_count=1 and p.confirmed_at is not null
+            and c.confirmed_page=2 and c.snapshot_generation=2
+            and h.checkpoint_json->>'basePage'='1' and h.checkpoint_json->>'proof'=:proof
+            and not exists(select 1 from ouf_ingestion.api_occurrence o where o.scope_id=p.scope_id and o.page_no=2)
+            and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=p.run_id)
+            and not exists(select 1 from ouf_ingestion.api_event e where e.scope_id=p.scope_id))
+        """).param("run",second).param("proof",LotRuntime.checkpointProof(delta.journal())).query(Boolean.class).single());
+    delta.retryJob("checkpoint");
+    delta.worker(false,consumer,cursors).poll();
+    delta.worker(false,consumer,cursors).poll();
+    assertTrue(delta.journal().path("finished").asBoolean() && !consumer.closing(publication));
+    assertEquals(0,delta.receipts);
+    assertEquals(1,delta.reads);
+    assertEquals(1,delta.grants);
   }
 
   private static PublishedActivation publication(PeriodicPreflight p) {

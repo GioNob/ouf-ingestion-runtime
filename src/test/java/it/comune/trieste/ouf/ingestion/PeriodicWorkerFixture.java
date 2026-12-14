@@ -32,6 +32,14 @@ final class PeriodicWorkerFixture {
     public Instant instant(){return Instant.now().plusSeconds(elapsed);}
   };
   int reads, grants, receipts, selections, slotReads;
+  boolean excludedItem;
+
+  static void excludeSecond(MappingPlan plan){
+    var groups=((ObjectNode)plan.bundle).withArray("groups");
+    ((ObjectNode)groups.get(0)).putArray("when").addObject().put("field","/sigla").putArray("in").add("M01");
+    groups.addObject().put("id","skip").put("action","EXCLUDE").put("reason","out of scope")
+        .putArray("when").addObject().put("field","/sigla").putArray("in").add("M02");
+  }
 
   PeriodicWorkerFixture(Path dir){
     this(dir,((ObjectNode)data("assent").at("/first/request")).put("dueAt",
@@ -105,7 +113,7 @@ final class PeriodicWorkerFixture {
       PeriodicRunRepository.requireReady(!offline,!staleDiscovery,offline?OffsetDateTime.now().plusHours(2):null);
       var state=db();
       return new Slot(request,str(state,"state"),proof,state.path("outcome").textValue(),
-          state.path("checkpoint").textValue());
+          state.path("checkpoint").textValue(),0,null);
     }
     @Override public void start(JsonNode g){
       check(grant.equals(g));
@@ -139,6 +147,7 @@ final class PeriodicWorkerFixture {
       return new Lease(id(g,"scopeId"),tenant,1,new RunExecutionRepository.Claim(run,"default",Map.of(),1,w));
     }
     @Override boolean liveLot(Lease l){return true;}
+    @Override void requireNewSnapshot(Lease l,String id){check("snapshot-1".equals(id) && !db().has("checkpoint"));}
     @Override public State state(Lease l){return new State(0,0,null,null,null,null,null,null,false);}
     @Override boolean recordedLot(JsonNode l){check(lot.equals(l));return db().has("checkpoint");}
     @Override public void commitLot(JsonNode state,JsonNode g,ExecutionBundle b,String digest,Lease lease){
@@ -218,12 +227,18 @@ final class PeriodicWorkerFixture {
         check(enabled && lot.equals(l));
         reads++;
         var pos=MappingExchange.position(p,l);
-        pos.withObject("/snapshot").put("snapshotId","snapshot-a").set("scopeId",request.required("scopeId"));
+        var header=pos.withObject("/snapshot");
+        header.set("generation",request.required("snapshotGeneration"));
+        header.put("snapshotId","snapshot-"+request.path("snapshotGeneration").asLong()).set("scopeId",request.required("scopeId"));
         if(p.execution!=null){
           var profile=VerticalSourceAdapter.profile(p.execution);
           pos.withObject("/snapshot").put("epoch",profile.epoch()).put("collection",profile.collection())
-              .put("schemaVersion",profile.version()).put("fieldsSha256",profile.fields());
+              .put("schemaVersion",profile.version()).put("fieldsSha256",profile.fields()).put("revisionFromTime",profile.revisionFromTime());
           pos.putObject("resume").set("snapshotAt",pos.at("/snapshot/snapshotAt"));
+        }
+        if(excludedItem){
+          byte[] raw=MappingExchange.item(fixture("lotto-sintetico").at("/records/1"),1);
+          return new LotRuntime.Page(List.of(new LotRuntime.Input(raw,str(p.source,"schemaHash"),true,Map.of())),null,true,pos);
         }
         return new LotRuntime.Page(drift?List.of(new LotRuntime.Input(new byte[0],"changed",true,Map.of())):
             List.of(),null,true,pos);
@@ -236,7 +251,7 @@ final class PeriodicWorkerFixture {
     };
     var identity=new MappingServiceIdentity(null,str(grant,"onboardingClient"),"synthetic-auth",
         str(grant,"gatewayCertificateSha256"),tenant);
-    installation.configurePeriodic(profile,reservations,identity,runs,"test.fetch",enabled,true);
+    installation.configurePeriodic(profile,reservations,identity,runs,"test.fetch",enabled,true,true);
     if(!store.control(scope,s->s.has("activeLot")))controls(installation.authority,grant,proof.expiresAt());
     return new MappingWorker(installation,execution,cursors,true,clock);
   }

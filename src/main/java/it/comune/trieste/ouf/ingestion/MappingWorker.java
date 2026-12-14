@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.time.Clock;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.slf4j.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -135,7 +136,7 @@ final class MappingWorker implements LotRuntime.Owner {
           return Optional.empty();
         }
         require(slot.outcome().equals(str(snapshot.required("outcome"),"outcomeHash")));
-        var grant=call(()->installation.closingGrant(slot,proof));
+        var grant=call(()->installation.closingGrant(slot,proof,snapshot));
         return Optional.of(commit->installation.authority.commit(grant,commit));
       });
       return;
@@ -148,9 +149,9 @@ final class MappingWorker implements LotRuntime.Owner {
         require(!slot.complete());
         var grant=installation.install(slot);
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
-        fence.accept(()->installation.start(slot,grant));
-        // SQL may have returned after expiry. Recheck both the token and local veto.
-        fence.accept(()->installation.authority.commit(grant,()->runtime.activateAuthorized(lot,true)));
+        fence.commit(check->installation.start(slot,grant,check));
+        // SQL may have returned after expiry. Fence publication separately, including the journal write.
+        fence.commit(check->installation.authority.commit(grant,()->runtime.activatePeriodic(grant,check)));
         return;
       }
       require(state.path("periodic").booleanValue() && !state.has("revoked"));
@@ -160,11 +161,12 @@ final class MappingWorker implements LotRuntime.Owner {
       if(installation.reconciled(request,proof,outcome))return;
       var slot=readSlot(request);
       require(slot.complete() && slot.outcome().equals(outcome));
-      var grant=installation.closingGrant(slot,proof);
+      var grant=installation.closingGrant(slot,proof,state);
       var receipt=installation.receipt(slot);
       require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
-      fence.accept(()->journal.update(LotJournal.partition(lot),current->{
+      fence.commit(check->journal.update(LotJournal.partition(lot),current->{
         require(!current.has("revoked") && current.equals(state));
+        check.run();
         installation.reconcile(grant,proof,slot.outcome(),receipt);
         return null;
       }));
@@ -193,7 +195,10 @@ final class MappingWorker implements LotRuntime.Owner {
     });
   }
 
-  private void attempt(JsonNode key,JsonNode request,java.util.function.Consumer<java.util.function.Consumer<Runnable>> work){
+  @FunctionalInterface private interface Fence {
+    void commit(Consumer<Runnable> action);
+  }
+  private void attempt(JsonNode key,JsonNode request,Consumer<Fence> work){
     String token=UUID.randomUUID().toString();
     long now=clock.instant().getEpochSecond();
     boolean acquired=journal.control(key,s->{
@@ -213,7 +218,7 @@ final class MappingWorker implements LotRuntime.Owner {
         work.accept(commit->journal.control(key,s->{
           require(token.equals(s.path("token").asText()) && !s.has("stop") && !s.has("done"));
           checkDeadline(s);
-          commit.run();
+          commit.accept(()->checkDeadline(s));
           return null;
         }));
         return null;
@@ -254,6 +259,19 @@ final class MappingWorker implements LotRuntime.Owner {
       throw f;
     }
   }
+  @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
+    var lot=state.required("lot");
+    require(installation.periodicScope(lot.required("scope"))==(assigned!=null));
+    if(assigned==null)return;
+    require(installation.periodicEnabled());
+    var slot=installation.slot(PeriodicAssent.id(lot,"ingestionRunId"));
+    slot.checkJournal(state,assigned);
+    require("RUNNING".equals(slot.state()) || slot.complete() && state.at("/jobs/checkpoint").isObject());
+    var grant=installation.authority.pinned(slot.request()).orElseThrow(LotJson::invalid).required("grant");
+    assigned.bind(state,grant);
+    PeriodicAssent.bind(slot.preflight(),slot.request(),grant,Clock.systemUTC().instant());
+    installation.authority.installed(lot,grant);
+  }
   @Override public void authorize(JsonNode lot,String capability){
     call(()->{installation.authorize(lot,capability);return null;});
   }
@@ -284,7 +302,13 @@ final class MappingWorker implements LotRuntime.Owner {
     return cursors.state(lease).confirmed();
   }
   @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
-    return call(()->installation.page(lot,plan,after));
+    var before=leases.get(LotJournal.partition(lot));
+    var page=call(()->installation.page(lot,plan,after));
+    if(!plan.csv && installation.periodicScope(lot.required("scope"))){
+      require(before!=null && cursors.liveLot(before));
+      if(after==null)cursors.requireNewSnapshot(before,str(page.position().required("snapshot"),"snapshotId"));
+    }
+    return page;
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
     return call(()->installation.metadata(lot,ordinal,row,contribution));
@@ -308,16 +332,19 @@ final class MappingWorker implements LotRuntime.Owner {
     installation.authority.installed(lot,grant);
     var plan=call(()->installation.verify(lot));
     require(!plan.csv && plan.bundle.equals(state.required("bundle")));
+    if(grant.has("dueAt"))PeriodicGeneration.verifyExclusions(state,plan);
     require(grant.equals(call(()->installation.authority.run(lot,LotRuntime.WRITE))));
     var key=LotJournal.partition(lot);
     boolean replay=cursors.recordedLot(lot);
     var lease=replay?null:claim(lot,grant,plan.execution);
     if(grant.has("dueAt")){
-      require(state.path("periodic").booleanValue());
+      PeriodicGeneration.journal(state).bind(state,grant);
+      if(!replay)require(basePage(lot)==PeriodicGeneration.saved(state).basePage());
       var head=call(()->installation.head(lot));
       PeriodicAssent.promoted(grant,state.required("outcome"),head);
       require(grant.equals(call(()->installation.authority.run(lot,LotRuntime.WRITE))));
-      if(!replay)lease=claim(lot,grant,plan.execution);
+      // Do not turn a lease lost during the head/decision calls into a fresh acquisition.
+      if(!replay)require(lease.equals(cursors.claimLot(lot,grant,plan.execution,worker,lease)));
     }
     var currentLease=lease;
     // No HTTP under a journal lock. Recheck the operation token and local veto at the SQL boundary.
