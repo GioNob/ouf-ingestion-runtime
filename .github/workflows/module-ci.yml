@@ -63,14 +63,17 @@ jobs:
     services:
       postgres:
         image: postgres:17-alpine
-        env: {POSTGRES_DB: ouf_ingestion, POSTGRES_USER: ouf_ingestion, POSTGRES_PASSWORD: ci-only-password}
-        ports: ['5432:5432']
+        env:
+          POSTGRES_DB: ouf_ingestion
+          POSTGRES_USER: empty_start_admin
+          # Disposable bootstrap password. The verify step rotates it over the local socket.
+          POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
+        ports: ['127.0.0.1:5432:5432']
         options: >-
-          --health-cmd "pg_isready -U ouf_ingestion -d ouf_ingestion" --health-interval 5s --health-timeout 5s --health-retries 12
+          --health-cmd "pg_isready -h 127.0.0.1 -U empty_start_admin -d ouf_ingestion" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       OUF_ING_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_ingestion
       OUF_ING_DB_USER: ouf_ingestion
-      OUF_ING_DB_PASSWORD: ci-only-password
       AUTHORIZATION_PAIRWISE_ROOT: ${{ github.workspace }}/.pairwise/authorization
       OUF_ONBOARDING_CHECKOUT: ${{ github.workspace }}/.pairwise/onboarding
     steps:
@@ -101,9 +104,36 @@ jobs:
           docker run --rm --network none -v "$PWD/tests:/tests:ro" -e MAVEN_ARGS --entrypoint java "$maven_image" \
             -cp '/usr/share/maven/lib/*' /tests/MavenRetryAfter.java
       - name: Verify and package
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+          OUF_ING_TEST_ADMIN_USER: empty_start_admin
         run: |
+          set -euo pipefail
           bash scripts/install-authorization-sdk.sh
+          OUF_ING_TEST_ADMIN_FILE="$(mktemp "$RUNNER_TEMP/empty-start.XXXXXXXX")"
+          export OUF_ING_TEST_ADMIN_FILE
+          trap 'rm -f -- "$OUF_ING_TEST_ADMIN_FILE"' EXIT
+          openssl rand -hex 32 > "$OUF_ING_TEST_ADMIN_FILE"
+          suite_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$(<"$OUF_ING_TEST_ADMIN_FILE")"
+          echo "::add-mask::$suite_password"
+          # psql reads each password twice from stdin and sends a verifier to PostgreSQL.
+          # The regression suite also creates a private database for its readiness probe.
+          {
+            cat "$OUF_ING_TEST_ADMIN_FILE" "$OUF_ING_TEST_ADMIN_FILE"
+            printf '%s\n' "$suite_password" "$suite_password"
+          } | docker exec -i "$POSTGRES_SERVICE" psql -X -v ON_ERROR_STOP=1 \
+            -U "$OUF_ING_TEST_ADMIN_USER" -d ouf_ingestion \
+            -c '\password empty_start_admin' \
+            -c 'CREATE ROLE ouf_ingestion LOGIN CREATEDB' \
+            -c '\password ouf_ingestion' \
+            -c 'ALTER DATABASE ouf_ingestion OWNER TO ouf_ingestion'
+          export OUF_ING_DB_PASSWORD="$suite_password"
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+      - name: Require executed empty start and restart on PostgreSQL 17
+        run: |
+          python3 -m unittest discover -s tests -p test_empty_start_report.py
+          python3 scripts/ci/verify-empty-start.py
       - name: Validate OpenAPI release contract
         run: |
           bash scripts/install-authorization-sdk.sh

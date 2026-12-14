@@ -2,13 +2,13 @@ package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.net.InetAddress;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Assumptions;
 import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,29 +25,34 @@ final class EmptyStartDatabase implements AutoCloseable {
   JdbcTemplate owner;
   String url;
 
-  // The module CI service has a public dummy credential. Never inherit the suite's password ENV.
-  static Path adminFile(String explicit, String job, URI address) throws URISyntaxException {
-    if (explicit != null) return Path.of(explicit);
-    if (!"java21-postgresql17".equals(job)) return null;
-    URI local = new URI("postgresql", null, InetAddress.getLoopbackAddress().getHostAddress(),
-        5432, "/ouf_ingestion", null, null);
-    if (!local.equals(address)) return null;
-    return Path.of(EmptyStartDatabase.class.getResource("/installer/module-ci-admin.txt").toURI());
+  static void requireConfiguration(Map<String, String> env) {
+    String ciFlag = env.getOrDefault("CI", "");
+    boolean ci = Boolean.parseBoolean(env.get("GITHUB_ACTIONS"))
+        || (!ciFlag.isBlank() && !"false".equalsIgnoreCase(ciFlag) && !"0".equals(ciFlag));
+    for (String key : new String[]{"OUF_ING_DB_URL", "OUF_ING_DB_USER", "OUF_ING_TEST_ADMIN_FILE"}) {
+      if (env.getOrDefault(key, "").isBlank()) {
+        String message = key + " required for isolated PostgreSQL 17";
+        if (ci) throw new IllegalStateException(message);
+        Assumptions.abort(message);
+      }
+    }
   }
 
   void prepare(String password) throws Exception {
-    String endpoint = System.getenv("OUF_ING_DB_URL");
-    assertThat(endpoint != null && endpoint.startsWith("jdbc:postgresql://")).isTrue();
+    var env = System.getenv();
+    requireConfiguration(env);
+    String endpoint = env.get("OUF_ING_DB_URL");
+    assertThat(endpoint.startsWith("jdbc:postgresql://")).isTrue();
     URI address = URI.create(endpoint.substring("jdbc:".length()));
     assertThat(address.getHost() != null && address.getUserInfo() == null && address.getFragment() == null
         && address.getPort() > 0 && address.getPort() <= 65535 && address.getQuery() == null).isTrue();
-    String adminRole = System.getenv("OUF_ING_DB_USER");
-    assertThat(adminRole != null && !adminRole.isBlank()).isTrue();
+    String adminRole = env.getOrDefault("OUF_ING_TEST_ADMIN_USER", env.get("OUF_ING_DB_USER"));
+    assertThat(adminRole.isBlank()).isFalse();
     cluster.setUrl(endpoint);
     cluster.setUser(adminRole);
-    String job = "true".equals(System.getenv("GITHUB_ACTIONS")) ? System.getenv("GITHUB_JOB") : null;
-    Path adminFile = adminFile(System.getenv("OUF_ING_TEST_ADMIN_FILE"), job, address);
-    if (adminFile != null) cluster.setPassword(Files.readString(adminFile).strip());
+    String adminPassword = Files.readString(Path.of(env.get("OUF_ING_TEST_ADMIN_FILE"))).strip();
+    assertThat(adminPassword.isBlank()).as("nonempty admin credential").isFalse();
+    cluster.setPassword(adminPassword);
     assertThat(admin.queryForObject("show server_version_num", Integer.class)).isBetween(170000, 179999);
 
     admin.execute("CREATE ROLE " + migration + " NOLOGIN");
@@ -59,6 +64,8 @@ final class EmptyStartDatabase implements AutoCloseable {
     }
     admin.execute("CREATE DATABASE " + database + " OWNER " + migration + " TEMPLATE template0 ENCODING 'UTF8'");
     databaseCreated = true;
+    admin.execute("REVOKE CONNECT ON DATABASE " + database + " FROM PUBLIC");
+    admin.execute("GRANT CONNECT ON DATABASE " + database + " TO " + application);
     url = "jdbc:" + address.resolve("/" + database);
     var isolated = new PGSimpleDataSource();
     isolated.setUrl(url);

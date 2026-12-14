@@ -215,19 +215,22 @@ class IngestionEmptyStartTest {
     assertFalse(trace.toString().contains(marker));
   }
 
-  @Test void onlyTheModuleCiLoopbackServiceHasAPredefinedAdminFixture() throws Exception {
-    var local = new URI("postgresql", null, InetAddress.getLoopbackAddress().getHostAddress(),
-        5432, "/ouf_ingestion", null, null);
-    String job = "java21-postgresql17";
-    var admin = EmptyStartDatabase.adminFile(null, job, local);
-    assertThat(admin).isRegularFile();
-    assertFalse(Files.readString(admin).isBlank());
-    Path explicit = directory.resolve("admin");
-    assertThat(EmptyStartDatabase.adminFile(explicit.toString(), job, local)).isEqualTo(explicit);
-    assertThat(EmptyStartDatabase.adminFile(null, null, local)).isNull();
-    assertThat(EmptyStartDatabase.adminFile(null, job, URI.create("postgresql://db.example.invalid:5432/ouf_ingestion")))
-        .isNull();
-    assertThat(EmptyStartDatabase.adminFile(null, job, local.resolve("/other"))).isNull();
+  @Test void onlyLocalRunsMaySkipMissingPostgresConfiguration() {
+    var config = Map.of("OUF_ING_DB_URL", "jdbc:postgresql://db.example.invalid:5432/fixture",
+        "OUF_ING_DB_USER", "fixture", "OUF_ING_TEST_ADMIN_FILE", directory.resolve("admin").toString());
+    EmptyStartDatabase.requireConfiguration(config);
+    for (String key : config.keySet()) {
+      var missing = new HashMap<>(config);
+      missing.remove(key);
+      assertThatThrownBy(() -> EmptyStartDatabase.requireConfiguration(missing))
+          .isInstanceOf(org.opentest4j.TestAbortedException.class).hasMessageContaining(key);
+      for (String flag : List.of("CI", "GITHUB_ACTIONS")) {
+        missing.put(flag, "true");
+        assertThatThrownBy(() -> EmptyStartDatabase.requireConfiguration(missing))
+            .isInstanceOf(IllegalStateException.class).hasMessageContaining(key);
+        missing.remove(flag);
+      }
+    }
   }
 
   @Test void installationRequiresTheEffectivePrivateFileAndExplicitBindings(CapturedOutput output) throws Exception {

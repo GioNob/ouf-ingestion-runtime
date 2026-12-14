@@ -17,13 +17,15 @@ rimane in carico all'installatore. Il processo deve essere eseguito senza privil
 | Policy locale SDK per le letture. I quattro valori effettivi devono provenire come letterali dal file Spring privato. `ouf.authorization.bundle-file` è il percorso assoluto del JSON leggibile e in sola lettura. `ouf.authorization.bundle-id`, `ouf.authorization.bundle-version` (intero positivo) e `ouf.authorization.bundle-sha256` (64 cifre esadecimali minuscole) identificano la versione autorizzata. | Responsabile autorizzazioni e custode. Grant e identità riservati, nessuna credenziale. | Registrare riferimento, versione, SHA-256 dei byte e permessi. Ripristinare la policy ancora autorizzata e verificare digest e validità dei grant. Provare il rifiuto di omissioni, sovrascritture e file assenti o scrivibili. Verificare lettura e dinieghi a entrambi gli avvii e il riferimento al run dopo il riavvio. Il bundle ACTIVE di Ingestion resta separato. |
 | Parametri `ouf.ingestion.gateway.*` sotto elencati e flag di avvio. | Responsabile Ingestion. Nessun segreto. | Catturare valori tipizzati nel profilo. Riproiettare gli otto limiti del worker, tutti obbligatori. Se si configura il client sorgenti `gateway.base-url`, usare HTTP(S) senza credenziali, query o frammento, con HTTPS fra host. Esplicitare anche `connect-timeout-ms`, `request-timeout-ms` e `max-response-bytes` sotto lo stesso prefisso. Verificare attesa finita e assenza di worker. |
 
-**Solo banco di test.** Il responsabile del banco può fornire `OUF_ING_TEST_ADMIN_FILE`
-come percorso del file di autenticazione amministrativa sintetica per PostgreSQL 17.
-Conservare il riferimento, ricreare il file sul banco e provare la creazione del DB isolato.
-Il percorso esplicito ha precedenza. Solo per il servizio locale del job GitHub Actions
-`java21-postgresql17`, la risorsa di test `installer/module-ci-admin.txt` riproduce il
-valore fittizio pubblico di `module-ci.yml`. Mantenere allineate le due fixture.
-Il supporto di primo avvio non legge la password dall'ambiente.
+**Solo banco di test.** Il responsabile del banco configura `OUF_ING_DB_URL` e
+`OUF_ING_DB_USER` su PostgreSQL 17 isolato. Per la sola preparazione può indicare
+un ruolo distinto con `OUF_ING_TEST_ADMIN_USER` (altrimenti si usa `OUF_ING_DB_USER`).
+`OUF_ING_TEST_ADMIN_FILE` indica il file privato con la password sintetica di quel ruolo.
+Conservare solo i riferimenti e rigenerare il file a ogni esecuzione, fuori da Git e
+dagli artefatti. Verificare il ripristino creando un database da `template0`, migrandolo
+con Flyway e riavviando il servizio con il ruolo applicativo sullo stesso database.
+Il job `java21-postgresql17` genera credenziali distinte per amministrazione e regressioni
+e rimuove il file temporaneo all'uscita dallo step Maven.
 
 Il custode del workload gestisce il bearer descritto nella tabella seguente. Il percorso
 è obbligatorio nel file privato anche a worker spenti. La mancanza del bearer impedisce la
@@ -52,9 +54,11 @@ D-080. Nessuna sonda sostituisce un bundle ACTIVE e l'autorità di attivazione.
 
 **Prova prevista.** `IngestionEmptyStartTest` usa file temporanei sintetici e due
 contesti sullo stesso DB isolato. Il supporto richiede un cluster di test con privilegi
-per creare database e ruoli. Usa URL e utente del banco, con eventuale percorso
-`OUF_ING_TEST_ADMIN_FILE` per l'autenticazione del solo setup. Il file di test è
-effimero, resta al gestore del banco ed è da rigenerare, escluso dalle catture.
+per creare database e ruoli. Solo in locale l'assenza di URL, utente o percorso del
+file amministrativo consente di saltare la prova PostgreSQL. Un file indicato ma
+illeggibile o vuoto è un errore. In CI la configurazione è obbligatoria e dopo
+`clean verify` il job verifica nel report Surefire l'esecuzione di
+`emptyPostgresThenRestartWithPendingDelivery` e l'assenza di skip nell'intera classe.
 Controllare nuovamente i bind dopo rimaterializzazione e ripetere sul banco la prova
 di ripristino con custodia, discovery IAM e Gateway effettivi. Nessun nuovo archivio
 persistente. Storico, checkpoint e outbox rimangono nel backup PostgreSQL coerente.
