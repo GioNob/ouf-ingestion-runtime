@@ -11,13 +11,22 @@ import java.util.*;
 
 /** In-memory qualification only. No activation, delivery, checkpoint or graph verdict. */
 final class PeriodicDeltaQuality {
+  /**
+   * One positive generation shared by both live proofs. The owner advances it atomically
+   * with every change to either proof, including revocation and restoration, without reuse.
+   * generation() must be a nonblocking local read, also safe under the journal lock.
+   */
+  interface PairedWitness extends Witness {
+    long generation();
+  }
+
   private final Profile profile;
   private final MappingPlan plan;
   private final LotJournal journal;
-  private final Witness witness;
+  private final PairedWitness witness;
   private final Clock clock;
 
-  PeriodicDeltaQuality(Profile profile, MappingPlan plan, LotJournal journal, Witness witness, Clock clock) {
+  PeriodicDeltaQuality(Profile profile, MappingPlan plan, LotJournal journal, PairedWitness witness, Clock clock) {
     this.profile = profile;
     this.plan = plan;
     this.journal = journal;
@@ -32,6 +41,9 @@ final class PeriodicDeltaQuality {
     String stage = "profile";
     try {
       profile.check();
+      stage = "fence";
+      long generation = witness.generation();
+      require(generation > 0);
       var reader = new PeriodicDeltaBase(profile,plan,journal,mode -> {
         var current = witness.current(mode);
         require(current != null);
@@ -52,26 +64,13 @@ final class PeriodicDeltaQuality {
       String first = difference("",functional(rebuilt,pins.get(REBUILT)),functional(full,pins.get(FULL_SNAPSHOT)));
       compareRules(rebuilt,full,differences);
       if (first != null) report.put("firstDifference",first);
-      stage = "fence";
-      // The first witness or checkpoint could have been retired while measuring the other side.
-      for (Mode mode : Mode.values()) require(pins.get(mode).equals(witness.current(mode)));
-      for (var pin : pins.values()) {
-        var grant = pin.at("/pair/grant");
-        var state = journal.read(LotJournal.partition(grant.required("lot")));
-        PeriodicGeneration.next(grant,state);
-        var checkpoint = PeriodicGeneration.saved(state).receipt(state,str(state.at("/jobs/checkpoint"),"receipt"));
-        require(h(checkpoint).equals(h(pin.required("checkpoint"))));
-      }
-      profile.check();
-      var now = clock.instant();
-      for (var pin : pins.values())
-        require(now.isBefore(time(pin,"baseExpiresAt")) && now.isBefore(time(pin.at("/pair/grant"),"expiresAt")));
       report.set(REBUILT.name(),rebuilt);
       report.set(FULL_SNAPSHOT.name(),full);
       if (first == null && differences.isEmpty() && "COMPLETE".equals(str(rebuilt,"status"))
           && "COMPLETE".equals(str(full,"status"))) report.put("status","COMPLETE");
       else report.put("reason",first == null && differences.isEmpty() ? "QUALITY_BLOCKED" : "MISMATCH");
-      return report;
+      stage = "fence";
+      return fencedExport(pins,generation,report);
     } catch (RuntimeException invalid) {
       // Do not export even one positive side after a failed read, revocation or incomplete proof.
       var refused = obj().put("status","BLOCKED").put("stage",stage)
@@ -79,6 +78,26 @@ final class PeriodicDeltaQuality {
       refused.putObject("ruleDifferences");
       return refused;
     }
+  }
+
+  private ObjectNode fencedExport(Map<Mode,JsonNode> pins,long generation,ObjectNode report) {
+    // Finish both live reads before taking the local lock. Either reply may already be stale.
+    for (Mode mode : Mode.values()) require(pins.get(mode).equals(witness.current(mode)));
+    String partition = LotJournal.partition(pins.get(REBUILT).at("/pair/grant/lot"));
+    require(partition.equals(LotJournal.partition(pins.get(FULL_SNAPSHOT).at("/pair/grant/lot"))));
+    // Read-only use of the partition lock. Both grants must still follow this one checkpoint.
+    return journal.update(partition,state -> {
+      for (var pin : pins.values()) PeriodicGeneration.next(pin.at("/pair/grant"),state);
+      var checkpoint = PeriodicGeneration.saved(state).receipt(state,str(state.at("/jobs/checkpoint"),"receipt"));
+      String hash = h(checkpoint);
+      for (var pin : pins.values()) require(hash.equals(h(pin.required("checkpoint"))));
+      profile.check();
+      var now = clock.instant();
+      for (var pin : pins.values())
+        require(now.isBefore(time(pin,"baseExpiresAt")) && now.isBefore(time(pin.at("/pair/grant"),"expiresAt")));
+      require(witness.generation() == generation);
+      return report;
+    });
   }
 
   private static ObjectNode functional(JsonNode run,JsonNode pin) {

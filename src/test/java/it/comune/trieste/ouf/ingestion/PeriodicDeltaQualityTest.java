@@ -5,23 +5,52 @@ import static it.comune.trieste.ouf.ingestion.LotVectors.check;
 import static it.comune.trieste.ouf.ingestion.PeriodicDeltaBase.*;
 import static it.comune.trieste.ouf.ingestion.PeriodicDeltaBase.Mode.*;
 import static it.comune.trieste.ouf.ingestion.PeriodicDeltaFixture.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.ingestion.PeriodicDeltaQuality.PairedWitness;
 import java.nio.file.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class PeriodicDeltaQualityTest {
-  private static PeriodicDeltaQuality bench(PeriodicDeltaFixture f,Witness witness) {
+  private static class Proofs implements PairedWitness {
+    private final ObjectNode rebuilt, snapshot;
+    private volatile long generation = 1;
+
+    Proofs(PeriodicDeltaFixture f,JsonNode events,JsonNode snapshot) {
+      this(f.proof.deepCopy().put("captureHash",h(events)),f.proof.deepCopy().put("captureHash",h(snapshot)));
+    }
+
+    Proofs(ObjectNode left,ObjectNode right) {
+      this.rebuilt = left.deepCopy();
+      this.snapshot = right.deepCopy();
+    }
+
+    public long generation() { return generation; }
+
+    public synchronized JsonNode current(Mode mode) {
+      return (mode == REBUILT ? rebuilt : snapshot).deepCopy();
+    }
+
+    synchronized void revokeRebuilt() {
+      var answer = rebuilt.withObject("/AUTHORIZATION");
+      check(answer.required("allowed").booleanValue());
+      answer.put("allowed",false).put("effectiveAt",NOW.instant().toString())
+          .put("sequence",answer.required("sequence").longValue()+1)
+          .put("version",answer.required("version").longValue()+1);
+      generation++;
+    }
+  }
+
+  private static PeriodicDeltaQuality bench(PeriodicDeltaFixture f,PairedWitness witness) {
     return new PeriodicDeltaQuality(f.profile,f.plan,f.journal,witness,NOW);
   }
 
   private static ObjectNode compare(PeriodicDeltaFixture f,JsonNode events,JsonNode snapshot) {
-    var left = f.proof.deepCopy().put("captureHash",h(events));
-    var right = f.proof.deepCopy().put("captureHash",h(snapshot));
-    return bench(f,m -> m == REBUILT ? left : right).compare(events,snapshot);
+    return bench(f,new Proofs(f,events,snapshot)).compare(events,snapshot);
   }
 
   private static void complete(JsonNode report) {
@@ -75,10 +104,7 @@ class PeriodicDeltaQualityTest {
     return pair;
   }
 
-  @Test void independentRunsMatchPinnedMeasuresWithoutPublishing(@TempDir Path dir) throws Exception {
-    var f = new PeriodicDeltaFixture(dir);
-    var events = f.delta();
-    var left = f.proof.deepCopy().put("captureHash",h(events));
+  private static ObjectNode independentSnapshot(PeriodicDeltaFixture f) {
     // The second isolated bench uses its own synthetic C8 identifiers and native receipts.
     var ids = f.slots.at("/2/request/lot");
     var lot = f.grant.withObject("/lot");
@@ -90,11 +116,18 @@ class PeriodicDeltaQualityTest {
     f.grant.put("commandHash",command);
     for (String owner : List.of("ONBOARDING","AUTHORIZATION"))
       f.proof.withObject("/"+owner).put("grantHash",h(f.grant));
-    var snapshot = f.snapshot();
+    return f.snapshot();
+  }
+
+  @Test void independentRunsMatchPinnedMeasuresWithoutPublishing(@TempDir Path dir) throws Exception {
+    var f = new PeriodicDeltaFixture(dir);
+    var events = f.delta();
+    var left = f.proof.deepCopy().put("captureHash",h(events));
+    var snapshot = independentSnapshot(f);
     var right = f.proof.deepCopy().put("captureHash",h(snapshot));
     int effects = f.effects;
     var state = f.journal.read(f.partition);
-    var report = bench(f,m -> m == REBUILT ? left : right).compare(events,snapshot);
+    var report = bench(f,new Proofs(left,right)).compare(events,snapshot);
     complete(report);
     try (var in = getClass().getResourceAsStream("/periodic-delta-manifests-c7.json")) {
       check(h(parse(Objects.requireNonNull(in).readAllBytes())).equals(h(manifests(report))));
@@ -132,7 +165,7 @@ class PeriodicDeltaQualityTest {
         && expected.at("/REBUILT/records/2/mapped/page").asInt() == 0);
     check(expected.at("/REBUILT/measures").equals(actual.at("/REBUILT/measures")));
     var reader = new PeriodicDeltaQuality(split.profile,split.plan,new LotJournal(split.dir,2_000_000),
-        m -> split.proof.deepCopy().put("captureHash",h(m == REBUILT ? events : snapshot)),NOW);
+        new Proofs(split,events,snapshot),NOW);
     check(actual.equals(reader.compare(events,snapshot)));
     ((ObjectNode)rows.get(3)).put("revision",3);
     refused(compare(split,events,snapshot),"REBUILT");
@@ -255,7 +288,7 @@ class PeriodicDeltaQualityTest {
     var receipt = events.deepCopy();
     receipt.withObject("/rows/1/evidence/0/rawReceipt").put("durable",false);
     refused(compare(f,receipt,snapshot),"REBUILT");
-    var pinned = bench(f,m -> f.proof.deepCopy().put("captureHash",h(m == REBUILT ? events : snapshot)));
+    var pinned = bench(f,new Proofs(f,events,snapshot));
     refused(pinned.compare(events,altered),"FULL_SNAPSHOT");
     check(before.equals(f.journal.read(f.partition)));
   }
@@ -264,7 +297,10 @@ class PeriodicDeltaQualityTest {
     var f = new PeriodicDeltaFixture(dir);
     var events = f.delta();
     var full = f.snapshot();
-    Witness never = mode -> { throw new AssertionError("unexpected read"); };
+    var never = new PairedWitness() {
+      public long generation() { throw new AssertionError("unexpected generation read"); }
+      public JsonNode current(Mode mode) { throw new AssertionError("unexpected read"); }
+    };
     var reader = bench(f,never);
     for (String flag : List.of(PERIODIC,DELTA,QUALIFICATION)) {
       f.switches.remove(flag);
@@ -283,30 +319,100 @@ class PeriodicDeltaQualityTest {
     var events = f.delta();
     var full = f.snapshot();
     var before = f.journal.read(f.partition);
-    var left = f.proof.deepCopy().put("captureHash",h(events));
-    var right = f.proof.deepCopy().put("captureHash",h(full));
-    var veto = bench(f,m -> {
-      if (m == REBUILT) return left;
-      left.withObject("/AUTHORIZATION").put("allowed",false);
-      return right;
+    var veto = bench(f,new Proofs(f,events,full) {
+      @Override public JsonNode current(Mode mode) {
+        if (mode == FULL_SNAPSHOT && generation() == 1) revokeRebuilt();
+        return super.current(mode);
+      }
     });
     refused(veto.compare(events,full),"fence");
     refused(veto.compare(events,full),"REBUILT");
     check(before.equals(f.journal.read(f.partition)));
   }
 
+  @Test void rebuiltRevokedDuringLastFullSnapshotReadBlocksBothExports(@TempDir Path dir) {
+    checkLateVeto(dir,false);
+  }
+
+  @Test void interruptionAfterVetoBeforeLastFullSnapshotReplyCannotResumePositive(@TempDir Path dir) {
+    checkLateVeto(dir,true);
+  }
+
+  private static void checkLateVeto(Path dir,boolean interrupt) {
+    class Crash extends Error {}
+    var f = new PeriodicDeltaFixture(dir);
+    var events = f.delta();
+    var left = f.proof.deepCopy().put("captureHash",h(events));
+    var full = independentSnapshot(f);
+    var right = f.proof.deepCopy().put("captureHash",h(full));
+    var before = f.journal.read(f.partition);
+    int effects = f.effects;
+    complete(bench(f,new Proofs(left,right)).compare(events,full));
+    var reads = new ArrayList<Mode>();
+    var owner = new Proofs(left,right) {
+      @Override public JsonNode current(Mode mode) {
+        var answer = super.current(mode);
+        if (generation() == 1) check(answer.equals(mode == REBUILT ? left : right));
+        // Only the final fence returns to REBUILT after reading the full capture.
+        boolean lastFull = mode == FULL_SNAPSHOT && reads.contains(FULL_SNAPSHOT) && reads.getLast() == REBUILT;
+        reads.add(mode);
+        if (lastFull) {
+          revokeRebuilt();
+          if (interrupt) throw new Crash();
+        }
+        return answer;
+      }
+    };
+    var reader = bench(f,owner);
+    if (interrupt) {
+      assertThrows(Crash.class,() -> reader.compare(events,full));
+    } else {
+      var report = reader.compare(events,full);
+      refused(report,"fence");
+      check("UNPROVEN".equals(str(report,"reason")) && report.required("ruleDifferences").isEmpty()
+          && !report.has("firstDifference"));
+    }
+    check(owner.generation() == 2 && reads.subList(reads.size()-3,reads.size())
+        .equals(List.of(FULL_SNAPSHOT,REBUILT,FULL_SNAPSHOT)));
+    var restarted = new PeriodicDeltaQuality(f.profile,f.plan,new LotJournal(dir,2_000_000),owner,NOW);
+    refused(restarted.compare(events,full),"REBUILT");
+    check(effects == f.effects && before.equals(f.journal.read(f.partition)));
+  }
+
+  @Test void busyCheckpointCannotBeUsedForExport(@TempDir Path dir) {
+    var f = new PeriodicDeltaFixture(dir);
+    var events = f.delta();
+    var full = f.snapshot();
+    var reader = bench(f,new Proofs(f,events,full));
+    var before = f.journal.read(f.partition);
+    refused(f.journal.update(f.partition,state -> reader.compare(events,full)),"fence");
+    complete(reader.compare(events,full));
+    check(before.equals(f.journal.read(f.partition)));
+  }
+
+  @Test void missingSharedGenerationRefusesEvenValidCaptures(@TempDir Path dir) {
+    var f = new PeriodicDeltaFixture(dir);
+    var events = f.delta();
+    var full = f.snapshot();
+    var owner = new Proofs(f,events,full) {
+      @Override public long generation() { return 0; }
+      @Override public JsonNode current(Mode mode) { throw new AssertionError("unfenced read"); }
+    };
+    refused(bench(f,owner).compare(events,full),"fence");
+  }
+
   @Test void journalChangeAtFinalFenceSuppressesBothExports(@TempDir Path dir) {
     var f = new PeriodicDeltaFixture(dir);
     var events = f.delta();
     var full = f.snapshot();
-    var left = f.proof.deepCopy().put("captureHash",h(events));
-    var right = f.proof.deepCopy().put("captureHash",h(full));
     var seen = EnumSet.noneOf(Mode.class);
-    var bench = bench(f,m -> {
-      if (m == REBUILT && seen.contains(FULL_SNAPSHOT))
-        f.journal.update(f.partition,s -> s.put("reconciliationRequired",true));
-      seen.add(m);
-      return m == REBUILT ? left : right;
+    var bench = bench(f,new Proofs(f,events,full) {
+      @Override public JsonNode current(Mode mode) {
+        if (mode == REBUILT && seen.contains(FULL_SNAPSHOT))
+          f.journal.update(f.partition,s -> s.put("reconciliationRequired",true));
+        seen.add(mode);
+        return super.current(mode);
+      }
     });
     refused(bench.compare(events,full),"fence");
     check(f.journal.read(f.partition).required("reconciliationRequired").booleanValue());
