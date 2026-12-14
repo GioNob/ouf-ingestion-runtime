@@ -1,0 +1,166 @@
+{
+  "measuresHash": "sha256:5f08e33a262e0ae04cbc9c007edbe9b3cba6dfd4f3e7a5b1eb59a1d6d47127b9",
+  "measures": [
+    [
+      "$lot",
+      null,
+      {
+        "rows": 2,
+        "represented": 2,
+        "excluded": [],
+        "duplicateRows": 0,
+        "handoffCount": 5,
+        "status": "COMPLETE",
+        "blocks": []
+      }
+    ],
+    [
+      "$lot",
+      "sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256",
+      {
+        "ruleHash": "sha256:85268493a7141b64a620d9bcdb637cba4cf81f3f88cfa2c8bad42118a82b1256",
+        "status": "PASS"
+      }
+    ],
+    [
+      "$lot",
+      "sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8",
+      {
+        "ruleHash": "sha256:88ca443df61d66ca19d87f36346a1e64ea345e455719ab981ac03c8e40bd73b8",
+        "status": "PASS"
+      }
+    ],
+    [
+      "$lot",
+      "sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3",
+      {
+        "ruleHash": "sha256:f24816a4a2674a1759f0982451b7b20948a51a743e24b4d4c1a63fa0ccb2a2e3",
+        "status": "PASS"
+      }
+    ],
+    [
+      "/codice",
+      null,
+      {
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {
+            "bucketHash": "sha256:3a645dcecb048a7d95db75ae5a4be9e56c7f89a529041d07a39dc98b723f6ee3",
+            "count": 1
+          },
+          {
+            "bucketHash": "sha256:54ef82fb059fae49cbf49d5e97fb012bbc67da6f4fb57eea1be9107c9414157e",
+            "count": 1
+          }
+        ],
+        "coverage": {
+          "matched": 2,
+          "unmatched": 0,
+          "ambiguous": 0,
+          "matchedRows": 2,
+          "unmatchedRows": 0,
+          "ambiguousRows": 0
+        },
+        "evidence": {
+          "sentinels": 0
+        },
+        "anomalies": [],
+        "reviews": []
+      }
+    ],
+    [
+      "/nome",
+      null,
+      {
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {
+            "bucketHash": "sha256:581cefb824deddac991f73d1330045e556ab7f406af44c78229cbbfdff638f34",
+            "count": 1
+          },
+          {
+            "bucketHash": "sha256:a82e663f2558ac071514f9cb2af1c630229af44d87ba1499389bf7a3622c0fe4",
+            "count": 1
+          }
+        ],
+        "coverage": {
+          "matched": 2,
+          "unmatched": 0,
+          "ambiguous": 0,
+          "matchedRows": 2,
+          "unmatchedRows": 0,
+          "ambiguousRows": 0
+        },
+        "evidence": {
+          "sentinels": 0
+        },
+        "anomalies": [],
+        "reviews": []
+      }
+    ],
+    [
+      "/sigla",
+      null,
+      {
+        "observations": 2,
+        "missing": 0,
+        "distinct": 2,
+        "distribution": [
+          {
+            "bucketHash": "sha256:649bd2578548534126d14dff7866cd995498f20bbef2162d14906982c9aaecd2",
+            "count": 1
+          },
+          {
+            "bucketHash": "sha256:88fd9f93674e83e987bb670935dd82b2a07c491aa08194241e84797eeff77413",
+            "count": 1
+          }
+        ],
+        "coverage": {
+          "matched": 2,
+          "unmatched": 0,
+          "ambiguous": 0,
+          "matchedRows": 2,
+          "unmatchedRows": 0,
+          "ambiguousRows": 0
+        },
+        "evidence": {
+          "sentinels": 0
+        },
+        "anomalies": [],
+        "reviews": []
+      }
+    ],
+    [
+      "/tono",
+      null,
+      {
+        "observations": 2,
+        "missing": 0,
+        "distinct": 1,
+        "distribution": [
+          {
+            "bucketHash": "sha256:955cca1ceba45052d85984d3a2565f4ce25b7488602c60a165598bf80b26e472",
+            "count": 2
+          }
+        ],
+        "coverage": {
+          "matched": 1,
+          "unmatched": 0,
+          "ambiguous": 0,
+          "matchedRows": 2,
+          "unmatchedRows": 0,
+          "ambiguousRows": 0
+        },
+        "evidence": {
+          "sentinels": 0
+        },
+        "anomalies": [],
+        "reviews": []
+      }
+    ]
+  ]
+}

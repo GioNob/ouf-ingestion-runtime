@@ -29,6 +29,7 @@ final class PeriodicDeltaFixture implements Owner {
   final Path dir;
   final LotJournal journal;
   private final Api api;
+  private final boolean splitBase;
   final ObjectNode proof = obj();
   final ObjectNode initial;
   final ObjectNode grant;
@@ -69,8 +70,13 @@ final class PeriodicDeltaFixture implements Owner {
   }
 
   PeriodicDeltaFixture(Path dir,MappingPlan plan) {
+    this(dir,plan,false);
+  }
+
+  PeriodicDeltaFixture(Path dir,MappingPlan plan,boolean splitBase) {
     this.dir = dir;
     this.plan = plan;
+    this.splitBase = splitBase;
     profile = new Profile(switches,h(plan.source),"synthetic","synthetic",
         VerticalCanonicalJson.hash(arr()),"test.fetch",true,false);
     api = new Api(dir);
@@ -162,23 +168,29 @@ final class PeriodicDeltaFixture implements Owner {
     @Override RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,
         LotCredentials credentials,String capability) {
       check(identity.equals(credentials) && profile.fetchScope().equals(capability) && execution.bindingRef().equals(binding));
-      check(parameters.equals(Map.of("resource","ITEMS","collection",profile.collection(),"mode","SNAPSHOT",
-          "limit",10,"fields",List.copyOf(plan.fields.keySet()))));
+      var expected = new HashMap<String,Object>(Map.of("resource","ITEMS","collection",profile.collection(),"mode","SNAPSHOT",
+          "limit",10,"fields",List.copyOf(plan.fields.keySet())));
+      if (splitBase && parameters.containsKey("cursor")) expected.put("cursor","second");
+      check(parameters.equals(expected));
       return Objects.requireNonNull(response);
     }
 
     Page page(JsonNode request,String snapshotId,String at,JsonNode... items) {
+      return pagePart(request,snapshotId,at,null,null,items);
+    }
+
+    Page pagePart(JsonNode request,String snapshotId,String at,String cursor,String next,JsonNode... items) {
       String version = str(plan.source,"schemaVersion");
       var body = obj().put("mode","SNAPSHOT").put("collection",profile.collection()).put("epoch",profile.epoch())
           .put("schemaVersion",version).put("fieldsSha256",profile.fieldsSha256()).put("snapshotId",snapshotId)
-          .put("snapshotAt",at).put("hasMore",false).put("snapshotComplete",true).putNull("next");
-      body.putObject("resume").put("snapshotAt",at);
+          .put("snapshotAt",at).put("hasMore",next != null).put("snapshotComplete",next == null).put("next",next);
+      if (next == null) body.putObject("resume").put("snapshotAt",at);
       body.putArray("items").addAll(Arrays.asList(items));
       // The independent API keeps insertion order. The base arrived in canonical order.
       byte[] bytes = request == initial ? canonical(body) : body.toString().getBytes(StandardCharsets.UTF_8);
       response = new RuntimePorts.SourcePage(bytes,version,profile.epoch());
-      var page = MappingInput.page(request.required("lot"),plan,execution,request,null,this,identity);
-      check(page.closed() && page.next() == null && page.records().size() == items.length
+      var page = MappingInput.page(request.required("lot"),plan,execution,request,cursor,this,identity);
+      check(page.closed() == (next == null) && Objects.equals(page.next(),next) && page.records().size() == items.length
           && page.records().stream().allMatch(Input::baseVerified));
       // Use the C8 acquisition clock before creating any journal, receipt or witness evidence.
       ObjectNode position = page.position().deepCopy();
@@ -245,7 +257,14 @@ final class PeriodicDeltaFixture implements Owner {
   public void verifyJournal(JsonNode s,PeriodicGeneration assigned) { assigned.bind(s,initial); }
   public MappingPlan verify(JsonNode lot) { return plan; }
   public Page read(JsonNode lot,MappingPlan plan,String cursor) {
-    check(cursor == null && lot.equals(initial.required("lot")) && plan == this.plan);
+    check(lot.equals(initial.required("lot")) && plan == this.plan);
+    if (splitBase) {
+      String at = "2026-01-15T09:00:00Z";
+      if (cursor == null) return api.pagePart(initial,"initial",at,null,"second",item(1,1,"Alfa"),item(2,1,"Beta"));
+      check("second".equals(cursor));
+      return api.pagePart(initial,"initial",at,cursor,null,item(3,1,"Gamma"));
+    }
+    check(cursor == null);
     return api.page(initial,"initial","2026-01-15T09:00:00Z",item(1,1,"Alfa"),item(2,1,"Beta"),item(3,1,"Gamma"));
   }
   public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution) {
