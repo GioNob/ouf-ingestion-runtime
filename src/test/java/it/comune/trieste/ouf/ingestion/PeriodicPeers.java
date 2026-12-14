@@ -1,0 +1,379 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.LotRuntime.*;
+import static it.comune.trieste.ouf.ingestion.PeriodicAssentTest.data;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.file.*;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import javax.net.ssl.SSLSession;
+
+/** Local external owners only. Activation, verification, mapping, journal and SQL belong to ingestion. */
+final class PeriodicPeers {
+  static final class Crash extends Error {}
+  enum Cut { REQUEST, GRANT, HANDOFF, PROMOTION, COMMIT, RECEIPT }
+  Cut cut;
+  void interrupt(Cut point) {
+    if (point==cut) {
+      cut=null;
+      throw new Crash();
+    }
+  }
+
+  final Path dir;
+  final ObjectNode mapping=LotVectors.fixture("esempi/bundle-attesa").deepCopy();
+  final ObjectNode scope=mapping.withObject("/scope");
+  final String source="workers-"+UUID.randomUUID(), tenant=str(scope,"tenant");
+  final String binding="gateway://sources/synthetic", collection="synthetic";
+  final String endpoint="https://gateway.invalid";
+  final PeriodicPreflight proof;
+  final MappingServiceIdentity identity;
+  final X509Certificate gatewayCertificate,ingestionCertificate;
+  final String ingestionFingerprint;
+  final PeriodicProfile profile;
+  final ObjectNode envelope=obj(), candidate=obj(), semantic=obj();
+  final JsonNode first=data("assent").required("first");
+  final ObjectNode template=first.required("grant").deepCopy();
+  final SSLSession session=mock(SSLSession.class);
+  final Map<String,JsonNode> grants=new LinkedHashMap<>(), pages=new LinkedHashMap<>(),
+      sent=new LinkedHashMap<>(), outcomes=new LinkedHashMap<>(), promotions=new LinkedHashMap<>();
+  final Map<String,String> raw=new LinkedHashMap<>();
+  final Map<String,Integer> calls=new HashMap<>();
+  final JsonNode records=LotVectors.fixture("lotto-sintetico").required("records");
+  JsonNode evidence, head, grant, receipt;
+  int discoveries, receiptCalls;
+  volatile boolean deny;
+  volatile Thread late;
+  final CountDownLatch positive=new CountDownLatch(1), release=new CountDownLatch(1);
+  final CountDownLatch requested=new CountDownLatch(1), requestRelease=new CountDownLatch(1);
+
+  PeriodicPeers(Path dir) throws Exception {
+    this.dir=dir;
+    var c8=data("preflight");
+    assertEquals(str(c8,"preflightHash"),h(c8.required("P")));
+    assertEquals(str(data("assent").required("pins"),"first.grant"),h(template));
+    gatewayCertificate=certificate("gateway");
+    ingestionCertificate=certificate("ingestion");
+    ingestionFingerprint=digest(ingestionCertificate.getEncoded());
+    assertNotEquals(ingestionFingerprint,digest(gatewayCertificate.getEncoded()));
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{ingestionCertificate});
+    for (String token:List.of(READ,MappingAuthority.EVIDENCE,"ouf.onboarding.ingestion-decision.read",
+        "ouf.authorization.ingestion-decision.read","ouf.udp.lot.ingestion.head.read",
+        "ouf.onboarding.lot-grant.request","ouf.source.api.run-receipt.report"))
+      Files.writeString(dir.resolve(token),"synthetic");
+
+    var nativeDoc=publication();
+    String checksum=h(nativeDoc);
+    nativeDoc.put("checksum",checksum);
+    scope.put("sourceId",source).put("bundleRef",str(nativeDoc,"bundleId")+":1:"+checksum);
+    envelope.put("sourceStatus","ENABLED").put("tenantId",tenant).put("sourceId",source)
+        .put("publicationId",uuid()).put("publicationSequence",1).put("checksum",checksum)
+        .put("onboardingVersionId",str(mapping,"onboardingVersionId")).set("bundle",nativeDoc);
+    envelope.putObject("timeZeroConfirmation").put("tenantId",tenant).put("collection",collection)
+        .put("receiptId",uuid()).put("publicationRef",str(scope,"bundleRef"));
+    var doc=archive();
+    candidate.set("publication",nativeDoc);
+    candidate.set("mapping",mapping);
+    candidate.set("evidence",doc);
+    var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    String expiry=now.plusSeconds(21600).toString();
+    ObjectNode body=c8.required("P").deepCopy();
+    body.set("scope",scope);
+    body.put("expiresAt",expiry).put("attestationExpiresAt",expiry).put("generation",str(mapping,"generation"))
+        .put("bundleHash",str(mapping,"bundleHash")).put("candidateHash",h(candidate)).put("evidenceHash",h(doc));
+    body.put("gatewayCertificateSha256",digest(gatewayCertificate.getEncoded()));
+    proof=PeriodicPreflight.of(body);
+    identity=new MappingServiceIdentity(PeriodicIngress.DECODER,str(body,"onboardingClient"),PeriodicIngress.AUTHORIZATION,
+        digest(gatewayCertificate.getEncoded()),tenant);
+    template.setAll(body);
+    template.put("expiresAt",now.plusSeconds(18000).toString());
+    template.withObject("/attestationRefs").put("INGESTION_RUNTIME","ingestion:"+h(candidate).substring(7));
+    for (var stream:template.required("events"))
+      ((ObjectNode)stream.required(0)).put("tenant",tenant).put("sourceId",source)
+          .put("effectiveAt",now.minusSeconds(1).toString()).set("scope",scope);
+    profile=new PeriodicProfile(tenant,obj().set(source,obj().put("typeCode",str(scope,"typeCode"))
+        .put("collection",collection).put("bindingRef",binding)).toString());
+    head=parse(canonical(new PeriodicSlot.Checkpoint(UUID.randomUUID(),0,0,null,null,null).base(scope)));
+  }
+
+  private static X509Certificate certificate(String role) throws Exception {
+    try(var input=PeriodicPeers.class.getResourceAsStream("/periodic-"+role+".pem")){
+      assertNotNull(input);
+      return (X509Certificate)CertificateFactory.getInstance("X.509").generateCertificate(input);
+    }
+  }
+
+  private static String uuid(){return UUID.randomUUID().toString();}
+
+  private ObjectNode publication(){
+    var b=obj().put("bundleId",uuid()).put("bundleVersion","1").put("status","ACTIVE").put("bindingRef",binding)
+        .put("createdFromOnboardingVersion",str(mapping,"onboardingVersionId"))
+        .put("configurationHash",str(mapping,"configurationHash"));
+    b.putObject("source").put("sourceId",source).put("sourceKind","EXTERNAL_API").put("acquisitionMode","PULL");
+    var sync=b.putObject("syncProfile").put("pollInterval","PT1M").put("bootstrap","FULL_SNAPSHOT")
+        .put("incremental","SNAPSHOT_DIFF").put("pageSize",10).put("retryBackoffSeconds",5);
+    sync.putObject("operationalPolicy").put("timeZone","UTC").put("misfireToleranceSeconds",60)
+        .put("sourceTimeoutSeconds",20).put("maxRetryAttempts",10).put("maxRetryElapsedSeconds",3600)
+        .put("incidentDedupWindowSeconds",300).put("operationalRetentionDays",30)
+        .put("operationalVisibilityClass","TENANT_OPERATIONAL");
+    var extraction=b.putObject("extractionProfile");
+    extraction.putObject("sync").put("epoch","synthetic").put("mode","SNAPSHOT").put("bootstrap","SNAPSHOT")
+        .put("deletions","EXPLICIT").put("retention","PT6H").put("maxLateness","PT1M").put("pageSize",10)
+        .putArray("deltaModes").add("SNAPSHOT");
+    var runtime=extraction.putObject("runtime");
+    String type=str(scope,"typeCode"), schema=str(mapping.required("source"),"sourceSchemaRef");
+    String policy=str(mapping,"authorityPolicyRef");
+    var exec=runtime.putObject("execution").put("acquisitionMode",VerticalSourceAdapter.MODE)
+        .put("adapterId",VerticalSourceAdapter.ID).put("adapterRuntimeVersion","1.0.0")
+        .put("sourceSchemaRef",schema).put("sourceSchemaId","synthetic").put("sourceSchemaVersion","1")
+        .put("adapterProfileRef","adapter://vertical-source/1").put("observationPolicy","PROVENANCE_OBSERVED_AT")
+        .put("semanticPublicationSetRef","synthetic:catalog").put("authorityPolicyRef",policy);
+    exec.putObject("readParameters").putObject("api").put("collection",collection).put("pageSize",10)
+        .put("schemaVersion",str(mapping.required("source"),"schemaVersion")).put("deltaMode","SNAPSHOT")
+        .put("fieldsSha256",VerticalCanonicalJson.hash(arr()));
+    b.putArray("objectTypes").addObject().put("typeCode",type).put("schemaRef",schema);
+    b.putObject("sourceObjectIdentityPolicy").putArray("sourceFields").add("id");
+    b.putObject("changeRepresentationProfile").put("mode","FULL_SNAPSHOT");
+    var sem=b.putObject("semanticMapping");
+    sem.putObject("sourceType").put("sourceId",source).put("typeCode",type);
+    var properties=sem.putArray("propertyMappings");
+    var projection=extraction.putObject("projection").putArray(type);
+    var material=runtime.putObject("udp").putObject("materialization").put("policyRef",policy).putArray("properties");
+    var access=b.putArray("dataAccessPolicies");
+    for (var leaf:mapping.required("include")){
+      String field=str(leaf,"field"), iri=str(leaf.required("target"),"propertyIri");
+      projection.add(field);
+      material.addObject().put("propertyIri",iri);
+      properties.addObject().put("sourceField",field).put("targetPropertyIri",iri).put("transform","IDENTITY");
+      access.addObject().put("scope","PROPERTY").put("target",iri).put("label",str(leaf,"dataAccessLabel"));
+    }
+    for (var node:mapping.required("nodes"))for(var edge:node.required("path"))
+      access.addObject().put("scope","RELATIONSHIP").put("target",str(edge,"propertyIri")).put("label","OPEN");
+    b.putArray("semanticRefs").add("core@1");
+    var pin=b.putArray("semanticReferenceBindings").addObject().put("semanticId","core").put("semanticVersion","1")
+        .put("revisionId",uuid()).put("publicationSetId",uuid());
+    var reply=semantic.put("contract","ouf.semantic.reference-batch.v1").put("registryVersion","v1")
+        .putArray("results").addObject().put("index",0).put("outcome","RESOLVED");
+    reply.setAll(pin);
+    reply.putObject("resolved").put("semantic_id","core").put("semantic_version","1").put("status","ACTIVE")
+        .put("artifact_type","PROPERTY").put("revision_id",str(pin,"revisionId"))
+        .put("publication_set_id",str(pin,"publicationSetId"));
+    return b;
+  }
+
+  private ObjectNode archive(){
+    ObjectNode model=LotVectors.fixture("casi-riferimento/attesa").required("model").deepCopy();
+    var src=model.withObject("/source").put("sourceId",source);
+    var result=model.withObject("/result");
+    String basis=h(without(model,"result")), ths=uuid(), receiptRef="ths:row-model:"+ths;
+    result.withObject("/binding").put("profileHash",h(src)).put("basisHash",basis);
+    result.withObject("/approval").put("basisHash",basis).put("receiptRef",receiptRef);
+    for(String field:List.of("approval","binding"))mapping.withObject("/model").set(field,result.required(field));
+    mapping.put("bundleHash",h(without(mapping,"bundleHash")));
+    var doc=obj().put("sourceSchemaRef",str(mapping.required("source"),"sourceSchemaRef")).put("receiptRef",receiptRef);
+    doc.set("contracts",JSON.valueToTree(MappingPlan.PROFILE));
+    doc.set("model",model);
+    doc.set("manifest",LotVectors.fixture("catalogo"));
+    for(String key:List.of("scope","generation","configurationHash","configRevision","bundleHash",
+        "authorityPolicyRef","changeRepresentationProfile","onboardingVersionId"))doc.set(key,mapping.required(key));
+    doc.putObject("thsApproval").put("channel","THS").put("decisionId",ths).put("version",1)
+        .put("configurationHash",str(mapping,"configurationHash")).put("receiptRef",receiptRef);
+    var approval=doc.putObject("nativeDecision").put("decisionId",uuid()).put("challengeId",uuid()).put("decision","APPROVE");
+    for(String key:List.of("configurationHash","configRevision","onboardingVersionId"))approval.set(key,doc.required(key));
+    return doc;
+  }
+
+  void publishDecisions(PeriodicIngress ingress) throws Exception {
+    for (String producer:List.of("ONBOARDING","AUTHORIZATION")){
+      var projected=template.at("/events/"+producer+"/0");
+      String ref=str(scope,"bundleRef");
+      boolean publish="ONBOARDING".equals(producer);
+      var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
+          .put("operation",publish?"PUBLISH":"MAPPING_READ")
+          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("reader-i").toString())
+          .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
+          .put("version",str(mapping,"onboardingVersionId")).put("configRevision",mapping.required("configRevision").asInt())
+          .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",proof.expiresAt().toString());
+      ingress.decision(producer,wire);
+    }
+  }
+
+  void attest(JsonNode local) {
+    assertTrue(local.required("compatible").booleanValue());
+    assertEquals("INGESTION_RUNTIME",str(local,"consumer"));
+    ObjectNode doc=candidate.required("evidence").deepCopy();
+    ObjectNode udp=local.deepCopy();
+    doc.putArray("attestations").add(local).add(udp.put("consumer","UDP")
+        .put("attestationRef",str(template.required("attestationRefs"),"UDP")));
+    evidence=doc;
+  }
+
+  PublicationGatewayClient gateway(){
+    return new PublicationGatewayClient(JSON,endpoint,dir.resolve(READ).toString(),tenant,
+        (request,handler)->CompletableFuture.completedFuture(new Reply(request,canonical(answer(request)),session)),
+        new GatewayPacing(k->k.endsWith("references-per-minute")?"60000":null));
+  }
+
+  private record Reply(HttpRequest request,byte[] body,SSLSession session) implements HttpResponse<byte[]> {
+    public int statusCode(){return 200;}
+    public URI uri(){return request.uri();}
+    public HttpClient.Version version(){return HttpClient.Version.HTTP_1_1;}
+    public Optional<HttpResponse<byte[]>> previousResponse(){return Optional.empty();}
+    public HttpHeaders headers(){return GatewayPacing.NO_HEADERS;}
+    public Optional<SSLSession> sslSession(){return Optional.of(session);}
+  }
+
+  private JsonNode answer(HttpRequest request){
+    String path=request.uri().getPath();
+    String publications="/api/onboarding/v1/runtime/publications";
+    if(path.equals(publications)){
+      discoveries++;
+      return obj().put("nextAfter","").set("items",arr().add(envelope));
+    }
+    if(path.equals(publications+"/"+source+"/active") || path.equals(publications+"/resolve"))return envelope;
+    if(path.equals(ReferenceBatch.PATH))return semantic;
+    if(path.endsWith("/mapping-bundles/resolve"))return mapping;
+    if(path.endsWith("/mapping-evidence/resolve"))return evidence;
+    if(path.endsWith("/ingestion-decision")){
+      assertEquals("scopeHash="+h(scope).substring(7),request.uri().getQuery());
+      boolean auth=path.contains("/authorization/");
+      ObjectNode decision=first.required(auth?"A":"O").deepCopy();
+      decision.set("scope",scope);
+      decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"))
+          .put("effectiveAt",str(template.at("/events/ONBOARDING/0"),"effectiveAt"));
+      if(auth && Thread.currentThread()==late){
+        positive.countDown();
+        try {assertTrue(release.await(15,TimeUnit.SECONDS));}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
+      }
+      return decision;
+    }
+    var subscriber=HttpResponse.BodySubscribers.ofByteArray();
+    request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<java.nio.ByteBuffer>(){
+      public void onSubscribe(Flow.Subscription s){subscriber.onSubscribe(s);}
+      public void onNext(java.nio.ByteBuffer bytes){subscriber.onNext(List.of(bytes));}
+      public void onError(Throwable error){subscriber.onError(error);}
+      public void onComplete(){subscriber.onComplete();}
+    });
+    var body=parse(subscriber.getBody().toCompletableFuture().orTimeout(5,TimeUnit.SECONDS).join());
+    if(path.endsWith("/lot-head/INGESTION")){
+      assertEquals(PeriodicSlot.query(scope),body);
+      return head;
+    }
+    assertEquals(h(body),request.headers().firstValue("Idempotency-Key").orElseThrow());
+    if(path.endsWith("/lot-grants")){
+      assertEquals(head,body.required("base"));
+      String key=h(body);
+      calls.merge(key,1,Integer::sum);
+      var value=template.deepCopy().setAll((ObjectNode)body);
+      grant=grants.computeIfAbsent(key,k->value);
+      assertEquals(value,grant);
+      if(cut==Cut.REQUEST){
+        requested.countDown();
+        try {assertTrue(requestRelease.await(20,TimeUnit.SECONDS));}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
+      }
+      interrupt(Cut.REQUEST);
+      var pair=obj();
+      pair.set("grant",grant);
+      pair.putObject("command").set("lot",body.required("lot"));
+      return pair;
+    }
+    assertTrue(path.endsWith("/run-receipts/"+source));
+    receiptCalls++;
+    if(receipt==null)receipt=body;
+    assertEquals(receipt,body);
+    interrupt(Cut.RECEIPT);
+    return obj().put("runId",str(body,"runId")).put("publicationId",str(body,"publicationId")).put("positionConfirmed",true);
+  }
+
+  ExecutionGatewayClient execution(){
+    return new ExecutionGatewayClient(JSON,null,endpoint,dir.toString()){
+      @Override RuntimePorts.SourcePage lotSnapshot(String ref,Map<String,Object> parameters,LotCredentials c,String capability){
+        assertEquals(binding,ref);
+        assertEquals(str(template,"sourceCapability"),capability);
+        assertEquals(grant.required("base"),head);
+        int n=grant.required("snapshotGeneration").intValue();
+        int i=parameters.containsKey("cursor")?1:0;
+        if(i==1)assertEquals("next-"+n,parameters.get("cursor"));
+        var body=obj().put("mode","SNAPSHOT").put("collection",collection).put("epoch","synthetic")
+            .put("schemaVersion",str(mapping.required("source"),"schemaVersion"))
+            .put("fieldsSha256",VerticalCanonicalJson.hash(arr())).put("snapshotId","snapshot-"+n)
+            .put("snapshotAt","2026-01-0"+n+"T00:00:00Z").put("snapshotComplete",i==1).put("hasMore",i==0);
+        if(i==0)body.put("next","next-"+n);
+        else body.putNull("next").putObject("resume").set("snapshotAt",body.required("snapshotAt"));
+        body.putArray("items").add(parse(MappingExchange.item(records.required(i),i)));
+        assertNull(pages.putIfAbsent(n+"/"+i,body));
+        return new RuntimePorts.SourcePage(canonical(body),str(body,"schemaVersion"),str(body,"epoch"));
+      }
+      @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] bytes,String key,LotCredentials c,String capability){
+        assertEquals("datalake.write",capability);
+        assertEquals(grant.required("lot"),lot);
+        assertNull(raw.putIfAbsent(key,digest(bytes)));
+        return obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(canonical(arr().add(key))))
+            .put("contentHash",digest(bytes)).put("state","VERIFIED").put("durable",true).put("typeCode",type);
+      }
+      @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials c,String file){
+        assertEquals(grant.required("lot"),doc.required("lot"));
+        if(!HANDOFF.equals(route)){
+          assertTrue(UDP.equals(route) || ONBOARDING.equals(route));
+          assertEquals(str(doc,"outcomeHash"),key);
+          assertNull(outcomes.putIfAbsent(route+key,doc));
+          return obj().put("outcomeHash",key).put("receiptRef","ack:"+route+key).put("duplicate",false);
+        }
+        assertEquals(str(doc.required("item"),"handoffId"),key);
+        calls.merge(key,1,Integer::sum);
+        var previous=sent.putIfAbsent(key,doc.deepCopy());
+        if(previous!=null)assertEquals(h(previous),h(doc));
+        interrupt(Cut.HANDOFF);
+        return obj().put("durable",true).put("duplicate",previous!=null).put("receiptRef","ack:"+key);
+      }
+      @Override JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials c){
+        assertEquals("0",after);
+        var feed=obj().put("schema","ouf.udp-handoff-outcomes.v1").put("hasMore",false);
+        var items=feed.putArray("items");
+        sent.forEach((key,doc)->{
+          if(lot.equals(doc.required("lot")))
+            items.addObject().put("handoffId",key).put("position",items.size()).put("outcome","APPLIED")
+                .put("sourceObjectId",str(doc.required("item"),"sourceObjectId")).put("sourceRevision","3")
+                .put("urbanObjectId",str(grant,"scopeId"));
+        });
+        assertEquals(4,items.size());
+        String hash=outcomes.values().stream().filter(doc->doc.required("lot").equals(lot))
+            .map(doc->str(doc,"outcomeHash")).findFirst().orElseThrow();
+        assertEquals(outcomes.get(UDP+hash),outcomes.get(ONBOARDING+hash));
+        var promoted=PeriodicAssent.result(lot,hash);
+        var prior=promotions.putIfAbsent(h(lot),promoted);
+        if(prior==null){
+          assertEquals(grant.required("base"),head);
+          head=promoted;
+        }else assertEquals(head,promoted);
+        calls.merge(h(lot),1,Integer::sum);
+        interrupt(Cut.PROMOTION);
+        return feed.put("nextAfter",items.size());
+      }
+      @Override JsonNode lotConclusions(String key,LotCredentials c){
+        var doc=sent.get(key);
+        var payload=doc.required("payload");
+        var identity=payload.required("sourceIdentity");
+        var result=obj().put("receipt_ref","ack:"+key).put("ingestion_id",str(payload,"ingestionId"))
+            .put("content_hash",str(payload,"contentHash")).put("type_code",str(identity,"typeCode"))
+            .put("source_object_id",str(identity,"sourceObjectId")).put("state","PROCESSED")
+            .put("source_id",source).put("ingestion_run_id",str(doc.required("lot"),"ingestionRunId"))
+            .put("handoff_id",key).putNull("failure_code").put("outcome","APPLIED");
+        result.putArray("conclusions");
+        return result;
+      }
+    };
+  }
+}

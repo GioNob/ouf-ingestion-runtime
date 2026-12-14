@@ -60,6 +60,50 @@ class LotExchange(unittest.TestCase):
             cls.exchange[name] = value
         cls.vector = read(RESOURCES / "exchange34.json")
 
+    def test_periodic_c8_three_requests_one_initial_receipt(self):
+        preflight = read(RESOURCES / "periodic-preflight-c8.json")
+        slots = read(RESOURCES / "periodic-slot-c8.json")["slots"]
+        assent = read(RESOURCES / "periodic-assent-c8.json")
+        first, pins = assent["first"], assent["pins"]
+        self.assertEqual(h(preflight["P"]), preflight["preflightHash"])
+        self.assertEqual(slots[0]["request"], first["request"])
+        # Independent pins from C8, including the predecessor head in each request.
+        requests = [
+            "e7fb68611ab615e25ef437645fdec3a5a717c9ecab44e796fe12da7291a3f9eb",
+            "e48e25e4f5bb2f52d8be46257cac88c10c69d2f9f5bbf6cb35c1276257147cb2",
+            "493ed4b075af848f0ffd2879f65c2757acd8e4d89ed8051c173152f5867e441a",
+        ]
+        self.assertEqual(len(slots), 3)
+        previous = first["request"]["base"]
+        runs = set()
+        for i, name in enumerate(("first", "second", "third"), 1):
+            slot = slots[i-1]
+            req = slot["request"]
+            lot = req["lot"]
+            self.assertEqual(h(req), "sha256:" + requests[i-1])
+            self.assertEqual(h(req), slot["requestHash"])
+            self.assertEqual(previous, req["base"])
+            self.assertEqual(h({"lot": lot}), req["commandHash"])
+            self.assertEqual((i, i), (lot["sequenceNo"], req["snapshotGeneration"]))
+            runs.add(lot["ingestionRunId"])
+            grant = {**first["grant"], **req}
+            self.assertEqual(grant, {**grant, **preflight["P"]})
+            self.assertEqual(h(grant), pins[name + ".grant"])
+            for producer in ("O", "A"):
+                decision = {**first[producer], "grantHash": h(grant)}
+                self.assertEqual(h(decision), pins[name + "." + producer])
+            outcome = h("outcome-" + str(i))
+            previous = {**previous, "lotId": lot["lotId"], "ingestionRunId": lot["ingestionRunId"],
+                        "sequenceNo": i, "outcomeHash": outcome, "visibleHash": h(["visible", outcome])}
+            self.assertEqual(h(previous), pins[name + ".result"])
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(h(assent["deny"]), pins["deny"])
+        self.assertEqual(assent["deny"]["grantHash"], pins["third.grant"])
+        self.assertIs(assent["deny"]["allowed"], False)
+        self.assertEqual(h(assent["receipt"]), pins["receipt"])
+        self.assertEqual(assent["receipt"]["runId"], first["request"]["lot"]["ingestionRunId"])
+        self.assertEqual(assent["receipt"]["confirmedCheckpointRef"], "api-position:" + req["scopeId"] + "/2")
+
     def test_reference_inventory(self):
         for version, count in (("ondata1", 8), ("ondata2", 10)):
             base = RESOURCES / version
