@@ -7,6 +7,7 @@ import static it.comune.trieste.ouf.ingestion.PeriodicDeltaBase.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.*;
 import java.util.*;
@@ -18,9 +19,8 @@ final class PeriodicDeltaFixture implements Owner {
   static final String DELTA = "ouf.ingestion.mapping-bundle.delta-proof-enabled";
   static final Clock NOW = Clock.fixed(Instant.parse("2026-01-15T09:05:00Z"),ZoneOffset.UTC);
   final Map<String,Boolean> switches = new HashMap<>(Map.of(PERIODIC,true,QUALIFICATION,true,DELTA,true));
-  final MappingPlan plan = plan("attesa");
-  final Profile profile = new Profile(switches,h(plan.source),"synthetic","synthetic",
-      VerticalCanonicalJson.hash(arr()),"test.fetch",true,false);
+  final MappingPlan plan;
+  final Profile profile;
   final JsonNode slots = vector("slot").required("slots");
   final JsonNode first = vector("assent").required("first");
   final JsonNode preflight = vector("preflight").required("P");
@@ -28,6 +28,7 @@ final class PeriodicDeltaFixture implements Owner {
   final Map<String,JsonNode> sent = new LinkedHashMap<>();
   final Path dir;
   final LotJournal journal;
+  private final Api api;
   final ObjectNode proof = obj();
   final ObjectNode initial;
   final ObjectNode grant;
@@ -46,7 +47,33 @@ final class PeriodicDeltaFixture implements Owner {
   }
 
   PeriodicDeltaFixture(Path dir) {
+    this(dir,plan("attesa"));
+  }
+
+  static MappingPlan groupedPlan() {
+    ObjectNode model = fixture("casi-riferimento/attesa").required("model").deepCopy();
+    ObjectNode bundle = fixture("esempi/bundle-attesa").deepCopy();
+    var groups = model.withArray("/plan/groups");
+    model.withObject("/plan/groups/0").putArray("when").addObject().put("field","/codice")
+        .putArray("in").add("E01").add("E03");
+    groups.addObject().put("id","skip").put("action","EXCLUDE").put("reason","out of scope")
+        .putArray("when").addObject().put("field","/codice").putArray("in").add("E02");
+    String basis = h(without(model,"result"));
+    var binding = model.withObject("/result/binding").put("basisHash",basis).put("planHash",h(model.required("plan")));
+    var approval = model.withObject("/result/approval").put("basisHash",basis).put("receiptRef","synthetic:groups");
+    bundle.withObject("/model").set("binding",binding);
+    bundle.withObject("/model").set("approval",approval);
+    bundle.set("groups",groups);
+    bundle.put("bundleHash",h(without(bundle,"bundleHash")));
+    return new MappingPlan(bundle,archive(model,bundle));
+  }
+
+  PeriodicDeltaFixture(Path dir,MappingPlan plan) {
     this.dir = dir;
+    this.plan = plan;
+    profile = new Profile(switches,h(plan.source),"synthetic","synthetic",
+        VerticalCanonicalJson.hash(arr()),"test.fetch",true,false);
+    api = new Api(dir);
     journal = new LotJournal(dir,2_000_000);
     for (var slot : slots) check(h(slot.required("request")).equals(str(slot,"requestHash")));
     check(h(first.required("grant")).equals("sha256:a8a58801fabf04e527e4dd01c837edcc9f800181dbc266d6fcf51f09d1ab8c28"));
@@ -57,7 +84,9 @@ final class PeriodicDeltaFixture implements Owner {
     p.set("generation",plan.bundle.required("generation"));
     initial = first.required("grant").deepCopy();
     initial.setAll(p);
-    initial.setAll(request(0,slots.at("/0/request/base")));
+    var pre = PeriodicPreflight.of(p);
+    var origin = new PeriodicSlot.Checkpoint(PeriodicAssent.id(slots.at("/0/request"),"scopeId"),0,0,null,null,null);
+    initial.setAll((ObjectNode)PeriodicPreflight.parseObject(canonical(request(pre,0,origin,origin.base(pre.scope())))));
     for (var stream : initial.required("events")) {
       var event = (ObjectNode) stream.required(0);
       event.set("scope",p.required("scope"));
@@ -65,7 +94,11 @@ final class PeriodicDeltaFixture implements Owner {
     }
     partition = LotJournal.partition(initial.required("lot"));
     arrange();
-    var next = request(1,receipt.required("head"));
+    var head = receipt.required("head");
+    var prior = new PeriodicSlot.Checkpoint(PeriodicAssent.id(receipt,"scopeId"),
+        LotFeed.position(receipt.required("snapshotGeneration")),LotFeed.position(head.required("sequenceNo")),
+        PeriodicAssent.id(head,"lotId"),PeriodicAssent.id(head,"ingestionRunId"),str(head,"outcomeHash"));
+    var next = request(pre,1,prior,head);
     grant = initial.deepCopy();
     grant.setAll(next);
     proof.put("current",true).put("profileHash",profile.profileHash()).put("baseExpiresAt","2026-01-15T09:30:00Z");
@@ -83,17 +116,12 @@ final class PeriodicDeltaFixture implements Owner {
     }
   }
 
-  private ObjectNode request(int index,JsonNode head) {
-    ObjectNode request = slots.required(index).required("request").deepCopy();
-    var lot = request.withObject("/lot");
-    var scope = plan.bundle.required("scope");
-    lot.set("scope",scope);
-    lot.set("bundleHash",plan.bundle.required("bundleHash"));
-    lot.set("revision",plan.bundle.at("/model/revision"));
-    lot.set("baseVisibleHash",head.required("visibleHash"));
-    request.set("base",head.deepCopy());
-    request.withObject("/base").set("scope",scope);
-    return request.put("commandHash",h(obj().set("lot",lot)));
+  private ObjectNode request(PeriodicPreflight pre,int index,PeriodicSlot.Checkpoint prior,JsonNode head) {
+    var slot = slots.required(index).required("request");
+    var lot = slot.required("lot");
+    return (ObjectNode)PeriodicSlot.request(pre,PeriodicAssent.id(slot,"publicationId"),
+        PeriodicAssent.id(slot,"receiptId"),time(slot,"dueAt"),LotFeed.position(plan.bundle.at("/model/revision")),
+        prior,head,PeriodicAssent.id(lot,"lotId"),PeriodicAssent.id(lot,"ingestionRunId"));
   }
 
   private void arrange() {
@@ -103,14 +131,59 @@ final class PeriodicDeltaFixture implements Owner {
     check(journal.read(partition).path("finished").booleanValue() && receipt != null);
   }
 
-  private ObjectNode position(JsonNode request,String snapshotId,String at) {
-    var pos = MappingExchange.position(plan,request.required("lot")).put("acquiredAt",at);
-    var snapshot = pos.withObject("/snapshot").put("scopeId",str(request,"scopeId"))
-        .put("snapshotId",snapshotId).put("snapshotAt",at).put("fieldsSha256",profile.fieldsSha256())
-        .put("revisionFromTime",false);
-    snapshot.set("generation",request.required("snapshotGeneration"));
-    pos.putObject("resume").put("snapshotAt",at);
-    return pos;
+  // Only the remote source is synthetic. MappingInput owns the profile, page and item checks.
+  private final class Api extends ExecutionGatewayClient {
+    private final LotCredentials identity;
+    private final ExecutionBundle execution;
+    private RuntimePorts.SourcePage response;
+
+    Api(Path directory) {
+      super(JSON,null,"https://synthetic.invalid",directory.toString());
+      identity = new LotCredentials(directory,str(preflight,"gatewayCertificateSha256"));
+      var config = Map.<String,Object>ofEntries(
+          Map.entry("adapterId",VerticalSourceAdapter.ID),Map.entry("adapterProfileRef","adapter://vertical-source/1"),
+          Map.entry("identityFields",List.of("id")),Map.entry("changeRepresentationProfile",Map.of("mode","FULL_SNAPSHOT")),
+          Map.entry("sourceSchemaRef",str(plan.bundle.required("source"),"sourceSchemaRef")),
+          Map.entry("authorityPolicyRef",str(plan.bundle,"authorityPolicyRef")),
+          Map.entry("semanticPublicationSetRef","synthetic:catalog"),
+          Map.entry("dataAccessLabels",List.of(Map.of("labelId","OPEN"))),
+          Map.entry("readParameters",Map.of("api",Map.of("collection",profile.collection(),"pageSize",10,
+              "schemaVersion",str(plan.source,"schemaVersion"),"deltaMode","SNAPSHOT","fieldsSha256",profile.fieldsSha256()))),
+          Map.entry("extractionProfile",Map.of("sync",Map.of("epoch",profile.epoch(),"mode","SNAPSHOT",
+              "bootstrap","SNAPSHOT","deletions","EXPLICIT","retention","PT6H","maxLateness","PT1M",
+              "pageSize",10,"deltaModes",List.of("SNAPSHOT")))),
+          Map.entry("syncProfile",Map.of("bootstrap","FULL_SNAPSHOT","incremental","SNAPSHOT_DIFF",
+              "pollInterval","PT1M","pageSize",10,"operationalPolicy",Map.of("sourceTimeoutSeconds",20))));
+      var scope = plan.bundle.required("scope");
+      execution = new ExecutionBundle(str(scope,"bundleRef").split(":")[0],str(scope,"bundleVersion"),
+          PeriodicPreflight.checksum(scope),str(scope,"sourceId"),VerticalSourceAdapter.MODE,"gateway://sources/synthetic",config);
+    }
+
+    @Override RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,
+        LotCredentials credentials,String capability) {
+      check(identity.equals(credentials) && profile.fetchScope().equals(capability) && execution.bindingRef().equals(binding));
+      check(parameters.equals(Map.of("resource","ITEMS","collection",profile.collection(),"mode","SNAPSHOT",
+          "limit",10,"fields",List.copyOf(plan.fields.keySet()))));
+      return Objects.requireNonNull(response);
+    }
+
+    Page page(JsonNode request,String snapshotId,String at,JsonNode... items) {
+      String version = str(plan.source,"schemaVersion");
+      var body = obj().put("mode","SNAPSHOT").put("collection",profile.collection()).put("epoch",profile.epoch())
+          .put("schemaVersion",version).put("fieldsSha256",profile.fieldsSha256()).put("snapshotId",snapshotId)
+          .put("snapshotAt",at).put("hasMore",false).put("snapshotComplete",true).putNull("next");
+      body.putObject("resume").put("snapshotAt",at);
+      body.putArray("items").addAll(Arrays.asList(items));
+      // The independent API keeps insertion order. The base arrived in canonical order.
+      byte[] bytes = request == initial ? canonical(body) : body.toString().getBytes(StandardCharsets.UTF_8);
+      response = new RuntimePorts.SourcePage(bytes,version,profile.epoch());
+      var page = MappingInput.page(request.required("lot"),plan,execution,request,null,this,identity);
+      check(page.closed() && page.next() == null && page.records().size() == items.length
+          && page.records().stream().allMatch(Input::baseVerified));
+      // Use the C8 acquisition clock before creating any journal, receipt or witness evidence.
+      ObjectNode position = page.position().deepCopy();
+      return new Page(page.records(),page.next(),page.closed(),position.put("acquiredAt",at));
+    }
   }
 
   static ObjectNode item(int id,int revision,String name) {
@@ -124,20 +197,22 @@ final class PeriodicDeltaFixture implements Owner {
 
   ObjectNode capture(Mode mode,JsonNode... items) {
     var doc = obj().put("mode",mode.name()).put("complete",true).put("grantHash",h(grant));
-    var position = position(grant,mode.name(),"2026-01-15T09:02:00Z");
+    var page = api.page(grant,mode.name(),"2026-01-15T09:02:00Z",items);
+    var position = page.position();
     doc.set("position",position);
     var entries = doc.putArray("rows");
-    for (var item : items) {
-      var raw = canonical(item);
+    for (var input : page.records()) {
+      var raw = input.original();
+      var item = LotSource.tree(raw);
       int ordinal = entries.size();
       var entry = entries.addObject().put("ordinal",ordinal).put("id",str(item,"id"))
           .put("revision",LotSource.revision(item,false)).put("raw",Base64.getEncoder().encodeToString(raw))
           .put("rawHash",digest(raw));
       var evidence = entry.putArray("evidence");
-      // The fixture bundle has four lot-wide obligations, also for the explicit DELETE.
-      entry.set("obligations",c7.at("/coverage/0/2").deepCopy());
-      var row = new LotCells(plan,Map.of()).read(raw,true).put("ordinal",ordinal).put("page",0).put("offset",ordinal)
+      var row = new LotCells(plan,input.listChanges()).read(raw,true).put("ordinal",ordinal).put("page",0).put("offset",ordinal)
           .put("basePage",receipt.required("page").longValue());
+      // Only represented items carry the four lot-wide obligations in this fixture.
+      entry.set("obligations",row.has("excluded") ? arr() : c7.at("/coverage/0/2").deepCopy());
       row.set("position",position);
       for (var c : row.path("contributions")) {
         var meta = MappingExchange.metadata(grant.required("lot"),row,c);
@@ -164,13 +239,14 @@ final class PeriodicDeltaFixture implements Owner {
     return reader(input).reconstruct(Mode.valueOf(str(input,"mode")),input);
   }
 
-  public void authorize(JsonNode lot,String capability) { check(lot.equals(initial.required("lot"))); }
+  public void authorize(JsonNode lot,String capability) {
+    check(lot.equals(initial.required("lot")) && has(initial.required("capabilities"),JSON.valueToTree(capability)));
+  }
   public void verifyJournal(JsonNode s,PeriodicGeneration assigned) { assigned.bind(s,initial); }
   public MappingPlan verify(JsonNode lot) { return plan; }
   public Page read(JsonNode lot,MappingPlan plan,String cursor) {
-    var inputs = List.of(item(1,1,"Alfa"),item(2,1,"Beta"),item(3,1,"Gamma")).stream()
-        .map(row -> new Input(canonical(row),str(plan.source,"schemaHash"),true,Map.of())).toList();
-    return new Page(inputs,null,true,position(initial,"initial","2026-01-15T09:00:00Z"));
+    check(cursor == null && lot.equals(initial.required("lot")) && plan == this.plan);
+    return api.page(initial,"initial","2026-01-15T09:00:00Z",item(1,1,"Alfa"),item(2,1,"Beta"),item(3,1,"Gamma"));
   }
   public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution) {
     effects++;

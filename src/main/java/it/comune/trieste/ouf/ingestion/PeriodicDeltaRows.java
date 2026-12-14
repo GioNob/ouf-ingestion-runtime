@@ -11,7 +11,18 @@ import java.util.*;
 /** One source identity can have several mapped contributions. Keep every cell and occurrence. */
 final class PeriodicDeltaRows {
   private record Row(String id, long revision, Instant changedAt, boolean deleted,
-                     ObjectNode mapped, JsonNode provenance) {}
+                     ObjectNode mapped, JsonNode provenance) {
+    boolean excluded() { return mapped.has("excluded"); }
+
+    // RAW and receipts are checked per acquisition in map(), before comparing functional content.
+    boolean sameContent(Row other) {
+      return deleted == other.deleted && changedAt.equals(other.changedAt)
+          && provenance.required("itemSha256").equals(other.provenance.required("itemSha256"))
+          && mapped.required("group").equals(other.mapped.required("group"))
+          && mapped.path("excluded").equals(other.mapped.path("excluded"))
+          && normalized(mapped).equals(normalized(other.mapped));
+    }
+  }
 
   private final MappingPlan plan;
   private final Profile profile;
@@ -70,12 +81,12 @@ final class PeriodicDeltaRows {
       seen.add(h(entry));
       var row = map(grant.required("lot"),capture.required("position"),assigned.basePage(),
           entry,entry.required("evidence"),false);
-      require(entry.required("obligations").equals(JSON.valueToTree(row.deleted ? deleteRules : activeRules)));
+      require(entry.required("obligations").equals(JSON.valueToTree(obligations(row))));
       var prior = mode == Mode.REBUILT ? result.get(row.id) : base.get(row.id);
       if (prior == null) throw new SnapshotRequired();
       require(row.revision >= prior.revision && !row.changedAt.isBefore(prior.changedAt));
       if (row.revision == prior.revision) {
-        require(str(prior.mapped,"rawHash").equals(str(row.mapped,"rawHash")));
+        require(row.sameContent(prior));
         if (mode == Mode.REBUILT) continue;
       } else {
         require(!prior.deleted);
@@ -87,6 +98,11 @@ final class PeriodicDeltaRows {
       result.put(row.id,row);
     }
     if (!result.keySet().equals(base.keySet())) throw new SnapshotRequired();
+  }
+
+  private Set<String> obligations(Row row) {
+    if (row.excluded()) return Set.of();
+    return row.deleted ? deleteRules : activeRules;
   }
 
   // Re-run the native projection on original bytes. The Lake callback only checks existing receipts.
@@ -107,7 +123,8 @@ final class PeriodicDeltaRows {
     if (!saved) require(id.equals(str(entry,"id")) && revision == LotFeed.position(entry.required("revision")));
     var mapped = new LotCells(plan,changes).read(raw,true);
     require(!mapped.has("block") && id.equals(str(mapped,"rootId")) && evidence.isArray()
-        && evidence.size() == mapped.path("contributions").size());
+        && evidence.size() == mapped.path("contributions").size()
+        && (mapped.has("excluded") ? !deleted && !mapped.has("contributions") : !evidence.isEmpty()));
     int ordinal = Math.toIntExact(LotFeed.position(entry.required("ordinal")));
     mapped.put("ordinal",ordinal).put("page",saved ? entry.required("page").intValue() : 0)
         .put("offset",saved ? entry.required("offset").intValue() : ordinal)
@@ -115,6 +132,11 @@ final class PeriodicDeltaRows {
     var provenance = obj().put("rawHash",digest(raw)).put("itemSha256",VerticalSourceAdapter.itemDigest(item))
         .put("lotHash",h(lot)).put("ordinal",ordinal);
     provenance.set("snapshot",position.required("snapshot"));
+    if (mapped.has("excluded")) {
+      // No handoff occurrence exists. Preserve the source position alongside the native group and reason.
+      provenance.put("page",PeriodicGeneration.page(basePage,LotFeed.position(mapped.required("page"))))
+          .set("offset",mapped.required("offset"));
+    }
     var lineage = provenance.putArray("lineage");
     var working = mapped.deepCopy().put("basePage",basePage);
     working.set("position",position);
@@ -154,15 +176,18 @@ final class PeriodicDeltaRows {
     var tombstones = out.putArray("tombstones");
     var coverage = out.putArray("coverage");
     var records = out.putArray("records");
+    var excluded = out.putArray("excluded");
     for (var row : result.values()) {
-      var key = arr().add(row.id).add(row.revision);
-      var refs = row.deleted ? deleteRules : activeRules;
-      coverage.add(key.deepCopy().add(JSON.<JsonNode>valueToTree(refs)));
-      if (row.deleted) tombstones.add(key);
-      else rows.add(key.add(h(normalized(row.mapped))));
-      var record = records.addObject().put("id",row.id).put("revision",row.revision).put("deleted",row.deleted);
+      // Excluded identities still participate in continuity and completeness checks above.
+      var record = (row.excluded() ? excluded : records).addObject()
+          .put("id",row.id).put("revision",row.revision).put("deleted",row.deleted);
       record.set("mapped",row.mapped);
       record.set("provenance",row.provenance);
+      if (row.excluded()) continue;
+      var key = arr().add(row.id).add(row.revision);
+      coverage.add(key.deepCopy().add(JSON.<JsonNode>valueToTree(obligations(row))));
+      if (row.deleted) tombstones.add(key);
+      else rows.add(key.add(h(normalized(row.mapped))));
       record.put("coverageProof",h(arr().add(coverage.get(coverage.size()-1)).add(row.provenance)));
     }
     // 69b and U own the remaining two hashes. This fragment can never attest a V verdict.

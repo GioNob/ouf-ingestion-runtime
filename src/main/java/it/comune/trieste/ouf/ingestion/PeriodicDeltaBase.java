@@ -125,7 +125,7 @@ final class PeriodicDeltaBase {
         && h(plan.source).equals(str(plan.bundle.at("/model/binding"),"profileHash"))
         && str(plan.bundle,"generation").equals(str(grant,"generation"))
         && plan.bundle.required("scope").equals(grant.required("scope"))
-        && plan.bundle.at("/model/revision").equals(grant.at("/lot/revision"))
+        && LotFeed.position(plan.bundle.at("/model/revision")) == LotFeed.position(grant.at("/lot/revision"))
         && h(grant).equals(str(capture,"grantHash"))
         && h(grant.required("base")).equals(h(proof.required("head"))));
     for (String owner : List.of("ONBOARDING","AUTHORIZATION")) {

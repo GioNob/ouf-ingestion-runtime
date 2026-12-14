@@ -41,8 +41,119 @@ class PeriodicDeltaBaseTest {
     }
   }
 
+  private static void checkExcluded(JsonNode out,int id,long revision) {
+    check(out.required("rows").size() == 2 && out.required("coverage").size() == 2
+        && out.required("records").size() == 2 && out.required("tombstones").isEmpty());
+    int i = 0;
+    for (int n = 1; n <= 3; n++) if (n != id) {
+      var key = "synthetic-"+n;
+      check(key.equals(out.at("/rows/"+i+"/0").textValue())
+          && key.equals(out.at("/coverage/"+i+"/0").textValue())
+          && key.equals(out.at("/records/"+i+"/id").textValue()));
+      check(out.at("/coverage/"+i+"/2").size() == 4);
+      i++;
+    }
+    check(out.required("excluded").size() == 1);
+    var excluded = out.at("/excluded/0");
+    check(("synthetic-"+id).equals(str(excluded,"id")) && revision == excluded.required("revision").longValue());
+    check("skip".equals(excluded.at("/mapped/group").textValue())
+        && "out of scope".equals(excluded.at("/mapped/excluded").textValue()));
+    check(!excluded.has("coverageProof") && !excluded.required("mapped").has("contributions")
+        && excluded.required("provenance").required("lineage").isEmpty());
+    var raw = Base64.getDecoder().decode(str(excluded.required("mapped"),"raw"));
+    check(digest(raw).equals(excluded.at("/provenance/rawHash").textValue())
+        && VerticalSourceAdapter.itemDigest(LotSource.tree(raw)).equals(excluded.at("/provenance/itemSha256").textValue()));
+    for (String part : List.of("rows","coverage","tombstones"))
+      check(h(out.required(part)).equals(str(out.required("index"),part+"Hash")));
+  }
+
+  @Test void excludedBaseRetainsEvidenceWithoutActiveCoverage(@TempDir Path dir) throws Exception {
+    var f = new PeriodicDeltaFixture(dir,groupedPlan());
+    var before = files(dir);
+    int effects = f.effects;
+    var state = f.journal.read(f.partition);
+    check(state.at("/outcome/represented").asInt() == 2 && state.at("/outcome/excluded/0/count").asInt() == 1);
+    var nativeProof = PeriodicGeneration.exclusion(state,state.at("/rows/1"));
+    var rebuilt = f.read(f.capture(REBUILT));
+    checkExcluded(rebuilt,2,1);
+    for (String key : List.of("rawHash","page","offset"))
+      check(h(nativeProof.required(key)).equals(h(rebuilt.at("/excluded/0/provenance/"+key))));
+    for (String key : List.of("group","excluded"))
+      check(nativeProof.required(key).equals(rebuilt.at("/excluded/0/mapped/"+key)));
+    var snapshot = f.capture(FULL_SNAPSHOT,item(3,1,"Gamma"),item(2,1,"Beta"),item(1,1,"Alfa"));
+    var full = f.read(snapshot);
+    checkExcluded(full,2,1);
+    check(full.at("/excluded/0/provenance/page").longValue() == f.receipt.required("page").longValue()+1);
+    check(!full.at("/excluded/0/provenance/rawHash").equals(nativeProof.required("rawHash")));
+    check(without(rebuilt.required("index"),"mode").equals(without(full.required("index"),"mode")));
+    needsSnapshot(() -> f.read(f.capture(FULL_SNAPSHOT,item(1,1,"Alfa"),item(3,1,"Gamma"))));
+    var claimed = snapshot.deepCopy();
+    claimed.withObject("/rows/1").set("obligations",snapshot.at("/rows/0/obligations"));
+    rejects(() -> f.read(claimed));
+    var fake = snapshot.deepCopy();
+    fake.withArray("/rows/1/evidence").add(snapshot.at("/rows/0/evidence/0"));
+    rejects(() -> f.read(fake));
+    var stale = snapshot.deepCopy();
+    stale.withObject("/rows/1").set("rawHash",nativeProof.required("rawHash"));
+    rejects(() -> f.read(stale));
+    var changed = f.capture(REBUILT,item(2,1,"different"));
+    rejects(() -> f.read(changed));
+    check(before.equals(files(dir)) && effects == f.effects);
+  }
+
+  @Test void updatesMoveBothWaysAcrossGroupsAndResumeBetweenThem(@TempDir Path dir) throws Exception {
+    var f = new PeriodicDeltaFixture(dir,groupedPlan());
+    var leave = item(1,2,"Alfa");
+    leave.withObject("/properties").put("codice","E02");
+    var enter = item(2,2,"Beta");
+    enter.withObject("/properties").put("codice","E01");
+    var delta = f.capture(REBUILT,leave,enter);
+    var before = files(dir);
+    int effects = f.effects;
+    var rebuilt = restartBetweenUpdates(f,delta);
+    var full = f.read(f.capture(FULL_SNAPSHOT,item(3,1,"Gamma"),enter,leave));
+    checkExcluded(rebuilt,1,2);
+    checkExcluded(full,1,2);
+    check(rebuilt.at("/excluded/0/provenance/offset").asInt(-1) == 0
+        && full.at("/excluded/0/provenance/offset").asInt(-1) == 2);
+    check(rebuilt.at("/rows/0/1").longValue() == 2 && rebuilt.at("/records/0/provenance/lineage").size() == 2);
+    check(without(rebuilt.required("index"),"mode").equals(without(full.required("index"),"mode")));
+    check(before.equals(files(dir)) && effects == f.effects);
+  }
+
+  @Test void equivalentApiBytesKeepIndependentRawAndRejectConflicts(@TempDir Path dir) throws Exception {
+    var f = new PeriodicDeltaFixture(dir);
+    var before = files(dir);
+    var snapshot = f.snapshot();
+    var rebuilt = f.read(f.delta());
+    var base = rebuilt.at("/records/2/provenance");
+    check(!base.required("rawHash").equals(snapshot.at("/rows/0/rawHash")));
+    var full = f.read(snapshot);
+    var current = full.at("/records/2/provenance");
+    check(base.required("itemSha256").equals(current.required("itemSha256")));
+    check(current.required("rawHash").equals(snapshot.at("/rows/0/rawHash")));
+    for (var origin : List.of(base,current))
+      check(origin.required("rawHash").equals(origin.at("/lineage/0/rawReceipt/contentHash")));
+    check(without(rebuilt.required("index"),"mode").equals(without(full.required("index"),"mode")));
+    var replay = f.read(f.capture(REBUILT,item(3,1,"Gamma")));
+    check(base.equals(replay.at("/records/2/provenance")));
+    var wrongRaw = snapshot.deepCopy();
+    wrongRaw.withObject("/rows/0").set("rawHash",base.required("rawHash"));
+    rejects(() -> f.read(wrongRaw));
+    var wrongReceipt = snapshot.deepCopy();
+    wrongReceipt.withObject("/rows/0/evidence/0/rawReceipt").set("contentHash",base.required("rawHash"));
+    rejects(() -> f.read(wrongReceipt));
+    for (var conflict : List.of(item(3,1,"different"),item(3,1,"Gamma").put("changedAt","2026-01-15T09:00:00Z"),
+        item(3,1,null))) {
+      var capture = f.capture(FULL_SNAPSHOT,conflict,item(2,2,null),item(1,2,"Alfa aggiornata"));
+      rejects(() -> f.read(capture));
+    }
+    check(before.equals(files(dir)));
+  }
+
   @Test void matchesIndependentSnapshotAndPinnedC7WithoutWrites(@TempDir Path dir) throws Exception {
     var f = new PeriodicDeltaFixture(dir);
+    check(f.plan.bundle.at("/model/revision").isInt() && f.grant.at("/lot/revision").isLong());
     var before = files(dir);
     int effects = f.effects;
     var rebuilt = f.read(f.delta());
@@ -116,11 +227,20 @@ class PeriodicDeltaBaseTest {
     var f = new PeriodicDeltaFixture(dir);
     var before = files(dir);
     var input = f.delta();
+    var restarted = restartBetweenUpdates(f,input);
+    check(restarted.equals(f.read(input)) && restarted.required("tombstones").size() == 1);
+    f.proof.put("current",false);
+    rejects(() -> f.reader(input).reconstruct(REBUILT,input));
+    check(before.equals(files(dir)));
+  }
+
+  private static ObjectNode restartBetweenUpdates(PeriodicDeltaFixture f,ObjectNode input) throws Exception {
+    var before = files(f.dir);
     var pinned = f.proof.deepCopy().put("captureHash",h(input));
     var calls = new AtomicInteger();
     class Crash extends Error {}
     var interrupted = new PeriodicDeltaBase(f.profile,f.plan,f.journal,mode -> {
-      // Admission, three base rows, first event. Crash just before processing DELETE.
+      // Admission, three base rows, first event. Stop at the fence before the second event.
       if (calls.incrementAndGet() == 6) throw new Crash();
       return pinned;
     },NOW);
@@ -128,12 +248,8 @@ class PeriodicDeltaBaseTest {
       interrupted.reconstruct(REBUILT,input);
       throw new AssertionError("Missing interruption");
     } catch (Crash expected) { check(calls.get() == 6); }
-    check(before.equals(files(dir)));
-    var restarted = f.reader(input).reconstruct(REBUILT,input);
-    check(restarted.equals(f.read(input)) && restarted.required("tombstones").size() == 1);
-    f.proof.put("current",false);
-    rejects(() -> f.reader(input).reconstruct(REBUILT,input));
-    check(before.equals(files(dir)));
+    check(before.equals(files(f.dir)));
+    return f.reader(input).reconstruct(REBUILT,input);
   }
 
   @Test void untrustedDeleteAndDamagedEvidenceAreRefused(@TempDir Path dir) {
