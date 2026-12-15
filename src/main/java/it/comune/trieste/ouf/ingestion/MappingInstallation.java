@@ -37,6 +37,8 @@ class MappingInstallation implements MappingWorker.Installation {
   private final String tenant,reader;
   PeriodicReservationRepository reservations(){return reservations;}
   private boolean executionReady;
+  @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
+  boolean csvLocalKeyEnabled;
 
   @Autowired
   void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,
@@ -65,6 +67,7 @@ class MappingInstallation implements MappingWorker.Installation {
   CsvPublication csv(JsonNode scope){
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
+    require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
     checkPeriodicAuthority(csv.proof());
     return csv;
   }
@@ -460,11 +463,12 @@ class MappingInstallation implements MappingWorker.Installation {
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
       PeriodicPreflight periodic){
     var bundle=PublishedExecutionMapper.map(activation.execution());
-    var plan=new MappingPlan(mapping,archive,bundle);
+    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled);
     var scope=archive.scope();
     var nativeBundle=activation.execution();
     boolean dynamic=periodic==null && csvScope(scope);
-    require((plan.csv || vertical) && plan.csv==activation.once()
+    // Only the owner-confirmed CSV route binds RAW to the run classified by UDP.
+    require((!plan.access.csvV1 || dynamic) && (plan.csv || vertical) && plan.csv==activation.once()
         && activation.tenantId().equals(str(scope,"tenant")) && nativeBundle.sourceId().equals(str(scope,"sourceId"))
         && (dynamic?csvEnabled() && plan.csv && PeriodicPreflight.checksum(scope).equals(nativeBundle.checksum())
             :periodic==null?MappingReservation.reserved(checksums,nativeBundle.checksum())
@@ -491,6 +495,7 @@ class MappingInstallation implements MappingWorker.Installation {
     return plan;
   }
   static void checkNative(JsonNode b,MappingPlan plan){
+    if(plan.localKey)CsvLocalKey.publication(b,plan);
     var mapping=plan.bundle;
     String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");
     String policy=str(mapping,"authorityPolicyRef");
@@ -513,20 +518,11 @@ class MappingInstallation implements MappingWorker.Installation {
     }
     str(execution,"adapterProfileRef");
     str(execution,"semanticPublicationSetRef");
-    var materialization=b.at("/extractionProfile/runtime/udp/materialization");
-    var properties=new HashSet<>(materialization.findValuesAsText("propertyIri"));
-    for(var leaf:plan.fields.values())require(properties.contains(str(leaf.required("target"),"propertyIri")));
-    var relationships=new HashSet<String>();
-    var labels=new HashSet<String>();
-    for(var rule:b.required("dataAccessPolicies")){
-      String label=str(rule,"label");
-      require(Set.of("OPEN","ANONYMOUS").contains(label));
-      labels.add(label);
-      if("RELATIONSHIP".equals(rule.path("scope").textValue()))relationships.add(str(rule,"target"));
+    try{plan.access.publication(plan,b.at("/extractionProfile/runtime/udp"),b.required("dataAccessPolicies"));}
+    catch(IllegalArgumentException invalid){
+      if(plan.localKey)throw new CsvLocalKey.Refusal("ROW_EXECUTION_PINS");
+      throw invalid;
     }
-    for(var node:mapping.required("nodes"))for(var edge:node.required("path"))
-      require(relationships.contains(str(edge,"propertyIri")));
-    for(var leaf:plan.fields.values())require(labels.contains(str(leaf,"dataAccessLabel")));
   }
   @Override public MappingPlan verify(JsonNode lot){return resolve(lot);}
   LotCredentials executionCredentials(JsonNode grant,LotRuntime.Dispatch dispatch){

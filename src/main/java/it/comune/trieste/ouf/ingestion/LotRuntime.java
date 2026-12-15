@@ -293,6 +293,7 @@ final class LotRuntime {
     boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && DatabaseFailure.transientDatabase(failure);
     if(failure!=null && !(failure instanceof Transient) && !sql){
       job.put("stop","INTERVENTION_REQUIRED");
+      if(failure instanceof CsvLocalKey.Refusal refusal)job.put("errorCode",refusal.getMessage());
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
           && failure instanceof AdapterSpi.AdapterException error && error.errorLine()>0
           && Set.of("ING_MANAGED_CSV_SHORT_ROW","ING_MANAGED_TOO_MANY_COLUMNS").contains(error.code()))
@@ -466,6 +467,13 @@ final class LotRuntime {
     require(actual.equals(str(row,"rawHash")) && str(payload,"rawObjectRef").equals(LotSource.verifiedRaw(receipt,
         str(payload.required("sourceIdentity"),"typeCode"),str(row,"rawHash"))));
   }
+  static ObjectNode stageRow(JsonNode lot,ObjectNode row,int page,int start,int offset){
+    int ordinal=start+offset;
+    row.put("ordinal",ordinal).put("page",page).put("offset",offset);
+    row.put("traceId",h(arr().add(lot).add(ordinal)));
+    row.putArray("items");
+    return row;
+  }
   private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
@@ -488,11 +496,7 @@ final class LotRuntime {
       var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
           ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"))
           :LotCells.blocked("INCOMPATIBLE_DRIFT");
-      int ordinal=start+rows.size();
-      row.put("ordinal",ordinal).put("page",number).put("offset",rows.size());
-      row.put("traceId",h(arr().add(lot).add(ordinal)));
-      row.putArray("items");
-      rows.add(row);
+      rows.add(stageRow(lot,row,number,start,rows.size()));
       if(row.has("block"))break;
     }
     if(plan.csv){
@@ -540,6 +544,11 @@ final class LotRuntime {
     require(plan.bundle.equals(s.path("bundle")));
     var work=row.deepCopy();
     work.set("position",page.required("position"));
+    if(plan.access.csvV1){
+      // Check the staged labels before RAW. Even an all-OPEN handoff needs the restricted CSV run.
+      require(s.has("csvGrantHash") && !page.required("position").has("snapshot"));
+      plan.access.handoff(plan,page.at("/position/labels"));
+    }
     // Keep the journal index relative, including on the working copy passed to the RAW owner.
     if(s.path("periodic").booleanValue()){
       long base=LotFeed.position(s.required("basePage"));

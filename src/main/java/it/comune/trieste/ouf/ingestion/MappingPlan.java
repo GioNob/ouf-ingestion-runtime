@@ -7,6 +7,8 @@ import java.util.*;
 
 /** Compile only against the independently authenticated archive, never the latest catalog. */
 final class MappingPlan {
+  // Convention 64. The verified basis pins the entire historical "liste" example before approval.
+  private static final String HISTORICAL_LIST_BASIS="sha256:0b714b49db8d60e99f0d06e871b0e038d2d18ce7c604651ffdc7451ce0bb6535";
   static final List<String> PROFILE=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
   record Archive(List<String> contracts, JsonNode model, JsonNode manifest, JsonNode scope,
                  String bundleHash,String receiptRef,String generation,String onboardingVersionId,
@@ -17,14 +19,27 @@ final class MappingPlan {
   final Map<String,Map<String,String>> maps=new HashMap<>();
   final Set<String> required=new HashSet<>();
   final boolean csv;
+  final boolean localKey;
+  final MappingAccess access;
 
   final ExecutionBundle execution;
 
   MappingPlan(JsonNode document,Archive a){this(document,a,null);}
   MappingPlan(JsonNode document,Archive a,ExecutionBundle execution){
+    this(document,a,execution,false);
+  }
+  MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled){
     this.execution=execution;
     bundle=document.deepCopy();
-    CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
+    localKey=localKeyEnabled && (CsvLocalKey.present(bundle.path("include"))
+        || CsvLocalKey.present(a.model.at("/plan/leaves")));
+    if(localKey){
+      CsvLocalKey.schema(bundle,false);
+      // Check the unprojected, approved leaves before clearing alternatives.
+      CsvLocalKey.validatePlan(a.model);
+      CsvLocalKey.schema(a.model,true);
+      CsvLocalKey.verifyBinding(a.model);
+    }else CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
     require(PROFILE.equals(a.contracts) && a.scope.equals(bundle.get("scope"))
         && a.bundleHash.equals(str(bundle,"bundleHash")) && h(without(bundle,"bundleHash")).equals(a.bundleHash)
         && a.generation.equals(str(bundle,"generation")) && a.onboardingVersionId.equals(str(bundle,"onboardingVersionId"))
@@ -35,7 +50,7 @@ final class MappingPlan {
         && "FULL_SNAPSHOT".equals(a.changeRepresentationProfile)
         && a.changeRepresentationProfile.equals(str(bundle,"changeRepresentationProfile")));
     var model=a.model;
-    CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
+    if(!localKey)CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
     source=model.required("source").deepCopy();
     csv="CSV".equals(str(source,"mode"));
     var ref=bundle.required("model");
@@ -71,9 +86,9 @@ final class MappingPlan {
     }
     require(rules.equals(bundle.path("obligations")) && (csv || !rules.isEmpty()));
     var include=arr();
+    access=new MappingAccess(csv,plan.required("leaves"));
     for(var l:plan.required("leaves")){
-      require(Set.of("OPEN","ANONYMOUS").contains(str(l,"dataAccessLabel")));
-      str(l,"accessReason");
+      access.leaf(l);
       if("EXCLUDE".equals(str(l,"action")))continue;
       ObjectNode leaf=l.deepCopy();
       leaf.putArray("alternatives");
@@ -88,6 +103,8 @@ final class MappingPlan {
     var targets=new HashSet<List<String>>();
     for(var leaf:fields.values()){
       verifyLeaf(leaf,model.required("evidence"));
+      access.dependencies(leaf,fields);
+      if(CsvLocalKey.technical(leaf))continue;
       var target=leaf.required("target");
       require(targets.add(List.of(str(target,"node"),str(target,"propertyIri"))));
     }
@@ -168,7 +185,10 @@ final class MappingPlan {
       require(text && "IDENTITY".equals(reader));
       var n=l.path("nativeList");
       if("LIST".equals(str(n,"kind"))){
-        require(deps.isEmpty() && "urn:ns:dcterms:identifier".equals(l.at("/target/propertyIri").asText()));
+        String iri=l.at("/target/propertyIri").asText();
+        require(deps.isEmpty() && ("http://purl.org/dc/terms/identifier".equals(iri)
+            || "urn:ns:dcterms:identifier".equals(iri)
+                && HISTORICAL_LIST_BASIS.equals(bundle.at("/model/binding/basisHash").textValue())));
         if(n.has("scope")){
           boolean attested=false;
           for(var e:evidence)if(has(l.path("evidenceRefs"),e.path("id")) && "ATTESTED".equals(str(e,"kind")))attested=true;

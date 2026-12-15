@@ -26,6 +26,14 @@ final class LotHandoff {
   }
 
   static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
+    var entry=reconstruct(plan,lot,row,contribution,n);
+    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
+    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);
+    return entry;
+  }
+
+  // Only for comparison against an already prepared entry. New entries always go through build.
+  static Entry reconstruct(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
     require(n.rawHash.equals(str(row,"rawHash")) && !n.rawObjectRef.isBlank() && !n.idempotencyKey.isBlank()
         && !n.handoffId.isBlank() && !n.sourceObjectId.isBlank() && n.labels.isArray() && !n.labels.isEmpty());
     var scope=lot.required("scope");
@@ -35,13 +43,7 @@ final class LotHandoff {
     require(str(refs,"bundleRef").equals(str(scope,"bundleRef"))
         && str(refs,"sourceSchemaRef").equals(plan.bundle.at("/source/sourceSchemaRef").asText())
         && str(refs,"authorityPolicyRef").equals(str(plan.bundle,"authorityPolicyRef")));
-    var labels=new HashSet<String>();
-    for(var label:n.labels){
-      String name=str(label,"labelId");
-      require(Set.of("OPEN","ANONYMOUS").contains(name));
-      labels.add(name);
-    }
-    for(var l:plan.fields.values())require(labels.contains(str(l,"dataAccessLabel")));
+    plan.access.handoff(plan,n.labels);
     var change=(ObjectNode)n.changeRepresentation.deepCopy();
     String mode=str(change,"mode");
     require(mode.equals(str(plan.bundle,"changeRepresentationProfile")));
@@ -66,7 +68,7 @@ final class LotHandoff {
       if(!node.equals(str(leaf.path("target"),"node")) || !cell.path("index").equals(contribution.path("index")))continue;
       if(plan.nodes.containsKey(node) && projection.path("step").intValue()!=plan.nodes.get(node).path("path").size())continue;
       ((ObjectNode)cell).put("lineageId",n.lineageId.toString());
-      if(!"UPSERT".equals(n.operation))continue;
+      if(!"UPSERT".equals(n.operation) || CsvLocalKey.technical(leaf))continue;
       String property=str(leaf.path("target"),"propertyIri");
       if(cell.hasNonNull("value")){
         require(!values.has(property));
@@ -88,13 +90,11 @@ final class LotHandoff {
       change.put("canonicalContentHash",contentHash);
     }
     payload.put("contentHash",contentHash);
-    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",payload);
     var envelope=obj().put("contract","ouf.lot-handoff.v1");
     envelope.set("lot",lot);
     envelope.set("payload",payload);
     envelope.putObject("item").put("handoffId",n.handoffId).put("lineageId",n.lineageId.toString())
         .put("typeCode",type).put("sourceObjectId",n.sourceObjectId).put("payloadHash",h(payload));
-    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",envelope);
     return new Entry(n.idempotencyKey,envelope,n.occurrenceRef);
   }
 }

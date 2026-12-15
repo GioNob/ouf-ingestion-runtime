@@ -51,6 +51,8 @@ class CsvDispatchTest {
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
+  private ObjectNode vector;
+  private boolean localKeyEnabled;
 
   private String token(String name,Map<String,Object> extra)throws Exception{
     var claims=new HashMap<String,Object>(extra);
@@ -60,9 +62,13 @@ class CsvDispatchTest {
         now.plusSeconds(3600),claims);
   }
 
-  @BeforeEach void setup()throws Exception{
-    byte[] bytes=CsvWorkersPostgresTest.csvBytes();
-    var c=CsvWorkersPostgresTest.candidate(bytes,staging);
+  @BeforeEach void setup()throws Exception{setupCandidate(null);}
+
+  private void setupCandidate(ObjectNode classified)throws Exception{
+    byte[] bytes=vector==null?CsvWorkersPostgresTest.csvBytes():
+        str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var c=classified!=null?classified:vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):
+        CsvLocalKeyTest.candidate(vector.required("revision2"));
     scope=c.at("/mapping/scope");
     tenant=str(scope,"tenant");
     for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
@@ -176,6 +182,7 @@ class CsvDispatchTest {
     i.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,"owner","other",cert,tenant),
         null,"",false,true,true);
     i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
+    i.csvLocalKeyEnabled=localKeyEnabled;
     return i;
   }
 
@@ -300,6 +307,162 @@ class CsvDispatchTest {
       assertEquals(2,admission().path("attempts").asInt());
       assertTrue(verify.has("receipt"));
     }
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void columnAccessSurvivesRestartWithOwnerBoundRaw(boolean allOpen,@TempDir Path otherDir)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=otherDir;
+    csv.vector=CsvLocalKeyTest.vector("V3");
+    csv.setupCandidate(CsvColumnAccessTest.nativeCsv(allOpen?CsvColumnAccessTest.Access.OPEN:CsvColumnAccessTest.Access.MIXED));
+    csv.runThroughPromotion(true);
+    var labels=arr();
+    if(!allOpen)labels.addObject().put("labelId","RESTRICTED");
+    labels.addObject().put("labelId","OPEN");
+    for(var doc:csv.lifecycle.effects.values()){
+      if(doc.has("contentBase64")){
+        assertEquals("RAW",str(doc,"zone"));
+        assertEquals(csv.owners.grant.at("/lot/ingestionRunId"),doc.required("runId"));
+        assertEquals(csv.scope.required("sourceId"),doc.required("sourceId"));
+        assertTrue(has(csv.vector.required("rawRows"),parse(Base64.getDecoder().decode(str(doc,"contentBase64")))));
+      }else if(doc.has("payload"))assertEquals(labels,doc.at("/payload/dataAccessLabels"));
+    }
+  }
+
+  private static CsvDispatchTest local(Path dir,String id)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=dir;
+    csv.vector=CsvLocalKeyTest.vector(id);
+    csv.localKeyEnabled=true;
+    csv.setup();
+    csv.lifecycle=csv.new Lifecycle();
+    return csv;
+  }
+
+  @ParameterizedTest @ValueSource(strings={"V1","V2","V3"})
+  void revisionTwoUsesRuntimeLotAndReconcilesLostReplies(String id,@TempDir Path otherDir)throws Exception{
+    var csv=local(otherDir,id);
+    int rows=csv.vector.path("rawRows").size();
+    csv.lifecycle.loseReplies=true;
+    for(int i=0;i<42;i++)csv.worker(i*60L).poll();
+    var state=csv.lifecycle.state();
+    assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
+    assertEquals(2,state.at("/lot/revision").asInt());
+    assertEquals(rows,state.path("prefix").asInt());
+    assertEquals(1,csv.lifecycle.promotions);
+    assertEquals(rows*2+2,csv.lifecycle.effects.size());
+    for(int n:csv.lifecycle.attempts.values())assertEquals(2,n);
+    for(int i=0;i<rows;i++){
+      assertEquals(csv.vector.at("/rawRows/"+i),state.at("/rows/"+i+"/original"));
+      assertEquals(csv.vector.at("/expected/payload/"+i),state.at("/handoffs/"+i+"/payload/canonicalPayload"));
+      assertEquals(csv.vector.at("/revision2/handoffs/"+i+"/payload/dataAccessLabels"),
+          state.at("/handoffs/"+i+"/payload/dataAccessLabels"));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(strings={"raw","prefix","disabled","payload","bundle","cell","extra","part","preparedCell"})
+  void frozenTechnicalRowsCannotDriftOnRestart(String change,@TempDir Path otherDir)throws Exception{
+    var csv=local(otherDir,"V1");
+    boolean prepared=Set.of("disabled","payload","bundle","preparedCell").contains(change);
+    for(int i=0;i<18;i++){
+      csv.worker(i).poll();
+      var state=csv.lifecycle.state();
+      if(prepared?state.has("outcome"):state.at("/jobs/read").has("receipt"))break;
+    }
+    var state=csv.lifecycle.state();
+    assertTrue(state.at("/jobs/read").has("receipt"));
+    assertEquals(prepared,state.has("outcome"));
+    var attempts=Map.copyOf(csv.lifecycle.attempts);
+    if(change.equals("disabled"))csv.localKeyEnabled=false;
+    else csv.installation.journal.update(LotJournal.partition(state.required("lot")),s->{
+      switch(change){
+        case "bundle" -> s.remove("bundle");
+        case "prefix" -> s.put("prefix",1);
+        case "cell","preparedCell" -> s.withObject("/rows/0/cells/1").put("value"," 007 ");
+        case "extra" -> s.withObject("/rows/0/cells/1").put("unexpected",true);
+        case "part" -> s.withObject("/rows/0/contributions/0/values").put("titolo"," 007 ");
+        case "raw" -> {
+          var row=s.withObject("/rows/0");
+          row.withObject("/original").put("id_sede","007");
+          row.put("rawHash",h(row.path("original")));
+        }
+        case "payload" -> s.withObject("/handoffs/0/payload/canonicalPayload").put("urn:extra","007");
+      }
+      return null;
+    });
+    csv.worker(30).poll();
+    assertEquals(attempts,csv.lifecycle.attempts);
+    assertFalse(csv.lifecycle.state().has("finished"));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"contribution","row","null","blank","number","rewind","premature"})
+  void corruptedProgressStopsBeforeAnotherEffect(String change,@TempDir Path otherDir)throws Exception{
+    var csv=local(otherDir,"V1");
+    boolean preparing=Set.of("row","contribution").contains(change);
+    boolean pending=change.equals("premature");
+    for(int i=0;i<24;i++){
+      csv.worker(i).poll();
+      var state=csv.lifecycle.state();
+      if(preparing?state.at("/jobs/prepare/contribution").asInt()==1 && !state.path("jobs").has("recheck"):
+          pending?state.at("/jobs/item-0").has("receipt"):state.path("prefix").asInt()==1)break;
+    }
+    var attempts=Map.copyOf(csv.lifecycle.attempts);
+    csv.installation.journal.update(LotJournal.partition(csv.owners.grant.required("lot")),s->{
+      assertEquals(preparing || pending?0:1,s.path("prefix").asInt());
+      assertEquals(1,s.at("/jobs/prepare/contribution").asInt());
+      assertEquals(pending,s.path("jobs").has("recheck"));
+      var item=s.withObject("/jobs/item-0");
+      if(!preparing)assertTrue(item.path("receipt").isTextual());
+      switch(change){
+        case "row" -> s.withObject("/jobs/prepare").put("row",1);
+        case "contribution" -> s.withObject("/jobs/prepare").put("contribution",0);
+        case "null" -> item.putNull("receipt");
+        case "blank" -> item.put("receipt","  ");
+        case "number" -> item.put("receipt",1);
+        case "rewind" -> s.put("prefix",0);
+        case "premature" -> s.put("prefix",1);
+      }
+      return null;
+    });
+    csv.worker(30).poll();
+    csv.worker(60).poll();
+    assertEquals(attempts,csv.lifecycle.attempts);
+    assertTrue(csv.lifecycle.state().path("reconciliationRequired").asBoolean());
+  }
+
+  @Test void classifiedCsvCannotUseHistoricalReservation()throws Exception{
+    var c=CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN);
+    String tenant=str(c.at("/mapping/scope"),"tenant");
+    var grant=MappingExchange.grant(c,now.plusSeconds(3600).toString());
+    var proof=without(grant,"events");
+    Files.write(dir.resolve(h(grant.required("scope")).substring(7)+".preflight"),canonical(proof));
+    var gateway=new MappingActivation.Gateway(c,tenant);
+    var historical=new MappingInstallation(gateway,execution,dir.toString(),2000000,dir.toString(),
+        dir.toString(),"unused",str(c.required("publication"),"checksum"),tenant,"reader-i","reader-u",
+        "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
+    assertEquals("ING_MAPPING_BUNDLE_INVALID",assertThrows(IllegalArgumentException.class,
+        ()->historical.compatibility(c,proof)).getMessage());
+    verifyNoInteractions(http);
+  }
+
+  @Test void tamperedStagedLabelsStopBeforeRaw(@TempDir Path otherDir)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=otherDir;
+    csv.vector=CsvLocalKeyTest.vector("V3");
+    csv.setup();
+    csv.lifecycle=csv.new Lifecycle();
+    csv.worker(0).poll();
+    csv.worker(1).poll();
+    csv.installation.journal.update(LotJournal.partition(csv.owners.grant.required("lot")),s->{
+      assertEquals("STAGED",s.at("/jobs/read/receipt").asText());
+      var first=s.withObject("/pages/0/position/labels/0");
+      assertEquals("RESTRICTED",str(first,"labelId"));
+      first.put("labelId","OPEN");
+      return null;
+    });
+    csv.worker(2).poll();
+    assertTrue(csv.lifecycle.attempts.isEmpty(),"unexpected RAW request");
+    assertEquals("INTERVENTION_REQUIRED",csv.lifecycle.state().at("/jobs/prepare/stop").asText());
   }
 
   @Test void swappedOriginalsOfTwoAuthorizedLotsAreRejectedLocally(@TempDir Path otherDir)throws Exception{
@@ -663,6 +826,10 @@ class CsvDispatchTest {
 
   @ParameterizedTest @ValueSource(booleans={false,true})
   void outcomeBeforeHandoffsAndPromotionSurviveEveryRestart(boolean lostReplies){
+    runThroughPromotion(lostReplies);
+  }
+
+  private void runThroughPromotion(boolean lostReplies){
     lifecycle=new Lifecycle();
     lifecycle.loseReplies=lostReplies;
     if(lostReplies)lost=new EOFException();

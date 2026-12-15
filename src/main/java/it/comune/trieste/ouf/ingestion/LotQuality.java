@@ -112,11 +112,14 @@ final class LotQuality {
     var excluded=new TreeMap<String,Integer>();
     var keys=new HashSet<String>();
     boolean csv="CSV".equals(bundle.at("/source/mode").asText());
-    var keyFields=new HashMap<String,JsonNode>();
+    boolean local=csv && CsvLocalKey.present(bundle.path("include"));
+    var groups=new HashMap<String,JsonNode>();
+    var localKeys=new HashMap<String,Map<String,ArrayNode>>();
+    var keyIssues=new HashMap<String,String>();
     var identities=new HashMap<String,Set<String>>();
     var csvKeys=new HashMap<String,Set<ArrayNode>>();
     if(csv)for(var group:bundle.required("groups")){
-      keyFields.put(str(group,"id"),group.path("key"));
+      groups.put(str(group,"id"),group);
       identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
     }
     var blocks=new TreeSet<String>();
@@ -131,20 +134,47 @@ final class LotQuality {
       }else if(row.has("group")){
         // A resumed lot may contain a prefix staged with hashes of converted values.
         String group=str(row,"group");
-        var names=keyFields.get(group);
-        require(names!=null);
-        if(!LotCells.usableIdentity(row.path("cells"),identities.get(group)))blocks.add("UNUSABLE_IDENTITY");
+        var definition=groups.get(group);
+        require(definition!=null);
+        var names=definition.path("key");
+        if(!LotCells.usableIdentity(row.path("cells"),identities.get(group))){
+          blocks.add("UNUSABLE_IDENTITY");
+          if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
+        }
         if(!names.isEmpty()){
           var tuple=LotCells.csvGroupKey(row.required("original"),names);
-          if(tuple.size()!=names.size())blocks.add("UNUSABLE_IDENTITY");
-          else if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(tuple))duplicates++;
+          if(tuple.size()!=names.size()){
+            blocks.add("UNUSABLE_IDENTITY");
+            if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
+          }
+          else if(local){
+            String digest=CsvLocalKey.digest(lot.required("scope"),definition,tuple);
+            var prior=localKeys.computeIfAbsent(group,k->new HashMap<>()).putIfAbsent(digest,tuple);
+            if(prior!=null){
+              if(!prior.equals(tuple)){
+                blocks.add("INCOMPATIBLE_DRIFT");
+                keyIssues.put(group,"CSV_LOCAL_KEY_MISMATCH");
+              }else{
+                duplicates++;
+                keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
+              }
+            }
+          }else if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(tuple))duplicates++;
         }
       }else require(row.has("block"));
       cardinality &= row.path("cardinality").asBoolean(true);
       for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell,row);
     }
-    if(duplicates==0 && blocks.isEmpty() && !csvKeys.values().stream().allMatch(LotQuality::minimal))
-      blocks.add("QUALITY_FAILED");
+    if(local){
+      if(represented==0)blocks.add("QUALITY_FAILED");
+      localKeys.forEach((group,tuples)->csvKeys.put(group,new HashSet<>(tuples.values())));
+    }
+    if(duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
+      if(!minimal(entry.getValue())){
+        blocks.add("QUALITY_FAILED");
+        if(local)keyIssues.put(entry.getKey(),"KEY_NOT_MINIMAL");
+      }
+    }
     out.put("represented",represented).put("duplicateRows",duplicates);
     excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));
     boolean coverage=blocks.isEmpty();
@@ -158,6 +188,13 @@ final class LotQuality {
       if(m.reason!=null && m.lineage==null){coverage=false;blocks.add("QUALITY_FAILED");continue;}
       m.render(entry.getKey(),out,refs,evidence);
     }
+    // Keep diagnostics under the existing protected evidence, outside the wire outcome.
+    keyIssues.forEach((id,reason)->{
+      for(var name:groups.get(id).required("key")){
+        var proof=evidence.has(name.asText())?(ObjectNode)evidence.get(name.asText()):evidence.putObject(name.asText());
+        proof.withObject("/keyIssues").put(id,reason);
+      }
+    });
     var rules=new TreeMap<String,String>();
     for(var rule:bundle.path("obligations"))if("INGESTION".equals(str(rule,"owner"))){
       boolean ok=switch(str(rule,"code")){
