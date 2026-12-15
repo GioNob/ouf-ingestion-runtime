@@ -434,8 +434,8 @@ class PeriodicAssentTest {
   }
 
   @Test void exhaustedCheckpointStaysPausedAndIntegrityFailureIsTerminal(@TempDir Path dir)throws Exception{
-    check(!PeriodicRunRepository.transientSql(new IllegalStateException(new java.sql.SQLException("synthetic","23505"))));
-    check(!PeriodicRunRepository.transientSql(new IllegalStateException()));
+    check(!DatabaseFailure.transientDatabase(new IllegalStateException(new java.sql.SQLException("synthetic","23505"))));
+    check(!DatabaseFailure.transientDatabase(new IllegalStateException()));
     var f=new PeriodicWorkerFixture(dir);
     f.loseCheckpoint=true;
     f.throughCheckpoint();

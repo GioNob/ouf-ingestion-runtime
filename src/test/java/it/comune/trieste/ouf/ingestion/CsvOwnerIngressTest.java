@@ -141,6 +141,15 @@ class CsvOwnerIngressTest {
     verify(repository,never()).checked(any(CsvPublication.class),anyLong());
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"57P01,503","55P03,503","53300,503","28P01,500","23505,500","08006,500"})
+  void databaseFailureIsNeverAPreflightDenial(String state,int status)throws Exception{
+    var error=new org.springframework.transaction.CannotCreateTransactionException("tx",
+        new org.springframework.jdbc.CannotGetJdbcConnectionException("db",new java.sql.SQLException("fixture",state)));
+    doThrow(error).when(repository).receive(eq(proof),eq("part-0"),anyLong());
+    preflight(status,Map.of(),"OWNER");
+  }
+
   @Test void ownerApprovalBeforeReservation()throws Exception{
     preflight(200,Map.of(),"OWNER");
     var order=inOrder(gateway,repository);

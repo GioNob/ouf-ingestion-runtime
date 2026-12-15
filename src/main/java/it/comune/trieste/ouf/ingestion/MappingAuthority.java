@@ -303,7 +303,11 @@ final class MappingAuthority {
     withdrawals.check(scope,sourceSequence,grant);
     return result;
   }
-  JsonNode valid(JsonNode scope){return valid(scope,null);}
+  // Direct scope reads have no worker claim. Lot reads defer the veto to its owner.
+  JsonNode valid(JsonNode scope){
+    try{return valid(scope,null);}
+    catch(MappingDecisions.CsvDenial denial){denial.record(journal,scope);throw denial;}
+  }
   private JsonNode valid(JsonNode scope,JsonNode expectedLot){
     var g=current(scope,expectedLot);
     require(g!=null && clock.instant().isBefore(Instant.parse(str(g,"expiresAt")))

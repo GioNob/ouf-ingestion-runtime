@@ -64,11 +64,16 @@ final class MappingWorker implements LotRuntime.Owner {
 
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
   void poll(){
+    JsonNode failedAdmission=null;
     try{
       var selected=installation.nextCsv(csvAfter);
       if(selected.isEmpty() && !csvAfter.isEmpty())selected=installation.nextCsv("");
       csvAfter=selected.map(PeriodicPreflight::name).orElse("");
-      selected.ifPresent(this::csv);
+      if(selected.isPresent()){
+        failedAdmission=selected.get();
+        csv(failedAdmission);
+        failedAdmission=null;
+      }
     }catch(RuntimeException refused){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
     try{
       var sources=installation.periodicSources();
@@ -102,6 +107,8 @@ final class MappingWorker implements LotRuntime.Owner {
         var id=ids.get(Math.floorMod(next++,ids.size()));
         try{
           var state=journal.read(id);
+          // A successor may already have activated this scope during the failed request.
+          if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
           if(state.has("csvGrantHash") && (!installation.csvEnabled()
               || !journal.control(CsvPublication.commandKey(state.at("/lot/scope")),
                   s->Stage.ACTIVE.name().equals(s.path("stage").textValue()))))continue;
@@ -328,7 +335,11 @@ final class MappingWorker implements LotRuntime.Owner {
       journal.control(key,s->{
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
-        boolean ambiguous=(request.has("dueAt") || request.has("preflightHash")) && PeriodicRunRepository.transientSql(failure);
+        if(request.has("preflightHash") && failure instanceof MappingDecisions.CsvDenial denial){
+          if(at>=s.path("due").asLong() || s.has("stop") || s.has("done"))return null;
+          denial.record(journal,key.required(1));
+        }
+        boolean ambiguous=(request.has("dueAt") || request.has("preflightHash")) && DatabaseFailure.transientDatabase(failure);
         if(failure instanceof LotRuntime.Transient || ambiguous){
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong()
               || request.has("preflightHash") && journal.control(CsvPublication.commandKey(key.required(1)),

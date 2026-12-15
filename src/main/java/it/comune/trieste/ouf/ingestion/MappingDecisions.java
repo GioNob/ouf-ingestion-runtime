@@ -7,6 +7,15 @@ import java.util.*;
 
 /** Live owner attestations. A local projection (including a command) is only a proposal. */
 final class MappingDecisions {
+  // The HTTP reader does not own the admission or lot token. Carry only the
+  // digest to the caller that can still prove ownership under the journal lock.
+  static final class CsvDenial extends IllegalArgumentException {
+    final String digest;
+    CsvDenial(String digest){super("ING_CSV_OWNER_DENIED");this.digest=digest;}
+    void record(LotJournal journal,JsonNode scope){
+      journal.control(scope,s->{s.put("revoked",true).put("denial",digest);return null;});
+    }
+  }
   interface Reader { JsonNode read(String owner,JsonNode scope); }
   private final Reader reader,csvReader;
   private final Clock clock;
@@ -51,8 +60,7 @@ final class MappingDecisions {
       catch(RuntimePorts.GatewayFailure failure){
         if(csv && failure.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE
             && failure.safeCode().endsWith("_403")){
-          String denial=h(arr().add(owner).add(hash).add(403));
-          journal.control(scope,s->{s.put("revoked",true).put("denial",denial);return null;});
+          throw new CsvDenial(h(arr().add(owner).add(hash).add(403)));
         }
         throw failure;
       }
@@ -63,6 +71,7 @@ final class MappingDecisions {
       long version=LotFeed.position(answer.required("version"));
       require(seq>0 && version>0);
       if(!answer.path("allowed").booleanValue()){
+        if(csv)throw new CsvDenial(h(answer));
         journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
         throw invalid();
       }

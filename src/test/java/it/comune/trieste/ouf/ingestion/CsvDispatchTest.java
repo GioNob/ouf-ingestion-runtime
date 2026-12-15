@@ -49,7 +49,8 @@ class CsvDispatchTest {
   private String staging="object://test/file";
   private int downloads,decisions;
   private String denied,downloadScope;
-  private boolean denyOutcome;
+  private Runnable beforeDenial=()->{};
+  private String deniedRoute;
 
   private String token(String name,Map<String,Object> extra)throws Exception{
     var claims=new HashMap<String,Object>(extra);
@@ -86,8 +87,10 @@ class CsvDispatchTest {
         assertEquals(dir.resolve("csv"),credentials.directory());
         if(capability.endsWith(".ingestion-decision.read")){
           decisions++;
-          if(capability.equals(denied))
+          if(capability.equals(denied)){
+            beforeDenial.run();
             throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
+          }
         }
         var result=super.mappingDocument(path,credentials,capability);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
@@ -128,7 +131,7 @@ class CsvDispatchTest {
     ReflectionTestUtils.setField(execution,"http",http);
     when(http.sendAsync(any(),any())).thenAnswer(call->{
       HttpRequest request=call.getArgument(0);
-      if(denyOutcome && LotRuntime.UDP.equals(request.uri().getPath())){
+      if(request.uri().getPath().equals(deniedRoute)){
         sends.incrementAndGet();
         var response=mock(HttpResponse.class);
         when(response.sslSession()).thenReturn(Optional.of(session));
@@ -234,15 +237,65 @@ class CsvDispatchTest {
     assertEquals(0,sends.get());
   }
 
-  @Test void refusalOfFirstOutcomeAlsoFencesSiblingDeliveries(){
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"onboarding,true","authorization,true","onboarding,false","authorization,false"})
+  void lateOwner403CannotRevokeSuccessor(String producer,boolean admission){
+    if(!admission)worker(0).poll();
+    denied="ouf."+producer+".ingestion-decision.read";
+    var succeeded=new AtomicReference<ObjectNode>();
+    var control=new AtomicReference<ObjectNode>();
+    beforeDenial=()->{
+      denied=null;
+      worker(91).poll();
+      var state=installation.journal.read(LotJournal.partition(owners.grant.required("lot")));
+      assertTrue(state.at(admission?"/jobs/verify":"/jobs/read").has("receipt"));
+      succeeded.set(state);
+      control.set(installation.journal.control(scope,ObjectNode::deepCopy));
+    };
+    worker(0).poll();
+    assertNotNull(succeeded.get());
+    assertEquals(h(succeeded.get()),h(installation.journal.read(LotJournal.partition(owners.grant.required("lot")))));
+    var actual=installation.journal.control(scope,ObjectNode::deepCopy);
+    assertFalse(actual.has("denial") || actual.has("revoked"));
+    assertEquals(control.get(),actual);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","55P03","53300"})
+  void nestedSqlOutagePausesAndResumesSameRead(String sqlState){
+    worker(0).poll();
+    var id=LotJournal.partition(owners.grant.required("lot"));
+    var error=new org.springframework.transaction.CannotCreateTransactionException("tx",
+        new org.springframework.jdbc.CannotGetJdbcConnectionException("db",new java.sql.SQLException("fixture",sqlState)));
+    doThrow(error).doReturn(true).when(reservations).csvReserved(scope);
+    var runtime=new LotRuntime(installation.journal,worker(1),Clock.fixed(now.plusSeconds(1),ZoneOffset.UTC),true,false);
+    assertTrue(runtime.tick(id));
+    var paused=installation.journal.read(id);
+    assertEquals(1,paused.at("/jobs/read/attempts").asInt());
+    assertFalse(paused.has("reconciliationRequired") || paused.at("/jobs/read").has("stop"));
+    assertTrue(paused.at("/jobs/read/due").asLong()>=now.getEpochSecond()+6);
+    worker(2).poll();
+    assertEquals(h(paused),h(installation.journal.read(id)));
+    worker(10).poll();
+    var read=installation.journal.read(id).at("/jobs/read");
+    assertEquals(2,read.path("attempts").asInt());
+    assertTrue(read.has("receipt"));
+    assertEquals(1,downloads);
+  }
+
+  @ParameterizedTest @ValueSource(strings={LotRuntime.UDP,LotRuntime.ONBOARDING,LotRuntime.HANDOFF})
+  void refusalStopsSiblingDeliveries(String route){
     lifecycle=new Lifecycle();
-    denyOutcome=true;
-    for(int step=0;step<12 && sends.get()==0;step++)worker(step).poll();
+    deniedRoute=route;
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
     assertEquals(1,sends.get());
-    denyOutcome=false;
-    worker(240).poll();
-    assertTrue(lifecycle.state().path("revoked").asBoolean());
-    assertEquals(2,lifecycle.effects.size());
+    deniedRoute=null;
+    var state=lifecycle.state();
+    assertTrue(state.path("revoked").asBoolean() && state.has("denial"));
+    assertEquals(state.at("/outcome/outcomeHash"),state.at("/jobs/measure/receipt"));
+    for(int step=0;step<4;step++)worker(240+step).poll();
+    assertEquals(h(state),h(lifecycle.state()));
+    assertEquals(route.equals(LotRuntime.UDP)?2:route.equals(LotRuntime.ONBOARDING)?3:4,lifecycle.effects.size());
+    assertEquals(0,lifecycle.promotions);
   }
 
   @Test void changedCommandCannotUseLostGrantReconciliation(){

@@ -46,14 +46,9 @@ final class MappingApi {
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
-    try{
-      boolean accepted=profile==MappingServiceIdentity.Profile.CSV
-          ?installation.receiveCsv(proof):installation.receive(proof);
-      if(!accepted)return preflightError(409);
-    }
-    catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
-      return preflightError(503);
-    }
+    boolean accepted=profile==MappingServiceIdentity.Profile.CSV
+        ?installation.receiveCsv(proof):installation.receive(proof);
+    if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
   }
   private static ResponseEntity<JsonNode> preflightError(int status){
@@ -91,19 +86,23 @@ final class MappingApi {
     require(grant.equals(authorize(request,scope,MappingAuthority.DISTINCT,attrs)));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
-  static boolean unavailable(Exception failure){
-    return failure instanceof LotRuntime.Transient
-        || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE
-        || failure instanceof org.springframework.dao.TransientDataAccessException
-        || failure instanceof RuntimeException runtime && PeriodicRunRepository.transientSql(runtime);
+  static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback){
+    var database=DatabaseFailure.classify(failure);
+    int status=switch(database){
+      case TRANSIENT -> 503;
+      case INTERVENTION -> 500;
+      case OTHER -> failure instanceof LotRuntime.Transient
+          || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE
+          ?503:fallback;
+    };
+    var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
+    if(database==DatabaseFailure.Kind.TRANSIENT)response.header("Retry-After","5");
+    else if(status==503 && failure instanceof RuntimePorts.GatewayFailure f)
+      f.retryAfter().ifPresent(delay->response.header("Retry-After",Long.toString(RetryPolicy.seconds(delay))));
+    return response;
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure){
-    boolean transientFailure=unavailable(failure);
-    var response=ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore());
-    if(transientFailure && failure instanceof RuntimePorts.GatewayFailure f)
-      f.retryAfter().ifPresent(delay->response.header("Retry-After",Long.toString(RetryPolicy.seconds(delay))));
-    return response
-        .body(Map.of("code","VALUE_EVIDENCE_MISSING"));
+    return failureResponse(failure,403).body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

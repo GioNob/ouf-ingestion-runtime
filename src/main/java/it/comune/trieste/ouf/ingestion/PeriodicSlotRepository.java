@@ -114,7 +114,7 @@ class PeriodicSlotRepository {
   @Transactional
   public void failed(Attempt a, RuntimeException error) {
     var failure = RunCoordinator.classify(error);
-    boolean retry = error instanceof LotRuntime.Transient
+    boolean retry = error instanceof LotRuntime.Transient || DatabaseFailure.transientDatabase(error)
         || failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
     Duration after = error instanceof LotRuntime.Transient t ? t.after : failure.retryAfter();
     long delay = retry ? Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(a.number(),0,after)) : 0;

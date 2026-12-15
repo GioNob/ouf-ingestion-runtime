@@ -16,17 +16,6 @@ class PeriodicRunRepository {
   private final JdbcClient db;
   PeriodicRunRepository(JdbcClient db){this.db=db;}
 
-  // Transaction managers may wrap a lost commit reply. Unknown SQL and integrity failures stay terminal.
-  static boolean transientSql(RuntimeException failure){
-    for(Throwable cause=failure;cause!=null;cause=cause.getCause()){
-      if(cause instanceof java.sql.SQLException sql){
-        return sql instanceof java.sql.SQLTransientConnectionException || sql instanceof java.sql.SQLTimeoutException
-            || Set.of("08001","08003","08006","08007","40001","40P01").contains(String.valueOf(sql.getSQLState()));
-      }
-    }
-    return failure instanceof org.springframework.dao.DataAccessResourceFailureException;
-  }
-
   record Slot(JsonNode request,String state,PeriodicPreflight preflight,String outcome,String checkpoint,
               long basePage,String priorSnapshot) {
     void checkJournal(JsonNode journal,PeriodicGeneration assigned){

@@ -139,7 +139,7 @@ class PeriodicScheduleRepository {
       PeriodicReservationRepository.Verification verification,RuntimeException failure) {
     RunStateRepository.lockAdmission(db);
     var reason=RunCoordinator.classify(failure);
-    boolean transientFailure=failure instanceof LotRuntime.Transient
+    boolean transientFailure=failure instanceof LotRuntime.Transient || DatabaseFailure.transientDatabase(failure)
         || reason.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
     Duration retryAfter=failure instanceof LotRuntime.Transient t?t.after:reason.retryAfter();
     long delay=transientFailure?Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(verification.attempt(),0,retryAfter)):0;
