@@ -523,6 +523,67 @@ class CsvDispatchTest {
     assertNull(lifecycle.expectedReceipt);
   }
 
+  @ParameterizedTest @ValueSource(strings={"measure","onboarding"})
+  void csvHandoffsWaitForBothOutcomeReceiptsDuringBackoff(String paused){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.effects.size()<2;i++)worker(0).poll();
+    assertEquals(2,lifecycle.effects.size());
+    worker(0).poll(); // Recheck the second RAW receipt.
+    worker(0).poll(); // Finish preparation.
+    assertTrue(lifecycle.state().at("/jobs/measure").isObject());
+    int seconds=0;
+    for(String step:List.of("measure","udp","onboarding","item-0","item-1")){
+      if(step.equals(paused)){
+        lifecycle.unavailable=true;
+        worker(0).poll();
+        lifecycle.unavailable=false;
+        var waiting=lifecycle.state();
+        assertTrue(waiting.at("/jobs/"+step+"/due").asLong()>=now.getEpochSecond()+180);
+        for(int second:List.of(1,90,179)){
+          worker(second).poll();
+          assertEquals(waiting,lifecycle.state());
+          assertEquals(0,lifecycle.handoffs);
+        }
+        seconds=240;
+      }
+      worker(seconds).poll();
+      var state=lifecycle.state();
+      assertTrue(state.at("/jobs/"+step).has("receipt"),step);
+      if(step.equals("measure"))continue;
+      assertEquals(step,state.at("/jobs/recheck/after").asText());
+      assertFalse(state.has("finished"));
+      worker(seconds).poll();
+      assertFalse(lifecycle.state().path("jobs").has("recheck"));
+    }
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(2,lifecycle.state().path("prefix").asInt());
+    assertEquals(6,lifecycle.effects.size());
+  }
+
+  @Test void onboardingReceiptAloneCannotReleaseHandoffsWhileUdpIsRetrying(){
+    lifecycle=new Lifecycle();
+    worker(0).poll();
+    for(int i=0;i<16 && !lifecycle.state().has("outcome");i++)worker(0).poll();
+    assertTrue(lifecycle.state().has("outcome"));
+    lifecycle.loseReplies=true;
+    worker(0).poll(); // UDP accepted the outcome but its receipt was lost.
+    lifecycle.loseReplies=false;
+    worker(1).poll(); // Onboarding confirms the same outcome.
+    worker(2).poll(); // Recheck the Onboarding receipt.
+    var waiting=lifecycle.state();
+    assertTrue(waiting.at("/jobs/onboarding").has("receipt"));
+    assertFalse(waiting.at("/jobs/udp").has("receipt"));
+    assertTrue(waiting.at("/jobs/udp/due").asLong()>now.getEpochSecond()+3);
+    worker(3).poll();
+    assertEquals(0,lifecycle.handoffs);
+    assertEquals(waiting,lifecycle.state());
+    worker(10).poll();
+    assertTrue(lifecycle.state().at("/jobs/udp").has("receipt"));
+    for(int i=0;i<5;i++)worker(10).poll();
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(6,lifecycle.effects.size());
+  }
+
   @Test void unavailableAfterOutcomePausesOnlyTheNextStep(){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
@@ -598,6 +659,45 @@ class CsvDispatchTest {
     assertFalse(lifecycle.state().at("/jobs/item-1").has("receipt"));
     assertTrue(lifecycle.state().has("reconciliationRequired"));
     assertFalse(installation.journal.control(scope,s->s.has("revoked")).booleanValue());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"otherLot","unavailable","base"})
+  void firstClosingRecheckReadsUdpEvenWithoutLostReplies(String head){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<24 && lifecycle.promoted==null;i++)worker(0).poll();
+    var before=lifecycle.state();
+    assertEquals("item-1",before.at("/jobs/recheck/after").asText());
+    assertTrue(before.at("/jobs/item-1").has("receipt"));
+    assertEquals(1,before.path("prefix").asInt());
+    int reads=heads;
+    lifecycle.laggingOwners=true;
+    if(head.equals("otherLot"))((ObjectNode)lifecycle.promoted).put("lotId",UUID.randomUUID().toString());
+    if(head.equals("base"))lifecycle.promoted=null;
+    if(head.equals("unavailable"))headStatus=503;
+    worker(0).poll();
+    assertEquals(reads+1,heads);
+    if(!head.equals("base")){
+      var pending=lifecycle.state();
+      assertFalse(pending.has("finished"));
+      assertEquals(1,pending.path("prefix").asInt());
+      for(String step:List.of("udp","onboarding","item-0","item-1"))
+        assertEquals(before.at("/jobs/"+step),pending.at("/jobs/"+step));
+      if(head.equals("otherLot")){
+        assertTrue(pending.path("reconciliationRequired").asBoolean());
+        worker(240).poll();
+        assertEquals(pending,lifecycle.state());
+        return;
+      }
+      assertTrue(pending.at("/jobs/recheck/due").asLong()>=now.getEpochSecond()+180);
+      headStatus=200;
+      worker(179).poll();
+      assertEquals(pending,lifecycle.state());
+      worker(240).poll();
+      assertEquals(reads+2,heads);
+    }
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(2,lifecycle.state().path("prefix").asInt());
+    for(int count:lifecycle.attempts.values())assertEquals(1,count);
   }
 
   @Test void pendingInstallationRespectsRetryAfterAcrossRestart(){

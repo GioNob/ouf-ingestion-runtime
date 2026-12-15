@@ -370,7 +370,7 @@ final class MappingWorker implements LotRuntime.Owner {
         var grant=csv.validate(request,pair,clock.instant());
         require(h(grant).equals(str(state,"csvGrantHash")));
         installation.authority.installed(lot,grant);
-        if(state.has("outcome"))verifyCsvReplay(csv,grant,state);
+        if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }
       return;
     }
@@ -384,11 +384,11 @@ final class MappingWorker implements LotRuntime.Owner {
     installation.authority.installed(lot,grant);
   }
 
-  // A lost response may have already caused promotion. Read UDP on replay
-  // without changing the grant base or requiring visibility for a first delivery.
-  private void verifyCsvReplay(CsvPublication csv,JsonNode grant,JsonNode state){
+  // Check UDP on replay and before closure, even if both decision producers still see the base.
+  private void verifyCsvHead(CsvPublication csv,JsonNode grant,JsonNode state){
     for(var job:state.required("jobs")){
-      if(!job.has("token") || job.path("attempts").asInt()<=1 && !job.has("session"))continue;
+      if(!job.has("token"))continue;
+      if(job.path("attempts").asInt()<=1 && !job.has("session") && !LotRuntime.closingCsv(state))continue;
       var head=call(()->installation.csvHead(csv));
       if(!grant.required("base").equals(head))PeriodicAssent.promoted(grant,state.required("outcome"),head);
       return;
