@@ -60,7 +60,7 @@ final class LotHandoff {
       if(!node.equals(str(leaf.path("target"),"node")) || !cell.path("index").equals(contribution.path("index")))continue;
       if(plan.nodes.containsKey(node) && projection.path("step").intValue()!=plan.nodes.get(node).path("path").size())continue;
       ((ObjectNode)cell).put("lineageId",n.lineageId.toString());
-      if(!"UPSERT".equals(n.operation))continue;
+      if(!"UPSERT".equals(n.operation) || CsvLocalKey.technical(leaf))continue;
       String property=str(leaf.path("target"),"propertyIri");
       if(cell.hasNonNull("value")){
         require(!values.has(property));

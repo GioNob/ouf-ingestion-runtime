@@ -37,7 +37,8 @@ final class MappingAccess {
       for(var dep:leaf.path("dependsOn"))require("OPEN".equals(str(fields.get(dep.textValue()),"dataAccessLabel")));
   }
 
-  void publication(MappingPlan plan,JsonNode materialization,JsonNode policies){
+  void publication(MappingPlan plan,JsonNode udp,JsonNode policies){
+    var materialization=udp.path("materialization");
     var relationships=new HashSet<String>();
     for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
       relationships.add(str(edge,"propertyIri"));
@@ -52,8 +53,14 @@ final class MappingAccess {
     }
 
     var properties=new HashMap<String,String>();
+    String point=null;
     for(var leaf:plan.fields.values()){
+      if(CsvLocalKey.technical(leaf))continue;
       String iri=str(leaf.required("target"),"propertyIri"),label=str(leaf,"dataAccessLabel");
+      if("POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").textValue())){
+        require(point==null);
+        point=iri;
+      }
       String previous=properties.putIfAbsent(iri,label);
       require(previous==null || previous.equals(label));
     }
@@ -72,16 +79,23 @@ final class MappingAccess {
     require(remaining.isEmpty() && relationships.isEmpty());
     var entries=materialization.path("properties");
     require(entries.isArray());
+    var geometry=udp.at("/spatial/geometry");
+    require((point==null)==geometry.isMissingNode());
     for(var entry:entries){
       String iri=str(entry,"propertyIri");
       require(iri.equals(str(entry,"sourceField")) && str(entry,"accessLabel").equals(properties.remove(iri)));
+      if(iri.equals(point))require(iri.equals(str(geometry,"sourceField"))
+          && str(entry,"accessLabel").equals(str(geometry,"accessLabel")));
     }
     require(properties.isEmpty());
+    for(var leaf:plan.fields.values())if(CsvLocalKey.technical(leaf))ordered.add(str(leaf,"dataAccessLabel"));
     var labels=arr();
     for(String label:ordered)labels.addObject().put("labelId",label);
     require(handoffLabels==null || handoffLabels.equals(labels));
     handoffLabels=labels;
   }
+
+  JsonNode labels(){return handoffLabels.deepCopy();}
 
   void handoff(MappingPlan plan,JsonNode labels){
     if(csvV1)require(labels.equals(handoffLabels));

@@ -293,6 +293,7 @@ final class LotRuntime {
     boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && DatabaseFailure.transientDatabase(failure);
     if(failure!=null && !(failure instanceof Transient) && !sql){
       job.put("stop","INTERVENTION_REQUIRED");
+      if(failure instanceof CsvLocalKey.Refusal refusal)job.put("errorCode",refusal.getMessage());
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
           && failure instanceof AdapterSpi.AdapterException error && error.errorLine()>0
           && Set.of("ING_MANAGED_CSV_SHORT_ROW","ING_MANAGED_TOO_MANY_COLUMNS").contains(error.code()))

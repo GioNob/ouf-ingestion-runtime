@@ -112,6 +112,7 @@ final class MappingWorker implements LotRuntime.Owner {
           if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
           if(state.has("csvGrantHash")){
             if(!installation.csvEnabled())continue;
+            if(!installation.csvLocalKeyEnabled && CsvLocalKey.present(state.at("/bundle/include")))continue;
             // A committed UPDATE disappears from nextCsv even if its response was lost.
             if(!state.has("revoked") && !state.path("finished").asBoolean()
                 && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));
@@ -395,6 +396,18 @@ final class MappingWorker implements LotRuntime.Owner {
         var grant=csv.validate(request,pair,clock.instant());
         require(h(grant).equals(str(state,"csvGrantHash")));
         installation.authority.installed(lot,grant);
+        boolean local=csv.binding().has("localKeyLabels");
+        if(local && !state.has("bundle")){
+          // Only the initial verify job may run without the frozen bundle.
+          CsvLocalKey.matches(state.path("jobs").size()==1 && state.at("/jobs/verify").isObject()
+              && !state.at("/jobs/verify").has("receipt") && state.path("rows").isEmpty()
+              && state.path("pages").isEmpty() && !state.has("outcome"));
+        }
+        if(state.has("bundle")){
+          require(local==CsvLocalKey.present(state.at("/bundle/include")));
+          if(local)CsvLocalKey.verifyJournal(state,csv.binding(),
+              installation.authority.checkedAsset(str(grant,"candidateHash")));
+        }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }
       return;

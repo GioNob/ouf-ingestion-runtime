@@ -42,7 +42,7 @@ class CsvColumnAccessTest {
     return c;
   }
 
-  private static void bind(ObjectNode c){
+  static void bind(ObjectNode c){
     var model=c.withObject("/evidence/model");
     var mapping=c.withObject("/mapping");
     var include=mapping.putArray("include");
@@ -191,13 +191,32 @@ class CsvColumnAccessTest {
     check(MappingExchange.candidate("esclusione"));
   }
 
+  private static ObjectNode allOpen(){
+    return classified(MappingExchange.candidate("liste"),"sigla","lista","voce");
+  }
+
+  @Test void laterPolicyMarkerPreventsLegacyFallback(){
+    var c=allOpen();
+    check(c);
+    c.withObject("/evidence/model/plan/leaves/0").remove("policyRef");
+    bind(c);
+    refused(c);
+  }
+
+  @Test void includedOpenRequiresExactReason(){
+    var c=allOpen();
+    c.withObject("/evidence/model/plan/leaves/0").put("accessReason","Apertura esplicita in THS");
+    bind(c);
+    refused(c);
+  }
+
   @Test void openDerivedValueRequiresOpenInputs(){
     refused(classified(MappingExchange.candidate("liste"),"voce"));
     check(classified(MappingExchange.candidate("liste"),"lista","voce"));
   }
 
-  @Test void pointRequiresBothCoordinatesToBeOpen(){
-    var c=sample("titolo");
+  private static ObjectNode point(String... opened){
+    var c=sample(opened);
     var leaf=c.withObject("/evidence/model/plan/leaves/1");
     leaf.withArray("dependsOn").add("sigla");
     var point=leaf.putObject("constructor").put("constructorId","POINT_FROM_LAT_LON_V1");
@@ -205,9 +224,28 @@ class CsvColumnAccessTest {
     var inputs=point.putArray("inputs");
     inputs.addObject().put("role","lat").put("fieldName","titolo").put("reader","DECIMAL_DOT_V1");
     inputs.addObject().put("role","lon").put("fieldName","sigla").put("reader","DECIMAL_DOT_V1");
+    var property=c.withObject("/publication"+PROPS+"/1").put("datatype","http://www.opengis.net/ont/geosparql#geoJSONLiteral");
+    c.withObject("/publication/extractionProfile/runtime/udp/spatial/geometry")
+        .put("sourceField",str(property,"propertyIri")).put("accessLabel",str(property,"accessLabel"));
     bind(c);
+    return c;
+  }
+
+  @Test void pointRequiresBothCoordinatesToBeOpen(){
+    refused(point("titolo"));
+    check(point("sigla","titolo"));
+  }
+
+  @Test void geometryMatchesRestrictedProperty(){
+    var c=point();
+    check(c);
+    var geometry=c.withObject("/publication/extractionProfile/runtime/udp/spatial/geometry");
+    geometry.put("accessLabel","OPEN");
+    seal(c);
     refused(c);
-    check(classified(c,"sigla","titolo"));
+    geometry.put("accessLabel","RESTRICTED").put("sourceField","urn:fixture:prisma:sigla");
+    seal(c);
+    refused(c);
   }
 
   @Test void relationshipCannotBePublic(){

@@ -18,7 +18,7 @@ final class MappingInput {
       refs.put(k,PublishedActivation.text(config,k));
     for(String k:List.of("mappingRefs","relationshipResolutionStrategyRefs"))
       if(config.containsKey(k))refs.set(k,JSON.valueToTree(config.get(k)));
-    position.set("labels",JSON.valueToTree(config.get("dataAccessLabels")));
+    position.set("labels",plan.localKey?plan.access.labels():JSON.valueToTree(config.get("dataAccessLabels")));
     var changes=new HashMap<String,String>();
     var notices=grant.required("listChanges");
     require(notices.isObject());

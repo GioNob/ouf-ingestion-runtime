@@ -17,15 +17,27 @@ final class MappingPlan {
   final Map<String,Map<String,String>> maps=new HashMap<>();
   final Set<String> required=new HashSet<>();
   final boolean csv;
+  final boolean localKey;
   final MappingAccess access;
 
   final ExecutionBundle execution;
 
   MappingPlan(JsonNode document,Archive a){this(document,a,null);}
   MappingPlan(JsonNode document,Archive a,ExecutionBundle execution){
+    this(document,a,execution,false);
+  }
+  MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled){
     this.execution=execution;
     bundle=document.deepCopy();
-    CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
+    localKey=localKeyEnabled && (CsvLocalKey.present(bundle.path("include"))
+        || CsvLocalKey.present(a.model.at("/plan/leaves")));
+    if(localKey){
+      CsvLocalKey.schema(bundle,false);
+      // Check the unprojected, approved leaves before clearing alternatives.
+      CsvLocalKey.validatePlan(a.model);
+      CsvLocalKey.schema(a.model,true);
+      CsvLocalKey.verifyBinding(a.model);
+    }else CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
     require(PROFILE.equals(a.contracts) && a.scope.equals(bundle.get("scope"))
         && a.bundleHash.equals(str(bundle,"bundleHash")) && h(without(bundle,"bundleHash")).equals(a.bundleHash)
         && a.generation.equals(str(bundle,"generation")) && a.onboardingVersionId.equals(str(bundle,"onboardingVersionId"))
@@ -36,7 +48,7 @@ final class MappingPlan {
         && "FULL_SNAPSHOT".equals(a.changeRepresentationProfile)
         && a.changeRepresentationProfile.equals(str(bundle,"changeRepresentationProfile")));
     var model=a.model;
-    CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
+    if(!localKey)CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
     source=model.required("source").deepCopy();
     csv="CSV".equals(str(source,"mode"));
     var ref=bundle.required("model");
@@ -90,6 +102,7 @@ final class MappingPlan {
     for(var leaf:fields.values()){
       verifyLeaf(leaf,model.required("evidence"));
       access.dependencies(leaf,fields);
+      if(CsvLocalKey.technical(leaf))continue;
       var target=leaf.required("target");
       require(targets.add(List.of(str(target,"node"),str(target,"propertyIri"))));
     }

@@ -107,6 +107,8 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    if(failure instanceof CsvLocalKey.Refusal refusal)
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",refusal.getMessage()));
     return failureResponse(failure,403,MappingServiceIdentity.csvRequest(request)).body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

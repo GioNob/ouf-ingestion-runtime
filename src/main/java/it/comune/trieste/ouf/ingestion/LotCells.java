@@ -91,7 +91,8 @@ final class LotCells {
       var key=plan.csv?csvGroupKey(input,group.path("key")):key(group.path("key"),List.of());
       if(key.size()!=group.path("key").size() || plan.csv && !usableIdentity(cells,identity))
         return row.put("block","UNUSABLE_IDENTITY");
-      if(!key.isEmpty())row.put("keyHash",h(arr().add(group.path("id")).add(key)));
+      if(!key.isEmpty())row.put("keyHash",plan.localKey?CsvLocalKey.digest(plan.bundle.required("scope"),group,key)
+          :h(arr().add(group.path("id")).add(key)));
       row.put("cardinality",cardinality);
       project();
       return row;
@@ -212,6 +213,7 @@ final class LotCells {
         boolean content=node==null;
         for(var cell:cells){
           var f=cell.path("field").asText();
+          if(CsvLocalKey.technical(plan.fields.get(f)))continue;
           String owner=plan.fields.get(f).at("/target/node").asText();
           boolean same=owner.equals(id);
           while(!owner.equals(id) && plan.nodes.containsKey(owner))owner=str(plan.nodes.get(owner),"parent");

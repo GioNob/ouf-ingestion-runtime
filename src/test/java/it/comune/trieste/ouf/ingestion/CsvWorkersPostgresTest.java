@@ -66,12 +66,14 @@ class CsvWorkersPostgresTest {
     return c;
   }
 
-  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped"})
+  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3"})
   void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
-    var bytes=csvBytes();
-    var c=candidate(bytes);
+    var vector=access.startsWith("V")?CsvLocalKeyTest.vector(access):null;
+    var revision=vector==null?null:vector.required("revision2");
+    var bytes=vector==null?csvBytes():str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var c=vector==null?candidate(bytes):CsvLocalKeyTest.candidate(revision);
     boolean mixed=access.equals("mixed");
-    if(!access.equals("historical")){
+    if(vector==null && !access.equals("historical")){
       CsvColumnAccessTest.classified(c,access.equals("open")?new String[]{"sigla","lista","voce"}:new String[]{"lista","voce"});
       if(access.equals("swapped")){
         c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
@@ -123,7 +125,7 @@ class CsvWorkersPostgresTest {
         var lot=request.required("lot");
         assertEquals(8,lot.size());assertEquals(scope,lot.required("scope"));
         assertEquals(mapping.at("/model/revision"),lot.required("revision"));
-        assertNotEquals(mapping.required("configRevision"),lot.required("revision"));
+        if(vector==null)assertNotEquals(mapping.required("configRevision"),lot.required("revision"));
         assertNotEquals(lot.required("lotId"),lot.required("ingestionRunId"));
         if(++requests==1){
           saved=request.deepCopy();
@@ -149,7 +151,8 @@ class CsvWorkersPostgresTest {
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] data,String key,LotCredentials creds,String cap){
         assertEquals("datalake.write",cap);assertEquals("raw:"+object.substring(7),key);
         assertEquals(owners.saved.required("lot"),lot);
-        assertTrue(parse(data).has("sigla"));
+        if(vector==null)assertTrue(parse(data).has("sigla"));
+        else assertTrue(has(vector.required("rawRows"),parse(data)));
         var previous=raw.putIfAbsent(key,digest(data));
         if(previous==null)throw new LotRuntime.Transient(null);
         assertEquals(previous,digest(data));
@@ -161,7 +164,12 @@ class CsvWorkersPostgresTest {
           var labels=arr();
           if(mixed)labels.addObject().put("labelId","RESTRICTED");
           labels.addObject().put("labelId","OPEN");
-          assertEquals(labels,doc.at("/payload/dataAccessLabels"));
+          if(vector==null)assertEquals(labels,doc.at("/payload/dataAccessLabels"));
+          else{
+            int i=doc.at("/payload/lotOccurrence/ordinal").intValue();
+            assertEquals(vector.at("/expected/payload/"+i),doc.at("/payload/canonicalPayload"));
+            assertEquals(revision.at("/handoffs/"+i+"/payload/dataAccessLabels"),doc.at("/payload/dataAccessLabels"));
+          }
           assertEquals(4,doc.size());assertEquals(digest(bytes),hash);
           assertEquals("handoff:"+str(doc.required("item"),"sourceObjectId").substring(7),key);
           CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",doc);
@@ -195,7 +203,9 @@ class CsvWorkersPostgresTest {
       Replica(int step){
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
         installation.configureCsv(partition,csvDirectory(dir),"https://exchange.invalid");
-        worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(120L*step),ZoneOffset.UTC));
+        installation.csvLocalKeyEnabled=vector!=null;
+        long seconds=step<=2?120L*step:240L+90L*(step-2);
+        worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
       }
     }
     var first=new Replica(0);
@@ -244,13 +254,14 @@ class CsvWorkersPostgresTest {
     new Replica(1).worker.poll();
     assertEquals(paused,journal.control(key,ObjectNode::deepCopy));
     assertTrue(journal.read(LotJournal.partition(owners.saved.required("lot"))).at("/jobs/verify").isEmpty());
-    for(int i=2;i<=28;i++)new Replica(i).worker.poll();
+    for(int i=2;i<=32;i++)new Replica(i).worker.poll();
     assertTrue(journal.control(key,s->s.has("done") && s.path("attempts").asInt()==3).booleanValue());
     var state=first.installation.journal.read(LotJournal.partition(owners.saved.required("lot")));
     var phase=second.installation.journal.control(arr().add("csv-request").add(scope),s->str(s,"stage"));
     assertEquals("ACTIVE",phase);
     assertTrue(state.path("finished").asBoolean());
-    assertEquals(2,owners.requests);assertEquals(2,raw.size());assertEquals(4,sent.size());
+    int count=vector==null?2:vector.required("rawRows").size();
+    assertEquals(2,owners.requests);assertEquals(count,raw.size());assertEquals(count+2,sent.size());
     assertEquals(2,state.at("/jobs/item-0/attempts").asInt());
     assertEquals(2,state.at("/jobs/udp/attempts").asInt());
     assertEquals(2,state.at("/jobs/onboarding/attempts").asInt());
