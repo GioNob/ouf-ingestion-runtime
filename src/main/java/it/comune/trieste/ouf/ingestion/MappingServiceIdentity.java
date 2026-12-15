@@ -26,16 +26,33 @@ final class MappingServiceIdentity {
     this.tenant=tenant;this.onboarding=onboarding;this.authorization=authorization;
     this.decoder=decoder;this.certificate=certificate;
   }
-  void verifyPreflight(HttpServletRequest request,PeriodicPreflight preflight){
+  enum Profile { API, CSV }
+  Profile verifyPreflight(HttpServletRequest request,PeriodicPreflight preflight){
     var keys=Collections.list(request.getHeaders("Idempotency-Key"));
     require(keys.equals(List.of(preflight.hash())));
-    verify(request,preflight.scope(),MappingAuthority.PREFLIGHT,
+    var profile=verify(request,preflight.scope(),MappingAuthority.PREFLIGHT,
         Map.of("bundleHash",str(preflight.body(),"bundleHash"),
             "bundleRef",str(preflight.scope(),"bundleRef"),"candidateHash",str(preflight.body(),"candidateHash")),false);
     MappingAuthority.service(preflight.scope(),preflight.body(),tenant,onboarding,
         Set.of(MappingAuthority.PREFLIGHT),certificate,MappingAuthority.PREFLIGHT);
+    return profile;
   }
-  void verify(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attrs,boolean iam){
+  // Match Onboarding's CsvExecutionRule on the same pinned SDK snapshot.
+  // An unrelated generic ALLOW cannot stand in for the THS template member.
+  private void requireExecutionRule(HttpServletRequest request,String client,boolean iam,String capability){
+    String id="csv-execution-v2:"+UUID.nameUUIDFromBytes(tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        +":"+(iam?"authorization":"onboarding")+":"+capability;
+    var rule=ServletAuthorization.resolve(request).snapshot().bundle().grants().stream()
+        .filter(g->id.equals(g.grantId())).findFirst().orElseThrow(SecurityException::new);
+    var now=java.time.Instant.now();
+    require(tenant.equals(rule.tenantId()) && client.equals(rule.servicePrincipalId())
+        && capability.equals(rule.capabilityId()) && rule.subjectId()==null && rule.organizationId()==null
+        && !now.isBefore(rule.validFrom()) && now.isBefore(rule.validUntil())
+        && new AuthorizationPolicy.GrantConstraints("ALLOW",null,"source",null,
+            Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null).equals(rule.constraints()));
+  }
+
+  Profile verify(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attrs,boolean iam){
     String producer=iam?authorization:onboarding;
     var owner=OwnerAuthorization.bind(request);
     var principal=owner.principal();
@@ -54,9 +71,35 @@ final class MappingServiceIdentity {
         && Collections.list(request.getHeaders("Content-Type")).size()==1);
     var jwt=decoder.decode(headers.getFirst().substring(7));
     String source=str(scope,"sourceId");
-    require(source.equals(jwt.getClaim("source_id")) && principal.subjectId().equals(jwt.getSubject())
+    var binding=Collections.list(request.getHeaders("X-OUF-Source-Binding"));
+    Profile profile;
+    if(jwt.getClaims().containsKey("source_id")){
+      require(binding.isEmpty() && source.equals(jwt.getClaim("source_id")));
+      profile=Profile.API;
+    }else{
+      require(binding.equals(List.of("OWNER")) && !MappingAuthority.DISTINCT.equals(capability));
+      // A decoder may omit a JSON null. Require absence on the signed wire too.
+      String[] compact=jwt.getTokenValue().split("[.]",-1);
+      require(compact.length==3);
+      try{
+        var payload=JSON.readTree(Base64.getUrlDecoder().decode(compact[1]));
+        require(payload.isObject() && !payload.has("source_id"));
+      }catch(java.io.IOException malformed){throw invalid();}
+      profile=Profile.CSV;
+    }
+    require(principal.subjectId().equals(jwt.getSubject())
         && tenant.equals(jwt.getClaim("tenant_id")) && capability.equals(jwt.getClaim("scope"))
         && java.time.Instant.now().isBefore(jwt.getExpiresAt()));
+    if(profile==Profile.CSV){
+      var csv=new HashMap<>(attrs);
+      csv.put("sourceMode","CSV");
+      csv.put("sourceState","APPROVED");
+      csv.put("sourceRef",source);
+      csv.put("module","INGESTION_RUNTIME");
+      attrs=csv;
+      requireExecutionRule(request,producer,iam,capability);
+    }
     owner.require(capability,new ResourceContext("source",source,tenant,null,attrs));
+    return profile;
   }
 }

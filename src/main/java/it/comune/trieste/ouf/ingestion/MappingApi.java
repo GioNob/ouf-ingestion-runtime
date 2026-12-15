@@ -25,7 +25,11 @@ final class MappingApi {
     return parse(bytes);
   }
   private JsonNode authorize(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attributes){
-    identity.verify(request,scope,capability,attributes,false);
+    var profile=identity.verify(request,scope,capability,attributes,false);
+    if(capability.equals(MappingAuthority.CHECK)){
+      if(profile==MappingServiceIdentity.Profile.CSV)require(installation.csvScope(scope));
+      else require(!installation.reservations().csvSource(identity.tenant,str(scope,"sourceId")));
+    }
     var grant=capability.equals(MappingAuthority.CHECK)?installation.preventive(scope):installation.authority.valid(scope);
     MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
     return grant;
@@ -39,9 +43,14 @@ final class MappingApi {
     PeriodicPreflight proof;
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
-    if(!installation.periodicEnabled() && installation.periodicSource(proof.scope()))return preflightError(404);
-    identity.verifyPreflight(request,proof);
-    try{if(!installation.receive(proof))return preflightError(409);}
+    var profile=identity.verifyPreflight(request,proof);
+    if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
+        && installation.periodicSource(proof.scope()))return preflightError(404);
+    try{
+      boolean accepted=profile==MappingServiceIdentity.Profile.CSV
+          ?installation.receiveCsv(proof):installation.receive(proof);
+      if(!accepted)return preflightError(409);
+    }
     catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
       return preflightError(503);
     }
@@ -82,10 +91,19 @@ final class MappingApi {
     require(grant.equals(authorize(request,scope,MappingAuthority.DISTINCT,attrs)));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
+  static boolean unavailable(Exception failure){
+    return failure instanceof LotRuntime.Transient
+        || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE
+        || failure instanceof org.springframework.dao.TransientDataAccessException
+        || failure instanceof RuntimeException runtime && PeriodicRunRepository.transientSql(runtime);
+  }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure){
-    boolean transientFailure=failure instanceof LotRuntime.Transient || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-    return ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore())
+    boolean transientFailure=unavailable(failure);
+    var response=ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore());
+    if(transientFailure && failure instanceof RuntimePorts.GatewayFailure f)
+      f.retryAfter().ifPresent(delay->response.header("Retry-After",Long.toString(RetryPolicy.seconds(delay))));
+    return response
         .body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

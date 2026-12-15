@@ -23,16 +23,32 @@ class CsvWorkersPostgresTest {
   @Autowired PeriodicReservationRepository reservations;
   @TempDir Path dir;
 
+  static String apiDirectory(Path dir){
+    try{return Files.createDirectories(dir.resolve("api")).toString();}
+    catch(java.io.IOException e){throw new AssertionError(e);}
+  }
+  static String csvDirectory(Path dir){
+    try{return Files.createDirectories(dir.resolve("csv")).toString();}
+    catch(java.io.IOException e){throw new AssertionError(e);}
+  }
+  static ObjectNode approved(JsonNode request){
+    ObjectNode answer=request.deepCopy();
+    return answer.put("contract","ouf.lot-candidate.v1").put("mode","CSV").put("state","APPROVED")
+        .put("validUntil",System.currentTimeMillis()+25000);
+  }
   static byte[] csvBytes() throws Exception {
     try(var in=CsvWorkersPostgresTest.class.getResourceAsStream("/exchange42/lot-control.json")){
       return str(parse(in.readAllBytes()),"csvUtf8").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
   }
   static ObjectNode candidate(byte[] bytes){
+    return candidate(bytes,"object://test/file");
+  }
+  static ObjectNode candidate(byte[] bytes,String staging){
     var c=MappingActivation.candidate(true);
     var b=c.withObject("/publication");
     var nativeRuntime=b.withObject("/extractionProfile/runtime");
-    nativeRuntime.put("stagingRef","object://test/file").put("csvDelimiter",";");
+    nativeRuntime.put("stagingRef",staging).put("csvDelimiter",";");
     nativeRuntime.withObject("/execution").put("maxRows",20).put("maxColumns",20).put("maxCellChars",50)
         .put("expectedSize",bytes.length);
     b.put("bundleId",UUID.randomUUID().toString()).remove("checksum");
@@ -66,6 +82,9 @@ class CsvWorkersPostgresTest {
     var entered=new CountDownLatch(1);
     var resume=new CountDownLatch(1);
     class Owners extends MappingActivation.Gateway {
+      @Override JsonNode candidate(JsonNode request,LotCredentials credentials){
+        return approved(request);
+      }
       JsonNode saved;
       int requests;
       Owners(){super(c,str(scope,"tenant"));}
@@ -112,7 +131,7 @@ class CsvWorkersPostgresTest {
     var sent=new HashMap<String,JsonNode>();
     var execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
       @Override byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String capability){
-        assertEquals("ouf.object-storage.content.read",capability);
+        assertEquals("ouf.internal.object-storage.read",capability);
         verifyCsv(bytes,bytes.length,str(owners.grant.required("fileProof"),"fileHash"));
         return bytes;
       }
@@ -144,19 +163,19 @@ class CsvWorkersPostgresTest {
     };
     class Replica {
       final MappingInstallation installation=new MappingInstallation(owners,execution,dir.toString(),2000000,
-          dir.toString(),dir.toString(),"unused","",tenant,"reader-i","reader-u",
+          dir.toString(),apiDirectory(dir),"unused","",tenant,"reader-i","reader-u",
           "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false);
       final MappingWorker worker;
       Replica(int step){
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
-        installation.configureCsv(partition);
+        installation.configureCsv(partition,csvDirectory(dir),"https://exchange.invalid");
         worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(120L*step),ZoneOffset.UTC));
       }
     }
     var first=new Replica(0);
     var second=new Replica(0);
-    assertTrue(first.installation.receive(proof));
-    assertTrue(second.installation.receive(proof));
+    assertTrue(first.installation.receiveCsv(proof));
+    assertTrue(second.installation.receiveCsv(proof));
     assertTrue(reservations.reserved(tenant,str(scope,"sourceId"),proof.checksum()));
     var altered=c.deepCopy();
     altered.withObject("/publication").put("environment","changed");
@@ -164,6 +183,12 @@ class CsvWorkersPostgresTest {
     var local=second.installation.compatibility(c,proof.body());
     owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
         .put("consumer","UDP").put("attestationRef",udp));
+    var publication=obj().put("tenant",tenant).put("sourceId",str(scope,"sourceId"))
+        .put("bundleRef",str(scope,"bundleRef")).put("version",str(mapping,"onboardingVersionId"));
+    publication.set("configRevision",mapping.required("configRevision"));
+    assertEquals(proof,reservations.control(publication,true));
+    assertThrows(IllegalArgumentException.class,()->reservations.control(publication.deepCopy()
+        .put("version",UUID.randomUUID().toString()),true));
     first.worker.poll();
     assertEquals(0,owners.requests);
     MappingExchange.project(first.installation.authority,template,owners.evidence);
@@ -189,7 +214,7 @@ class CsvWorkersPostgresTest {
     assertEquals(sent.get(ONBOARDING+state.at("/outcome/outcomeHash").asText()),state.required("outcome"));
     assertFalse(state.has("checkpoint"));assertFalse(state.has("periodic"));
     var collision=PeriodicPreflight.of(((ObjectNode)proof.body().deepCopy()).put("generation","other"));
-    assertFalse(second.installation.receive(collision));
+    assertFalse(second.installation.receiveCsv(collision));
     assertThrows(RuntimeException.class,()->first.installation.csv(scope));
   }
 }

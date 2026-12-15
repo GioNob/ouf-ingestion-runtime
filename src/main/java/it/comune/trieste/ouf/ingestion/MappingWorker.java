@@ -133,6 +133,10 @@ final class MappingWorker implements LotRuntime.Owner {
       if(saved.has("request")){
         require(intent.equals(saved.required("intent")));
         request=saved.required("request");
+        require(h(request).equals(str(saved,"requestHash")));
+        var assigned=request.required("lot");
+        require(request.equals(csv.request(publication.get(),request.required("base"),
+            PeriodicAssent.id(assigned,"lotId"),PeriodicAssent.id(assigned,"ingestionRunId"))));
       }else{
         var head=installation.csvHead(csv);
         request=csv.request(publication.get(),head,UUID.randomUUID(),UUID.randomUUID());
@@ -141,7 +145,7 @@ final class MappingWorker implements LotRuntime.Owner {
           require(saved.equals(s));
           check.run();
           CsvPublication.transition(s,Stage.REQUESTED);
-          s.set("intent",intent);
+          s.put("requestHash",h(request)).set("intent",intent);
           s.set("request",request);
           return null;
         }));

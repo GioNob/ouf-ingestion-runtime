@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,RuntimePorts.SemanticPort,RuntimePorts.HistoricalBundlePort {
  private final ReferenceBatch references;
  private final GatewayPacing pacing;
+ private static final String CANDIDATE="ouf.onboarding.lot-candidate.read";
  private static final String HEAD_SCOPE="ouf.udp.lot.ingestion.head.read";
  // The existing verifier performs synchronous reads, including paged Semantic resolution.
  // Keep the fence local to this invocation, never to the shared client or the HTTP executor.
@@ -53,6 +54,12 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    byte[] query=LotJson.canonical(LotJson.obj().put("partitionKey",partition).set("scope",scope));
    LotJson.require(query.length<=4096);
    return LotJson.JSON.valueToTree(exchange("/api/internal/v1/udp/lot-head/INGESTION",query,200,65536,credentials,HEAD_SCOPE));
+ }
+ com.fasterxml.jackson.databind.JsonNode candidate(com.fasterxml.jackson.databind.JsonNode request,LotCredentials credentials){
+   byte[] query=LotJson.canonical(request);
+   LotJson.require(query.length<=4096 && tenant.equals(LotJson.str(request.required("scope"),"tenant")));
+   return LotJson.JSON.valueToTree(exchange("/api/internal/v1/onboarding/lot-candidates/resolve",query,200,4096,
+       credentials,CANDIDATE));
  }
  private static final String GRANT="ouf.onboarding.lot-grant.request", RECEIPT="ouf.source.api.run-receipt.report";
 
@@ -218,7 +225,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   if(lane!=null)lane.acquireForRead();
   var reads=periodicReads.get();
   if(reads!=null)reads.renew.run();
-  try{String token=WorkloadTokenFile.read(credentials==null?tokenFile:credentials.token(gateway,scope));
+  try{String token=credentials==null?WorkloadTokenFile.read(tokenFile):credentials.read(gateway,scope);
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
    boolean writing=GRANT.equals(scope)||RECEIPT.equals(scope);
@@ -261,13 +268,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(status!=expected){
     var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-    if(retry && periodic && response.headers().firstValue("Retry-After").isPresent()){
+    if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }
     throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_GATEWAY_"+status,type,wait);
    }
-   if(periodic && credentials!=null)PeriodicPreflight.parseObject(response.body());
+   if((periodic || CANDIDATE.equals(scope)) && credentials!=null)PeriodicPreflight.parseObject(response.body());
    if(batch){
     try{
      Map<String,Object> decoded=json.readerFor(Map.class)

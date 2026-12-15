@@ -35,13 +35,14 @@ final class PeriodicIngress {
   }
   private final PeriodicPeers peers;
   private final MockMvc http;
+  boolean denyCsv;
 
   PeriodicIngress(PeriodicPeers peers,MappingInstallation installation){
     this.peers=peers;
     var provider=new JwtAuthenticationProvider(DECODER);
     provider.setJwtAuthenticationConverter(new IngestionIamSecurityConfiguration().ingestionTrustedJwtConverter(AUDIENCE));
     http=MockMvcBuilders.standaloneSetup(
-        new MappingControlApi(peers.identity,peers.dir.toString(),2000000,"reader-i","reader-u"),
+        new MappingControlApi(peers.identity,installation.reservations(),peers.profile,peers.dir.toString(),2000000,"reader-i","reader-u"),
         new MappingApi(installation,peers.identity))
         .addFilters(new SecurityContextHolderFilter(new NullSecurityContextRepository()),
             new BearerTokenAuthenticationFilter(new ProviderManager(provider)),
@@ -55,20 +56,38 @@ final class PeriodicIngress {
   }
   JsonNode sendFor(String source,String route,JsonNode body,String key,String client,String capability,Fault fault,int expected)
       throws Exception {
+    return sendFor(source,route,body,key,client,capability,fault,expected,Map.of("source_id",fault==Fault.SOURCE?"other":source));
+  }
+  JsonNode sendFor(String source,String route,JsonNode body,String key,String client,String capability,Fault fault,int expected,
+                   Map<String,Object> claims,String... binding) throws Exception {
     var now=Instant.now();
     var engine=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(PrincipalContext.ActorType.SERVICE));
-    var constraint=new GrantConstraints("ALLOW",null,"source",fault==Fault.POLICY?"other":source,
+    var constraint=new GrantConstraints("ALLOW",null,"source",fault==Fault.POLICY && binding.length==0?"other":source,
         Map.of(),Set.of(),Set.of(),null,Set.of(),null);
     var grant=new Grant("synthetic",capability,peers.tenant,null,client,null,now.minusSeconds(30),now.plusSeconds(600),constraint);
-    TestAuthorization.install(engine,new PolicyBundle("synthetic",1,now,List.of(descriptor),List.of(grant)));
+    var grants=new ArrayList<Grant>();
+    grants.add(grant);
+    if(binding.length>0 && fault!=Fault.POLICY){
+      String role=client.equals(AUTHORIZATION)?"authorization":"onboarding";
+      String prefix="csv-execution-v2:"+UUID.nameUUIDFromBytes(peers.tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      grants.add(new Grant(prefix+":"+role+":"+capability,capability,peers.tenant,null,client,null,
+          now.minusSeconds(30),now.plusSeconds(600),new GrantConstraints("ALLOW",null,"source",null,
+          Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null)));
+    }
+    if(denyCsv)grants.add(new Grant("veto",capability,peers.tenant,null,client,null,now.minusSeconds(30),now.plusSeconds(600),
+        new GrantConstraints("DENY",null,"source",source,Map.of("sourceMode","CSV"),null,null,null,null,null)));
+    TestAuthorization.install(engine,new PolicyBundle("synthetic",1,now,List.of(descriptor),grants));
     http.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,engine);
+    var extra=new HashMap<>(claims);
+    extra.put("client_id",fault==Fault.CLIENT?"other":client);
     String bearer=IngestionIamHttpBoundaryTest.token(IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,
         AUDIENCE,peers.tenant,fault==Fault.ACTOR?"HUMAN":"SERVICE",
         fault==Fault.SCOPE?capability+" extra":capability,now.plusSeconds(300),
-        Map.of("client_id",fault==Fault.CLIENT?"other":client,"source_id",fault==Fault.SOURCE?"other":source));
+        extra);
     var request=post(BASE+route).secure(true).contentType("application/json").content(canonical(body))
         .header("Authorization","Bearer "+bearer);
+    for(String value:binding)request.header("X-OUF-Source-Binding",value);
     if(fault!=Fault.MISSING_CERTIFICATE){
       var leaf=fault==Fault.WRONG_CERTIFICATE?peers.ingestionCertificate:peers.gatewayCertificate;
       request.requestAttr("jakarta.servlet.request.X509Certificate",new X509Certificate[]{leaf});

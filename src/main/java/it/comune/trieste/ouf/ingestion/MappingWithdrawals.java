@@ -56,7 +56,13 @@ final class MappingWithdrawals {
     if(e.path("allowed").booleanValue())require(until.isAfter(at) && !until.isAfter(at.plusSeconds(86400)));
   }
   JsonNode receive(JsonNode event,String key){return exchange("ONBOARDING",false,false,event,key);}
+  JsonNode saved(String owner,JsonNode body){
+    return store.inbox(root->root.path(owner).path(uuid(body,"eventId")).deepCopy());
+  }
   JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key){
+    return exchange(owner,decision,lookup,body,key,null);
+  }
+  JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key,JsonNode observed){
     String id=uuid(body,"eventId"),src=source(body);
     require(id.equals(key) && tenant.equals(str(body,"tenant")) && Set.of("ONBOARDING","AUTHORIZATION").contains(owner));
     if(lookup)require(body.isObject() && body.size()==4 && str(body,"bodyHash").matches("sha256:[0-9a-f]{64}"));
@@ -65,6 +71,8 @@ final class MappingWithdrawals {
     JsonNode reply=store.inbox(root->{
       var events=root.withObject("/"+owner);
       var conflicts=root.withObject("/conflicts");
+      // Resolve SQL ownership outside the inbox lock, then compare under it.
+      if(observed!=null && !observed.equals(events.path(id)))throw new LotRuntime.Transient(null);
       var saved=events.get(id);
       if(saved!=null && (!hash.equals(h(saved)) || !source(saved).equals(src) || decision!=saved.has("producer"))){
         conflicts.put(src,hash).put(source(saved),h(saved));

@@ -255,6 +255,11 @@ final class LotRuntime {
       // Only a live claim may publish. A late reply can still require reconciliation.
       if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong()){
         pause(c,job,failure,at);
+        // A definitive owner refusal ends the entire CSV lot, including
+        // sibling deliveries already eligible when this request began.
+        if(s.has("csvGrantHash") && failure instanceof RuntimePorts.GatewayFailure f
+            && f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE && f.safeCode().endsWith("_403"))
+          s.put("revoked",true).put("denial",h(arr().add(c.name).add(f.safeCode())));
         if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);

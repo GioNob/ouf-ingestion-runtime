@@ -11,6 +11,22 @@ import java.util.*;
 record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding) {
   static final String CONTENT="ouf.object-storage.content.read";
 
+  static final String CONTENT_SCOPE="ouf.internal.object-storage.read";
+
+  static long confirm(PeriodicPreflight proof,PublicationGatewayClient owner,LotCredentials credentials){
+    var query=obj();
+    for(String k:List.of("scope","candidateHash","evidenceHash"))query.set(k,proof.body().required(k));
+    var answer=owner.candidate(query,credentials);
+    require(answer.isObject() && answer.size()==7 && "ouf.lot-candidate.v1".equals(str(answer,"contract"))
+        && "CSV".equals(str(answer,"mode")) && "APPROVED".equals(str(answer,"state")));
+    query.properties().forEach(e->require(e.getValue().equals(answer.required(e.getKey()))));
+    var until=answer.required("validUntil");
+    long now=System.currentTimeMillis();
+    require(until.isIntegralNumber() && until.canConvertToLong() && until.longValue()>now
+        && until.longValue()<=now+30000 && until.longValue()<=proof.expiresAt().toEpochMilli());
+    return until.longValue();
+  }
+
   enum Stage { CHECKED, REQUESTED, PROJECTED, ACTIVE }
 
   // CHECKED is the SQL binding. Each subsequent transition is made under the
@@ -34,6 +50,9 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     var binding=obj();
     binding.set("revision",plan.bundle.at("/model/revision"));
     binding.set("configRevision",plan.bundle.required("configRevision"));
+    // The disabled CHECK view and the live envelope have different publication IDs.
+    // Pin the original reference independently of the hash of its bytes.
+    if(plan.execution!=null)binding.put("stagingHash",h(JSON.valueToTree(plan.execution.bindingRef())));
     var file=binding.putObject("fileProof");
     file.set("fileHash",plan.source.at("/observed/fileHash"));
     file.set("unitProfileRef",plan.source.required("unitProfileRef"));
