@@ -69,7 +69,8 @@ class CsvWorkersPostgresTest {
   @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3"})
   void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
     var vector=access.equals("historical")?null:CsvLocalKeyTest.vector(access.startsWith("V")?access:"V3");
-    var revision=vector==null?null:vector.required("revision2");
+    // The cases share one database, so each one publishes a distinct bundle.
+    var revision=vector==null?null:vector.required(access.equals("mixed")?"revision1":"revision2");
     var bytes=vector==null?csvBytes():str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     var c=vector==null?candidate(bytes):access.equals("open")?CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN):
         CsvLocalKeyTest.candidate(revision);
