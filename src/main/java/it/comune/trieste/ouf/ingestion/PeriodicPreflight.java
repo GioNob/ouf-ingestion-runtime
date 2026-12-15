@@ -10,7 +10,6 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.UUID;
 import java.util.regex.Pattern;
 
 record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String hash, Instant expiresAt) {
@@ -42,7 +41,7 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     var scope = body.required("scope");
     require(scope.isObject() && scope.size() == 5);
     String tenant = str(scope, "tenant");
-    require(UUID.fromString(tenant).toString().equals(tenant) && !new UUID(0, 0).toString().equals(tenant));
+    require(tenant.length()<=256 && tenant.codePoints().noneMatch(c->Character.isWhitespace(c) || Character.isSpaceChar(c)));
     str(scope, "sourceId");
     str(scope, "typeCode");
     String checksum = checksum(scope);

@@ -23,8 +23,18 @@ class CsvOwnerIngressTest {
   String source,client;
 
   @BeforeEach void setup()throws Exception{
-    peers=new PeriodicPeers(dir);
+    configure(null);
+  }
+
+  private void configure(String tenant)throws Exception{
+    peers=new PeriodicPeers(dir,tenant);
     candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());
+    var mapping=candidate.withObject("/mapping");
+    mapping.withObject("/scope").put("tenant",peers.tenant);
+    mapping.put("bundleHash",h(without(mapping,"bundleHash")));
+    var evidence=candidate.withObject("/evidence");
+    evidence.set("scope",mapping.required("scope"));
+    evidence.set("bundleHash",mapping.required("bundleHash"));
     client=peers.identity.onboarding;
     proof=PeriodicPreflight.of(without(MappingExchange.grant(candidate,Instant.now().plusSeconds(3600)
         .truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString()),"events")
@@ -32,16 +42,60 @@ class CsvOwnerIngressTest {
     source=str(proof.scope(),"sourceId");
     installation=new MappingInstallation(gateway,mock(ExecutionGatewayClient.class),dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),
         peers.ingestionFingerprint,"",peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
-        "/api/internal/v1/authorization/ingestion-decision",false);
+        "/api/internal/v1/authorization/ingestion-decision",tenant!=null);
     installation.configureCsv("part-0",CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
-    installation.configurePeriodic(peers.profile,repository,peers.identity,null,"",false,true,true);
+    installation.configurePeriodic(peers.profile,repository,peers.identity,mock(PeriodicRunRepository.class),"fetch",tenant!=null,true,true);
+    when(repository.receive(peers.proof)).thenReturn(true);
     when(repository.receive(eq(proof),eq("part-0"),anyLong())).thenReturn(true);
-    when(gateway.candidate(any(),any())).thenAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0)));
+    doAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0))).when(gateway).candidate(any(),any());
     api=new PeriodicIngress(peers,installation);
   }
 
   private void preflight(int status,Map<String,Object> claims,String... binding)throws Exception{
     api.sendFor(source,"lot-preflights",proof.body(),proof.hash(),client,MappingAuthority.PREFLIGHT,null,status,claims,binding);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"UUID","comune-Trieste","limit"})
+  void bothPreflightRoutesPreserveTheAuthenticatedTenant(String value)throws Exception{
+    configure(switch(value){
+      case "UUID" -> UUID.randomUUID().toString();
+      case "limit" -> "a".repeat(256);
+      default -> value;
+    });
+    preflight(200,Map.of(),"OWNER");
+    assertEquals(peers.proof.hash(),api.preflight());
+    verify(repository).receive(eq(proof),eq("part-0"),anyLong());
+    verify(repository).receive(peers.proof);
+  }
+
+  @Test void bothPreflightRoutesRejectMalformedOrDifferentTenants()throws Exception{
+    configure("comune-Trieste");
+    for(var p:List.of(proof,peers.proof)){
+      var id=str(p.scope(),"sourceId");
+      for(String tenant:List.of("","a b","a\tb"," leading","trailing ","a".repeat(257),"comune-trieste")){
+        ObjectNode body=p.body().deepCopy();
+        body.withObject("/scope").put("tenant",tenant);
+        api.sendFor(id,"lot-preflights",body,h(body),client,MappingAuthority.PREFLIGHT,null,tenant.equals("comune-trieste")?403:400,
+            p==proof?Map.of():Map.of("source_id",id),p==proof?new String[]{"OWNER"}:new String[0]);
+      }
+    }
+    verifyNoInteractions(repository,gateway);
+  }
+
+  @Test void authenticatedApiCollisionBlocksTheOriginalThroughTheController()throws Exception{
+    var event=obj().put("eventId",UUID.randomUUID().toString()).put("tenant",peers.tenant)
+        .put("sourceId",peers.source).put("bundleRef",str(peers.scope,"bundleRef"))
+        .put("version",UUID.randomUUID().toString()).put("sequence",1).put("effectiveAt",Instant.now().toString());
+    String id=str(event,"eventId"),route="row-model/onboarding/withdrawals",cap="ouf.ingestion.onboarding.withdrawals.write";
+    api.sendFor(peers.source,route,event,id,client,cap,null,200);
+    var other=event.deepCopy().put("sourceId",source);
+    when(repository.csvSource(peers.tenant,source)).thenReturn(true);
+    api.sendFor(source,route,other,id,client,cap,null,403,Map.of(),"OWNER");
+    api.sendFor(peers.source,route,event,id,client,cap,null,200);
+    when(repository.csvSource(peers.tenant,source)).thenReturn(false);
+    api.sendFor(source,route,other,id,client,cap,null,409);
+    api.sendFor(peers.source,route,event,id,client,cap,null,409);
   }
 
   @Test void activeSpringContextRequiresSeparateDirectoriesAndExchangeOrigin(){

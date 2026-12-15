@@ -149,6 +149,8 @@ final class LotRuntime {
   }
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
+    // Check the actual lot under its partition lock, even if polling observed its predecessor.
+    if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;

@@ -161,10 +161,19 @@ class CsvWorkersPostgresTest {
         return HANDOFF.equals(route)?ack.put("durable",true):ack.put("outcomeHash",key);
       }
     };
+    var lostActivation=new java.util.concurrent.atomic.AtomicBoolean();
     class Replica {
       final MappingInstallation installation=new MappingInstallation(owners,execution,dir.toString(),2000000,
           dir.toString(),apiDirectory(dir),"unused","",tenant,"reader-i","reader-u",
-          "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false);
+          "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false){
+        @Override void activated(CsvPublication csv){
+          super.activated(csv);
+          if(lostActivation.compareAndSet(false,true))
+            throw new org.springframework.dao.DataAccessResourceFailureException("lost",
+                new org.postgresql.util.PSQLException("read",org.postgresql.util.PSQLState.CONNECTION_FAILURE,
+                    new java.io.EOFException()));
+        }
+      };
       final MappingWorker worker;
       Replica(int step){
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
@@ -201,7 +210,18 @@ class CsvWorkersPostgresTest {
       }finally{resume.countDown();}
       pending.get();
     }
-    for(int i=1;i<=28;i++)new Replica(i).worker.poll();
+    new Replica(1).worker.poll();
+    assertTrue(lostActivation.get());
+    assertNotEquals(Optional.of(scope),reservations.nextCsv(tenant,""));
+    var key=arr().add("csv-admission").add(scope);
+    var journal=first.installation.journal;
+    var paused=journal.control(key,ObjectNode::deepCopy);
+    assertTrue(paused.path("due").asLong()>=now.getEpochSecond()+135);
+    new Replica(1).worker.poll();
+    assertEquals(paused,journal.control(key,ObjectNode::deepCopy));
+    assertTrue(journal.read(LotJournal.partition(owners.saved.required("lot"))).at("/jobs/verify").isEmpty());
+    for(int i=2;i<=28;i++)new Replica(i).worker.poll();
+    assertTrue(journal.control(key,s->s.has("done") && s.path("attempts").asInt()==3).booleanValue());
     var state=first.installation.journal.read(LotJournal.partition(owners.saved.required("lot")));
     var phase=second.installation.journal.control(arr().add("csv-request").add(scope),s->str(s,"stage"));
     assertEquals("ACTIVE",phase);

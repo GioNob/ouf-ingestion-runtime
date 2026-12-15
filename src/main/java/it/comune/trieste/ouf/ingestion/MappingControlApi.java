@@ -56,7 +56,12 @@ final class MappingControlApi {
     boolean csv=profile==MappingServiceIdentity.Profile.CSV;
     require(csv==reservations.csvSource(identity.tenant,source));
     var saved=controls.saved(owner,body);
-    if(!saved.isMissingNode())require(source.equals(str(saved,"sourceId")) && identity.tenant.equals(str(saved,"tenant")));
+    if(!saved.isMissingNode()){
+      require(identity.tenant.equals(str(saved,"tenant")));
+      String original=str(saved,"sourceId");
+      // Only a write between two API sources may record a cross-source collision.
+      if(!source.equals(original))require(!csv && !lookup && !reservations.csvSource(identity.tenant,original));
+    }
     if(csv){
       require(!periodic.contains(identity.tenant,source));
       if(!lookup || !saved.isMissingNode()){

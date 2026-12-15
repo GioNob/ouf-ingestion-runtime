@@ -183,6 +183,125 @@ class CsvDispatchTest {
     return new MappingWorker(replica(),execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
   }
 
+  private static RuntimeException database(String state){
+    return new org.springframework.dao.DataAccessResourceFailureException("fixture",new java.sql.SQLException("fixture",state));
+  }
+
+  @Test void noPublicationIsNeutralEvenAfterAReadOutage(){
+    var instance=replica();
+    var inbox=spy(instance.authority.withdrawals);
+    ReflectionTestUtils.setField(instance.authority,"withdrawals",inbox);
+    doReturn(Optional.empty()).when(inbox).publication(any());
+    var csv=reservations.csv(scope,partition);
+    doThrow(database("57P03")).doReturn(csv).when(reservations).csv(scope,partition);
+    worker(0).poll();
+    for(int second:List.of(10,11,12))
+      new MappingWorker(instance,execution,null,false,Clock.fixed(now.plusSeconds(second),ZoneOffset.UTC)).poll();
+    var waiting=admission();
+    assertEquals(1,waiting.required("attempts").asInt());
+    assertEquals(now.getEpochSecond(),waiting.required("start").asLong());
+    assertFalse(waiting.has("token") || waiting.has("stop") || waiting.has("done"));
+    assertEquals(0,heads);
+    worker(13).poll();
+    assertTrue(admission().has("done"));
+    assertEquals(2,admission().required("attempts").asInt());
+  }
+
+  @Test void staleActivationCannotStopOrRunTheSuccessorsLot(){
+    var completed=new AtomicReference<ObjectNode>();
+    var snapshot=new AtomicReference<ObjectNode>();
+    var first=new AtomicBoolean(true);
+    doAnswer(call->{
+      if(first.getAndSet(false)){
+        var id=LotJournal.partition(command().at("/request/lot"));
+        worker(1).poll();
+        assertTrue(installation.journal.read(id).at("/jobs/verify").isEmpty());
+        worker(91).poll();
+        completed.set(admission());
+        snapshot.set(installation.journal.read(id));
+        throw database("42501");
+      }
+      return null;
+    }).when(reservations).activated(any());
+    worker(0).poll();
+    assertTrue(completed.get().has("done"));
+    assertTrue(snapshot.get().at("/jobs/verify").has("receipt"));
+    assertEquals(completed.get(),admission());
+    assertEquals(snapshot.get(),installation.journal.read(LotJournal.partition(command().at("/request/lot"))));
+    assertEquals(1,posts);
+  }
+
+  @Test void activationBudgetExpiresEvenWhenDiscoveryNoLongerReturnsTheScope(){
+    doThrow(database("57P03")).when(reservations).activated(any());
+    worker(0).poll();
+    doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+    worker(RetryPolicy.SECONDS).poll();
+    worker(RetryPolicy.SECONDS+1).poll();
+    assertEquals("EXHAUSTED",str(admission(),"stop"));
+    assertTrue(installation.journal.read(LotJournal.partition(command().at("/request/lot"))).at("/jobs/verify").isEmpty());
+    verify(reservations,times(1)).activated(any());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","42501"})
+  void selectedReservationReadSharesTheAdmissionBudget(String state){
+    var csv=reservations.csv(scope,partition);
+    clearInvocations(reservations);
+    doThrow(database(state)).doReturn(csv).when(reservations).csv(scope,partition);
+    worker(0).poll();
+    var saved=admission();
+    worker(1).poll();
+    worker(2).poll();
+    verify(reservations,times(1)).csv(scope,partition);
+    assertEquals(1,saved.path("attempts").asInt());
+    assertEquals(saved,admission());
+    assertEquals(0,heads);
+    worker(10).poll();
+    if(state.equals("42501")){
+      assertEquals("INTERVENTION_REQUIRED",saved.path("stop").asText());
+      assertEquals(saved,admission());
+      verify(reservations,times(1)).csv(scope,partition);
+    }else{
+      assertTrue(saved.path("due").asLong()>=now.getEpochSecond()+5);
+      assertEquals(2,admission().path("attempts").asInt());
+      assertTrue(admission().has("done"));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","42501","lost","crash"})
+  void activeCommandAloneNeverAdmitsALot(String fault){
+    boolean committed=fault.equals("lost") || fault.equals("crash");
+    doAnswer(call->{
+      if(committed)doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+      if(fault.equals("crash"))throw new PeriodicPeers.Crash();
+      throw database(committed?"57P03":fault);
+    }).doNothing().when(reservations).activated(any());
+    if(fault.equals("crash"))assertThrows(PeriodicPeers.Crash.class,()->worker(0).poll());
+    else worker(0).poll();
+    var original=command();
+    assertEquals("ACTIVE",str(original,"stage"));
+    var id=LotJournal.partition(original.at("/request/lot"));
+    var pending=admission();
+    assertFalse(pending.has("done"));
+    worker(1).poll();
+    assertTrue(installation.journal.read(id).at("/jobs/verify").isEmpty());
+    assertEquals(pending,admission());
+    worker(fault.equals("crash")?91:10).poll();
+    assertEquals(original,command());
+    assertEquals(1,posts);
+    assertEquals(1,heads);
+    assertEquals(pending.path("start"),admission().path("start"));
+    var verify=installation.journal.read(id).at("/jobs/verify");
+    if(fault.equals("42501")){
+      assertEquals("INTERVENTION_REQUIRED",admission().path("stop").asText());
+      assertTrue(verify.isEmpty());
+      verify(reservations,times(1)).activated(any());
+    }else{
+      assertTrue(admission().has("done"));
+      assertEquals(2,admission().path("attempts").asInt());
+      assertTrue(verify.has("receipt"));
+    }
+  }
+
   @Test void swappedOriginalsOfTwoAuthorizedLotsAreRejectedLocally(@TempDir Path otherDir)throws Exception{
     var other=new CsvDispatchTest();
     other.dir=otherDir;

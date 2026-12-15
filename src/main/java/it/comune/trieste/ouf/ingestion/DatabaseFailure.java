@@ -99,8 +99,12 @@ final class DatabaseFailure {
   // Hikari copies the SQLSTATE. Only the original pgJDBC diagnosis or a
   // separately inspected transport cause can establish an outage.
   private static Fact connection(SQLException sql) {
-    if (!(sql instanceof PSQLException pg) || pg.getCause() != null) return Fact.UNKNOWN;
+    if (!(sql instanceof PSQLException pg)) return Fact.UNKNOWN;
     if (pg.getServerErrorMessage() != null) return Fact.STOP;
+    // PGStream.receiveChar() reached end of stream while reading a server response.
+    if ("08006".equals(pg.getSQLState()) && pg.getCause() instanceof java.io.EOFException)
+      return Fact.OUTAGE;
+    if (pg.getCause() != null) return Fact.UNKNOWN;
     // pgJDBC 42.7.12: Driver.ConnectThread, PgConnection, PGPooledConnection
     // and QueryExecutorImpl. Other causeless failures include TLS and credentials.
     String message = pg.getMessage();
