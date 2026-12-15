@@ -400,9 +400,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
-      var type=retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:status==401||status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION;
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-      throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,type,wait);
+      throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,credentials);
     }
     return response;
   }

@@ -266,13 +266,12 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
    if(status!=expected){
-    var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
     if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }
-    throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_GATEWAY_"+status,type,wait);
+    throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,credentials);
    }
    if((periodic || CANDIDATE.equals(scope)) && credentials!=null)PeriodicPreflight.parseObject(response.body());
    if(batch){

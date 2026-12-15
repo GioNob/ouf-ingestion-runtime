@@ -59,8 +59,8 @@ final class MappingControlApi {
     if(!saved.isMissingNode()){
       require(identity.tenant.equals(str(saved,"tenant")));
       String original=str(saved,"sourceId");
-      // Only a write between two API sources may record a cross-source collision.
-      if(!source.equals(original))require(!csv && !lookup && !reservations.csvSource(identity.tenant,original));
+      // The inbox records cross-source collisions for both writes and lookups between API sources.
+      if(!source.equals(original))require(!csv && !reservations.csvSource(identity.tenant,original));
     }
     if(csv){
       require(!periodic.contains(identity.tenant,source));

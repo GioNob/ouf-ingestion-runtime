@@ -91,14 +91,17 @@ final class MappingApi {
     int status=switch(database){
       case TRANSIENT -> 503;
       case INTERVENTION -> 500;
-      case OTHER -> failure instanceof LotRuntime.Transient
-          || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE
-          ?503:fallback;
+      case OTHER -> switch(failure){
+        case RuntimePorts.CsvOwnerFailure permanent -> 500;
+        case RuntimePorts.GatewayFailure f when f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE -> 503;
+        case LotRuntime.Transient busy -> 503;
+        default -> fallback;
+      };
     };
     var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
     if(database==DatabaseFailure.Kind.TRANSIENT)response.header("Retry-After","5");
     else if(status==503 && failure instanceof RuntimePorts.GatewayFailure f)
-      f.retryAfter().ifPresent(delay->response.header("Retry-After",Long.toString(RetryPolicy.seconds(delay))));
+      response.header("Retry-After",Long.toString(f.retryAfter().map(RetryPolicy::seconds).orElse(5L)));
     return response;
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})

@@ -49,10 +49,21 @@ public final class RuntimePorts {private RuntimePorts(){}
     }
   }
   public static class GatewayFailure extends RuntimeException {
+    static GatewayFailure http(String prefix,int status,Duration wait,LotCredentials credentials){
+      String code=prefix+status;
+      if(status==500 && credentials!=null && credentials.tenant()!=null)return new CsvOwnerFailure(code);
+      var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE
+          :wait!=null?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
+      return new GatewayFailure(code,type,wait);
+    }
     private final String safeCode;private final AdapterSpi.ErrorClass errorClass;private final Duration retryAfter;
     public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass){this(safeCode,errorClass,null);}
     public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter){super(safeCode);this.safeCode=safeCode;this.errorClass=errorClass;this.retryAfter=retryAfter;if(retryAfter!=null&&(retryAfter.isNegative()||retryAfter.isZero()))throw new IllegalArgumentException("ING_RETRY_AFTER_INVALID");}
     public String safeCode(){return safeCode;}public AdapterSpi.ErrorClass errorClass(){return errorClass;}public Optional<Duration> retryAfter(){return Optional.ofNullable(retryAfter);}
+  }
+  // Keep owner HTTP 500 distinct from local validation errors, with no automatic retry.
+  static final class CsvOwnerFailure extends GatewayFailure {
+    private CsvOwnerFailure(String code){super(code,AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   public interface ManagedObjectPort {byte[] read(String objectRef,long expectedSize,String expectedHash);}
   public interface DataLakePort {
