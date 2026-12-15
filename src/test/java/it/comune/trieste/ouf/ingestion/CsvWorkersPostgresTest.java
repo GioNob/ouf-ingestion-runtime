@@ -1,0 +1,195 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.LotRuntime.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.*;
+
+@SpringBootTest
+class CsvWorkersPostgresTest {
+  @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
+  @Autowired PeriodicReservationRepository reservations;
+  @TempDir Path dir;
+
+  static byte[] csvBytes() throws Exception {
+    try(var in=CsvWorkersPostgresTest.class.getResourceAsStream("/exchange42/lot-control.json")){
+      return str(parse(in.readAllBytes()),"csvUtf8").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+  }
+  static ObjectNode candidate(byte[] bytes){
+    var c=MappingActivation.candidate(true);
+    var b=c.withObject("/publication");
+    var nativeRuntime=b.withObject("/extractionProfile/runtime");
+    nativeRuntime.put("stagingRef","object://test/file").put("csvDelimiter",";");
+    nativeRuntime.withObject("/execution").put("maxRows",20).put("maxColumns",20).put("maxCellChars",50)
+        .put("expectedSize",bytes.length);
+    b.put("bundleId",UUID.randomUUID().toString()).remove("checksum");
+    b.put("checksum",h(b));
+    var scope=c.withObject("/mapping/scope");
+    scope.put("bundleRef",str(b,"bundleId")+":"+str(b,"bundleVersion")+":"+str(b,"checksum"));
+    var mapping=c.withObject("/mapping");
+    int configRevision=mapping.at("/model/revision").intValue()+1;
+    mapping.put("configRevision",configRevision);
+    c.withObject("/evidence").put("configRevision",configRevision);
+    c.withObject("/evidence/nativeDecision").put("configRevision",configRevision);
+    mapping.put("bundleHash",h(without(mapping,"bundleHash")));
+    c.withObject("/evidence").set("bundleHash",mapping.required("bundleHash"));
+    return c;
+  }
+
+  @Test void checkedPublicationTwoWorkersAndLostReceipts() throws Exception {
+    var bytes=csvBytes();
+    var c=candidate(bytes);
+    var mapping=c.withObject("/mapping");
+    var scope=mapping.withObject("/scope");
+    String tenant=str(scope,"tenant");
+    var now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
+    var template=MappingExchange.grant(c,now.plusSeconds(3600).toString()).put("gatewayCertificateSha256",h(scope));
+    for(var stream:template.required("events"))((ObjectNode)stream.get(0)).put("effectiveAt",now.minusSeconds(1).toString());
+    var proof=PeriodicPreflight.of(without(template,"events"));
+    var identity=new MappingServiceIdentity(null,"owner","other",h(scope),tenant);
+    String partition="csv-test";
+    var base=CsvGrantVectors.head(scope,partition);
+    var udp=UUID.randomUUID().toString();
+    var entered=new CountDownLatch(1);
+    var resume=new CountDownLatch(1);
+    class Owners extends MappingActivation.Gateway {
+      JsonNode saved;
+      int requests;
+      Owners(){super(c,str(scope,"tenant"));}
+      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability){
+        String ref=java.net.URLEncoder.encode(str(scope,"bundleRef"),java.nio.charset.StandardCharsets.UTF_8);
+        String decision="/ingestion-decision?scopeHash="+h(scope).substring(7);
+        String internal="/api/internal/v1/";
+        String runtime="/api/onboarding/v1/runtime/publications/";
+        var routes=Map.of(
+            internal+"onboarding"+decision,"ouf.onboarding.ingestion-decision.read",
+            internal+"authorization"+decision,"ouf.authorization.ingestion-decision.read",
+            internal+"onboarding/mapping-evidence/resolve?bundleRef="+ref,MappingAuthority.EVIDENCE,
+            internal+"onboarding/mapping-bundles/resolve?bundleRef="+ref,READ,
+            runtime+str(scope,"sourceId")+"/active",READ,runtime+"resolve?bundleRef="+ref,READ);
+        assertEquals(routes.get(path),capability);
+        assertTrue(grant!=null);
+        return super.mappingDocument(path,credentials,capability);
+      }
+      @Override JsonNode lotHead(JsonNode s,String key,LotCredentials credentials){
+        assertEquals(scope,s);assertEquals(partition,key);return base;
+      }
+      @Override JsonNode grant(JsonNode request,LotCredentials credentials){
+        assertEquals(base,request.required("base"));
+        assertEquals(active.required("publicationId"),request.required("publicationId"));
+        var lot=request.required("lot");
+        assertEquals(8,lot.size());assertEquals(scope,lot.required("scope"));
+        assertEquals(mapping.at("/model/revision"),lot.required("revision"));
+        assertNotEquals(mapping.required("configRevision"),lot.required("revision"));
+        assertNotEquals(lot.required("lotId"),lot.required("ingestionRunId"));
+        if(++requests==1){
+          saved=request.deepCopy();
+          entered.countDown();
+          try{assertTrue(resume.await(15,TimeUnit.SECONDS));}catch(InterruptedException e){throw new AssertionError(e);}
+          throw new LotRuntime.Transient(null);
+        }
+        assertEquals(saved,request);
+        grant=template.deepCopy();
+        return CsvGrantVectors.response((ObjectNode)grant,request,CsvGrantVectors.file(evidence.required("model"),mapping),udp);
+      }
+    }
+    var owners=new Owners();
+    template.withObject("/events/ONBOARDING/0").set("eventId",owners.active.required("publicationId"));
+    var raw=new HashMap<String,String>();
+    var sent=new HashMap<String,JsonNode>();
+    var execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
+      @Override byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String capability){
+        assertEquals("ouf.object-storage.content.read",capability);
+        verifyCsv(bytes,bytes.length,str(owners.grant.required("fileProof"),"fileHash"));
+        return bytes;
+      }
+      @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] data,String key,LotCredentials creds,String cap){
+        assertEquals("datalake.write",cap);assertEquals("raw:"+object.substring(7),key);
+        var previous=raw.putIfAbsent(key,digest(data));
+        if(previous==null)throw new LotRuntime.Transient(null);
+        assertEquals(previous,digest(data));
+        return obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(data)).put("contentHash",previous)
+            .put("typeCode",type).put("durable",true).put("state","VERIFIED");
+      }
+      @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials credentials,String hash){
+        if(HANDOFF.equals(route)){
+          assertEquals(4,doc.size());assertEquals(digest(bytes),hash);
+          assertEquals("handoff:"+str(doc.required("item"),"sourceObjectId").substring(7),key);
+          CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",doc);
+          CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",doc.required("payload"));
+        }else{
+          assertTrue(Set.of(UDP,ONBOARDING).contains(route));assertNull(hash);
+          CONTRACTS.validate("/ondata2/ouf.lot-outcome.v1.schema.json",doc);
+          assertEquals(h(without(doc,"outcomeHash")),key);
+        }
+        var previous=sent.putIfAbsent(route+key,doc.deepCopy());
+        if(previous==null)throw new LotRuntime.Transient(null);
+        assertEquals(previous,doc);
+        var ack=obj().put("duplicate",true).put("receiptRef",UUID.randomUUID().toString());
+        return HANDOFF.equals(route)?ack.put("durable",true):ack.put("outcomeHash",key);
+      }
+    };
+    class Replica {
+      final MappingInstallation installation=new MappingInstallation(owners,execution,dir.toString(),2000000,
+          dir.toString(),dir.toString(),"unused","",tenant,"reader-i","reader-u",
+          "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false);
+      final MappingWorker worker;
+      Replica(int step){
+        installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
+        installation.configureCsv(partition);
+        worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(120L*step),ZoneOffset.UTC));
+      }
+    }
+    var first=new Replica(0);
+    var second=new Replica(0);
+    assertTrue(first.installation.receive(proof));
+    assertTrue(second.installation.receive(proof));
+    assertTrue(reservations.reserved(tenant,str(scope,"sourceId"),proof.checksum()));
+    var altered=c.deepCopy();
+    altered.withObject("/publication").put("environment","changed");
+    assertThrows(RuntimeException.class,()->first.installation.compatibility(altered,proof.body()));
+    var local=second.installation.compatibility(c,proof.body());
+    owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
+        .put("consumer","UDP").put("attestationRef",udp));
+    first.worker.poll();
+    assertEquals(0,owners.requests);
+    MappingExchange.project(first.installation.authority,template,owners.evidence);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var pending=pool.submit(first.worker::poll);
+      try{
+        assertTrue(entered.await(15,TimeUnit.SECONDS));
+        second.worker.poll();
+        assertEquals(1,owners.requests);
+      }finally{resume.countDown();}
+      pending.get();
+    }
+    for(int i=1;i<=28;i++)new Replica(i).worker.poll();
+    var state=first.installation.journal.read(LotJournal.partition(owners.saved.required("lot")));
+    var phase=second.installation.journal.control(arr().add("csv-request").add(scope),s->str(s,"stage"));
+    assertEquals("ACTIVE",phase);
+    assertTrue(state.path("finished").asBoolean());
+    assertEquals(2,owners.requests);assertEquals(2,raw.size());assertEquals(4,sent.size());
+    assertEquals(2,state.at("/jobs/item-0/attempts").asInt());
+    assertEquals(2,state.at("/jobs/udp/attempts").asInt());
+    assertEquals(2,state.at("/jobs/onboarding/attempts").asInt());
+    assertEquals(sent.get(UDP+state.at("/outcome/outcomeHash").asText()),state.required("outcome"));
+    assertEquals(sent.get(ONBOARDING+state.at("/outcome/outcomeHash").asText()),state.required("outcome"));
+    assertFalse(state.has("checkpoint"));assertFalse(state.has("periodic"));
+    var collision=PeriodicPreflight.of(((ObjectNode)proof.body().deepCopy()).put("generation","other"));
+    assertFalse(second.installation.receive(collision));
+    assertThrows(RuntimeException.class,()->first.installation.csv(scope));
+  }
+}

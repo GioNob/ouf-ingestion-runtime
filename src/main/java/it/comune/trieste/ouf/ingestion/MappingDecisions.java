@@ -59,7 +59,7 @@ final class MappingDecisions {
       require(!at.isAfter(clock.instant()) && clock.instant().isBefore(until)
           && !until.isAfter(at.plusSeconds(86400)) && !Instant.parse(str(grant,"expiresAt")).isAfter(until));
       var events=grant.required("events").required(owner);
-      if(grant.has("dueAt"))require(str(grant,"expiresAt").equals(str(answer,"expiresAt"))
+      if(grant.has("base"))require(str(grant,"expiresAt").equals(str(answer,"expiresAt"))
           && str(events.required(events.size()-1),"effectiveAt").equals(str(answer,"effectiveAt")));
       require(seq==events.size() && version==LotFeed.position(events.required(events.size()-1).required("version"))
           && at.equals(Instant.parse(str(events.required(events.size()-1),"effectiveAt")))

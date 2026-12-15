@@ -568,14 +568,14 @@ class PeriodicAssentTest {
       public void verifyJournal(JsonNode state,PeriodicGeneration assigned){assigned.bind(state,activation);}
       public void authorize(JsonNode l,String capability){check(l.equals(nativeLot));}
       public MappingPlan verify(JsonNode l){return plan("attesa");}
-      public Page read(JsonNode l,MappingPlan plan,String cursor){
+      public Page read(JsonNode l,MappingPlan plan,String cursor,Dispatch dispatch){
         var pos=MappingExchange.position(plan,l);
         pos.withObject("/snapshot").put("snapshotId","empty");
         return new Page(List.of(),null,true,pos);
       }
-      public LotHandoff.Native metadata(JsonNode l,int i,ObjectNode row,JsonNode c){throw new AssertionError();}
+      public LotHandoff.Native metadata(JsonNode l,int i,ObjectNode row,JsonNode c,Dispatch dispatch){throw new AssertionError();}
       public LotQuality.Evidence evidence(JsonNode l){return new LotQuality.Evidence("a","b","c","d","e");}
-      public JsonNode send(String route,JsonNode doc,String id,String file){
+      public JsonNode send(String route,JsonNode doc,String id,String file,Dispatch dispatch){
         check(Set.of(UDP,ONBOARDING).contains(route) && id.equals(str(doc,"outcomeHash")));
         var previous=effects.putIfAbsent(route,doc);
         if(previous==null)throw new Transient(Duration.ofHours(2));

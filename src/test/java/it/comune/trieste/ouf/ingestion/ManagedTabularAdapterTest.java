@@ -9,6 +9,99 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
 
 class ManagedTabularAdapterTest {
+  // Captured with ManagedTabularAdapter and ManagedIdentity from 0437dec, sourceId "source".
+  private static final String PLAIN="managed:239a05a0c88e625fcdd6e4a1a636e437657645fa95b1d1f37fc041fd02dd6e6f";
+  private static final String PADDED="managed:c0079eb9497eb0ccb0d263a6947055e33762de7aa01f841ff6fc138deaab3c5c";
+
+  @Test void historicalUnicodeIdentityMatchesHead(){
+    historicalRows("\u00a0A\u0085,Alpha\n",List.of("id"),List.of(PADDED));
+    historicalRows("\u00a0\u0085,Alpha\n",List.of("id"),
+        List.of("managed:63a4b74d3d25fd4c937fa6d7502abc81a01e93ace63e92c7a26e4dc7229f9205"));
+  }
+
+  @Test void historicalUnicodePairStaysDistinctAcrossRestart(){
+    historicalRows("A,Alpha\n\u00a0A\u0085,Again\n",List.of("id"),List.of(PLAIN,PADDED));
+  }
+
+  @Test void historicalBlankAndShortRowsMatchHead(){
+    historicalRows("A,Alpha\n\nB\n",List.of(),List.of(
+        "managed:3d62ea35d354e7179d7b1822bdf22d38754028616630d4bc9c4008aec9f43a23",
+        "managed:99a25bc503f420baf963ba91dd9fbe1349f797f4acddeff8ac9c84e6522e972a",
+        "managed:d3883815839360a68222d66cca0bd59ed7ec85f5567eb4469e127de65698aa09"));
+    historicalRows("A,Alpha\nB\n",List.of("id"),List.of(PLAIN,
+        "managed:0ed0c66456a44a3eb95d7b3e4a56b3a25b3a6cbbcecb4a7d0064278f1f9b22f5"));
+  }
+
+  private void historicalRows(String data,List<String> keys,List<String> expected){
+    byte[] bytes=("id,name\n"+data).getBytes(StandardCharsets.UTF_8);
+    var b=historicalBundle(bytes,keys);
+    AdapterSpi.Checkpoint checkpoint=null;
+    for(int offset=0;offset<=expected.size();offset++){
+      try(var rows=adapter(bytes).open(b,checkpoint)){
+        for(int i=offset;i<expected.size();i++){
+          var row=rows.next().orElseThrow();
+          assertThat(row.ordinal()).isEqualTo(i+1);
+          assertThat(row.sourceObjectId()).isEqualTo(expected.get(i));
+          if(i==offset)checkpoint=rows.checkpoint();
+        }
+        assertThat(rows.next()).isEmpty();
+      }
+    }
+  }
+
+  @Test void historicalErrorsMatchHeadEvenOnResume(){
+    for(String last:List.of(""," ,Beta"," A ,Beta","B,Beta,Extra")){
+      byte[] bytes=("id,name\nA,Alpha\n"+last+"\n").getBytes(StandardCharsets.UTF_8);
+      var b=historicalBundle(bytes,List.of("id"));
+      String code=switch(last){
+        case " A ,Beta" -> "ING_MANAGED_DUPLICATE_IDENTITY";
+        case "B,Beta,Extra" -> "ING_MANAGED_TOO_MANY_COLUMNS";
+        default -> "ING_MANAGED_IDENTITY_MISSING";
+      };
+      for(int offset:List.of(0,1)){
+        assertThatThrownBy(()->adapter(bytes).open(b,new AdapterSpi.Checkpoint(Map.of("ordinal",offset))))
+            .isInstanceOfSatisfying(AdapterSpi.AdapterException.class,error->{
+              assertThat(error.errorClass()).isEqualTo(AdapterSpi.ErrorClass.DATA);
+              assertThat(error.code()).isEqualTo(code);
+              assertThat(error.getMessage()).isEqualTo(code.equals("ING_MANAGED_IDENTITY_MISSING")
+                  ?"Configured identity field is missing":code);
+            });
+      }
+    }
+  }
+
+  private ExecutionBundle historicalBundle(byte[] bytes,List<String> keys){
+    var b=bundle("INTERNAL_MANAGED_CSV",bytes,Map.of("identityFields",keys));
+    return new ExecutionBundle("bundle","1",sha(bytes),"source",b.acquisitionMode(),"object:1",b.configuration());
+  }
+
+  @Test void v2SingleColumnKeepsQuotedEmptyAndSpaceAcrossRestart(){
+    var bytes="id\r\n\r\nA\n\n\"\"\r\n \r\n\n".getBytes(StandardCharsets.UTF_8);
+    var b=bundle("INTERNAL_MANAGED_CSV",bytes,Map.of("maxRows",3));
+    AdapterSpi.Checkpoint checkpoint=null;
+    for(String expected:List.of("A",""," ")){
+      var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->bytes);
+      try(var rows=adapter.open(b,checkpoint)){
+        var row=rows.next().orElseThrow();
+        assertThat(row.payload()).containsEntry("id",expected);
+        checkpoint=rows.checkpoint();
+        assertThat(checkpoint.value()).containsEntry("ordinal",(int)row.ordinal());
+        if(expected.equals(" "))assertThat(rows.next()).isEmpty();
+      }
+    }
+    assertThat(checkpoint.value()).containsEntry("ordinal",3);
+  }
+
+  @Test void v2TrimsOnlyTheIdentity(){
+    var bytes="id,name\n\u00a0A\u0085,Alpha\n".getBytes(StandardCharsets.UTF_8);
+    var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->bytes);
+    try(var rows=adapter.open(historicalBundle(bytes,List.of("id")),null)){
+      var row=rows.next().orElseThrow();
+      assertThat(row.sourceObjectId()).isEqualTo(PLAIN);
+      assertThat(row.payload()).containsEntry("id","\u00a0A\u0085");
+    }
+  }
+
   @Test void csvMakesExactlyOneObjectPerRowAndResumesAfterCheckpoint() throws Exception {
     byte[] bytes="id,name\nA,Alpha\nB,Beta\n".getBytes(StandardCharsets.UTF_8);
     ManagedTabularAdapter adapter=adapter(bytes);

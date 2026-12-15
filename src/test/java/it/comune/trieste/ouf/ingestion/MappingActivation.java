@@ -10,7 +10,7 @@ import java.util.UUID;
 
 /** Exercise both installation entry points without a transport, tokens or source reads. */
 final class MappingActivation {
-  private static ObjectNode candidate(boolean csv){
+  static ObjectNode candidate(boolean csv){
     var c=MappingExchange.candidate(csv?"liste":"attesa");
     var b=c.withObject("/publication");
     var mapping=c.withObject("/mapping");
@@ -55,10 +55,13 @@ final class MappingActivation {
     return c;
   }
 
-  private static final class Gateway extends PublicationGatewayClient {
+  static class Gateway extends PublicationGatewayClient {
     final ObjectNode evidence,mapping,active,resolved;
     Gateway(ObjectNode c,String tenant){
-      super(JSON,"https://test.invalid","unused",tenant,(request,handler)->{throw new AssertionError();});
+      this(c,tenant,(request,handler)->{throw new AssertionError();});
+    }
+    Gateway(ObjectNode c,String tenant,Transport transport){
+      super(JSON,"https://test.invalid","unused",tenant,transport);
       evidence=c.withObject("/evidence").deepCopy();
       mapping=c.withObject("/mapping").deepCopy();
       var b=c.required("publication");
@@ -189,6 +192,18 @@ final class MappingActivation {
     var restarted=new MappingInstallation(gateway,null,dir.toString(),2000000,dir.toString(),
         dir.toString(),"unused",checksum,tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",true);
     check(restarted.verify(lot).execution.equals(plan.execution));
+    if(csv){
+      // Even a well-formed proof with a fresh journal checksum must still match H(CHECK).
+      var assetKey=arr().add("csv-asset").add(h(c));
+      restarted.journal.control(assetKey,state->{
+        var hashes=state.withArray("/asset/rowHashes");
+        hashes.add(hashes.remove(0));
+        return null;
+      });
+      denied(()->restarted.verify(lot),"ING_MAPPING_BUNDLE_INVALID");
+      restarted.journal.control(assetKey,state->state.set("asset",c.required("asset")));
+      check(restarted.verify(lot).execution.equals(plan.execution));
+    }
     // Even two consistent runtime reads cannot replace the first installation on replay.
     gateway.active.put("publicationId",other);
     gateway.resolved.put("publicationId",other);

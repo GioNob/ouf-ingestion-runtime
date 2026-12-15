@@ -32,7 +32,7 @@ final class MappingInput {
       require(offset>=0 && offset<=count && str(plan.source.path("observed"),"fileHash").equals(config.get("expectedHash")));
       position.put("firstOrdinal",offset);
       position.set("fileProof",MappingInstallation.fileProof(plan,grant));
-      var adapter=new ManagedTabularAdapter((ref,size,hash)->gateway.lotCsv(bundle,credentials,sourceScope));
+      var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->gateway.lotCsv(bundle,credentials,sourceScope));
       try(var rows=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset)))){
         while(records.size()<512 && offset<count){
           var record=rows.next().orElseThrow();
@@ -40,11 +40,11 @@ final class MappingInput {
           var selected=obj();
           for(String field:fields){
             require(record.payload().containsKey(field));
-            selected.set(field,JSON.valueToTree(record.payload().get(field)));
+            var value=record.payload().get(field);
+            if("".equals(value))selected.putNull(field);
+            else selected.set(field,JSON.valueToTree(value));
           }
-          boolean stable=config.get("identityFields") instanceof List<?> keys && !keys.isEmpty();
-          records.add(new LotRuntime.Input(canonical(selected),str(plan.source,"schemaHash"),true,changes,
-              stable?record.sourceObjectId():null));
+          records.add(new LotRuntime.Input(canonical(selected),str(plan.source,"schemaHash"),true,changes));
         }
         if(offset==count)require(rows.next().isEmpty());
       }

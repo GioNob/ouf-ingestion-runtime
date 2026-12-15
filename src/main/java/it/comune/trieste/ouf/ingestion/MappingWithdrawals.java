@@ -111,13 +111,36 @@ final class MappingWithdrawals {
     return reply;
   }
   void check(JsonNode scope,long expected){check(scope,expected,null);}
+  // The first PUBLISH triggers preparation. Reader consent is required at projection.
+  Optional<UUID> publication(CsvPublication csv){
+    var scope=csv.proof().scope();
+    return store.inbox(root->{
+      UUID publication=null;
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+        for(var event:root.path(owner)){
+          if(!event.has("producer") || !source(event).equals(source(scope))
+              || !event.required("bundleRef").equals(scope.required("bundleRef"))
+              || !reader.equals(readerOf(event)))continue;
+          require(event.path("allowed").booleanValue()
+              && event.required("configRevision").equals(csv.binding().required("configRevision"))
+              && event.required("version").equals(csv.binding().at("/fileProof/onboardingVersionId")));
+          if(event.required("sequence").asLong()!=1)continue;
+          if("ONBOARDING".equals(owner))publication=PeriodicAssent.id(event,"eventId");
+        }
+      }
+      return Optional.ofNullable(publication);
+    });
+  }
   void check(JsonNode scope,long expected,JsonNode grant){
-    check(scope,expected,grant,()->{});
+    check(scope,expected,grant,grant!=null && grant.has("base"),()->{});
+  }
+  void fencedPreflight(JsonNode scope,long expected,Runnable submit){
+    check(scope,expected,null,true,submit);
   }
   void fenced(JsonNode grant,Runnable commit){
-    check(grant.required("scope"),LotFeed.position(grant.required("withdrawalSequence")),grant,commit);
+    check(grant.required("scope"),LotFeed.position(grant.required("withdrawalSequence")),grant,grant.has("base"),commit);
   }
-  private void check(JsonNode scope,long expected,JsonNode grant,Runnable commit){
+  private void check(JsonNode scope,long expected,JsonNode grant,boolean exactHead,Runnable commit){
     String src=source(scope),bundle=str(scope,"bundleRef");
     require(tenant.equals(str(scope,"tenant")));
     store.inbox(root->{
@@ -152,8 +175,10 @@ final class MappingWithdrawals {
       require(counts.equals(heads));
       require(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
       for(var stream:streams.values())require(stream.lastKey()==stream.size());
+      if(exactHead)require(withdrawals.size()==expected);
       if(grant!=null){
-        if(grant.has("dueAt"))require(withdrawals.size()==expected);
+        if(grant.has("base") && grant.has("fileProof") && !streams.containsKey("AUTHORIZATION"))
+          throw new LotRuntime.Transient(null);
         project(grant,streams);
       }
       commit.run();

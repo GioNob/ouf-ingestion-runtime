@@ -14,11 +14,7 @@ final class LotRuntime {
   static final String ONBOARDING="/api/internal/v1/onboarding/lot-outcomes";
   static final String FEED="/api/internal/v1/handoff-outcomes";
   static final String UDP_WRITE="ouf.udp.lot-outcome.write", ONBOARDING_WRITE="ouf.onboarding.lot-outcome.write";
-  record Input(byte[] original, String schemaHash, boolean baseVerified, Map<String,String> listChanges,String stableId) {
-    Input(byte[] original,String schemaHash,boolean baseVerified,Map<String,String> listChanges){
-      this(original,schemaHash,baseVerified,listChanges,null);
-    }
-  }
+  record Input(byte[] original, String schemaHash, boolean baseVerified, Map<String,String> listChanges) {}
   record Page(List<Input> records,String next,boolean closed,JsonNode position){
     Page(List<Input> records,String next,boolean closed){this(records,next,closed,obj());}
   }
@@ -26,14 +22,19 @@ final class LotRuntime {
   @FunctionalInterface interface HumanGrant {
     void verify(JsonNode lot,String operation,Renewal renewal);
   }
+  /** Synchronous entry into sendAsync only. Never wait for the response inside the fence. */
+  @FunctionalInterface interface Dispatch {
+    Dispatch DIRECT=Runnable::run;
+    void start(Runnable submit);
+  }
   /** Only authenticated installation adapters may implement this interface. No ambient defaults. */
   interface Owner {
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
-    Page read(JsonNode lot,MappingPlan plan,String after);
-    LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution);
+    Page read(JsonNode lot,MappingPlan plan,String after,Dispatch dispatch);
+    LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,Dispatch dispatch);
     LotQuality.Evidence evidence(JsonNode lot);
-    JsonNode send(String route,JsonNode document,String key,String fileHash);
+    JsonNode send(String route,JsonNode document,String key,String fileHash,Dispatch dispatch);
     JsonNode outcomes(JsonNode lot,String after);
     JsonNode conclusions(JsonNode lot,String id);
     default void verifyJournal(JsonNode state,PeriodicGeneration assigned){require(assigned==null);}
@@ -59,21 +60,26 @@ final class LotRuntime {
     require(enabled);
     CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
     owner.authorize(lot,READ);
-    activateAuthorized(lot,null,()->{});
+    activateAuthorized(lot,null,null,()->{});
   }
   void activatePeriodic(JsonNode grant,Runnable consume){
-    activateAuthorized(grant.required("lot"),grant,consume);
+    activateAuthorized(grant.required("lot"),grant,null,consume);
   }
-  private void activateAuthorized(JsonNode lot,JsonNode grant,Runnable consume){
-    boolean periodic=grant!=null;
+  void activateCsv(CsvPublication csv,JsonNode grant,Runnable consume){
+    activateAuthorized(grant.required("lot"),grant,csv,consume);
+  }
+  private void activateAuthorized(JsonNode lot,JsonNode grant,CsvPublication csv,Runnable consume){
+    boolean periodic=grant!=null && csv==null;
     require(enabled && (!periodic || vertical));
     String id=LotJournal.partition(lot);
     store.update(id,s->{
       if(s.path("lot").equals(lot)){
         require(periodic==s.path("periodic").booleanValue());
+        if(csv!=null)require(h(grant).equals(str(s,"csvGrantHash")));
         if(periodic)PeriodicGeneration.journal(s).bind(s,grant);
         return null;
       }
+      if(csv!=null)csv.predecessor(grant,s);
       var assigned=periodic?PeriodicGeneration.next(grant,s):null;
       store.requireUnused(lot);
       if(s.has("lot")){
@@ -88,6 +94,7 @@ final class LotRuntime {
       else require(lot.path("sequenceNo").longValue()==1);
       consume.run();
       s.set("lot",lot.deepCopy());
+      if(csv!=null)s.put("csvGrantHash",h(grant));
       if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
           .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       s.putObject("jobs").putObject("verify");
@@ -130,15 +137,31 @@ final class LotRuntime {
   }
   private record Claim(String name,String token,long tokenExpiry,long deadline,ObjectNode snapshot){}
   private long now(){return clock.instant().getEpochSecond();}
+  private static boolean outcomeDelivered(JsonNode jobs){
+    return jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt");
+  }
+  static boolean closingCsv(JsonNode state){
+    var jobs=state.required("jobs");
+    if(!jobs.path("recheck").has("token") || !"COMPLETE".equals(state.at("/outcome/status").textValue())
+        || !outcomeDelivered(jobs))return false;
+    for(int i=0;i<state.required("handoffs").size();i++)if(!jobs.path("item-"+i).has("receipt"))return false;
+    return true;
+  }
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
-    // Close and measure before draining a long handoff backlog. No dependency on ACK or visibility.
     var order=new ArrayList<String>();
-    for(String name:List.of("verify","read","prepare","measure","udp","onboarding","feed","checkpoint"))if(jobs.has(name))order.add(name);
-    jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
+    // A saved CSV receipt survives a crash or a veto. Only its pending authority
+    // check may run until the next step is admitted, including final closure.
+    if(jobs.has("recheck"))order.add("recheck");
+    else {
+      for(String name:List.of("verify","read","prepare","measure","udp","onboarding","feed","checkpoint"))if(jobs.has(name))order.add(name);
+      // CSV items exist from RAW preparation, even while measurement or delivery is paused.
+      if(!s.has("csvGrantHash") || s.has("outcome") && outcomeDelivered(jobs))
+        jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
+    }
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
       if(job.has("receipt") || job.has("stop"))continue;
@@ -163,6 +186,7 @@ final class LotRuntime {
     return !s.has("revoked") && !s.path("jobs").path(c.name).has("stop") && c.token.equals(s.path("jobs").path(c.name).path("token").asText());
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
+  private interface Receipt extends Commit {}
   boolean tick(String id){
     return tick(id,null,null);
   }
@@ -191,6 +215,13 @@ final class LotRuntime {
       require(periodic || !state.has("grantHash") && !state.has("snapshotGeneration")
           && !state.has("scopeId") && !state.has("basePage"));
       var assigned=periodic?PeriodicGeneration.journal(state):null;
+      if(state.has("csvGrantHash") && state.has("outcome")){
+        var outcome=state.required("outcome");
+        require(state.path("closed").booleanValue() && state.at("/jobs/read").has("receipt")
+            && state.at("/jobs/prepare").has("receipt") && outcome.required("lot").equals(state.required("lot"))
+            && outcome.required("outcomeHash").equals(state.at("/jobs/measure/receipt"))
+            && h(without(outcome,"outcomeHash")).equals(str(outcome,"outcomeHash")));
+      }
       if(verify==null)owner.verifyJournal(state,assigned);
       checkingJournal=false;
       if(verify!=null){
@@ -206,8 +237,10 @@ final class LotRuntime {
         };
       }else{
         result=perform(c);
-        if(now()>=c.tokenExpiry)throw new Transient(null);
-        owner.authorize(c.snapshot.required("lot"),READ);
+        if(!(result instanceof Receipt && state.has("csvGrantHash"))){
+          if(now()>=c.tokenExpiry)throw new Transient(null);
+          owner.authorize(state.required("lot"),READ);
+        }
       }
     }
     catch(RuntimeException failure){error=failure;}
@@ -215,6 +248,17 @@ final class LotRuntime {
     final RuntimeException failure=error;
     final boolean invalidJournal=checkingJournal;
     store.update(id,s->{
+      if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
+        // Record the acknowledged effect even if revoked in flight. A replaced
+        // token cannot write, and this transition never advances the prefix.
+        var jobs=s.withObject("/jobs");
+        var job=(ObjectNode)jobs.get(c.name);
+        if(job==null || !c.token.equals(job.path("token").textValue()) || job.has("stop"))return null;
+        job.remove("token");
+        commit.apply(s,job);
+        jobs.putObject("recheck").put("after",c.name).put("start",now());
+        return null;
+      }
       if(!current(s,c))return null;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       job.remove("token");
@@ -226,16 +270,20 @@ final class LotRuntime {
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
       if(job.has("receipt"))job.remove("reconciling");
-      if(!s.has("reconciliationRequired"))advance(s);
+      if(!s.has("reconciliationRequired") && !s.path("jobs").has("recheck"))advance(s);
       return null;
     });
     return true;
   }
   private static void pause(Claim c,ObjectNode job,RuntimeException failure,long at){
     boolean periodic=c.snapshot.path("periodic").booleanValue();
-    boolean sql=periodic && failure!=null && PeriodicRunRepository.transientSql(failure);
+    boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && PeriodicRunRepository.transientSql(failure);
     if(failure!=null && !(failure instanceof Transient) && !sql){
       job.put("stop","INTERVENTION_REQUIRED");
+      if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
+          && failure instanceof AdapterSpi.AdapterException error && error.errorLine()>0
+          && Set.of("ING_MANAGED_CSV_SHORT_ROW","ING_MANAGED_TOO_MANY_COLUMNS").contains(error.code()))
+        job.put("errorCode",error.code()).put("errorLine",error.errorLine());
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
@@ -252,6 +300,25 @@ final class LotRuntime {
         && plan.bundle.required("scope").equals(lot.required("scope"))
         && plan.bundle.at("/model/revision").equals(lot.required("revision")));
   }
+  // Owner checks can span a withdrawal or a lease takeover. Do not start a new
+  // CSV effect with the snapshot taken before those checks.
+  private Dispatch csvFence(Claim claim){
+    if(claim.snapshot.path("vertical").booleanValue())return Dispatch.DIRECT;
+    var lot=claim.snapshot.required("lot");
+    var id=LotJournal.partition(lot);
+    checkCsvClaim(claim,lot,store.read(id));
+    return submit->store.update(id,live->{
+      checkCsvClaim(claim,lot,live);
+      submit.run();
+      return null;
+    });
+  }
+  private void checkCsvClaim(Claim claim,JsonNode lot,ObjectNode live){
+    long at=now();
+    if(!lot.equals(live.path("lot")) || !current(live,claim) || live.has("reconciliationRequired")
+        || live.has("finished") || at>=claim.tokenExpiry || at>=live.path("jobs").path(claim.name).path("due").asLong())
+      throw new Transient(null);
+  }
   private Commit perform(Claim c){
     var s=c.snapshot;
     var lot=s.required("lot");
@@ -266,6 +333,10 @@ final class LotRuntime {
       }else owner.lease(lot);
     }
     switch(name){
+      case "recheck" -> {
+        require(s.has("csvGrantHash"));
+        return (state,job)->state.withObject("/jobs").remove("recheck");
+      }
       case "verify","read" -> {
         owner.authorize(lot,READ);
         var plan=owner.verify(lot);
@@ -286,9 +357,9 @@ final class LotRuntime {
           };
         }
         require(plan.bundle.equals(s.path("bundle")));
-        return acquire(s,lot,plan);
+        return acquire(s,lot,plan,csvFence(c));
       }
-      case "prepare" -> {return prepare(s,lot);}
+      case "prepare" -> {return prepare(c,lot);}
       case "measure" -> {
         owner.authorize(lot,READ);
         require(s.path("closed").asBoolean());
@@ -308,10 +379,10 @@ final class LotRuntime {
         boolean udp=name.equals("udp");
         owner.authorize(lot,udp?UDP_WRITE:ONBOARDING_WRITE);
         var out=s.required("outcome");
-        var ack=owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null);
+        var ack=owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c));
         require(ack.size()==3 && ack.path("duplicate").isBoolean() && str(ack,"outcomeHash").equals(str(out,"outcomeHash")));
         String receipt=str(ack,"receiptRef");
-        return (state,job)->job.put("receipt",receipt);
+        return (Receipt)(state,job)->job.put("receipt",receipt);
       }
       case "checkpoint" -> {
         owner.authorize(lot,WRITE);
@@ -359,14 +430,16 @@ final class LotRuntime {
           var proof=s.required("pages").required(row.required("page").intValue()).at("/position/fileProof");
           fileHash=str(item,"fileHash");
           String technical=LotHandoff.key(lot,proof.required("unitProfileRef"),message.at("/payload/lotOccurrence"));
-          require(fileHash.equals(str(proof,"fileHash")) && proof.equals(s.required("fileProof"))
+          require(technical.equals(str(message.required("item"),"sourceObjectId"))
+              && technical.equals(str(message.at("/payload/sourceIdentity"),"sourceObjectId"))
+              && fileHash.equals(str(proof,"fileHash")) && proof.equals(s.required("fileProof"))
               && ("handoff:"+technical.substring(7)).equals(str(item,"key")));
         }
-        var ack=owner.send(HANDOFF,message,str(item,"key"),fileHash);
+        var ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
         require(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue());
         String receipt=str(ack,"receiptRef");
         long acknowledged=clock.millis();
-        return (state,job)->job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
+        return (Receipt)(state,job)->job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
       }
     }
   }
@@ -380,11 +453,11 @@ final class LotRuntime {
     require(actual.equals(str(row,"rawHash")) && str(payload,"rawObjectRef").equals(LotSource.verifiedRaw(receipt,
         str(payload.required("sourceIdentity"),"typeCode"),str(row,"rawHash"))));
   }
-  private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan){
+  private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
-    var page=owner.read(lot,plan,from);
+    var page=owner.read(lot,plan,from,dispatch);
     if(s.path("periodic").booleanValue()){
       var assigned=PeriodicGeneration.saved(s);
       assigned.header(page.position.required("snapshot"));
@@ -402,7 +475,6 @@ final class LotRuntime {
       var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
           ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"))
           :LotCells.blocked("INCOMPATIBLE_DRIFT");
-      if(plan.csv && input.stableId!=null && !row.has("block"))row.put("stableId",input.stableId);
       int ordinal=start+rows.size();
       row.put("ordinal",ordinal).put("page",number).put("offset",rows.size());
       row.put("traceId",h(arr().add(lot).add(ordinal)));
@@ -429,7 +501,8 @@ final class LotRuntime {
   }
 
   // No external RAW write before the authorized input, ordinal and identity have been frozen.
-  private Commit prepare(ObjectNode s,JsonNode lot){
+  private Commit prepare(Claim claim,JsonNode lot){
+    var s=claim.snapshot;
     var job=s.at("/jobs/prepare");
     int i=job.path("row").intValue(),k=job.path("contribution").intValue();
     var pages=s.required("pages");
@@ -460,12 +533,12 @@ final class LotRuntime {
       require(base==owner.basePage(lot));
       work.put("basePage",base);
     }
-    var n=owner.metadata(lot,i,work,contribution.deepCopy());
+    var n=owner.metadata(lot,i,work,contribution.deepCopy(),csvFence(claim));
     var entry=LotHandoff.build(plan,lot,row,contribution,n);
     for(var old:s.path("jobs"))require(!entry.idempotencyKey().equals(old.path("key").textValue()));
     for(var old:s.path("handoffs"))require(!n.handoffId().equals(str(old.path("item"),"handoffId")));
     int ordinal=i,next=k+1;
-    return (state,current)->{
+    return (Receipt)(state,current)->{
       var jobs=state.withObject("/jobs");
       var handoffs=state.withArray("handoffs");
       jobs.putObject("item-"+handoffs.size()).put("queuedMs",clock.millis()).put("key",entry.idempotencyKey())
@@ -630,7 +703,7 @@ final class LotRuntime {
     }
     checkpoint(s);
     if(prefix==s.path("rows").size() && s.path("closed").asBoolean() && "COMPLETE".equals(s.at("/outcome/status").textValue())
-        && jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt")){
+        && outcomeDelivered(jobs)){
       jobs.remove("feed");
       if(vertical){
         require(s.at("/checkpoint/page").asInt()==s.required("pages").size());

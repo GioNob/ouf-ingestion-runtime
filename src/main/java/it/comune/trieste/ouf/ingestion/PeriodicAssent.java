@@ -52,6 +52,11 @@ final class PeriodicAssent {
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
         && grant.isObject() && grant.size()==29 && grant.path("udpInstalled").booleanValue());
     bind(p,request,grant,now);
+    execution(p,grant,fetchScope,now);
+    return grant;
+  }
+
+  static void execution(PeriodicPreflight p,JsonNode grant,String fetchScope,Instant now){
     var refs=grant.required("attestationRefs");
     require(refs.isObject() && refs.size()==2
         && ("ingestion:"+str(p.body(),"candidateHash").substring(7)).equals(str(refs,"INGESTION_RUNTIME")));
@@ -75,7 +80,6 @@ final class PeriodicAssent {
         require(at.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z") && !Instant.parse(at).isAfter(now));
       }
     }
-    return grant;
   }
 
   static JsonNode result(JsonNode lot,String outcome) {

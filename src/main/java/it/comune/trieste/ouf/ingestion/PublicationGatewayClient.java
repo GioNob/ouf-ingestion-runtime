@@ -46,8 +46,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  }
 
  com.fasterxml.jackson.databind.JsonNode lotHead(com.fasterxml.jackson.databind.JsonNode scope,LotCredentials credentials){
+   return lotHead(scope,PeriodicSlot.PARTITION,credentials);
+ }
+ com.fasterxml.jackson.databind.JsonNode lotHead(com.fasterxml.jackson.databind.JsonNode scope,String partition,LotCredentials credentials){
    LotJson.require(tenant.equals(LotJson.str(scope,"tenant")));
-   byte[] query=LotJson.canonical(PeriodicSlot.query(scope));
+   byte[] query=LotJson.canonical(LotJson.obj().put("partitionKey",partition).set("scope",scope));
    LotJson.require(query.length<=4096);
    return LotJson.JSON.valueToTree(exchange("/api/internal/v1/udp/lot-head/INGESTION",query,200,65536,credentials,HEAD_SCOPE));
  }
@@ -65,7 +68,9 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      LotCredentials credentials,String scope){
    byte[] bytes=LotJson.canonical(body);
    LotJson.require(bytes.length<=PeriodicPreflight.MAX_BYTES);
-   return LotJson.JSON.valueToTree(exchange(path,bytes,200,1048576,credentials,scope));
+   boolean csvGrant=GRANT.equals(scope) && body.isObject() && body.size()==4 && body.has("publicationId")
+       && body.has("lot") && body.has("commandHash") && body.has("base");
+   return LotJson.JSON.valueToTree(exchange(path,bytes,200,1048576,credentials,scope,csvGrant));
  }
  private static final int MAX_RESPONSE_BYTES=2*1024*1024;
  private static final int MAX_CONFIGURATION_RESPONSE_BYTES=3*1024*1024;
@@ -203,6 +208,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   return exchange(path,body,expected,maxResponseBytes,null,null);
  }
  private Map<String,Object> exchange(String path,Object body,int expected,int maxResponseBytes,LotCredentials credentials,String scope){
+   return exchange(path,body,expected,maxResponseBytes,credentials,scope,false);
+ }
+ private Map<String,Object> exchange(String path,Object body,int expected,int maxResponseBytes,LotCredentials credentials,
+     String scope,boolean csvGrant){
   boolean batch=path.equals(ReferenceBatch.PATH);
   boolean semantic=batch || path.startsWith("/api/semantic/v1/references:resolve?");
   GatewayPacing.Lane lane=semantic?pacing.references:null;
@@ -217,10 +226,22 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
        || scope!=null && scope.endsWith(".ingestion-decision.read");
    if(writing)builder.header("Idempotency-Key",LotJson.digest((byte[])body));
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
-   var pending=transport.send(builder.build(),info->info.statusCode()==expected?new BoundedBody(maxResponseBytes):batch && info.statusCode()==413?new BoundedBody(8192):HttpResponse.BodySubscribers.replacing(new byte[0]));HttpResponse<byte[]> response;
+   var request=builder.build();
+   // The CSV contract guarantees deduplication by H(body). An I/O error
+   // in the 200 body subscriber is distinct from a malformed, complete reply.
+   var grantBody=csvGrant?new BoundedBody(maxResponseBytes):null;
+   var pending=LotCredentials.send(credentials,()->transport.send(request,info->info.statusCode()==expected
+       ?(csvGrant?grantBody:new BoundedBody(maxResponseBytes)):batch && info.statusCode()==413?new BoundedBody(8192)
+       :HttpResponse.BodySubscribers.replacing(new byte[0])));
+   HttpResponse<byte[]> response;
    try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw new PublicationResponseTooLarge();
+     if(csvGrant){
+       if(!retryCsvGrant(failed.getCause(),grantBody.result.isCompletedExceptionally()))throw LotJson.invalid();
+       throw new RuntimePorts.GatewayFailure("ING_CSV_GRANT_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
+           pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
+     }
      if((credentials!=null || reads!=null) && !(failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof ConnectException))
        throw LotJson.invalid();
      String code=failed.getCause() instanceof HttpTimeoutException?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
@@ -228,7 +249,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean retry=(!periodic?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
+   boolean retry=(!periodic || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
@@ -262,6 +283,57 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(decoded==null)throw new IllegalArgumentException("ING_PUBLICATION_RESPONSE_INVALID");
    return decoded;
   }catch(InterruptedException e){Thread.currentThread().interrupt();throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);}catch(IOException e){throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_IO_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
+ }
+ // RFC 9113 §7. The public JDK 21 HttpClient only exposes IOException, with the
+ // ErrorFrame label (Stream.handleReset special-cases REFUSED_STREAM).
+ // Both transient outcomes reuse REQUESTED and its budget: even a refusal
+ // of this attempt says nothing about an earlier attempt with the same key.
+ private enum GrantOutcome { UNCONFIRMED, UNPROCESSED, BLOCK }
+ private enum GrantReset {
+   // Code, JDK label, disposition and reason for this POST.
+   NO_ERROR("Not an error",GrantOutcome.UNCONFIRMED),                         // 0x0 early close without a complete reply
+   PROTOCOL_ERROR("Protocol error",GrantOutcome.BLOCK),                       // 0x1 protocol violation
+   INTERNAL_ERROR("Internal error",GrantOutcome.UNCONFIRMED),                 // 0x2 peer failure, possibly after commit
+   FLOW_CONTROL_ERROR("Flow control error",GrantOutcome.BLOCK),               // 0x3 invalid flow-control state
+   SETTINGS_TIMEOUT("Settings timeout",GrantOutcome.UNCONFIRMED),             // 0x4 settings ACK timed out, no grant verdict
+   STREAM_CLOSED("Stream is closed",GrantOutcome.BLOCK),                      // 0x5 frame violates stream state
+   FRAME_SIZE_ERROR("Frame size error",GrantOutcome.BLOCK),                   // 0x6 invalid framing
+   REFUSED_STREAM("Stream not processed",GrantOutcome.UNPROCESSED),           // 0x7 refused before processing
+   CANCEL("Stream cancelled",GrantOutcome.UNCONFIRMED),                       // 0x8 peer cancelled, no rollback guarantee
+   COMPRESSION_ERROR("Compression state not updated",GrantOutcome.BLOCK),     // 0x9 invalid header compression state
+   CONNECT_ERROR("TCP Connection error on CONNECT",GrantOutcome.BLOCK),       // 0xa unexpected tunnel error on a direct POST
+   ENHANCE_YOUR_CALM("Processing capacity exceeded",GrantOutcome.UNCONFIRMED),// 0xb overload, back off
+   INADEQUATE_SECURITY("Negotiated TLS parameters not acceptable",GrantOutcome.BLOCK), // 0xc TLS policy
+   HTTP_1_1_REQUIRED("Use HTTP/1.1 for request",GrantOutcome.BLOCK);          // 0xd requires protocol reconfiguration
+
+   private static final String PREFIX="Received RST_STREAM: ";
+   private final String label;
+   private final GrantOutcome outcome;
+   GrantReset(String label,GrantOutcome outcome){this.label=label;this.outcome=outcome;}
+
+   static GrantOutcome classify(String message){
+     if("request not processed by peer".equals(message))return REFUSED_STREAM.outcome;
+     if(message==null || !message.startsWith(PREFIX))return null;
+     String label=message.substring(PREFIX.length());
+     for(var reset:values())if(reset.label.equals(label))return reset.outcome;
+     return GrantOutcome.BLOCK;
+   }
+ }
+
+ private static boolean retryCsvGrant(Throwable failure,boolean readingBody){
+   boolean lost=false;
+   for(Throwable cause=failure;cause!=null;cause=cause.getCause()){
+     if(cause instanceof javax.net.ssl.SSLException || cause instanceof java.security.GeneralSecurityException
+         || cause instanceof ProtocolException || RESPONSE_TOO_LARGE.equals(cause.getMessage()))return false;
+     if(!(cause instanceof IOException))continue;
+     var reset=GrantReset.classify(cause.getMessage());
+     if(reset==GrantOutcome.BLOCK)return false;
+     if(reset!=null || readingBody || cause instanceof HttpTimeoutException || cause instanceof ConnectException
+         || cause instanceof EOFException || cause instanceof SocketTimeoutException
+         || cause.getClass()==SocketException.class || cause instanceof java.nio.channels.ClosedChannelException)
+       lost=true;
+   }
+   return lost;
  }
  @FunctionalInterface
  interface Transport {

@@ -18,7 +18,7 @@ final class LotRecovery {
     final JsonNode sample=fixture("lotto-sintetico");
     final Map<String,JsonNode> committed=new LinkedHashMap<>();
     final Map<String,JsonNode> reports=new HashMap<>();
-    int reads,posts;
+    int reads,posts,rawWrites;
     final Map<String,String> checkpoints=new HashMap<>();
     boolean crashBefore,crashAfter;
     @Override public void checkpoint(JsonNode state,String proof){
@@ -40,7 +40,7 @@ final class LotRecovery {
       if(unavailable)throw new Transient(Duration.ofHours(2));
       return plan;
     }
-    @Override public Page read(JsonNode lot,MappingPlan plan,String cursor){
+    @Override public Page read(JsonNode lot,MappingPlan plan,String cursor,Dispatch dispatch){
       if(plan.csv){
         var pos=MappingExchange.position(plan,lot);
         pos.putObject("fileProof").put("fileHash",str(plan.source.required("observed"),"fileHash"))
@@ -63,14 +63,15 @@ final class LotRecovery {
       if(i==1)position.putObject("resume").put("snapshotAt","2026-01-01T00:00:00Z").put("cursor","after-base");
       return new Page(List.of(new Input(raw,drift?"changed":str(plan.source,"schemaHash"),true,Map.of())),i==0?"page-2":null,i==1,position);
     }
-    @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode c){
+    @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode c,Dispatch dispatch){
+      dispatch.start(()->rawWrites++);
       return MappingExchange.metadata(lot,row,c);
     }
     @Override public LotQuality.Evidence evidence(JsonNode lot){
       return new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
     }
-    @Override public JsonNode send(String route,JsonNode document,String key,String fileHash){
-      posts++;
+    @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,Dispatch dispatch){
+      dispatch.start(()->posts++);
       if(plan.csv && HANDOFF.equals(route)){
         String expected=str(plan.source.required("observed"),"fileHash");
         check(expected.equals(ExecutionGatewayClient.lotHeaders(route,document,key,fileHash).get("X-OUF-File-Hash")));
@@ -147,6 +148,15 @@ final class LotRecovery {
     drain(new LotRuntime(new LotJournal(directory,2000000),csv,clock(4),true,false),fileId);
     check(csv.committed.size()==2 && store.read(fileId).path("finished").booleanValue()
         && store.read(fileId).at("/jobs/item-0/attempts").asInt()==2);
+    var stoppedCsv=fileLot.deepCopy().put("partitionKey","revoked-before-raw");
+    var stoppedId=LotJournal.partition(stoppedCsv);
+    fileRuntime.activate(stoppedCsv);
+    check(fileRuntime.tick(stoppedId) && fileRuntime.tick(stoppedId));
+    int beforeWrites=csv.rawWrites;
+    csv.duringVerify=()->fileRuntime.revoke(stoppedCsv);
+    check(fileRuntime.tick(stoppedId));
+    check(csv.rawWrites==beforeWrites && store.read(stoppedId).path("revoked").booleanValue());
+    csv.duringVerify=()->{};
     var off=new LotRuntime(store,p,clock(0),false,true);
     rejects(()->off.activate(lot));
     check(!off.tick(id) && store.read(id).isEmpty() && p.reads==0);

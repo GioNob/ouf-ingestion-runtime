@@ -32,13 +32,14 @@ final class MappingApi {
   }
   @PostMapping(value="/lot-preflights",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> preflight(HttpServletRequest request)throws IOException{
-    if(!installation.periodicEnabled())return preflightError(404);
+    if(!installation.periodicEnabled() && !installation.csvEnabled())return preflightError(404);
     if(request.getQueryString()!=null)return preflightError(400);
     var bytes=request.getInputStream().readNBytes(PeriodicPreflight.MAX_BYTES+1);
     if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
     PeriodicPreflight proof;
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
+    if(!installation.periodicEnabled() && installation.periodicSource(proof.scope()))return preflightError(404);
     identity.verifyPreflight(request,proof);
     try{if(!installation.receive(proof))return preflightError(409);}
     catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
@@ -51,6 +52,7 @@ final class MappingApi {
   }
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
+    require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var candidate=body(request);
     var mapping=candidate.required("mapping");
     var grant=authorize(request,mapping.required("scope"),MappingAuthority.CHECK,

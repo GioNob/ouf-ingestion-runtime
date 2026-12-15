@@ -1,0 +1,723 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.*;
+import java.net.http.*;
+import java.nio.file.*;
+import java.security.cert.X509Certificate;
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import javax.net.ssl.SSLSession;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
+
+/** Real admission, journal and HTTP clients. Only SQL and the network are replaced. */
+class CsvDispatchTest {
+  @TempDir Path dir;
+  private final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
+  private final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
+  private final HttpClient http=mock(HttpClient.class);
+  private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
+  private final AtomicInteger sends=new AtomicInteger();
+  private final AtomicInteger checks=new AtomicInteger();
+  private final CountDownLatch lastCheck=new CountDownLatch(1),resume=new CountDownLatch(1);
+  private MappingActivation.Gateway owners;
+  private ExecutionGatewayClient execution;
+  private MappingInstallation installation;
+  private JsonNode scope,base,committed;
+  private ObjectNode template;
+  private String tenant;
+  private int headStatus=200,grantStatus=200,heads,posts;
+  private IOException lost;
+  private boolean bodyFailure;
+  private CompletableFuture<HttpResponse<byte[]>> pendingGrant;
+  private Runnable beforeGrant=()->{};
+  private boolean delivering;
+  private byte[] original;
+  private SSLSession session;
+  private Lifecycle lifecycle;
+
+  @BeforeEach void setup()throws Exception{
+    for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
+        LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE))
+      Files.writeString(dir.resolve(name),"synthetic");
+    var leaf=mock(X509Certificate.class);
+    when(leaf.getEncoded()).thenReturn(new byte[]{1});
+    session=mock(SSLSession.class);
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{leaf});
+    byte[] bytes=CsvWorkersPostgresTest.csvBytes();
+    var c=CsvWorkersPostgresTest.candidate(bytes);
+    scope=c.at("/mapping/scope");
+    tenant=str(scope,"tenant");
+    base=CsvGrantVectors.head(scope,partition);
+    owners=new MappingActivation.Gateway(c,tenant,this::exchange){
+      @Override JsonNode grant(JsonNode request,LotCredentials credentials){
+        beforeGrant.run();
+        return super.grant(request,credentials);
+      }
+      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability){
+        var result=super.mappingDocument(path,credentials,capability);
+        if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
+          return lifecycle.decision((ObjectNode)result);
+        if(capability.equals("ouf.authorization.ingestion-decision.read") && checks.decrementAndGet()==0){
+          lastCheck.countDown();
+          try{assertTrue(resume.await(30,TimeUnit.SECONDS));}
+          catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
+        }
+        return result;
+      }
+    };
+    template=MappingExchange.grant(c,now.plusSeconds(3600).toString()).put("gatewayCertificateSha256",cert);
+    template.withObject("/events/ONBOARDING/0").set("eventId",owners.active.required("publicationId"));
+    for(var stream:template.required("events"))((ObjectNode)stream.get(0)).put("effectiveAt",now.minusSeconds(1).toString());
+    var proof=PeriodicPreflight.of(without(template,"events"));
+    when(reservations.csvReserved(scope)).thenReturn(true);
+    when(reservations.read(scope,false)).thenReturn(proof);
+    when(reservations.nextCsv(tenant,"")).thenReturn(Optional.of(scope));
+    doAnswer(call->{
+      CsvPublication csv=call.getArgument(0);
+      when(reservations.csv(scope,partition)).thenReturn(csv);
+      return null;
+    }).when(reservations).checked(any(CsvPublication.class));
+    execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
+      @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
+        if(lifecycle!=null){
+          assertNull(lifecycle.outcome);
+          lifecycle.reads++;
+        }
+        verifyCsv(bytes,bytes.length,str(owners.grant.required("fileProof"),"fileHash"));
+        return bytes;
+      }
+    };
+    ReflectionTestUtils.setField(execution,"http",http);
+    when(http.sendAsync(any(),any())).thenAnswer(call->{
+      HttpRequest request=call.getArgument(0);
+      if(lifecycle!=null)return lifecycle.receive(request);
+      if(delivering && !request.uri().getPath().equals(LotRuntime.HANDOFF)){
+        var doc=parse(requestBody(request));
+        boolean raw=doc.has("contentBase64");
+        if(raw)assertEquals(Set.of("runId","sourceId","typeCode","sourceObjectId","zone","contentBase64",
+            "contentHash","idempotencyKey"),doc.properties().stream().map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
+        else{
+          assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(request.uri().getPath()));
+          CONTRACTS.validate("/ondata2/ouf.lot-outcome.v1.schema.json",doc);
+        }
+        var ack=obj().put("duplicate",false).put("receiptRef","ack").put("outcomeHash",doc.path("outcomeHash").asText());
+        if(raw)ack=obj().put("objectRef","lake://"+UUID.randomUUID()).put("typeCode",str(doc,"typeCode"))
+            .put("contentHash",str(doc,"contentHash")).put("state","VERIFIED").put("durable",true);
+        var reply=mock(HttpResponse.class);
+        when(reply.sslSession()).thenReturn(Optional.of(session));
+        when(reply.statusCode()).thenReturn(raw?201:200);
+        when(reply.body()).thenReturn(canonical(ack));
+        when(reply.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+        return CompletableFuture.completedFuture(reply);
+      }
+      sends.incrementAndGet();
+      return CompletableFuture.failedFuture(new EOFException());
+    });
+    installation=replica();
+    var local=installation.compatibility(c,proof.body());
+    owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
+        .put("consumer","UDP").put("attestationRef",udp));
+    MappingExchange.project(installation.authority,template,owners.evidence);
+  }
+
+  private MappingInstallation replica(){
+    var i=new MappingInstallation(owners,execution,dir.toString(),2000000,dir.toString(),dir.toString(),cert,"",
+        tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
+        "/api/internal/v1/authorization/ingestion-decision",false);
+    i.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,"owner","other",cert,tenant),
+        null,"",false,true,true);
+    i.configureCsv(partition);
+    return i;
+  }
+
+  private MappingWorker worker(long seconds){
+    return new MappingWorker(replica(),execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
+  }
+
+  private static byte[] requestBody(HttpRequest http){
+    assertEquals("POST",http.method());
+    var body=HttpResponse.BodySubscribers.ofByteArray();
+    http.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<java.nio.ByteBuffer>(){
+          public void onSubscribe(Flow.Subscription s){body.onSubscribe(s);}
+          public void onNext(java.nio.ByteBuffer b){body.onNext(List.of(b));}
+          public void onError(Throwable error){body.onError(error);}
+          public void onComplete(){body.onComplete();}
+        });
+    return body.getBody().toCompletableFuture().join();
+  }
+
+  @SuppressWarnings("unchecked")
+  private CompletableFuture<HttpResponse<byte[]>> exchange(HttpRequest http,HttpResponse.BodyHandler<byte[]> handler){
+    var bytes=requestBody(http);
+    var request=parse(bytes);
+    var response=(HttpResponse<byte[]>)mock(HttpResponse.class);
+    when(response.sslSession()).thenReturn(Optional.of(session));
+    if(http.uri().getPath().equals("/api/internal/v1/udp/lot-head/INGESTION")){
+      heads++;
+      assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
+      assertEquals(obj().put("partitionKey",partition).set("scope",scope),request);
+      when(response.statusCode()).thenReturn(headStatus);
+      when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true));
+      when(response.body()).thenReturn(canonical(lifecycle==null?base:lifecycle.head()));
+    }else{
+      assertEquals("/api/internal/v1/onboarding/lot-grants",http.uri().getPath());
+      assertThrows(LotRuntime.Transient.class,()->installation.journal.inbox(root->null));
+      assertEquals(h(request),http.headers().firstValue("Idempotency-Key").orElseThrow());
+      assertEquals(base,request.required("base"));
+      assertEquals(owners.active.required("publicationId"),request.required("publicationId"));
+      assertEquals(8,request.required("lot").size());
+      CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",request.required("lot"));
+      posts++;
+      if(committed==null){
+        original=bytes;
+        committed=CsvGrantVectors.response(template.deepCopy(),request,
+            CsvGrantVectors.file(owners.evidence.required("model"),owners.mapping),udp);
+        owners.grant=committed.required("grant");
+        if(pendingGrant!=null)return pendingGrant;
+        if(grantStatus!=200){
+          when(response.statusCode()).thenReturn(grantStatus);
+          when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true));
+          return CompletableFuture.completedFuture(response);
+        }
+        if(lost!=null){
+          if(!bodyFailure)return CompletableFuture.failedFuture(lost);
+          var info=mock(HttpResponse.ResponseInfo.class);
+          when(info.statusCode()).thenReturn(200);
+          var subscriber=handler.apply(info);
+          subscriber.onSubscribe(mock(Flow.Subscription.class));
+          subscriber.onNext(List.of(java.nio.ByteBuffer.wrap(Arrays.copyOf(canonical(committed),20))));
+          subscriber.onError(lost);
+          return subscriber.getBody().toCompletableFuture().thenApply(ignored->response);
+        }
+      }else assertArrayEquals(original,bytes);
+      when(response.statusCode()).thenReturn(200);
+      when(response.body()).thenReturn(canonical(committed));
+    }
+    return CompletableFuture.completedFuture(response);
+  }
+
+  private ObjectNode admission(){
+    return installation.journal.control(arr().add("csv-admission").add(scope),ObjectNode::deepCopy);
+  }
+  private ObjectNode command(){
+    return installation.journal.control(CsvPublication.commandKey(scope),ObjectNode::deepCopy);
+  }
+
+  // The two decision producers observe UDP independently. WAITING has no promoted head.
+  private final class Lifecycle {
+    final Map<String,JsonNode> effects=new LinkedHashMap<>();
+    final Map<String,Integer> attempts=new HashMap<>();
+    final Set<String> afterPromotion=new HashSet<>();
+    JsonNode outcome,promoted;
+    boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight;
+    int reads,handoffs,promotions;
+    String veto,expectedReceipt;
+
+    ObjectNode state(){
+      return installation.journal.read(LotJournal.partition(owners.grant.required("lot")));
+    }
+    JsonNode head(){return promoted==null?base:promoted;}
+
+    ObjectNode decision(ObjectNode answer){
+      String owner=str(answer,"producer");
+      if(expectedReceipt!=null){
+        assertTrue(state().at(expectedReceipt).isValueNode(),"missing before decision "+expectedReceipt);
+        expectedReceipt=null;
+      }
+      if(unavailable)throw new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofSeconds(180));
+      if(promoted!=null)afterPromotion.add(owner);
+      boolean own=promoting && head().path("lotId").equals(outcome.at("/lot/lotId"))
+          && head().path("ingestionRunId").equals(outcome.at("/lot/ingestionRunId"))
+          && head().path("outcomeHash").equals(outcome.path("outcomeHash"));
+      return answer.put("allowed",!owner.equals(veto) && (laggingOwners || head().equals(owners.grant.required("base")) || own));
+    }
+
+    @SuppressWarnings("unchecked")
+    CompletableFuture<HttpResponse<byte[]>> receive(HttpRequest request){
+      String route=request.uri().getPath();
+      String key=request.headers().firstValue("Idempotency-Key").orElseThrow();
+      var doc=parse(requestBody(request));
+      String id=route+"#"+key;
+      int attempt=attempts.merge(id,1,Integer::sum);
+      var previous=effects.putIfAbsent(id,doc);
+      if(previous!=null)assertEquals(previous,doc);
+      var ack=obj().put("duplicate",previous!=null).put("receiptRef","ack:"+key);
+      boolean raw=doc.has("contentBase64");
+      boolean item=route.equals(LotRuntime.HANDOFF);
+      if(raw){
+        assertNull(outcome);
+        assertEquals(str(doc,"idempotencyKey"),key);
+        ack=obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(canonical(doc))).put("typeCode",str(doc,"typeCode"))
+            .put("contentHash",str(doc,"contentHash")).put("state","VERIFIED").put("durable",true);
+        expectedReceipt="/jobs/item-"+(effects.size()-1)+"/rawReceipt/objectRef";
+      }else if(item){
+        assertTrue(promoting);
+        assertEquals(outcome.required("lot"),doc.required("lot"));
+        assertEquals("handoff:"+str(doc.required("item"),"sourceObjectId").substring(7),key);
+        if(previous==null && ++handoffs==outcome.required("handoffCount").asInt()){
+          promoted=PeriodicAssent.result(doc.required("lot"),str(outcome,"outcomeHash"));
+          promotions++;
+        }
+        ack.put("durable",true);
+        expectedReceipt="/jobs/item-"+(handoffs-1)+"/receipt";
+      }else{
+        assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
+        assertEquals(0,handoffs);
+        assertEquals(h(without(doc,"outcomeHash")),key);
+        if(route.equals(LotRuntime.UDP) && previous==null)outcome=doc;
+        assertEquals(outcome,doc);
+        if(route.equals(LotRuntime.ONBOARDING))promoting=true;
+        ack.put("outcomeHash",key);
+        expectedReceipt=route.equals(LotRuntime.UDP)?"/jobs/udp/receipt":"/jobs/onboarding/receipt";
+      }
+      if(loseReplies && attempt==1){
+        expectedReceipt=null;
+        return CompletableFuture.failedFuture(new EOFException());
+      }
+      var response=(HttpResponse<byte[]>)mock(HttpResponse.class);
+      when(response.sslSession()).thenReturn(Optional.of(session));
+      when(response.statusCode()).thenReturn(raw || item?201:200);
+      when(response.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+      when(response.body()).thenReturn(canonical(ack));
+      if(revokeInFlight && route.equals(LotRuntime.UDP)){
+        return new CompletableFuture<>(){
+          @Override public HttpResponse<byte[]> get(long timeout,TimeUnit unit){
+            worker(0).revoke(owners.grant.required("lot"));
+            return response;
+          }
+        };
+      }
+      return CompletableFuture.completedFuture(response);
+    }
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void outcomeBeforeHandoffsAndPromotionSurviveEveryRestart(boolean lostReplies){
+    lifecycle=new Lifecycle();
+    lifecycle.loseReplies=lostReplies;
+    if(lostReplies)lost=new EOFException();
+    for(int step=0;step<32;step++)worker(step*60L).poll();
+    var state=lifecycle.state();
+    assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
+    assertEquals(2,state.path("prefix").asInt());
+    assertEquals(1,lifecycle.reads);
+    assertEquals(1,lifecycle.promotions);
+    assertEquals(Set.of("ONBOARDING","AUTHORIZATION"),lifecycle.afterPromotion);
+    assertNull(lifecycle.expectedReceipt);
+    assertEquals(lostReplies?2:1,posts);
+    assertEquals(6,lifecycle.effects.size());
+    for(int count:lifecycle.attempts.values())assertEquals(lostReplies?2:1,count);
+  }
+
+  @ParameterizedTest @ValueSource(ints={0,1,2,3,4,5,6})
+  void vetoStopsEveryPhaseWithoutErasingReceipts(int accepted){
+    lifecycle=new Lifecycle();
+    for(int step=0;step<24;step++){
+      if(lifecycle.effects.size()==accepted)lifecycle.veto=accepted%2==0?"ONBOARDING":"AUTHORIZATION";
+      worker(step*60L).poll();
+      if(installation.journal.control(scope,s->s.has("revoked")))break;
+    }
+    assertTrue(installation.journal.control(scope,s->s.has("revoked") && s.has("denial")).booleanValue());
+    lifecycle.veto=null;
+    for(int step=24;step<28;step++)worker(step*60L).poll();
+    assertEquals(accepted,lifecycle.effects.size());
+    assertFalse(lifecycle.state().has("finished"));
+    assertNull(lifecycle.expectedReceipt);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"measure","onboarding"})
+  void csvHandoffsWaitForBothOutcomeReceiptsDuringBackoff(String paused){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.effects.size()<2;i++)worker(0).poll();
+    assertEquals(2,lifecycle.effects.size());
+    worker(0).poll(); // Recheck the second RAW receipt.
+    worker(0).poll(); // Finish preparation.
+    assertTrue(lifecycle.state().at("/jobs/measure").isObject());
+    int seconds=0;
+    for(String step:List.of("measure","udp","onboarding","item-0","item-1")){
+      if(step.equals(paused)){
+        lifecycle.unavailable=true;
+        worker(0).poll();
+        lifecycle.unavailable=false;
+        var waiting=lifecycle.state();
+        assertTrue(waiting.at("/jobs/"+step+"/due").asLong()>=now.getEpochSecond()+180);
+        for(int second:List.of(1,90,179)){
+          worker(second).poll();
+          assertEquals(waiting,lifecycle.state());
+          assertEquals(0,lifecycle.handoffs);
+        }
+        seconds=240;
+      }
+      worker(seconds).poll();
+      var state=lifecycle.state();
+      assertTrue(state.at("/jobs/"+step).has("receipt"),step);
+      if(step.equals("measure"))continue;
+      assertEquals(step,state.at("/jobs/recheck/after").asText());
+      assertFalse(state.has("finished"));
+      worker(seconds).poll();
+      assertFalse(lifecycle.state().path("jobs").has("recheck"));
+    }
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(2,lifecycle.state().path("prefix").asInt());
+    assertEquals(6,lifecycle.effects.size());
+  }
+
+  @Test void onboardingReceiptAloneCannotReleaseHandoffsWhileUdpIsRetrying(){
+    lifecycle=new Lifecycle();
+    worker(0).poll();
+    for(int i=0;i<16 && !lifecycle.state().has("outcome");i++)worker(0).poll();
+    assertTrue(lifecycle.state().has("outcome"));
+    lifecycle.loseReplies=true;
+    worker(0).poll(); // UDP accepted the outcome but its receipt was lost.
+    lifecycle.loseReplies=false;
+    worker(1).poll(); // Onboarding confirms the same outcome.
+    worker(2).poll(); // Recheck the Onboarding receipt.
+    var waiting=lifecycle.state();
+    assertTrue(waiting.at("/jobs/onboarding").has("receipt"));
+    assertFalse(waiting.at("/jobs/udp").has("receipt"));
+    assertTrue(waiting.at("/jobs/udp/due").asLong()>now.getEpochSecond()+3);
+    worker(3).poll();
+    assertEquals(0,lifecycle.handoffs);
+    assertEquals(waiting,lifecycle.state());
+    worker(10).poll();
+    assertTrue(lifecycle.state().at("/jobs/udp").has("receipt"));
+    for(int i=0;i<5;i++)worker(10).poll();
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(6,lifecycle.effects.size());
+  }
+
+  @Test void unavailableAfterOutcomePausesOnlyTheNextStep(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    assertNotNull(lifecycle.outcome);
+    lifecycle.unavailable=true;
+    worker(0).poll();
+    assertTrue(lifecycle.state().at("/jobs/udp").has("receipt"));
+    assertTrue(lifecycle.state().at("/jobs/recheck/due").asLong()>=now.getEpochSecond()+180);
+    lifecycle.unavailable=false;
+    worker(179).poll();
+    assertEquals(3,lifecycle.effects.size());
+    for(int step=0;step<16;step++)worker(240+step*60L).poll();
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(6,lifecycle.effects.size());
+  }
+
+  @Test void revocationInFlightPreservesTheConfirmedOutcomeWithoutAdvancing(){
+    lifecycle=new Lifecycle();
+    lifecycle.revokeInFlight=true;
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    worker(240).poll();
+    var state=lifecycle.state();
+    assertTrue(state.path("revoked").asBoolean());
+    assertEquals("ack:"+str(lifecycle.outcome,"outcomeHash"),state.at("/jobs/udp/receipt").asText());
+    assertFalse(state.at("/jobs/onboarding").has("receipt"));
+    assertEquals(0,state.path("prefix").asInt());
+    assertEquals(3,lifecycle.effects.size());
+  }
+
+  @Test void recheckExhaustionSurvivesRestartWithReceiptIntact(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    lifecycle.unavailable=true;
+    worker(0).poll();
+    lifecycle.unavailable=false;
+    worker(RetryPolicy.SECONDS).poll();
+    worker(RetryPolicy.SECONDS+1).poll();
+    assertEquals("EXHAUSTED",lifecycle.state().at("/jobs/recheck/stop").asText());
+    assertTrue(lifecycle.state().at("/jobs/udp").has("receipt"));
+    assertEquals(3,lifecycle.effects.size());
+    assertFalse(lifecycle.state().path("finished").asBoolean());
+  }
+
+  @Test void restartCannotReopenAcquisitionAfterOutcome(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    assertNotNull(lifecycle.outcome);
+    String id=LotJournal.partition(owners.grant.required("lot"));
+    installation.journal.update(id,s->s.withObject("/jobs/read").remove("receipt"));
+    for(int i=0;i<5;i++)worker(60L*i).poll();
+    assertEquals(1,lifecycle.reads);
+    assertEquals(3,lifecycle.effects.size());
+    assertTrue(lifecycle.state().path("reconciliationRequired").asBoolean());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"lotId","ingestionRunId","outcomeHash"})
+  void otherPromotionCannotCompleteReconciliation(String changed){
+    lifecycle=new Lifecycle();
+    lifecycle.loseReplies=true;
+    for(int i=0;i<26 && lifecycle.promoted==null;i++)worker(60L*i).poll();
+    assertNotNull(lifecycle.promoted);
+    // Both producers still see the previous base. On replay Ingestion must
+    // compare UDP's actual head with its own frozen outcome.
+    lifecycle.laggingOwners=true;
+    var head=(ObjectNode)lifecycle.promoted;
+    if(changed.equals("outcomeHash")){
+      head.put(changed,h(obj()));
+      head.put("visibleHash",h(arr().add("visible").add(head.required(changed))));
+    }else head.put(changed,UUID.randomUUID().toString());
+    worker(1700).poll();
+    worker(1800).poll();
+    assertFalse(lifecycle.state().has("finished"));
+    assertFalse(lifecycle.state().at("/jobs/item-1").has("receipt"));
+    assertTrue(lifecycle.state().has("reconciliationRequired"));
+    assertFalse(installation.journal.control(scope,s->s.has("revoked")).booleanValue());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"otherLot","unavailable","base"})
+  void firstClosingRecheckReadsUdpEvenWithoutLostReplies(String head){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<24 && lifecycle.promoted==null;i++)worker(0).poll();
+    var before=lifecycle.state();
+    assertEquals("item-1",before.at("/jobs/recheck/after").asText());
+    assertTrue(before.at("/jobs/item-1").has("receipt"));
+    assertEquals(1,before.path("prefix").asInt());
+    int reads=heads;
+    lifecycle.laggingOwners=true;
+    if(head.equals("otherLot"))((ObjectNode)lifecycle.promoted).put("lotId",UUID.randomUUID().toString());
+    if(head.equals("base"))lifecycle.promoted=null;
+    if(head.equals("unavailable"))headStatus=503;
+    worker(0).poll();
+    assertEquals(reads+1,heads);
+    if(!head.equals("base")){
+      var pending=lifecycle.state();
+      assertFalse(pending.has("finished"));
+      assertEquals(1,pending.path("prefix").asInt());
+      for(String step:List.of("udp","onboarding","item-0","item-1"))
+        assertEquals(before.at("/jobs/"+step),pending.at("/jobs/"+step));
+      if(head.equals("otherLot")){
+        assertTrue(pending.path("reconciliationRequired").asBoolean());
+        worker(240).poll();
+        assertEquals(pending,lifecycle.state());
+        return;
+      }
+      assertTrue(pending.at("/jobs/recheck/due").asLong()>=now.getEpochSecond()+180);
+      headStatus=200;
+      worker(179).poll();
+      assertEquals(pending,lifecycle.state());
+      worker(240).poll();
+      assertEquals(reads+2,heads);
+    }
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(2,lifecycle.state().path("prefix").asInt());
+    for(int count:lifecycle.attempts.values())assertEquals(1,count);
+  }
+
+  @Test void pendingInstallationRespectsRetryAfterAcrossRestart(){
+    headStatus=503;
+    worker(0).poll();
+    assertEquals(1,heads);
+    assertFalse(admission().has("stop"));
+    assertTrue(admission().path("due").asLong()>=now.getEpochSecond()+180);
+    assertFalse(command().has("request"));
+    headStatus=200;
+    worker(179).poll();
+    assertEquals(1,heads);
+    worker(240).poll();
+    assertEquals(2,heads);
+    assertEquals(2,admission().path("attempts").asInt());
+    assertEquals("ACTIVE",command().path("stage").textValue());
+  }
+
+  @ParameterizedTest @ValueSource(ints={403,502,504})
+  void permanentHeadFailureDoesNotReconcileGrant(int status){
+    headStatus=status;
+    worker(0).poll();
+    worker(240).poll();
+    assertEquals(1,heads);
+    assertEquals(0,posts);
+    assertEquals("INTERVENTION_REQUIRED",admission().path("stop").textValue());
+  }
+
+  @Test void pendingInstallationCannotResetSpentBudget(){
+    headStatus=503;
+    worker(0).poll();
+    worker(RetryPolicy.SECONDS).poll();
+    headStatus=200;
+    worker(RetryPolicy.SECONDS+1).poll();
+    assertEquals("EXHAUSTED",admission().path("stop").textValue());
+    assertEquals(1,heads);
+    assertEquals(0,posts);
+  }
+
+  @Test void admissionExpiresAfterPersistingRequestBeforeHttp(){
+    var time=new AtomicReference<>(now);
+    var clock=mock(Clock.class);
+    when(clock.instant()).thenAnswer(call->time.get());
+    beforeGrant=()->time.set(now.plusSeconds(90));
+    new MappingWorker(replica(),execution,null,false,clock).poll();
+    assertEquals(0,posts);
+    var persisted=command().required("request");
+    worker(120).poll();
+    assertEquals(1,posts);
+    assertArrayEquals(canonical(persisted),original);
+    assertEquals("ACTIVE",command().path("stage").textValue());
+  }
+
+  @Test void withdrawalConfirmedAfterPublicationPreventsGrant()throws Exception{
+    var instance=replica();
+    var inbox=spy(instance.authority.withdrawals);
+    ReflectionTestUtils.setField(instance.authority,"withdrawals",inbox);
+    var ready=new AtomicBoolean();
+    beforeGrant=()->ready.set(true);
+    doAnswer(call->{
+      var publication=call.callRealMethod();
+      if(ready.get()){
+        lastCheck.countDown();
+        assertTrue(resume.await(30,TimeUnit.SECONDS));
+      }
+      return publication;
+    }).when(inbox).publication(any());
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var first=new MappingWorker(instance,execution,null,false,Clock.fixed(now,ZoneOffset.UTC));
+      var pending=pool.submit(first::poll);
+      try{
+        assertTrue(lastCheck.await(30,TimeUnit.SECONDS));
+        var event=obj().put("eventId",UUID.randomUUID().toString()).put("version",UUID.randomUUID().toString())
+            .put("effectiveAt",now.minusSeconds(1).toString()).put("sequence",1);
+        for(String field:List.of("tenant","sourceId","bundleRef"))event.set(field,scope.required(field));
+        var ack=installation.authority.withdrawals.receive(event,str(event,"eventId"));
+        assertEquals(h(event),str(ack,"bodyHash"));
+        assertEquals(0,posts);
+      }finally{resume.countDown();}
+      pending.get();
+    }
+    worker(240).poll();
+    assertEquals(0,posts);
+    assertEquals("REQUESTED",command().path("stage").textValue());
+  }
+
+  @Test void grantWaitReleasesAdmissionScopeAndInbox(){
+    var waiting=new AtomicBoolean();
+    pendingGrant=new CompletableFuture<>(){
+      @Override public HttpResponse<byte[]> get(long timeout,TimeUnit unit)throws ExecutionException{
+        admission();
+        installation.journal.control(scope,state->null);
+        installation.journal.inbox(root->null);
+        waiting.set(true);
+        throw new ExecutionException(new EOFException());
+      }
+    };
+    worker(0).poll();
+    assertTrue(waiting.get());
+    assertTrue(admission().path("reconciling").asBoolean());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"body","reset","502","504","eof","truncated",
+      "Not an error","Internal error","Settings timeout","Stream not processed","refused","Stream cancelled","Processing capacity exceeded"})
+  void lostGrantIsReconciledAcrossRestart(String kind){
+    bodyFailure=kind.equals("body");
+    lost=switch(kind){
+      case "body" -> new IOException("synthetic read failure");
+      case "reset" -> new java.net.SocketException("Connection reset");
+      case "refused" -> new IOException("request not processed by peer");
+      case "502","504" -> {grantStatus=Integer.parseInt(kind);yield null;}
+      case "eof" -> new EOFException();
+      case "truncated" -> new IOException("fixed content-length: 500, bytes received: 20",new EOFException());
+      default -> new IOException("Received RST_STREAM: "+kind);
+    };
+    worker(0).poll();
+    assertEquals("REQUESTED",command().path("stage").textValue());
+    assertArrayEquals(original,canonical(command().required("request")));
+    assertFalse(admission().has("stop"));
+    assertTrue(admission().path("reconciling").asBoolean());
+    if(grantStatus!=200)assertTrue(admission().path("due").asLong()>=now.getEpochSecond()+180);
+    worker(grantStatus==200?1:179).poll();
+    assertEquals(1,posts);
+    worker(grantStatus==200?15:240).poll();
+    assertEquals(2,admission().path("attempts").asInt());
+    assertEquals(1,heads);
+    assertEquals(2,posts);
+    assertEquals("ACTIVE",command().path("stage").textValue());
+    assertFalse(admission().has("reconciling"));
+    assertEquals(committed,installation.authority.pinned(command().required("request")).orElseThrow());
+  }
+
+  @Test void transientResetPolicyIsConfinedToTheCsvGrant(){
+    var gateway=new PublicationGatewayClient(JSON,"https://test.invalid","unused",tenant,
+        (request,handler)->CompletableFuture.failedFuture(new IOException("Received RST_STREAM: Internal error")));
+    var credentials=new LotCredentials(dir,cert);
+    assertThrows(IllegalArgumentException.class,()->gateway.lotHead(scope,partition,credentials));
+    assertThrows(IllegalArgumentException.class,()->gateway.grant(obj().put("dueAt",now.toString()),credentials));
+  }
+
+  @Test void resetCannotRenewTheGrantBudget(){
+    lost=new IOException("Received RST_STREAM: Internal error");
+    worker(0).poll();
+    assertTrue(admission().path("reconciling").asBoolean());
+    worker(RetryPolicy.SECONDS).poll();
+    worker(RetryPolicy.SECONDS+240).poll();
+    assertEquals("EXHAUSTED",admission().path("stop").textValue());
+    assertEquals(1,posts);
+    assertArrayEquals(original,canonical(command().required("request")));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"tls","wrappedTls","unknown","protocol",
+      "Protocol error","Flow control error","Stream is closed","Frame size error","Compression state not updated",
+      "TCP Connection error on CONNECT","Negotiated TLS parameters not acceptable","Use HTTP/1.1 for request","Unknown error: 14"})
+  void permanentFailureIsNotAResponseLoss(String kind){
+    bodyFailure=true;
+    lost=switch(kind){
+      case "tls" -> new javax.net.ssl.SSLHandshakeException("synthetic");
+      case "wrappedTls" -> new IOException("Received RST_STREAM: Stream cancelled",new javax.net.ssl.SSLException("synthetic"));
+      case "protocol" -> new java.net.ProtocolException("synthetic");
+      case "unknown" -> {bodyFailure=false;yield new IOException("unknown");}
+      default -> new IOException("Received RST_STREAM: "+kind);
+    };
+    worker(0).poll();
+    worker(240).poll();
+    assertEquals(1,posts);
+    assertEquals("INTERVENTION_REQUIRED",admission().path("stop").textValue());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"revoke","takeover","handoff","expiry"})
+  void lastAuthorizationBeforeDispatch(String interruption)throws Exception{
+    delivering=interruption.equals("handoff");
+    var first=worker(0);
+    var time=new AtomicReference<>(now);
+    if(interruption.equals("expiry")){
+      var clock=mock(Clock.class);
+      when(clock.instant()).thenAnswer(call->time.get());
+      first=new MappingWorker(replica(),execution,null,false,clock);
+    }
+    first.poll();
+    first.poll();
+    var lot=command().at("/request/lot");
+    var id=LotJournal.partition(lot);
+    assertEquals("STAGED",installation.journal.read(id).at("/jobs/read/receipt").textValue());
+    // prepare: write authorization, eight reads in verify, then WRITE and lake capability.
+    if(delivering){
+      for(int i=0;i<14 && !installation.journal.read(id).at("/jobs/onboarding").has("receipt");i++)first.poll();
+      assertTrue(installation.journal.read(id).at("/jobs/onboarding").has("receipt"));
+      first.poll(); // Recheck the grant after persisting the Onboarding receipt.
+    }
+    checks.set(delivering?2:11);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var pending=pool.submit(first::poll);
+      try{
+        assertTrue(lastCheck.await(30,TimeUnit.SECONDS));
+        assertEquals(0,sends.get());
+        if(interruption.equals("expiry"))time.set(now.plusSeconds(90));
+        else if(!interruption.equals("takeover"))worker(1).revoke(lot);
+        else{
+          worker(91).poll();
+          assertEquals(1,sends.get());
+          assertEquals(2,installation.journal.read(id).at("/jobs/prepare/attempts").asInt());
+        }
+      }finally{resume.countDown();}
+      pending.get();
+    }
+    assertEquals(interruption.equals("takeover")?1:0,sends.get());
+  }
+}

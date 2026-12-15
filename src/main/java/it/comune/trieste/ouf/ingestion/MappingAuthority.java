@@ -10,6 +10,7 @@ import java.time.*;
 
 /** Read-only, atomically projected owner decisions. Local watermarks cannot grant authority. */
 final class MappingAuthority {
+  private static final java.util.regex.Pattern SHA256=java.util.regex.Pattern.compile("sha256:[0-9a-f]{64}");
   static final String CHECK="ouf.ingestion.mapping.check", DISTINCT="ouf.ingestion.lot-distinct.read";
   static final String PREFLIGHT="ouf.ingestion.lot-preflight.write";
   static final String EVIDENCE="ouf.onboarding.mapping-evidence.read";
@@ -73,23 +74,20 @@ final class MappingAuthority {
     return proof;
   }
   void preventive(PeriodicPreflight preflight){
+    preventive(preflight,()->{});
+  }
+  void preventive(PeriodicPreflight preflight,Runnable submit){
     var scope=preflight.scope();
-    Instant now=clock.instant();
-    require(tenant.equals(str(scope,"tenant")) && now.isBefore(preflight.expiresAt())
-        && !preflight.expiresAt().isAfter(now.plusSeconds(86400))
-        && journal.control(scope,s->!s.has("revoked")));
     long expected=LotFeed.position(preflight.body().required("withdrawalSequence"));
-    withdrawals.check(scope,expected);
-    long observed=journal.inbox(root->{
-      long head=0;
-      for(var event:root.path("ONBOARDING")){
-        if(!event.has("producer") && scope.required("tenant").equals(event.path("tenant"))
-            && scope.required("sourceId").equals(event.path("sourceId")))
-          head=Math.max(head,LotFeed.position(event.required("sequence")));
-      }
-      return head;
+    journal.control(scope,state->{
+      require(tenant.equals(str(scope,"tenant")) && !state.has("revoked"));
+      withdrawals.fencedPreflight(scope,expected,()->{
+        Instant now=clock.instant();
+        require(now.isBefore(preflight.expiresAt()) && !preflight.expiresAt().isAfter(now.plusSeconds(86400)));
+        submit.run();
+      });
+      return null;
     });
-    require(observed==expected);
   }
   Optional<JsonNode> pinned(JsonNode request){
     var lot=request.required("lot");
@@ -124,6 +122,42 @@ final class MappingAuthority {
           && checkpointMatches(previous,base));
     }else require(previous.isEmpty());
     verified(scope,grant,request);
+    publish(preflight,request,pair);
+    return grant;
+  }
+
+  JsonNode projectCsv(CsvPublication csv,JsonNode request,JsonNode pair,java.util.function.Consumer<Runnable> fence){
+    var proof=csv.proof();
+    preventive(proof);
+    var grant=csv.validate(request,pair,clock.instant());
+    decisions.check(grant);
+    // A worker returning from either GET after its lease cannot pin or publish.
+    fence.accept(()->{
+      preventive(proof);
+      require(clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
+      pin(proof.scope(),grant,request,LotFeed.position(grant.required("withdrawalSequence")));
+      publish(proof,request,pair);
+    });
+    return grant;
+  }
+
+  void preflightFile(PeriodicPreflight proof){
+    journal.control(proof.scope(),state->{
+      require(!state.has("revoked") && (!state.has("csvPreflight") || proof.hash().equals(str(state,"csvPreflight"))));
+      var file=directory.resolve(PeriodicPreflight.name(proof.scope()));
+      try{
+        if(Files.notExists(file))LotJournal.publish(file,canonical(proof.body()));
+        require(h(load(file)).equals(proof.hash()));
+      }catch(IOException unavailable){throw new IllegalStateException("ING_CSV_PREFLIGHT_UNAVAILABLE");}
+      state.put("csvPreflight",proof.hash());
+      return null;
+    });
+  }
+
+  private void publish(PeriodicPreflight preflight,JsonNode request,JsonNode pair){
+    var scope=preflight.scope();
+    var lot=request.required("lot");
+    var grant=pair.required("grant");
     journal.control(scope,state->{
       require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
           && clock.instant().isBefore(preflight.expiresAt()));
@@ -132,6 +166,10 @@ final class MappingAuthority {
         var activation=directory.resolve(h(lot).substring(7)+".activation");
         var archive=directory.resolve(h(lot).substring(7)+".grant");
         try{
+          if(grant.has("fileProof")){
+            var file=directory.resolve(PeriodicPreflight.name(scope));
+            require(preflight.hash().equals(str(state,"csvPreflight")) && h(load(file)).equals(preflight.hash()));
+          }
           if(Files.notExists(archive))LotJournal.publish(archive,canonical(grant));
           require(h(load(archive)).equals(h(grant)));
           if(!Files.notExists(target)){
@@ -147,7 +185,6 @@ final class MappingAuthority {
       });
       return null;
     });
-    return grant;
   }
 
   private static boolean checkpointMatches(JsonNode previous,JsonNode base){
@@ -158,7 +195,11 @@ final class MappingAuthority {
   JsonNode current(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));
-    if(grant.has("dueAt")){
+    if(grant.has("dueAt") || grant.has("base")){
+      if(grant.has("fileProof")){
+        var digest=h(load(directory.resolve(PeriodicPreflight.name(scope))));
+        require(journal.control(scope,s->digest.equals(str(s,"csvPreflight"))));
+      }
       String stem=h(grant.required("lot")).substring(7);
       require(h(load(directory.resolve(stem+".grant"))).equals(h(grant))
           && h(command(directory.resolve(stem+".activation"))).equals(str(grant,"commandHash")));
@@ -178,6 +219,9 @@ final class MappingAuthority {
     withdrawals.check(scope,sourceSequence);
     require(journal.control(scope,state->!state.has("revoked")));
     decisions.check(grant);
+    return pin(scope,grant,request,sourceSequence);
+  }
+  private JsonNode pin(JsonNode scope,JsonNode grant,JsonNode request,long sourceSequence){
     // Keep an authenticated denial even when its positive predecessor is missing.
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       for(var e:grant.required("events").required(owner)){
@@ -213,7 +257,19 @@ final class MappingAuthority {
         }
       }
       String hash=h(grant);
-      if(grant.has("dueAt")){
+      if(grant.has("base") && grant.has("fileProof")){
+        var lot=grant.required("lot");
+        String lotHash=h(lot);
+        if(!state.has("activeLot")){
+          require(request!=null && !state.has("grantHash") && !state.has("installed")
+              && ("ingestion:"+str(grant,"candidateHash").substring(7)).equals(str(state.required("attestation"),"attestationRef")));
+          state.put("activeLot",lotHash).put("expectedPublicationId",uuid(grant,"publicationId"));
+          state.withObject("/lotGrants").putObject(lotHash).put("grant",hash).put("request",h(request));
+        }
+        var pin=state.required("lotGrants").required(lotHash);
+        require(lotHash.equals(str(state,"activeLot")) && hash.equals(str(pin,"grant"))
+            && (request==null || h(request).equals(str(pin,"request"))));
+      }else if(grant.has("dueAt")){
         var lot=grant.required("lot");
         String lotHash=h(lot);
         if(!lotHash.equals(state.path("activeLot").textValue())){
@@ -293,10 +349,38 @@ final class MappingAuthority {
     return id;
   }
   static MappingPlan.Archive candidateArchive(JsonNode candidate,JsonNode grant){
-    exactFields(candidate,"publication","mapping","evidence");
+    if("CSV".equals(candidate.at("/mapping/source/mode").textValue())){
+      exactFields(candidate,"publication","mapping","evidence","asset");
+      verifyAsset(candidate);
+    }else exactFields(candidate,"publication","mapping","evidence");
     var doc=candidate.required("evidence");
     require(!doc.has("attestations"));
     return archive(doc,grant);
+  }
+  private static void verifyAsset(JsonNode candidate){
+    var asset=candidate.required("asset");
+    exactFields(asset,"fileHash","unitProfileRef","rowHashes","rowGroups");
+    var source=candidate.at("/evidence/model/source");
+    var hashes=asset.required("rowHashes");
+    var groups=asset.required("rowGroups");
+    var count=source.at("/observed/rowCount");
+    require("CSV".equals(str(source,"mode")) && hashes.isArray() && hashes.size()<=10000
+        && count.isIntegralNumber() && hashes.size()==count.longValue()
+        && groups.isArray() && groups.size()==hashes.size()
+        && asset.required("unitProfileRef").equals(source.required("unitProfileRef"))
+        && asset.required("unitProfileRef").equals(candidate.at("/mapping/source/unitProfileRef"))
+        && asset.required("fileHash").equals(source.at("/observed/fileHash"))
+        && SHA256.matcher(str(asset,"fileHash")).matches());
+    var ids=new HashSet<String>();
+    for(var group:candidate.at("/mapping/groups"))require(ids.add(str(group,"id")));
+    for(var id:groups)require(id.isTextual() && ids.contains(id.textValue()));
+    for(var hash:hashes)require(hash.isTextual() && SHA256.matcher(hash.textValue()).matches());
+  }
+  // Runtime evidence does not repeat the owner's row proof. Keep it out of the
+  // frequently read scope record and bind it to the full CHECK digest.
+  private static JsonNode assetKey(String hash){return arr().add("csv-asset").add(hash);}
+  JsonNode checkedAsset(String hash){
+    return journal.control(assetKey(hash),state->state.required("asset"));
   }
   static MappingPlan.Archive archive(JsonNode doc,JsonNode grant){
     require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
@@ -356,6 +440,12 @@ final class MappingAuthority {
         require(!s.has("installed") || id.equals(str(s.required("installed"),"publicationId")));
         s.put("expectedPublicationId",id);
       }
+      if(candidate.has("asset"))journal.control(assetKey(hash),state->{
+        var asset=candidate.required("asset");
+        require(!state.has("asset") || asset.equals(state.required("asset")));
+        state.set("asset",asset);
+        return null;
+      });
       s.set("attestation",a);
       return a;
     });
@@ -363,7 +453,7 @@ final class MappingAuthority {
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
     var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
-    if(grant.has("dueAt"))require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
+    if(grant.has("base"))require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
   }
   Instant verifyPeriodicAttestations(JsonNode doc,PeriodicPreflight preflight){
     var refs=obj();

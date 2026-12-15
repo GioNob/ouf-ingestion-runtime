@@ -87,7 +87,7 @@ class PeriodicGenerationTest {
     public void authorize(JsonNode lot,String capability){}
     public MappingPlan verify(JsonNode lot){return plan;}
     public long basePage(JsonNode lot){return confirmed;}
-    public Page read(JsonNode lot,MappingPlan plan,String cursor){
+    public Page read(JsonNode lot,MappingPlan plan,String cursor,Dispatch dispatch){
       int index=cursor==null?0:Integer.parseInt(cursor);
       check(reads.add(number+"/"+index));
       var position=MappingExchange.position(plan,lot);
@@ -103,7 +103,7 @@ class PeriodicGenerationTest {
       return new Page(empty?List.of():List.of(new Input(raw,str(plan.source,"schemaHash"),true,Map.of())),
           last?null:Integer.toString(index+1),last,position);
     }
-    public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
+    public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,Dispatch dispatch){
       writes++;
       check(row.required("page").intValue()==ordinal);
       return MappingExchange.metadata(lot,row,contribution);
@@ -111,7 +111,7 @@ class PeriodicGenerationTest {
     public LotQuality.Evidence evidence(JsonNode lot){
       return new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
     }
-    public JsonNode send(String route,JsonNode doc,String key,String file){
+    public JsonNode send(String route,JsonNode doc,String key,String file,Dispatch dispatch){
       sends++;
       if(HANDOFF.equals(route)){
         check(sent.putIfAbsent(key,doc)==null);
