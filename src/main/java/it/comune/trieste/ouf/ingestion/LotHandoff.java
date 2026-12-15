@@ -26,6 +26,14 @@ final class LotHandoff {
   }
 
   static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
+    var entry=reconstruct(plan,lot,row,contribution,n);
+    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
+    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);
+    return entry;
+  }
+
+  // Only for comparison against an already prepared entry. New entries always go through build.
+  static Entry reconstruct(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
     require(n.rawHash.equals(str(row,"rawHash")) && !n.rawObjectRef.isBlank() && !n.idempotencyKey.isBlank()
         && !n.handoffId.isBlank() && !n.sourceObjectId.isBlank() && n.labels.isArray() && !n.labels.isEmpty());
     var scope=lot.required("scope");
@@ -82,13 +90,11 @@ final class LotHandoff {
       change.put("canonicalContentHash",contentHash);
     }
     payload.put("contentHash",contentHash);
-    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",payload);
     var envelope=obj().put("contract","ouf.lot-handoff.v1");
     envelope.set("lot",lot);
     envelope.set("payload",payload);
     envelope.putObject("item").put("handoffId",n.handoffId).put("lineageId",n.lineageId.toString())
         .put("typeCode",type).put("sourceObjectId",n.sourceObjectId).put("payloadHash",h(payload));
-    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",envelope);
     return new Entry(n.idempotencyKey,envelope,n.occurrenceRef);
   }
 }

@@ -68,18 +68,15 @@ class CsvWorkersPostgresTest {
 
   @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3"})
   void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
-    var vector=access.startsWith("V")?CsvLocalKeyTest.vector(access):null;
+    var vector=access.equals("historical")?null:CsvLocalKeyTest.vector(access.startsWith("V")?access:"V3");
     var revision=vector==null?null:vector.required("revision2");
     var bytes=vector==null?csvBytes():str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    var c=vector==null?candidate(bytes):CsvLocalKeyTest.candidate(revision);
-    boolean mixed=access.equals("mixed");
-    if(vector==null && !access.equals("historical")){
-      CsvColumnAccessTest.classified(c,access.equals("open")?new String[]{"sigla","lista","voce"}:new String[]{"lista","voce"});
-      if(access.equals("swapped")){
-        c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
-        c.withObject("/publication/dataAccessPolicies/1").put("label","RESTRICTED");
-        CsvColumnAccessTest.seal(c);
-      }
+    var c=vector==null?candidate(bytes):access.equals("open")?CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN):
+        CsvLocalKeyTest.candidate(revision);
+    if(access.equals("swapped")){
+      c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
+      c.withObject("/publication/dataAccessPolicies/1").put("label","RESTRICTED");
+      CsvColumnAccessTest.seal(c);
     }
     var mapping=c.withObject("/mapping");
     var scope=mapping.withObject("/scope");
@@ -162,9 +159,8 @@ class CsvWorkersPostgresTest {
       @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials credentials,String hash){
         if(HANDOFF.equals(route)){
           var labels=arr();
-          if(mixed)labels.addObject().put("labelId","RESTRICTED");
           labels.addObject().put("labelId","OPEN");
-          if(vector==null)assertEquals(labels,doc.at("/payload/dataAccessLabels"));
+          if(vector==null || access.equals("open"))assertEquals(labels,doc.at("/payload/dataAccessLabels"));
           else{
             int i=doc.at("/payload/lotOccurrence/ordinal").intValue();
             assertEquals(vector.at("/expected/payload/"+i),doc.at("/payload/canonicalPayload"));
@@ -203,7 +199,7 @@ class CsvWorkersPostgresTest {
       Replica(int step){
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
         installation.configureCsv(partition,csvDirectory(dir),"https://exchange.invalid");
-        installation.csvLocalKeyEnabled=vector!=null;
+        installation.csvLocalKeyEnabled=access.startsWith("V");
         long seconds=step<=2?120L*step:240L+90L*(step-2);
         worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
       }

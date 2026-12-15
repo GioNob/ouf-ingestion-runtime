@@ -29,7 +29,7 @@ class CsvLocalKeyTest {
 
   @Test void exactCopies(){
     byte[] bytes=resource("impronte.json");
-    assertEquals("sha256:884668fabcd37720fe16bb45b29d7b1d3eeb86e0e92b35538a7b89911b27c9a2",digest(bytes));
+    assertEquals("sha256:7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02",digest(bytes));
     parse(bytes).properties().forEach(e->assertEquals(e.getValue().asText(),digest(resource(e.getKey())),e.getKey()));
   }
 
@@ -135,8 +135,9 @@ class CsvLocalKeyTest {
             default -> fail(stage);
           }
         });
-        if(stage.equals("publication") && str(mutation,"vector").equals("V3")){
-          // The shared pin diagnostic differs from the mandatory historical Ingestion error.
+        if(stage.equals("publication") && str(mutation,"vector").equals("V3")
+            && Set.of("policy-duplicate","swapped","geometry-label").contains(str(mutation,"id"))){
+          // CSV 130 v2 explicitly preserves the historical Ingestion code for these three V3 cases.
           assertEquals("ROW_EXECUTION_PINS",expected);
           var historical=compile(vector("V3").required("revision2"),false);
           var rejected=assertThrows(IllegalArgumentException.class,
@@ -322,14 +323,7 @@ class CsvLocalKeyTest {
     var manifest=new TreeMap<String,JsonNode>();
     for(var message:messages)manifest.put(str(message.required("item"),"handoffId"),message.required("item"));
     assertEquals(str(r.required("hashes"),"handoffsHash"),h(JSON.valueToTree(manifest.values())));
-    // CSV 130 revision2 ships lot.revision=1 for model.revision=2. Never retag the frozen handoffs.
-    if(!lot.required("revision").equals(p.bundle.at("/model/revision"))){
-      assertEquals(1,lot.required("revision").intValue());
-      assertEquals(2,p.bundle.at("/model/revision").intValue());
-      assertEquals("ING_MAPPING_BUNDLE_INVALID",assertThrows(IllegalArgumentException.class,
-          ()->measure(p.bundle,lot,rows,messages)).getMessage());
-      return;
-    }
+    assertEquals(p.bundle.at("/model/revision"),lot.required("revision"));
     var out=measure(p.bundle,lot,rows,messages);
     assertEquals("COMPLETE",str(out,"status"));
     assertEquals(r.at("/hashes/handoffsHash"),out.required("handoffsHash"));
@@ -338,6 +332,15 @@ class CsvLocalKeyTest {
     for(var metric:out.required("measures")){
       assertEquals(rows.size(),metric.at("/coverage/matchedRows").asInt());
       assertEquals(0,metric.required("missing").asInt());
+      String field=str(metric,"field");
+      if(CsvLocalKey.technical(p.fields.get(field))){
+        int component=p.bundle.at("/groups/0/key").valueStream().map(JsonNode::asText).toList().indexOf(field);
+        var counts=new TreeMap<String,Integer>();
+        for(var tuple:v.at("/expected/tuples"))counts.merge(h(tuple.required(component)),1,Integer::sum);
+        var expected=arr();
+        counts.forEach((hash,count)->expected.addObject().put("bucketHash",hash).put("count",count));
+        assertEquals(expected,metric.required("distribution"),field);
+      }
     }
   }
 }

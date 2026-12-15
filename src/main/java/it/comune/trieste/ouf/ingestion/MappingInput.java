@@ -8,6 +8,13 @@ import java.time.*;
 
 final class MappingInput {
   private MappingInput(){}
+  static Map<String,String> listChanges(JsonNode grant){
+    var changes=new HashMap<String,String>();
+    var notices=grant.required("listChanges");
+    require(notices.isObject());
+    notices.fields().forEachRemaining(e->changes.put(e.getKey(),e.getValue().textValue()));
+    return changes;
+  }
   static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
                               ExecutionGatewayClient gateway,LotCredentials credentials){
     var config=bundle.configuration();
@@ -19,10 +26,7 @@ final class MappingInput {
     for(String k:List.of("mappingRefs","relationshipResolutionStrategyRefs"))
       if(config.containsKey(k))refs.set(k,JSON.valueToTree(config.get(k)));
     position.set("labels",plan.localKey?plan.access.labels():JSON.valueToTree(config.get("dataAccessLabels")));
-    var changes=new HashMap<String,String>();
-    var notices=grant.required("listChanges");
-    require(notices.isObject());
-    notices.fields().forEachRemaining(e->changes.put(e.getKey(),e.getValue().textValue()));
+    var changes=listChanges(grant);
     var fields=List.copyOf(plan.fields.keySet());
     var records=new ArrayList<LotRuntime.Input>();
     String sourceScope=str(grant,"sourceCapability");

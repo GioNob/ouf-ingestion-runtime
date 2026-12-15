@@ -396,6 +396,20 @@ final class MappingAuthority {
   JsonNode checkedAsset(String hash){
     return journal.control(assetKey(hash),state->state.required("asset"));
   }
+  // Reassemble the exact CHECK locally. Resuming a delivery must not fetch a new plan.
+  JsonNode checkedLocalCsv(JsonNode grant,JsonNode bundle){
+    String hash=str(grant,"candidateHash");
+    var candidate=journal.control(assetKey(hash),state->{
+      var c=obj();
+      c.set("asset",state.required("asset"));
+      c.set("evidence",state.required("evidence"));
+      c.set("publication",state.required("publication"));
+      return c;
+    });
+    candidate.set("mapping",bundle);
+    CsvLocalKey.matches(hash.equals(h(candidate)));
+    return candidate;
+  }
   static MappingPlan.Archive archive(JsonNode doc,JsonNode grant){
     require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
     var original=without(doc,"attestations");
@@ -458,6 +472,10 @@ final class MappingAuthority {
         var asset=candidate.required("asset");
         require(!state.has("asset") || asset.equals(state.required("asset")));
         state.set("asset",asset);
+        if(CsvLocalKey.present(candidate.at("/mapping/include"))){
+          state.set("evidence",doc);
+          state.set("publication",candidate.required("publication"));
+        }
         return null;
       });
       s.set("attestation",a);

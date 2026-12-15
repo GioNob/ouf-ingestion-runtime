@@ -467,6 +467,13 @@ final class LotRuntime {
     require(actual.equals(str(row,"rawHash")) && str(payload,"rawObjectRef").equals(LotSource.verifiedRaw(receipt,
         str(payload.required("sourceIdentity"),"typeCode"),str(row,"rawHash"))));
   }
+  static ObjectNode stageRow(JsonNode lot,ObjectNode row,int page,int start,int offset){
+    int ordinal=start+offset;
+    row.put("ordinal",ordinal).put("page",page).put("offset",offset);
+    row.put("traceId",h(arr().add(lot).add(ordinal)));
+    row.putArray("items");
+    return row;
+  }
   private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
@@ -489,11 +496,7 @@ final class LotRuntime {
       var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
           ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"))
           :LotCells.blocked("INCOMPATIBLE_DRIFT");
-      int ordinal=start+rows.size();
-      row.put("ordinal",ordinal).put("page",number).put("offset",rows.size());
-      row.put("traceId",h(arr().add(lot).add(ordinal)));
-      row.putArray("items");
-      rows.add(row);
+      rows.add(stageRow(lot,row,number,start,rows.size()));
       if(row.has("block"))break;
     }
     if(plan.csv){

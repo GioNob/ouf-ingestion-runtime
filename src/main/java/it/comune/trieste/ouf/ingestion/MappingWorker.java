@@ -405,8 +405,8 @@ final class MappingWorker implements LotRuntime.Owner {
         }
         if(state.has("bundle")){
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
-          if(local)CsvLocalKey.verifyJournal(state,csv.binding(),
-              installation.authority.checkedAsset(str(grant,"candidateHash")));
+          if(local)CsvLocalKey.verifyJournal(state,csv.binding(),grant,
+              installation.authority.checkedLocalCsv(grant,state.required("bundle")));
         }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }

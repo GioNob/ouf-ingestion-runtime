@@ -64,11 +64,11 @@ class CsvDispatchTest {
 
   @BeforeEach void setup()throws Exception{setupCandidate(null);}
 
-  private void setupCandidate(String[] opened)throws Exception{
+  private void setupCandidate(ObjectNode classified)throws Exception{
     byte[] bytes=vector==null?CsvWorkersPostgresTest.csvBytes():
         str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    var c=vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):CsvLocalKeyTest.candidate(vector.required("revision2"));
-    if(opened!=null)CsvColumnAccessTest.classified(c,opened);
+    var c=classified!=null?classified:vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):
+        CsvLocalKeyTest.candidate(vector.required("revision2"));
     scope=c.at("/mapping/scope");
     tenant=str(scope,"tenant");
     for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
@@ -313,7 +313,8 @@ class CsvDispatchTest {
   void columnAccessSurvivesRestartWithOwnerBoundRaw(boolean allOpen,@TempDir Path otherDir)throws Exception{
     var csv=new CsvDispatchTest();
     csv.dir=otherDir;
-    csv.setupCandidate(allOpen?new String[]{"sigla","lista","voce"}:new String[]{"lista","voce"});
+    csv.vector=CsvLocalKeyTest.vector("V3");
+    csv.setupCandidate(CsvColumnAccessTest.nativeCsv(allOpen?CsvColumnAccessTest.Access.OPEN:CsvColumnAccessTest.Access.MIXED));
     csv.runThroughPromotion(true);
     var labels=arr();
     if(!allOpen)labels.addObject().put("labelId","RESTRICTED");
@@ -323,7 +324,7 @@ class CsvDispatchTest {
         assertEquals("RAW",str(doc,"zone"));
         assertEquals(csv.owners.grant.at("/lot/ingestionRunId"),doc.required("runId"));
         assertEquals(csv.scope.required("sourceId"),doc.required("sourceId"));
-        assertTrue(parse(Base64.getDecoder().decode(str(doc,"contentBase64"))).has("sigla"));
+        assertTrue(has(csv.vector.required("rawRows"),parse(Base64.getDecoder().decode(str(doc,"contentBase64")))));
       }else if(doc.has("payload"))assertEquals(labels,doc.at("/payload/dataAccessLabels"));
     }
   }
@@ -359,10 +360,10 @@ class CsvDispatchTest {
     }
   }
 
-  @ParameterizedTest @ValueSource(strings={"raw","prefix","disabled","payload","bundle"})
+  @ParameterizedTest @ValueSource(strings={"raw","prefix","disabled","payload","bundle","cell","extra","part","preparedCell"})
   void frozenTechnicalRowsCannotDriftOnRestart(String change,@TempDir Path otherDir)throws Exception{
     var csv=local(otherDir,"V1");
-    boolean prepared=Set.of("disabled","payload","bundle").contains(change);
+    boolean prepared=Set.of("disabled","payload","bundle","preparedCell").contains(change);
     for(int i=0;i<18;i++){
       csv.worker(i).poll();
       var state=csv.lifecycle.state();
@@ -377,6 +378,9 @@ class CsvDispatchTest {
       switch(change){
         case "bundle" -> s.remove("bundle");
         case "prefix" -> s.put("prefix",1);
+        case "cell","preparedCell" -> s.withObject("/rows/0/cells/1").put("value"," 007 ");
+        case "extra" -> s.withObject("/rows/0/cells/1").put("unexpected",true);
+        case "part" -> s.withObject("/rows/0/contributions/0/values").put("titolo"," 007 ");
         case "raw" -> {
           var row=s.withObject("/rows/0");
           row.withObject("/original").put("id_sede","007");
@@ -391,8 +395,44 @@ class CsvDispatchTest {
     assertFalse(csv.lifecycle.state().has("finished"));
   }
 
+  @ParameterizedTest @ValueSource(strings={"contribution","row","null","blank","number","rewind","premature"})
+  void corruptedProgressStopsBeforeAnotherEffect(String change,@TempDir Path otherDir)throws Exception{
+    var csv=local(otherDir,"V1");
+    boolean preparing=Set.of("row","contribution").contains(change);
+    boolean pending=change.equals("premature");
+    for(int i=0;i<24;i++){
+      csv.worker(i).poll();
+      var state=csv.lifecycle.state();
+      if(preparing?state.at("/jobs/prepare/contribution").asInt()==1 && !state.path("jobs").has("recheck"):
+          pending?state.at("/jobs/item-0").has("receipt"):state.path("prefix").asInt()==1)break;
+    }
+    var attempts=Map.copyOf(csv.lifecycle.attempts);
+    csv.installation.journal.update(LotJournal.partition(csv.owners.grant.required("lot")),s->{
+      assertEquals(preparing || pending?0:1,s.path("prefix").asInt());
+      assertEquals(1,s.at("/jobs/prepare/contribution").asInt());
+      assertEquals(pending,s.path("jobs").has("recheck"));
+      var item=s.withObject("/jobs/item-0");
+      if(!preparing)assertTrue(item.path("receipt").isTextual());
+      switch(change){
+        case "row" -> s.withObject("/jobs/prepare").put("row",1);
+        case "contribution" -> s.withObject("/jobs/prepare").put("contribution",0);
+        case "null" -> item.putNull("receipt");
+        case "blank" -> item.put("receipt","  ");
+        case "number" -> item.put("receipt",1);
+        case "rewind" -> s.put("prefix",0);
+        case "premature" -> s.put("prefix",1);
+      }
+      return null;
+    });
+    csv.worker(30).poll();
+    csv.worker(60).poll();
+    assertEquals(attempts,csv.lifecycle.attempts);
+    assertTrue(csv.lifecycle.state().path("reconciliationRequired").asBoolean());
+  }
+
   @Test void classifiedCsvCannotUseHistoricalReservation()throws Exception{
-    var c=CsvColumnAccessTest.classified(MappingActivation.candidate(true),"sigla","lista","voce");
+    var c=CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN);
+    String tenant=str(c.at("/mapping/scope"),"tenant");
     var grant=MappingExchange.grant(c,now.plusSeconds(3600).toString());
     var proof=without(grant,"events");
     Files.write(dir.resolve(h(grant.required("scope")).substring(7)+".preflight"),canonical(proof));
@@ -408,7 +448,8 @@ class CsvDispatchTest {
   @Test void tamperedStagedLabelsStopBeforeRaw(@TempDir Path otherDir)throws Exception{
     var csv=new CsvDispatchTest();
     csv.dir=otherDir;
-    csv.setupCandidate(new String[]{"lista","voce"});
+    csv.vector=CsvLocalKeyTest.vector("V3");
+    csv.setup();
     csv.lifecycle=csv.new Lifecycle();
     csv.worker(0).poll();
     csv.worker(1).poll();

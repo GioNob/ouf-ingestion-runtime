@@ -7,6 +7,8 @@ import java.util.*;
 
 /** Compile only against the independently authenticated archive, never the latest catalog. */
 final class MappingPlan {
+  // Convention 64. The verified basis pins the entire historical "liste" example before approval.
+  private static final String HISTORICAL_LIST_BASIS="sha256:0b714b49db8d60e99f0d06e871b0e038d2d18ce7c604651ffdc7451ce0bb6535";
   static final List<String> PROFILE=List.of("ouf.row-model.v2","ouf.mapping-bundle.v1","ouf.lot-outcome.v1");
   record Archive(List<String> contracts, JsonNode model, JsonNode manifest, JsonNode scope,
                  String bundleHash,String receiptRef,String generation,String onboardingVersionId,
@@ -183,7 +185,10 @@ final class MappingPlan {
       require(text && "IDENTITY".equals(reader));
       var n=l.path("nativeList");
       if("LIST".equals(str(n,"kind"))){
-        require(deps.isEmpty() && "urn:ns:dcterms:identifier".equals(l.at("/target/propertyIri").asText()));
+        String iri=l.at("/target/propertyIri").asText();
+        require(deps.isEmpty() && ("http://purl.org/dc/terms/identifier".equals(iri)
+            || "urn:ns:dcterms:identifier".equals(iri)
+                && HISTORICAL_LIST_BASIS.equals(bundle.at("/model/binding/basisHash").textValue())));
         if(n.has("scope")){
           boolean attested=false;
           for(var e:evidence)if(has(l.path("evidenceRefs"),e.path("id")) && "ATTESTED".equals(str(e,"kind")))attested=true;

@@ -18,7 +18,7 @@ class CsvColumnAccessTest {
   }
 
   // Rebind after each change so a stale digest cannot mask a classification error.
-  static ObjectNode classified(ObjectNode c,String... opened){
+  private static ObjectNode classified(ObjectNode c,String... opened){
     var model=c.withObject("/evidence/model");
     var plan=model.withObject("/plan");
     plan.withObject("/roots").put("dataset","http://www.w3.org/ns/dcat#Dataset");
@@ -26,17 +26,23 @@ class CsvColumnAccessTest {
     mapping.set("roots",plan.required("roots"));
     var pub=c.withObject("/publication");
     var policies=pub.putArray("dataAccessPolicies");
-    var material=pub.withObject(MATERIAL);
-    material.remove("rules");
+    var material=(ObjectNode)CsvLocalKeyTest.vector("V3").at("/revision1/configuration"+MATERIAL).deepCopy();
+    var template=material.required("properties").required(0);
+    material.put("policyRef",str(mapping,"authorityPolicyRef"));
+    pub.withObject("/extractionProfile/runtime/udp").set("materialization",material);
     var properties=material.putArray("properties");
     var names=Set.of(opened);
     for(var leaf:plan.required("leaves")){
       classify((ObjectNode)leaf,names.contains(str(leaf,"field")));
       if("EXCLUDE".equals(str(leaf,"action")))continue;
+      if("LIST".equals(leaf.at("/nativeList/kind").textValue()))
+        ((ObjectNode)leaf.required("target")).put("propertyIri","http://purl.org/dc/terms/identifier");
       String iri=str(leaf.required("target"),"propertyIri"),label=str(leaf,"dataAccessLabel");
       policies.addObject().put("scope","PROPERTY").put("target",iri).put("label",label);
-      properties.addObject().put("propertyIri",iri).put("sourceField",iri).put("accessLabel",label)
-          .put("datatype","string").putArray("authorityOrder").add(str(mapping.required("scope"),"sourceId"));
+      ObjectNode property=template.deepCopy();
+      properties.add(property);
+      property.put("propertyIri",iri).put("sourceField",iri).put("accessLabel",label)
+          .putArray("authorityOrder").add(str(mapping.required("scope"),"sourceId"));
     }
     bind(c);
     return c;
@@ -65,6 +71,7 @@ class CsvColumnAccessTest {
     if(pub.has("bundleId")){
       pub.put("checksum",h(without(pub,"checksum")));
       mapping.withObject("/scope").put("bundleRef",str(pub,"bundleId")+":"+str(pub,"bundleVersion")+":"+str(pub,"checksum"));
+      c.withObject("/evidence").set("scope",mapping.required("scope"));
     }
     mapping.put("bundleHash",h(without(mapping,"bundleHash")));
     c.withObject("/evidence").set("bundleHash",mapping.required("bundleHash"));
@@ -191,22 +198,53 @@ class CsvColumnAccessTest {
     check(MappingExchange.candidate("esclusione"));
   }
 
-  private static ObjectNode allOpen(){
-    return classified(MappingExchange.candidate("liste"),"sigla","lista","voce");
+  enum Access { RESTRICTED, MIXED, OPEN }
+
+  static ObjectNode nativeCsv(Access access){
+    var revision=CsvLocalKeyTest.vector("V3").required(access==Access.RESTRICTED?"revision1":"revision2");
+    var c=CsvLocalKeyTest.candidate(revision);
+    assertNative(c);
+    if(access==Access.OPEN){
+      classify(c.withObject("/evidence/model/plan/leaves/0"),true);
+      c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
+      c.withObject("/publication"+PROPS+"/0").put("accessLabel","OPEN");
+      bindV3(c);
+    }
+    check(c);
+    return c;
+  }
+
+  private static void bindV3(ObjectNode c){
+    bind(c);
+    var model=c.withObject("/evidence/model");
+    var review=CsvLocalKeyTest.vector("V3").withObject("/revision"+model.required("revision").asInt()+"/reviewInput");
+    var attested=model.deepCopy();
+    attested.withObject("/result").remove("approval");
+    review.set("model",attested);
+    var hash=h(review);
+    for(String path:List.of("/publication","/mapping","/evidence","/evidence/thsApproval","/evidence/nativeDecision"))
+      c.withObject(path).put("configurationHash",hash);
+    seal(c);
+  }
+
+  private static void assertNative(ObjectNode c){
+    var material=c.at("/publication"+MATERIAL);
+    assertEquals(arr(),material.path("bitemporalProperties"));
+    for(var property:material.required("properties"))
+      assertTrue(java.net.URI.create(str(property,"datatype")).isAbsolute());
   }
 
   @Test void laterPolicyMarkerPreventsLegacyFallback(){
-    var c=allOpen();
-    check(c);
+    var c=nativeCsv(Access.OPEN);
     c.withObject("/evidence/model/plan/leaves/0").remove("policyRef");
-    bind(c);
+    bindV3(c);
     refused(c);
   }
 
   @Test void includedOpenRequiresExactReason(){
-    var c=allOpen();
+    var c=nativeCsv(Access.OPEN);
     c.withObject("/evidence/model/plan/leaves/0").put("accessReason","Apertura esplicita in THS");
-    bind(c);
+    bindV3(c);
     refused(c);
   }
 
@@ -215,29 +253,50 @@ class CsvColumnAccessTest {
     check(classified(MappingExchange.candidate("liste"),"lista","voce"));
   }
 
-  private static ObjectNode point(String... opened){
-    var c=sample(opened);
+  @Test void listIdentifierOnlyAllowsTheAliasOnTheFrozenExample(){
+    var historical=MappingExchange.candidate("liste");
+    check(historical);
+    for(String iri:List.of("urn:ns:dcterms:identifier","urn:other","http://purl.org/dc/terms/identifier")){
+      var c=historical.deepCopy();
+      var list=c.withObject("/evidence/model/plan/leaves/1");
+      list.put("reason","Lista locale confermata.");
+      list.withObject("/target").put("propertyIri",iri);
+      bind(c);
+      var b=c.required("mapping");
+      var archive=LotVectors.archive(c.at("/evidence/model"),b);
+      for(boolean enabled:List.of(false,true)){
+        if(iri.startsWith("http://"))assertDoesNotThrow(()->new MappingPlan(b,archive,null,enabled));
+        else assertThrows(IllegalArgumentException.class,()->new MappingPlan(b,archive,null,enabled));
+      }
+    }
+  }
+
+  private static ObjectNode point(Access access){
+    var c=nativeCsv(access);
     var leaf=c.withObject("/evidence/model/plan/leaves/1");
-    leaf.withArray("dependsOn").add("sigla");
+    leaf.withArray("dependsOn").add("id_sede");
     var point=leaf.putObject("constructor").put("constructorId","POINT_FROM_LAT_LON_V1");
     point.putObject("params");
     var inputs=point.putArray("inputs");
     inputs.addObject().put("role","lat").put("fieldName","titolo").put("reader","DECIMAL_DOT_V1");
-    inputs.addObject().put("role","lon").put("fieldName","sigla").put("reader","DECIMAL_DOT_V1");
+    inputs.addObject().put("role","lon").put("fieldName","id_sede").put("reader","DECIMAL_DOT_V1");
     var property=c.withObject("/publication"+PROPS+"/1").put("datatype","http://www.opengis.net/ont/geosparql#geoJSONLiteral");
     c.withObject("/publication/extractionProfile/runtime/udp/spatial/geometry")
         .put("sourceField",str(property,"propertyIri")).put("accessLabel",str(property,"accessLabel"));
-    bind(c);
+    bindV3(c);
+    assertNative(c);
+    assertEquals(List.of("http://www.w3.org/2001/XMLSchema#string","http://www.opengis.net/ont/geosparql#geoJSONLiteral"),
+        List.of(str(c.at("/publication"+PROPS+"/0"),"datatype"),str(property,"datatype")));
     return c;
   }
 
   @Test void pointRequiresBothCoordinatesToBeOpen(){
-    refused(point("titolo"));
-    check(point("sigla","titolo"));
+    refused(point(Access.MIXED));
+    check(point(Access.OPEN));
   }
 
   @Test void geometryMatchesRestrictedProperty(){
-    var c=point();
+    var c=point(Access.RESTRICTED);
     check(c);
     var geometry=c.withObject("/publication/extractionProfile/runtime/udp/spatial/geometry");
     geometry.put("accessLabel","OPEN");
