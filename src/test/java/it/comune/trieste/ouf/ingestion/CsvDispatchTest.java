@@ -60,9 +60,12 @@ class CsvDispatchTest {
         now.plusSeconds(3600),claims);
   }
 
-  @BeforeEach void setup()throws Exception{
+  @BeforeEach void setup()throws Exception{setupCandidate(null);}
+
+  private void setupCandidate(String[] opened)throws Exception{
     byte[] bytes=CsvWorkersPostgresTest.csvBytes();
     var c=CsvWorkersPostgresTest.candidate(bytes,staging);
+    if(opened!=null)CsvColumnAccessTest.classified(c,opened);
     scope=c.at("/mapping/scope");
     tenant=str(scope,"tenant");
     for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
@@ -299,6 +302,25 @@ class CsvDispatchTest {
       assertTrue(admission().has("done"));
       assertEquals(2,admission().path("attempts").asInt());
       assertTrue(verify.has("receipt"));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void columnAccessSurvivesRestartWithOwnerBoundRaw(boolean allOpen,@TempDir Path otherDir)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=otherDir;
+    csv.setupCandidate(allOpen?new String[]{"sigla","lista","voce"}:new String[]{"lista","voce"});
+    csv.runThroughPromotion(true);
+    var labels=arr();
+    if(!allOpen)labels.addObject().put("labelId","RESTRICTED");
+    labels.addObject().put("labelId","OPEN");
+    for(var doc:csv.lifecycle.effects.values()){
+      if(doc.has("contentBase64")){
+        assertEquals("RAW",str(doc,"zone"));
+        assertEquals(csv.owners.grant.at("/lot/ingestionRunId"),doc.required("runId"));
+        assertEquals(csv.scope.required("sourceId"),doc.required("sourceId"));
+        assertTrue(parse(Base64.getDecoder().decode(str(doc,"contentBase64"))).has("sigla"));
+      }else if(doc.has("payload"))assertEquals(labels,doc.at("/payload/dataAccessLabels"));
     }
   }
 
@@ -663,6 +685,10 @@ class CsvDispatchTest {
 
   @ParameterizedTest @ValueSource(booleans={false,true})
   void outcomeBeforeHandoffsAndPromotionSurviveEveryRestart(boolean lostReplies){
+    runThroughPromotion(lostReplies);
+  }
+
+  private void runThroughPromotion(boolean lostReplies){
     lifecycle=new Lifecycle();
     lifecycle.loseReplies=lostReplies;
     if(lostReplies)lost=new EOFException();

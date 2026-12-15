@@ -17,6 +17,7 @@ final class MappingPlan {
   final Map<String,Map<String,String>> maps=new HashMap<>();
   final Set<String> required=new HashSet<>();
   final boolean csv;
+  final MappingAccess access;
 
   final ExecutionBundle execution;
 
@@ -71,9 +72,9 @@ final class MappingPlan {
     }
     require(rules.equals(bundle.path("obligations")) && (csv || !rules.isEmpty()));
     var include=arr();
+    access=new MappingAccess(csv,plan.required("leaves"));
     for(var l:plan.required("leaves")){
-      require(Set.of("OPEN","ANONYMOUS").contains(str(l,"dataAccessLabel")));
-      str(l,"accessReason");
+      access.leaf(l);
       if("EXCLUDE".equals(str(l,"action")))continue;
       ObjectNode leaf=l.deepCopy();
       leaf.putArray("alternatives");
@@ -88,6 +89,7 @@ final class MappingPlan {
     var targets=new HashSet<List<String>>();
     for(var leaf:fields.values()){
       verifyLeaf(leaf,model.required("evidence"));
+      access.dependencies(leaf,fields);
       var target=leaf.required("target");
       require(targets.add(List.of(str(target,"node"),str(target,"propertyIri"))));
     }

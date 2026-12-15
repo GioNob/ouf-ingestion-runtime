@@ -11,6 +11,21 @@ class FrozenConfigurationProbeTest {
   private final byte[] csv="\ufeffid;name\r\n1;Town Hall\r\n2;Library\r\n".getBytes(StandardCharsets.UTF_8);
   private int reads,semanticChecks;
 
+  @Test void frozenHashUsesUtf8ForActualCsvColumnNames(){
+    byte[] data="id;name😀\r\n1;Town Hall\r\n".getBytes(StandardCharsets.UTF_8);
+    var c=candidate();
+    var cfg=configuration(c);
+    cfg.put("extractionProfile",Map.of("runtime",runtime(c),"projection",Map.of("PLACE",List.of("id","name😀"))));
+    PublishedActivation.map(cfg,"semanticMapping").put("propertyMappings",List.of(
+        Map.of("sourceField","name😀","targetPropertyIri","https://example.test/name","transform","IDENTITY")));
+    execution(c).put("expectedSize",data.length);
+    runtime(c).put("contentHash",ExecutionGatewayClient.hash(data));
+    String hash=LotJson.h(json.valueToTree(cfg));
+    c.put("configurationHash",hash);
+    var result=new FrozenConfigurationProbe(json,(ref,size,digest)->data,semantics()).probe(c);
+    assertThat(result).containsEntry("configurationHash",hash).containsEntry("validatedRows",1L);
+  }
+
   @Test void realCsvMapperAndFrozenOutputContractsValidateAllRowsWithoutPersistence(){
     var proof=probe().probe(candidate());
     assertThat(proof).containsEntry("status","PASS").containsEntry("validatedRows",2L).containsEntry("attestationSubmitted",false);

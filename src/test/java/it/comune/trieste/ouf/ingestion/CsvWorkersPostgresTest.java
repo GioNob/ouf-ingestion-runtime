@@ -11,7 +11,8 @@ import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.*;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -65,9 +66,19 @@ class CsvWorkersPostgresTest {
     return c;
   }
 
-  @Test void checkedPublicationTwoWorkersAndLostReceipts() throws Exception {
+  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped"})
+  void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
     var bytes=csvBytes();
     var c=candidate(bytes);
+    boolean mixed=access.equals("mixed");
+    if(!access.equals("historical")){
+      CsvColumnAccessTest.classified(c,access.equals("open")?new String[]{"sigla","lista","voce"}:new String[]{"lista","voce"});
+      if(access.equals("swapped")){
+        c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
+        c.withObject("/publication/dataAccessPolicies/1").put("label","RESTRICTED");
+        CsvColumnAccessTest.seal(c);
+      }
+    }
     var mapping=c.withObject("/mapping");
     var scope=mapping.withObject("/scope");
     String tenant=str(scope,"tenant");
@@ -137,6 +148,8 @@ class CsvWorkersPostgresTest {
       }
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] data,String key,LotCredentials creds,String cap){
         assertEquals("datalake.write",cap);assertEquals("raw:"+object.substring(7),key);
+        assertEquals(owners.saved.required("lot"),lot);
+        assertTrue(parse(data).has("sigla"));
         var previous=raw.putIfAbsent(key,digest(data));
         if(previous==null)throw new LotRuntime.Transient(null);
         assertEquals(previous,digest(data));
@@ -145,6 +158,10 @@ class CsvWorkersPostgresTest {
       }
       @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials credentials,String hash){
         if(HANDOFF.equals(route)){
+          var labels=arr();
+          if(mixed)labels.addObject().put("labelId","RESTRICTED");
+          labels.addObject().put("labelId","OPEN");
+          assertEquals(labels,doc.at("/payload/dataAccessLabels"));
           assertEquals(4,doc.size());assertEquals(digest(bytes),hash);
           assertEquals("handoff:"+str(doc.required("item"),"sourceObjectId").substring(7),key);
           CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",doc);
@@ -186,6 +203,13 @@ class CsvWorkersPostgresTest {
     assertTrue(first.installation.receiveCsv(proof));
     assertTrue(second.installation.receiveCsv(proof));
     assertTrue(reservations.reserved(tenant,str(scope,"sourceId"),proof.checksum()));
+    if(access.equals("swapped")){
+      assertEquals("ING_MAPPING_BUNDLE_INVALID",assertThrows(IllegalArgumentException.class,
+          ()->first.installation.compatibility(c,proof.body())).getMessage());
+      assertThrows(RuntimeException.class,()->second.installation.csv(scope));
+      assertTrue(raw.isEmpty() && sent.isEmpty());
+      return;
+    }
     var altered=c.deepCopy();
     altered.withObject("/publication").put("environment","changed");
     assertThrows(RuntimeException.class,()->first.installation.compatibility(altered,proof.body()));

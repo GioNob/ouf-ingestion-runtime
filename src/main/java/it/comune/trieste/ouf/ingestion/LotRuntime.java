@@ -540,6 +540,11 @@ final class LotRuntime {
     require(plan.bundle.equals(s.path("bundle")));
     var work=row.deepCopy();
     work.set("position",page.required("position"));
+    if(plan.access.csvV1){
+      // Check the staged labels before RAW. Even an all-OPEN handoff needs the restricted CSV run.
+      require(s.has("csvGrantHash") && !page.required("position").has("snapshot"));
+      plan.access.handoff(plan,page.at("/position/labels"));
+    }
     // Keep the journal index relative, including on the working copy passed to the RAW owner.
     if(s.path("periodic").booleanValue()){
       long base=LotFeed.position(s.required("basePage"));

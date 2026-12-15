@@ -199,7 +199,7 @@ class CsvLotTest {
     assertEquals(h(values),str(payload.required("changeRepresentation"),"canonicalContentHash"));
   }
 
-  private static LotRuntime.Page page(MappingPlan p,byte[] bytes,String delimiter,String cursor){
+  static LotRuntime.Page page(MappingPlan p,byte[] bytes,String delimiter,String cursor){
       return page(p,bytes,delimiter,cursor,2,List.of("sigla"));
   }
 

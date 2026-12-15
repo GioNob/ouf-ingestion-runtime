@@ -35,13 +35,7 @@ final class LotHandoff {
     require(str(refs,"bundleRef").equals(str(scope,"bundleRef"))
         && str(refs,"sourceSchemaRef").equals(plan.bundle.at("/source/sourceSchemaRef").asText())
         && str(refs,"authorityPolicyRef").equals(str(plan.bundle,"authorityPolicyRef")));
-    var labels=new HashSet<String>();
-    for(var label:n.labels){
-      String name=str(label,"labelId");
-      require(Set.of("OPEN","ANONYMOUS").contains(name));
-      labels.add(name);
-    }
-    for(var l:plan.fields.values())require(labels.contains(str(l,"dataAccessLabel")));
+    plan.access.handoff(plan,n.labels);
     var change=(ObjectNode)n.changeRepresentation.deepCopy();
     String mode=str(change,"mode");
     require(mode.equals(str(plan.bundle,"changeRepresentationProfile")));
