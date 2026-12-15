@@ -86,7 +86,7 @@ final class MappingApi {
     require(grant.equals(authorize(request,scope,MappingAuthority.DISTINCT,attrs)));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
-  static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback){
+  static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback,boolean csv){
     var database=DatabaseFailure.classify(failure);
     int status=switch(database){
       case TRANSIENT -> 503;
@@ -99,13 +99,14 @@ final class MappingApi {
       };
     };
     var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
+    if(!csv)return response;
     if(database==DatabaseFailure.Kind.TRANSIENT)response.header("Retry-After","5");
     else if(status==503 && failure instanceof RuntimePorts.GatewayFailure f)
       response.header("Retry-After",Long.toString(f.retryAfter().map(RetryPolicy::seconds).orElse(5L)));
     return response;
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
-  ResponseEntity<Map<String,String>> refused(Exception failure){
-    return failureResponse(failure,403).body(Map.of("code","VALUE_EVIDENCE_MISSING"));
+  ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    return failureResponse(failure,403,MappingServiceIdentity.csvRequest(request)).body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

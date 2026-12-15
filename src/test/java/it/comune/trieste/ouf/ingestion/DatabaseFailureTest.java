@@ -31,9 +31,13 @@ class DatabaseFailureTest {
     var identity=new MappingServiceIdentity(null,"owner","auth","cert","tenant");
     var controls=new MappingControlApi(identity,null,null,dir.toString(),2000000,"reader-i","reader-u");
     var api=new MappingApi(null,identity);
-    for(var response:java.util.List.of(api.refused(failure),controls.refused(failure))){
-      assertEquals(status,response.getStatusCode().value());
-      assertEquals(status==503?"5":null,response.getHeaders().getFirst("Retry-After"));
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    for(var profile:MappingServiceIdentity.Profile.values()){
+      request.setAttribute(MappingServiceIdentity.Profile.class.getName(),profile);
+      for(var response:java.util.List.of(api.refused(failure,request),controls.refused(failure,request))){
+        assertEquals(status,response.getStatusCode().value());
+        assertEquals(status==503 && profile==MappingServiceIdentity.Profile.CSV?"5":null,response.getHeaders().getFirst("Retry-After"));
+      }
     }
   }
 

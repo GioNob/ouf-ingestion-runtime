@@ -20,6 +20,7 @@ import org.springframework.security.oauth2.server.resource.web.authentication.Be
 import org.springframework.security.web.context.NullSecurityContextRepository;
 import org.springframework.security.web.context.SecurityContextHolderFilter;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 /** In-process servlet requests. Only the issuer, TLS peer and policy material are synthetic. */
@@ -60,6 +61,11 @@ final class PeriodicIngress {
   }
   JsonNode sendFor(String source,String route,JsonNode body,String key,String client,String capability,Fault fault,int expected,
                    Map<String,Object> claims,String... binding) throws Exception {
+    var reply=exchangeFor(source,route,body,key,client,capability,fault,expected,claims,binding).getResponse();
+    return expected==200?parse(reply.getContentAsByteArray()):null;
+  }
+  MvcResult exchangeFor(String source,String route,JsonNode body,String key,String client,String capability,Fault fault,
+                        int expected,Map<String,Object> claims,String... binding) throws Exception {
     var now=Instant.now();
     var engine=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(PrincipalContext.ActorType.SERVICE));
@@ -93,8 +99,7 @@ final class PeriodicIngress {
       request.requestAttr("jakarta.servlet.request.X509Certificate",new X509Certificate[]{leaf});
     }
     if(key!=null)request.header("Idempotency-Key",fault==Fault.KEY?h(obj()):key);
-    var reply=http.perform(request).andExpect(status().is(expected)).andReturn().getResponse();
-    return expected==200?parse(reply.getContentAsByteArray()):null;
+    return http.perform(request).andExpect(status().is(expected)).andReturn();
   }
 
   void decision(String producer,JsonNode wire) throws Exception {

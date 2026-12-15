@@ -75,8 +75,8 @@ final class MappingControlApi {
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
-  ResponseEntity<Void> refused(Exception failure){
+  ResponseEntity<Void> refused(Exception failure,HttpServletRequest request){
     int fallback=failure instanceof MappingWithdrawals.Collision?409:failure instanceof IllegalStateException?503:403;
-    return MappingApi.failureResponse(failure,fallback).build();
+    return MappingApi.failureResponse(failure,fallback,MappingServiceIdentity.csvRequest(request)).build();
   }
 }

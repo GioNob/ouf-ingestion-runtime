@@ -483,7 +483,11 @@ class MappingInstallation implements MappingWorker.Installation {
       require(VerticalSourceAdapter.MODE.equals(bundle.acquisitionMode()) && profile.snapshot() && profile.snapshotBootstrap()
           && profile.version().equals(str(plan.source,"schemaVersion")));
     }
-    publications.mappingPins(nativeBundle);
+    // Both Semantic routes use the workload token, independent of the reserved CSV scope.
+    try{publications.mappingPins(nativeBundle);}
+    catch(RuntimePorts.GatewayFailure failure){
+      throw dynamic?failure.forCsvOwner():failure;
+    }
     return plan;
   }
   static void checkNative(JsonNode b,MappingPlan plan){

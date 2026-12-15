@@ -31,8 +31,13 @@ class CsvOwnerIngressTest {
   private void configure(String tenant)throws Exception{
     peers=new PeriodicPeers(dir,tenant);
     candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());
+    var publication=candidate.withObject("/publication");
+    publication.putArray("semanticReferenceBindings").addObject().put("semanticId","test").put("semanticVersion","1")
+        .put("revisionId",UUID.randomUUID().toString()).put("publicationSetId",UUID.randomUUID().toString());
+    publication.put("checksum",h(without(publication,"checksum")));
     var mapping=candidate.withObject("/mapping");
-    mapping.withObject("/scope").put("tenant",peers.tenant);
+    mapping.withObject("/scope").put("tenant",peers.tenant).put("bundleRef",str(publication,"bundleId")+":"
+        +str(publication,"bundleVersion")+":"+str(publication,"checksum"));
     mapping.put("bundleHash",h(without(mapping,"bundleHash")));
     var evidence=candidate.withObject("/evidence");
     evidence.set("scope",mapping.required("scope"));
@@ -42,14 +47,18 @@ class CsvOwnerIngressTest {
         .truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString()),"events")
         .put("onboardingClient",client).put("gatewayCertificateSha256",peers.identity.certificate));
     source=str(proof.scope(),"sourceId");
-    installation=new MappingInstallation(gateway,mock(ExecutionGatewayClient.class),dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),
-        peers.ingestionFingerprint,"",peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
-        "/api/internal/v1/authorization/ingestion-decision",tenant!=null);
-    installation.configureCsv("part-0",CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
-    installation.configurePeriodic(peers.profile,repository,peers.identity,mock(PeriodicRunRepository.class),"fetch",tenant!=null,true,true);
+    install(gateway,tenant!=null);
     when(repository.receive(peers.proof)).thenReturn(true);
     when(repository.receive(eq(proof),eq("part-0"),anyLong())).thenReturn(true);
     doAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0))).when(gateway).candidate(any(),any());
+  }
+
+  private void install(PublicationGatewayClient publications,boolean periodic){
+    installation=new MappingInstallation(publications,mock(ExecutionGatewayClient.class),dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),
+        peers.ingestionFingerprint,"",peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
+        "/api/internal/v1/authorization/ingestion-decision",periodic);
+    installation.configureCsv("part-0",CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
+    installation.configurePeriodic(peers.profile,repository,peers.identity,mock(PeriodicRunRepository.class),"fetch",periodic,true,true);
     api=new PeriodicIngress(peers,installation);
   }
 
@@ -187,16 +196,18 @@ class CsvOwnerIngressTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(ints={403,500,503})
-  void csvOwnerStatusSurvivesBothClients(int status)throws Exception{
+  @org.junit.jupiter.params.provider.CsvSource({"403,403","409,403","500,500","503,503"})
+  void csvOwnerResponses(int status,int expected)throws Exception{
     var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,"reader-i");
-    for(String scope:List.of("ouf.onboarding.lot-candidate.read",LotRuntime.ONBOARDING_WRITE))
+    for(String scope:List.of("ouf.onboarding.lot-candidate.read",LotRuntime.ONBOARDING_WRITE,LotRuntime.UDP_WRITE,
+        "ouf.authorization.ingestion-decision.read","ouf.udp.lot.ingestion.head.read",CsvPublication.CONTENT_SCOPE,"datalake.write"))
       Files.writeString(csv.directory().resolve(scope),IngestionIamHttpBoundaryTest.token(
           IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,"synthetic",peers.tenant,
           "SERVICE",scope,Instant.now().plusSeconds(300),Map.of("client_id","reader-i")));
     HttpResponse<byte[]> reply=mock(HttpResponse.class);
     when(reply.sslSession()).thenReturn(Optional.of(peers.session));
     when(reply.statusCode()).thenReturn(status);
+    when(reply.body()).thenReturn(canonical(obj()));
     when(reply.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true));
     var owner=new PublicationGatewayClient(JSON,peers.endpoint,"unused",peers.tenant,
         (request,handler)->CompletableFuture.completedFuture(reply));
@@ -206,39 +217,81 @@ class CsvOwnerIngressTest {
     org.springframework.test.util.ReflectionTestUtils.setField(execution,"http",http);
     var confirmation=assertThrows(RuntimePorts.GatewayFailure.class,()->CsvPublication.confirm(proof,owner,csv));
     var outcome=obj().put("outcomeHash",h(candidate));
-    var delivery=assertThrows(RuntimePorts.GatewayFailure.class,
-        ()->execution.postLot(LotRuntime.ONBOARDING,outcome,str(outcome,"outcomeHash"),csv,null));
+    var lot=obj().put("ingestionRunId",UUID.randomUUID().toString()).set("scope",proof.scope());
+    var bundle=new ExecutionBundle("file","1",h(candidate),source,"INTERNAL_MANAGED_CSV","object://test/file",
+        Map.of("expectedSize",1,"expectedHash",h(candidate)));
+    var calls=Map.<String,org.junit.jupiter.api.function.Executable>of(
+        "Onboarding outcome",()->execution.postLot(LotRuntime.ONBOARDING,outcome,str(outcome,"outcomeHash"),csv,null),
+        "UDP outcome",()->execution.postLot(LotRuntime.UDP,outcome,str(outcome,"outcomeHash"),csv,null),
+        "UDP head",()->owner.lotHead(proof.scope(),csv),
+        "Authorization",()->owner.mappingDocument(
+            "/api/internal/v1/authorization/ingestion-decision?scopeHash="+h(proof.scope()).substring(7),
+            csv,"ouf.authorization.ingestion-decision.read"),
+        "Object Storage",()->execution.lotCsv(bundle,csv,CsvPublication.CONTENT_SCOPE),
+        "Data Lake",()->execution.lotRaw(lot,"type","object",new byte[]{1},"raw:"+"a".repeat(64),csv,"datalake.write"));
+    calls.forEach((name,call)->assertAll(name,()->assertOwnerResponse(expected,assertThrows(RuntimePorts.GatewayFailure.class,call))));
+    verify(http,times(4)).sendAsync(any(),any());
     doThrow(confirmation).when(gateway).candidate(any(),any());
-    assertAll(()->preflight(status,Map.of(),"OWNER"),()->assertOwnerResponse(status,confirmation),
-        ()->assertOwnerResponse(status,delivery));
+    preflight(expected,Map.of(),"OWNER");
+    assertOwnerResponse(expected,confirmation);
     verifyNoInteractions(repository);
     when(repository.csvReserved(proof.scope())).thenReturn(true);
     when(repository.confirmed(proof.scope())).thenReturn(true);
     when(repository.read(proof.scope(),false)).thenReturn(proof);
-    api.sendFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,status,Map.of(),"OWNER");
+    api.sendFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,expected,Map.of(),"OWNER");
     verify(gateway,times(2)).candidate(any(),any());
+    assertAll(()->semanticCheck(reply,expected,false),()->semanticCheck(reply,expected,true));
     verify(repository,never()).checked(any(CsvPublication.class),anyLong());
     if(status==500){
       var historical=assertThrows(RuntimePorts.GatewayFailure.class,
           ()->owner.lotHead(peers.scope,new LotCredentials(dir,peers.ingestionFingerprint)));
       assertEquals(AdapterSpi.ErrorClass.CONFIGURATION,historical.errorClass());
-      assertEquals(403,MappingApi.failureResponse(historical,403).build().getStatusCode().value());
+      assertEquals(403,MappingApi.failureResponse(historical,403,false).build().getStatusCode().value());
     }
   }
 
+  private void semanticCheck(HttpResponse<byte[]> failure,int expected,boolean fallback)throws Exception{
+    var token=Files.writeString(dir.resolve("semantic"),"synthetic");
+    var query=obj();
+    for(String key:List.of("scope","candidateHash","evidenceHash"))query.set(key,proof.body().required(key));
+    String confirm="/api/internal/v1/onboarding/lot-candidates/resolve";
+    String single="/api/semantic/v1/references:resolve";
+    var paths=new ArrayList<String>();
+    install(new PublicationGatewayClient(JSON,peers.endpoint,token.toString(),peers.tenant,(request,handler)->{
+      var path=request.uri().getPath();
+      paths.add(path);
+      if(path.equals(fallback?single:ReferenceBatch.PATH))return CompletableFuture.completedFuture(failure);
+      HttpResponse<byte[]> reply=mock(HttpResponse.class);
+      when(reply.sslSession()).thenReturn(Optional.of(peers.session));
+      when(reply.headers()).thenReturn(GatewayPacing.NO_HEADERS);
+      when(reply.statusCode()).thenReturn(path.equals(confirm)?200:404);
+      if(path.equals(confirm))when(reply.body()).thenReturn(canonical(CsvWorkersPostgresTest.approved(query)));
+      return CompletableFuture.completedFuture(reply);
+    },new GatewayPacing(k->k.endsWith("references-per-minute")?"60000":null)),false);
+    var result=api.exchangeFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,
+        expected,Map.of(),"OWNER");
+    assertEquals(fallback?List.of(confirm,ReferenceBatch.PATH,single):List.of(confirm,ReferenceBatch.PATH),paths);
+    if(expected==500)assertInstanceOf(RuntimePorts.CsvOwnerFailure.class,result.getResolvedException());
+    var wait=result.getResponse().getHeader("Retry-After");
+    if(expected==503)assertTrue(Long.parseLong(wait)>=180);
+    else assertNull(wait);
+  }
+
   private static void assertOwnerResponse(int status,RuntimePorts.GatewayFailure failure){
-    var response=MappingApi.failureResponse(failure,403).build();
+    if(status==500)assertInstanceOf(RuntimePorts.CsvOwnerFailure.class,failure);
+    var response=MappingApi.failureResponse(failure,403,true).build();
     assertEquals(status,response.getStatusCode().value());
     var wait=response.getHeaders().getFirst("Retry-After");
     if(status==503)assertTrue(Long.parseLong(wait)>=180);
     else assertNull(wait);
   }
 
-  @Test void transientOwnerWithoutDelayStillProvidesRetryAfter(){
-    var failure=new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-    var response=MappingApi.failureResponse(failure,403).build();
-    assertEquals(503,response.getStatusCode().value());
-    assertEquals("5",response.getHeaders().getFirst("Retry-After"));
+  @Test void transientOwnerWithoutDelayStillProvidesRetryAfter()throws Exception{
+    doThrow(new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE))
+        .when(gateway).candidate(any(),any());
+    var result=api.exchangeFor(source,"lot-preflights",proof.body(),proof.hash(),client,MappingAuthority.PREFLIGHT,
+        null,503,Map.of(),"OWNER");
+    assertEquals("5",result.getResponse().getHeader("Retry-After"));
   }
 
   @Test void checkRequiresReservationAndFreshProofOfTheSameCandidate()throws Exception{

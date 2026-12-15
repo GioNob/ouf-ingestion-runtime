@@ -27,6 +27,9 @@ final class MappingServiceIdentity {
     this.decoder=decoder;this.certificate=certificate;
   }
   enum Profile { API, CSV }
+  static boolean csvRequest(HttpServletRequest request){
+    return request.getAttribute(Profile.class.getName())==Profile.CSV;
+  }
   Profile verifyPreflight(HttpServletRequest request,PeriodicPreflight preflight){
     var keys=Collections.list(request.getHeaders("Idempotency-Key"));
     require(keys.equals(List.of(preflight.hash())));
@@ -100,6 +103,7 @@ final class MappingServiceIdentity {
       requireExecutionRule(request,producer,iam,capability);
     }
     owner.require(capability,new ResourceContext("source",source,tenant,null,attrs));
+    request.setAttribute(Profile.class.getName(),profile);
     return profile;
   }
 }
