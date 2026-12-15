@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 final class MappingBundleTest {
+  @Test void csvTransportKey(){CsvVectors.technical();}
+  @Test void csvGroupsAndKeys(){CsvVectors.groups();}
+  @Test void csvGrantContract(){CsvGrantVectors.run();}
+  @Test void csvVetoAcrossRestarts(@TempDir Path directory)throws Exception{CsvGrantVectors.vetoes(directory);}
   @Test void boundaries()throws Exception{
     MappingBoundary.main(new String[0]);
   }

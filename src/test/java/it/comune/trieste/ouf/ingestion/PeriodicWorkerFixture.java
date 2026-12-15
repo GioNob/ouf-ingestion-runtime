@@ -223,7 +223,7 @@ final class PeriodicWorkerFixture {
         });
         return plan;
       }
-      @Override public LotRuntime.Page page(JsonNode l,MappingPlan p,String cursor){
+      @Override public LotRuntime.Page page(JsonNode l,MappingPlan p,String cursor,LotRuntime.Dispatch dispatch){
         check(enabled && lot.equals(l));
         reads++;
         var pos=MappingExchange.position(p,l);

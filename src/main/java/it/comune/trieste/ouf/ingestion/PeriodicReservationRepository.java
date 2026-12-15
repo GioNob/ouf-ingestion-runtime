@@ -21,18 +21,25 @@ class PeriodicReservationRepository {
 
   @Transactional
   public boolean receive(PeriodicPreflight preflight) {
+    return receive(preflight,null);
+  }
+
+  @Transactional
+  public boolean receive(PeriodicPreflight preflight,String partition) {
     var scope = preflight.scope();
     String tenant = str(scope, "tenant"), source = str(scope, "sourceId");
     RunStateRepository.lockAdmission(db);
     String name = PeriodicPreflight.name(scope);
     var current = db.sql("""
-        select preflight_name,preflight_hash,conflict_hash,expires_at>clock_timestamp() as fresh
-        from ouf_ingestion.periodic_reservation
+        select preflight_name,preflight_hash,conflict_hash,to_jsonb(r)->>'csv_partition' as csv_partition,
+               expires_at>clock_timestamp() as fresh
+        from ouf_ingestion.periodic_reservation r
         where tenant_id=:t and source_id=:s and checksum=:h for update
         """).param("t", tenant).param("s", source).param("h", preflight.checksum())
         .query().listOfRows().stream().findFirst();
     if (current.isPresent()) {
       var row = current.orElseThrow();
+      require(java.util.Objects.equals(partition,row.get("csv_partition")));
       if (row.get("conflict_hash") != null) return false;
       if (!name.equals(row.get("preflight_name")) || row.get("preflight_hash") != null) {
         if (preflight.hash().equals(row.get("preflight_hash"))) {
@@ -70,6 +77,11 @@ class PeriodicReservationRepository {
         .param("hash", preflight.hash()).param("expiry", OffsetDateTime.ofInstant(preflight.expiresAt(), ZoneOffset.UTC))
         .update();
     require(saved == 1);
+    // Same transaction and admission lock. The API path also runs on the V31 rollback fixture.
+    if(partition!=null)require(db.sql("""
+        update ouf_ingestion.periodic_reservation set csv_partition=:partition
+        where preflight_name=:name and preflight_hash=:hash and csv_partition is null
+        """).param("partition",partition).param("name",name).param("hash",preflight.hash()).update()==1);
     return true;
   }
 
@@ -113,6 +125,57 @@ class PeriodicReservationRepository {
         where preflight_name=:name and preflight_hash=:hash and conflict_hash is null and expires_at>clock_timestamp()
         """).param("name", PeriodicPreflight.name(preflight.scope())).param("hash", preflight.hash()).update();
     require(updated == 1);
+  }
+
+  // Keep the discriminator even after expiry or conflict: never fall through to local legacy files.
+  boolean csvReserved(JsonNode scope){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.periodic_reservation
+          where preflight_name=:name and csv_partition is not null)
+        """).param("name",PeriodicPreflight.name(scope)).query(Boolean.class).single();
+  }
+
+  void checked(CsvPublication csv){
+    require(db.sql("""
+        update ouf_ingestion.periodic_reservation
+        set checked_at=coalesce(checked_at,clock_timestamp()),csv_binding=cast(:binding as jsonb)
+        where preflight_name=:name and preflight_hash=:hash and csv_partition=:partition
+          and conflict_hash is null and expires_at>clock_timestamp() and verification_block_code is null
+          and (csv_binding is null or csv_binding=cast(:binding as jsonb))
+        """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
+        .param("partition",csv.partition()).param("binding",csv.binding().toString()).update()==1);
+  }
+
+  Optional<JsonNode> nextCsv(String tenant,String after){
+    return db.sql("""
+        select (preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
+        where tenant_id=:tenant and preflight_name>:after and csv_binding is not null
+          and csv_activated_at is null and conflict_hash is null and verification_block_code is null
+          and expires_at>clock_timestamp() order by preflight_name limit 1
+        """).param("tenant",tenant).param("after",after)
+        .query((rs,n)->parse(rs.getString(1).getBytes(StandardCharsets.UTF_8))).optional();
+  }
+
+  CsvPublication csv(JsonNode scope,String partition){
+    return db.sql("""
+        select preflight_json::text,preflight_hash,csv_binding::text from ouf_ingestion.periodic_reservation
+        where preflight_name=:name and csv_partition=:partition and csv_binding is not null
+          and conflict_hash is null and verification_block_code is null and expires_at>clock_timestamp()
+        """).param("name",PeriodicPreflight.name(scope)).param("partition",partition).query((rs,n)->{
+          var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
+          require(scope.equals(proof.scope()) && proof.hash().equals(rs.getString(2)));
+          return new CsvPublication(proof,partition,parse(rs.getString(3).getBytes(StandardCharsets.UTF_8)));
+        }).optional().orElseThrow(LotJson::invalid);
+  }
+
+  void activated(CsvPublication csv){
+    require(db.sql("""
+        update ouf_ingestion.periodic_reservation set csv_activated_at=coalesce(csv_activated_at,clock_timestamp())
+        where preflight_name=:name and preflight_hash=:hash and csv_partition=:partition
+          and csv_binding=cast(:binding as jsonb) and conflict_hash is null and verification_block_code is null
+          and expires_at>clock_timestamp()
+        """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
+        .param("partition",csv.partition()).param("binding",csv.binding().toString()).update()==1);
   }
 
   record Verification(long generation,int attempt) {}

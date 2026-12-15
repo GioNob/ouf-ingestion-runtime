@@ -1,0 +1,96 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.PeriodicAssent.id;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Instant;
+import java.util.*;
+
+/** Frozen at CHECK. Publication identity and partition head arrive only afterwards. */
+record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding) {
+  static final String CONTENT="ouf.object-storage.content.read";
+
+  enum Stage { CHECKED, REQUESTED, PROJECTED, ACTIVE }
+
+  // CHECKED is the SQL binding. Each subsequent transition is made under the
+  // admission token and the command lock. A replay may finish the same transition.
+  static void transition(ObjectNode state,Stage next){
+    Stage current=Stage.valueOf(state.path("stage").asText(Stage.CHECKED.name()));
+    require(next==current || switch(current){
+      case CHECKED -> next==Stage.REQUESTED;
+      case REQUESTED -> next==Stage.PROJECTED;
+      case PROJECTED -> next==Stage.ACTIVE;
+      case ACTIVE -> false;
+    });
+    state.put("stage",next.name());
+  }
+
+  static JsonNode commandKey(JsonNode scope){return arr().add("csv-request").add(scope);}
+
+  static CsvPublication checked(PeriodicPreflight proof,String partition,MappingPlan plan){
+    require(plan.csv && !partition.isBlank() && proof.scope().equals(plan.bundle.required("scope"))
+        && proof.body().required("bundleHash").equals(plan.bundle.required("bundleHash")));
+    var binding=obj();
+    binding.set("revision",plan.bundle.at("/model/revision"));
+    binding.set("configRevision",plan.bundle.required("configRevision"));
+    var file=binding.putObject("fileProof");
+    file.set("fileHash",plan.source.at("/observed/fileHash"));
+    file.set("unitProfileRef",plan.source.required("unitProfileRef"));
+    file.set("onboardingVersionId",plan.bundle.required("onboardingVersionId"));
+    return new CsvPublication(proof,partition,binding);
+  }
+
+  JsonNode request(UUID publication,JsonNode base,UUID lotId,UUID runId){
+    require(base.isObject() && base.size()==7 && proof.scope().equals(base.required("scope"))
+        && partition.equals(str(base,"partitionKey")) && !lotId.equals(runId));
+    long seq=LotFeed.position(base.required("sequenceNo"));
+    if(seq==0){
+      for(String k:List.of("lotId","ingestionRunId","outcomeHash","visibleHash"))require(base.required(k).isNull());
+    }else{
+      require(!id(base,"lotId").equals(id(base,"ingestionRunId"))
+          && !id(base,"lotId").equals(lotId) && !id(base,"ingestionRunId").equals(runId)
+          && str(base,"outcomeHash").matches("sha256:[0-9a-f]{64}")
+          && h(arr().add("visible").add(base.required("outcomeHash"))).equals(str(base,"visibleHash")));
+    }
+    var lot=obj().put("partitionKey",partition).put("lotId",lotId.toString()).put("ingestionRunId",runId.toString())
+        .put("sequenceNo",Math.addExact(seq,1));
+    lot.set("scope",proof.scope());
+    lot.set("bundleHash",proof.body().required("bundleHash"));
+    lot.set("revision",binding.required("revision"));
+    lot.set("baseVisibleHash",base.required("visibleHash"));
+    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
+    var request=obj().put("publicationId",publication.toString()).put("commandHash",h(obj().set("lot",lot)));
+    request.set("lot",lot);
+    request.set("base",base);
+    require(canonical(request).length<=PeriodicPreflight.MAX_BYTES);
+    return parse(canonical(request));
+  }
+
+  void predecessor(JsonNode request,JsonNode previous){
+    var base=request.required("base");
+    if(LotFeed.position(base.required("sequenceNo"))==0){require(previous.isEmpty());return;}
+    require(previous.path("finished").booleanValue() && !previous.has("revoked")
+        && !previous.path("vertical").booleanValue() && "COMPLETE".equals(str(previous.required("outcome"),"status"))
+        && str(base,"outcomeHash").equals(str(previous.required("outcome"),"outcomeHash"))
+        && previous.at("/jobs/udp").has("receipt") && previous.at("/jobs/onboarding").has("receipt"));
+    var prior=previous.required("lot");
+    require(LotJournal.partition(prior).equals(LotJournal.partition(request.required("lot"))));
+    for(String k:List.of("lotId","ingestionRunId","sequenceNo"))require(base.required(k).equals(prior.required(k)));
+  }
+
+  JsonNode validate(JsonNode request,JsonNode pair,Instant now){
+    var lot=request.required("lot");
+    require(request.equals(request(id(request,"publicationId"),request.required("base"),id(lot,"lotId"),id(lot,"ingestionRunId"))));
+    var grant=pair.required("grant");
+    var command=pair.required("command");
+    require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
+        && lot.equals(command.required("lot")) && h(command).equals(str(request,"commandHash"))
+        && grant.isObject() && grant.size()==26 && grant.path("udpInstalled").booleanValue()
+        && grant.required("fileProof").equals(binding.required("fileProof"))
+        && request.required("publicationId").equals(grant.at("/events/ONBOARDING/0/eventId")));
+    PeriodicAssent.bind(proof,request,grant,now);
+    PeriodicAssent.execution(proof,grant,CONTENT,now);
+    return grant;
+  }
+}

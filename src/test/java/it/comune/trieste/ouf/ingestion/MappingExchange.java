@@ -253,6 +253,15 @@ final class MappingExchange {
     nativeBundle.putObject("source").put("sourceId",str(b.path("scope"),"sourceId"));
     nativeBundle.putObject("changeRepresentationProfile").put("mode","FULL_SNAPSHOT");
     candidate.set("mapping",b);
+    if(plan.csv){
+      var asset=candidate.putObject("asset");
+      asset.set("fileHash",model.at("/source/observed/fileHash"));
+      asset.set("unitProfileRef",model.at("/source/unitProfileRef"));
+      asset.putArray("rowHashes")
+          .add(h(obj().put("sigla","M01").put("lista","A").put("voce","X")))
+          .add(h(obj().put("sigla","M02").put("lista","B").put("voce","X")));
+      asset.putArray("rowGroups").add("all").add("all");
+    }
     var doc=candidate.putObject("evidence");
     doc.putArray("contracts").add("ouf.row-model.v2").add("ouf.mapping-bundle.v1").add("ouf.lot-outcome.v1");
     for(String key:List.of("scope","bundleHash","onboardingVersionId","configRevision","configurationHash",

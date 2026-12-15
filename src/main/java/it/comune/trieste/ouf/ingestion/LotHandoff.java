@@ -78,8 +78,11 @@ final class LotHandoff {
     var curated=upsert?values:obj().put("operation",n.operation).put("sourceObjectId",n.sourceObjectId);
     if(!upsert && identity.hasNonNull("sourceRevision"))curated.set("sourceRevision",identity.get("sourceRevision"));
     String contentHash;
-    try{contentHash=digest(JSON.writeValueAsBytes(parse(canonical(curated))));}
-    catch(java.io.IOException malformed){throw invalid();}
+    if(plan.csv)contentHash=h(curated);
+    else {
+      try{contentHash=digest(JSON.writeValueAsBytes(parse(canonical(curated))));}
+      catch(java.io.IOException malformed){throw invalid();}
+    }
     if(upsert){
       payload.set("canonicalPayload",values);
       change.put("canonicalContentHash",contentHash);

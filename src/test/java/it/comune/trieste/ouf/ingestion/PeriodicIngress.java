@@ -51,10 +51,14 @@ final class PeriodicIngress {
 
   private JsonNode send(String route,JsonNode body,String key,String client,String capability,Fault fault,int expected)
       throws Exception {
+    return sendFor(peers.source,route,body,key,client,capability,fault,expected);
+  }
+  JsonNode sendFor(String source,String route,JsonNode body,String key,String client,String capability,Fault fault,int expected)
+      throws Exception {
     var now=Instant.now();
     var engine=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(PrincipalContext.ActorType.SERVICE));
-    var constraint=new GrantConstraints("ALLOW",null,"source",fault==Fault.POLICY?"other":peers.source,
+    var constraint=new GrantConstraints("ALLOW",null,"source",fault==Fault.POLICY?"other":source,
         Map.of(),Set.of(),Set.of(),null,Set.of(),null);
     var grant=new Grant("synthetic",capability,peers.tenant,null,client,null,now.minusSeconds(30),now.plusSeconds(600),constraint);
     TestAuthorization.install(engine,new PolicyBundle("synthetic",1,now,List.of(descriptor),List.of(grant)));
@@ -62,7 +66,7 @@ final class PeriodicIngress {
     String bearer=IngestionIamHttpBoundaryTest.token(IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,
         AUDIENCE,peers.tenant,fault==Fault.ACTOR?"HUMAN":"SERVICE",
         fault==Fault.SCOPE?capability+" extra":capability,now.plusSeconds(300),
-        Map.of("client_id",fault==Fault.CLIENT?"other":client,"source_id",fault==Fault.SOURCE?"other":peers.source));
+        Map.of("client_id",fault==Fault.CLIENT?"other":client,"source_id",fault==Fault.SOURCE?"other":source));
     var request=post(BASE+route).secure(true).contentType("application/json").content(canonical(body))
         .header("Authorization","Bearer "+bearer);
     if(fault!=Fault.MISSING_CERTIFICATE){

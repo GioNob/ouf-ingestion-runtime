@@ -120,6 +120,15 @@ Il consumatore usa V32 senza variazioni di schema. Restano necessari i controlli
 | PostgreSQL `periodic_slot`, `api_time_zero`, `ing_schedule` e viste operative C6 | Outbox iniziale derivata da richiesta immutabile e checkpoint del primo run. H esito, completamento, ACK e riconciliazione sono distinti. Prossima scadenza dalla griglia. | Identità e riferimenti riservati, nessuna credenziale | Acquisire nel medesimo snapshot. Verificare l'esatta corrispondenza con il journal prima della consegna. A risposta persa ripresentare la stessa ricevuta. Nessun nuovo slot prima della riconciliazione. |
 | Solo test, `periodic-assent-c8.json` | Coppia e decisioni sintetiche, ricevuta e impronte C8, insieme alle fixture di P e slot | Nessun segreto | Conservare con i test e verificare le impronte delle tre espansioni. Nessuna dipendenza runtime dall'handoff. |
 
+### Pubblicazione CSV row-model v2
+
+| Archivio o binding | Tipo e contenuto | Custodia e ripristino |
+|---|---|---|
+| `ouf.ingestion.mapping-bundle.csv-partition-key` | Chiave della partizione CSV, valore iniziale `part-0`. Il profilo richiede mapping bundle, controlli, IAM, activation ed execution abilitati. Le fonti assegnate alla verticale periodica seguono il loro profilo. | Usare lo stesso valore su tutte le repliche. Il preflight lo fissa nella riserva. Un cambio richiede riconciliazione. |
+| PostgreSQL V33, `periodic_reservation` | `csv_partition`, `csv_binding` con revisione del modello, revisione di configurazione e prova del file, `csv_activated_at` per terminare la selezione. Restano in vigore i blocchi V31 anche dopo scadenza. | Conservare riserve e conflitti insieme al journal. Non alimentare il calendario API. Il checksum viene dal riferimento nativo e viene verificato sul candidato. |
+| `directory`, `authority-directory` | Un volume protetto condiviso dai worker con lock e sostituzione atomica. Il runtime deve poter scrivere anche nella directory delle prove. File `.control` per inbox, tentativi e richiesta, `.preflight`, `.grant`, `.json`, `.activation`, `.lot` e `.history` per esecuzione e ricevute. | Drenare i worker e acquisire insieme DB e volumi. Proteggere dati e decisioni. Ripristinare gli stessi UUID, scadenze, impronte, veti e budget. In caso di discordanza fermare la partizione e riconciliare. I token restano fuori dai volumi delle prove. |
+| Gateway e `token-directory` | Token per scope della testa UDP, richiesta grant, due letture di decisione, configurazione, evidenza, contenuto, RAW, handoff e due esiti. Si riusano URL e certificati dei client esistenti. | L'issuer governa i token della fonte e del tenant. Verificare revoca, mTLS e rinnovo prima dell'avvio. La ricezione locale degli esiti non certifica la promozione UDP. |
+
 ### Continuità degli snapshot periodici
 
 | Archivio o binding | Tipo e contenuto | Segreti | Cattura e ripristino |

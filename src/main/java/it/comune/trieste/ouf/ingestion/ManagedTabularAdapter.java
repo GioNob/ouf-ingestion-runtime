@@ -11,7 +11,16 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 /** INTERNAL_MANAGED CSV/XLSX adapter. It never evaluates spreadsheet formulas. */
 public final class ManagedTabularAdapter implements AdapterSpi {
   private final RuntimePorts.ManagedObjectPort objects;
-  public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this.objects=Objects.requireNonNull(objects);}
+  private enum CsvMode { HISTORICAL, V2 }
+  private final CsvMode csvMode;
+  public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this(objects,CsvMode.HISTORICAL);}
+  static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects){
+    return new ManagedTabularAdapter(objects,CsvMode.V2);
+  }
+  private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode){
+    this.objects=Objects.requireNonNull(objects);
+    this.csvMode=mode;
+  }
   public String adapterId(){return "managed-tabular-v1";}
   public Set<String> acquisitionModes(){return Set.of("INTERNAL_MANAGED_CSV","INTERNAL_MANAGED_XLSX");}
   public Compatibility compatibility(){return new Compatibility("1.0.0","1.0.0");}
@@ -41,9 +50,11 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     long count=0;Set<String> ids=new HashSet<>();
     try(CSVParser parser=csvParser(b,bytes,limits)){
       int headers=parser.getHeaderNames().size();
-      for(CSVRecord record:parser){
+      var records=parser.iterator();
+      CSVRecord record;
+      while((record=nextRecord(records,headers))!=null){
         if(count>=limits.rows)throw error("ING_MANAGED_TOO_MANY_ROWS",ErrorClass.DATA);
-        SourceRecord row=csvRecord(b,record,headers,keys,limits,evidenceFields);
+        SourceRecord row=csvRecord(b,record,headers,keys,limits,evidenceFields,count+1);
         if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         count++;
       }
@@ -52,13 +63,15 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     return new CsvCursor(b,bytes,keys,limits,evidenceFields,resume);
   }
 
-  private static CSVParser csvParser(ExecutionBundle b,byte[] bytes,Limits limits){
+  private CSVParser csvParser(ExecutionBundle b,byte[] bytes,Limits limits){
     Object rawDelimiter=b.configuration().getOrDefault("csvDelimiter",",");
     if(!(rawDelimiter instanceof String delimiter)||!Set.of(",",";").contains(delimiter))
       throw error("ING_MANAGED_CSV_DIALECT_INVALID",ErrorClass.CONFIGURATION);
     int start=bytes.length>=3&&(bytes[0]&0xff)==0xef&&(bytes[1]&0xff)==0xbb&&(bytes[2]&0xff)==0xbf?3:0;
     try{
       CSVFormat format=CSVFormat.RFC4180.builder().setDelimiter(delimiter.charAt(0))
+          // Only the lexer can distinguish a physical blank from a quoted empty cell.
+          .setIgnoreEmptyLines(csvMode==CsvMode.V2)
           .setHeader().setSkipHeaderRecord(true).setDuplicateHeaderMode(DuplicateHeaderMode.DISALLOW).get();
       CSVParser parser=format.parse(new InputStreamReader(new ByteArrayInputStream(bytes,start,bytes.length-start),StandardCharsets.UTF_8));
       if(parser.getHeaderNames().isEmpty()||parser.getHeaderNames().size()>limits.columns){
@@ -68,16 +81,53 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     }catch(AdapterException e){throw e;}catch(IOException|IllegalArgumentException e){throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);}
   }
 
-  private static SourceRecord csvRecord(ExecutionBundle b,CSVRecord record,int headers,List<String> keys,Limits limits,Set<String> evidenceFields){
-    if(record.size()>headers||record.size()>limits.columns)throw error("ING_MANAGED_TOO_MANY_COLUMNS",ErrorClass.DATA);
+  // Admission, replay of the checkpoint prefix and delivery count the same records.
+  private CSVRecord nextRecord(Iterator<CSVRecord> records,int headers){
+    while(records.hasNext()){
+      var record=records.next();
+      if(csvMode==CsvMode.HISTORICAL)return record;
+      if(headers>1 && emptyFrom(record,0))continue;
+      if(record.size()<headers)
+        throw rowError(record,"ING_MANAGED_CSV_SHORT_ROW","incompleta rispetto all'intestazione CSV");
+      if(!emptyFrom(record,headers))
+        throw rowError(record,"ING_MANAGED_TOO_MANY_COLUMNS","con dati oltre l'intestazione CSV");
+      return record;
+    }
+    return null;
+  }
+  private static boolean emptyFrom(CSVRecord record,int start){
+    for(int i=start;i<record.size();i++)if(!CellWhitespace.trim(record.get(i)).isEmpty())return false;
+    return true;
+  }
+  private static AdapterException rowError(CSVRecord record,String code,String detail){
+    long line=firstLine(record);
+    return new AdapterException(code,ErrorClass.DATA,"Riga "+line+" "+detail,null,line);
+  }
+
+  private SourceRecord csvRecord(ExecutionBundle b,CSVRecord record,int headers,List<String> keys,Limits limits,Set<String> evidenceFields,long ordinal){
+    if(csvMode==CsvMode.HISTORICAL && (record.size()>headers||record.size()>limits.columns))
+      throw error("ING_MANAGED_TOO_MANY_COLUMNS",ErrorClass.DATA);
     Map<String,Object> row=new LinkedHashMap<>();
     record.toMap().forEach((k,v)->row.put(k,evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
-    long ordinal=record.getRecordNumber();
-    String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys);
+    if(csvMode==CsvMode.HISTORICAL)ordinal=record.getRecordNumber();
+    String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys,
+        csvMode==CsvMode.V2?CellWhitespace::trim:String::strip);
     return new SourceRecord(id,ordinal,row,Map.of("managedObjectRef",b.bindingRef(),"sheet","csv","rowOrdinal",ordinal));
   }
 
-  private static final class CsvCursor implements RecordCursor{
+  private static long firstLine(CSVRecord record){
+    // Commons CSV reports the last physical line. Count embedded CRLF only once.
+    long line=record.getParser().getCurrentLineNumber();
+    for(String cell:record){
+      for(int i=0;i<cell.length();i++){
+        char ch=cell.charAt(i);
+        if(ch=='\n' || ch=='\r' && (i+1==cell.length() || cell.charAt(i+1)!='\n'))line--;
+      }
+    }
+    return line;
+  }
+
+  private final class CsvCursor implements RecordCursor{
     private final CSVParser parser;private final Iterator<CSVRecord> records;
     private final ExecutionBundle bundle;private final List<String> keys;private final Limits limits;
     private final Set<String> evidenceFields;
@@ -86,12 +136,13 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       bundle=b;this.keys=keys;this.limits=limits;parser=csvParser(b,bytes,limits);
       this.evidenceFields=evidenceFields;
       records=parser.iterator();headers=parser.getHeaderNames().size();
-      while(position<resume){records.next();position++;}
+      while(position<resume){nextRecord(records,headers);position++;}
     }
     public Optional<SourceRecord> next(){
       if(closed)return Optional.empty();
-      if(!records.hasNext())return Optional.empty();
-      SourceRecord row=csvRecord(bundle,records.next(),headers,keys,limits,evidenceFields);position++;
+      var record=nextRecord(records,headers);
+      if(record==null)return Optional.empty();
+      SourceRecord row=csvRecord(bundle,record,headers,keys,limits,evidenceFields,position+1);position++;
       return Optional.of(row);
     }
     public Checkpoint checkpoint(){return new Checkpoint(Map.of("ordinal",(int)position));}

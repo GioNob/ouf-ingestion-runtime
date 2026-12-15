@@ -69,20 +69,28 @@ final class LotCells {
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
-      JsonNode group=null;
+      JsonNode group=null,residual=null;
       for(var g:plan.bundle.path("groups")){
+        if(plan.csv && g.required("when").isEmpty()){
+          require(residual==null);
+          residual=g;
+          continue;
+        }
         boolean matches=true;
         for(var test:g.path("when"))matches&=has(test.path("in"),get(str(test,"field"),List.of()));
         if(matches){require(group==null);group=g;}
       }
+      if(group==null)group=residual;
       require(group!=null);
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
+      var identity=plan.csv?csvIdentity(group.path("key"),plan.fields.values()):Set.<String>of();
       for(String f:plan.fields.keySet()){
-        for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index);
+        for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index,identity.contains(f));
       }
-      var key=key(group.path("key"),List.of());
-      if(key.size()!=group.path("key").size())return row.put("block","UNUSABLE_IDENTITY");
+      var key=plan.csv?csvGroupKey(input,group.path("key")):key(group.path("key"),List.of());
+      if(key.size()!=group.path("key").size() || plan.csv && !usableIdentity(cells,identity))
+        return row.put("block","UNUSABLE_IDENTITY");
       if(!key.isEmpty())row.put("keyHash",h(arr().add(group.path("id")).add(key)));
       row.put("cardinality",cardinality);
       project();
@@ -157,6 +165,29 @@ final class LotCells {
     }
     return indexes;
   }
+  // A complete original tuple is not proof that UDP will receive all typed properties.
+  static Set<String> csvIdentity(JsonNode key,Iterable<JsonNode> leaves){
+    var required=new HashSet<String>();
+    for(var name:key)required.add(name.asText());
+    for(var leaf:leaves)if("IDENTITY".equals(leaf.at("/target/role").asText()))required.add(str(leaf,"field"));
+    return required;
+  }
+  static boolean usableIdentity(JsonNode cells,Set<String> identity){
+    var remaining=new HashSet<>(identity);
+    for(var cell:cells)if(!missing(cell.path("value")))remaining.remove(str(cell,"field"));
+    return remaining.isEmpty();
+  }
+  // UDP compares spelling within the group. Relation keys still use the typed reader values.
+  static ArrayNode csvGroupKey(JsonNode input,JsonNode fields){
+    var values=arr();
+    for(var field:fields){
+      var original=input.path(field.asText());
+      if(!original.isTextual())continue;
+      String value=CellWhitespace.trim(original.textValue());
+      if(!value.isEmpty())values.add(value);
+    }
+    return values;
+  }
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();
     for(var f:fields)for(var cell:cells){
@@ -211,7 +242,7 @@ final class LotCells {
     for(int i=0;i<index.size();i++)if(index.get(i)!=actual.get(i).intValue())return false;
     return true;
   }
-  private void readCell(String f,List<Integer> index){
+  private void readCell(String f,List<Integer> index,boolean csvIdentity){
     var leaf=plan.fields.get(f);
     var schema=plan.columns.get(f);
     var raw=get(f,index);
@@ -271,7 +302,7 @@ final class LotCells {
         else cell.set("value",readValue(reader,numeric?raw:scalar));
       }
     }catch(IllegalArgumentException|ArithmeticException bad){
-      if("VALUE_MAP_V1".equals(reader))throw invalid();
+      if("VALUE_MAP_V1".equals(reader) && !csvIdentity)throw invalid();
       warnings.add("FORMAT");
     }
   }

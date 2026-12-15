@@ -15,8 +15,15 @@ public interface AdapterSpi {
   enum ErrorClass { TRANSIENT_SOURCE, AUTH_ROUTE, CONFIGURATION, DATA, PROGRAMMING }
   final class AdapterException extends RuntimeException {
     private final String code;private final ErrorClass errorClass;private final Duration retryAfter;
+    private final long errorLine;
     public AdapterException(String code,ErrorClass errorClass,String safeMessage){this(code,errorClass,safeMessage,null);}
-    public AdapterException(String code,ErrorClass errorClass,String safeMessage,Duration retryAfter){super(safeMessage);this.code=code;this.errorClass=errorClass;this.retryAfter=retryAfter;}
+    public AdapterException(String code,ErrorClass errorClass,String safeMessage,Duration retryAfter){
+      this(code,errorClass,safeMessage,retryAfter,0);
+    }
+    AdapterException(String code,ErrorClass errorClass,String safeMessage,Duration retryAfter,long errorLine){
+      super(safeMessage);this.code=code;this.errorClass=errorClass;this.retryAfter=retryAfter;this.errorLine=errorLine;
+    }
+    long errorLine(){return errorLine;}
     public String code(){return code;}public ErrorClass errorClass(){return errorClass;}public Optional<Duration> retryAfter(){return Optional.ofNullable(retryAfter);}
   }
 }

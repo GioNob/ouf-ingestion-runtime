@@ -166,7 +166,7 @@ try{
   await docker('stop','-t','35',first);
   const next=await start('candidate',candidate);
   assert.equal(await handoff(pub,'ACKED'),key);
-  assert.equal(await sql("select max(version::integer) from flyway_schema_history where success"),'32');
+  assert.equal(await sql("select max(version::integer) from flyway_schema_history where success"),'33');
   const written=fixture.publish(2,'Museum');
   const writtenKey=await handoff(written,'ACKED');
   assert.notEqual(writtenKey,key);
@@ -221,7 +221,7 @@ try{
   assert.equal(await evidence(),saved);
   assert.equal(await contributions(),'2/4');
   for(const slot of slots)console.log('PERIODIC_SLOT_EVIDENCE='+JSON.stringify(slot));
-  console.log('D-080 V30 -> V32 -> #72, v1 retry, 3 denials, 3 checkpoints retained',old,candidate,before);
+  console.log('D-080 V30 -> V33 -> #72, v1 retry, 3 denials, 3 checkpoints retained',old,candidate,before);
 }finally{
   fixture.close();
   for(const id of created)await docker('rm','-f',id);

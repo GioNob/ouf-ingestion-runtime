@@ -77,6 +77,22 @@ final class LotQuality {
     }
   }
 
+  // As in UDP, each component must be necessary to distinguish at least one pair.
+  private static boolean minimal(Set<ArrayNode> tuples){
+    int width=tuples.iterator().next().size();
+    if(width==1)return true;
+    for(int i=0;i<width;i++){
+      var reduced=new HashSet<ArrayNode>();
+      for(var tuple:tuples){
+        var subset=arr().addAll(tuple);
+        subset.remove(i);
+        if(!reduced.add(subset))break;
+      }
+      if(reduced.size()==tuples.size())return false;
+    }
+    return true;
+  }
+
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence){
     require(lot.required("scope").equals(bundle.required("scope"))
         && lot.required("revision").equals(bundle.at("/model/revision"))
@@ -95,6 +111,14 @@ final class LotQuality {
     for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
     var excluded=new TreeMap<String,Integer>();
     var keys=new HashSet<String>();
+    boolean csv="CSV".equals(bundle.at("/source/mode").asText());
+    var keyFields=new HashMap<String,JsonNode>();
+    var identities=new HashMap<String,Set<String>>();
+    var csvKeys=new HashMap<String,Set<ArrayNode>>();
+    if(csv)for(var group:bundle.required("groups")){
+      keyFields.put(str(group,"id"),group.path("key"));
+      identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
+    }
     var blocks=new TreeSet<String>();
     int duplicates=0,represented=0;
     boolean cardinality=true;
@@ -102,10 +126,25 @@ final class LotQuality {
       if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);continue;}
       represented++;
       if(row.has("block"))blocks.add(str(row,"block"));
-      if(row.has("keyHash") && !keys.add(str(row,"keyHash")))duplicates++;
+      if(!csv){
+        if(row.has("keyHash") && !keys.add(str(row,"keyHash")))duplicates++;
+      }else if(row.has("group")){
+        // A resumed lot may contain a prefix staged with hashes of converted values.
+        String group=str(row,"group");
+        var names=keyFields.get(group);
+        require(names!=null);
+        if(!LotCells.usableIdentity(row.path("cells"),identities.get(group)))blocks.add("UNUSABLE_IDENTITY");
+        if(!names.isEmpty()){
+          var tuple=LotCells.csvGroupKey(row.required("original"),names);
+          if(tuple.size()!=names.size())blocks.add("UNUSABLE_IDENTITY");
+          else if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(tuple))duplicates++;
+        }
+      }else require(row.has("block"));
       cardinality &= row.path("cardinality").asBoolean(true);
       for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell,row);
     }
+    if(duplicates==0 && blocks.isEmpty() && !csvKeys.values().stream().allMatch(LotQuality::minimal))
+      blocks.add("QUALITY_FAILED");
     out.put("represented",represented).put("duplicateRows",duplicates);
     excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));
     boolean coverage=blocks.isEmpty();

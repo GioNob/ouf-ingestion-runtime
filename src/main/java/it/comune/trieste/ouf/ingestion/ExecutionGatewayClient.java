@@ -345,9 +345,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
+      pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
           ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
-          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]));
+          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0])));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     HttpResponse<byte[]> response;
     try{response=pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}

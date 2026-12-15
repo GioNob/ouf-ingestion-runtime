@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import it.comune.trieste.ouf.ingestion.CsvPublication.Stage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
@@ -26,9 +27,9 @@ final class MappingWorker implements LotRuntime.Owner {
     /** Exact owner association including approved extraction, readers, generation, policies and UDP compatibility. */
     MappingPlan verify(JsonNode lot);
     /** Vertical sends only fields. Managed files must come from the approved immutable unit. */
-    LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor);
+    LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor,LotRuntime.Dispatch dispatch);
     /** Idempotent per lot/ordinal/projection/index. Must resolve durable RAW and native identity before returning. */
-    LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution);
+    LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch);
     LotQuality.Evidence evidence(JsonNode lot);
   }
   private static final Logger LOG=LoggerFactory.getLogger(MappingWorker.class);
@@ -37,6 +38,7 @@ final class MappingWorker implements LotRuntime.Owner {
   private final LotJournal journal;
   private final LotRuntime runtime;
   private int next,command,sourceIndex;
+  private String csvAfter="";
   private final String worker=UUID.randomUUID().toString();
   private final Map<String,VerticalCursorRepository.Lease> leases=new HashMap<>();
   private final VerticalCursorRepository cursors;
@@ -63,6 +65,12 @@ final class MappingWorker implements LotRuntime.Owner {
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
   void poll(){
     try{
+      var selected=installation.nextCsv(csvAfter);
+      if(selected.isEmpty() && !csvAfter.isEmpty())selected=installation.nextCsv("");
+      csvAfter=selected.map(PeriodicPreflight::name).orElse("");
+      selected.ifPresent(this::csv);
+    }catch(RuntimeException refused){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
+    try{
       var sources=installation.periodicSources();
       if(!sources.isEmpty())periodic(sources.get(Math.floorMod(sourceIndex++,sources.size())));
     }
@@ -74,7 +82,7 @@ final class MappingWorker implements LotRuntime.Owner {
         var request=installation.authority.command(commands.get(Math.floorMod(command++,commands.size())));
         var lot=request.required("lot");
         var state=journal.read(LotJournal.partition(lot));
-        boolean legacy=!installation.periodicScope(lot.required("scope"));
+        boolean legacy=!installation.periodicScope(lot.required("scope")) && !installation.csvScope(lot.required("scope"));
         if(legacy && !lot.equals(state.path("lot")) && !request.has("renewal")){
           command(request,()->activate(lot));
         }
@@ -94,6 +102,9 @@ final class MappingWorker implements LotRuntime.Owner {
         var id=ids.get(Math.floorMod(next++,ids.size()));
         try{
           var state=journal.read(id);
+          if(state.has("csvGrantHash") && (!installation.csvEnabled()
+              || !journal.control(CsvPublication.commandKey(state.at("/lot/scope")),
+                  s->Stage.ACTIVE.name().equals(s.path("stage").textValue()))))continue;
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
           if(runtime.tick(id))return;
         }
@@ -104,6 +115,85 @@ final class MappingWorker implements LotRuntime.Owner {
   private static boolean pendingCheckpoint(JsonNode state){
     var job=state.at("/jobs/checkpoint");
     return job.has("token") || job.path("reconciling").asBoolean();
+  }
+
+  // CHECKED -> REQUESTED -> PROJECTED -> ACTIVE. The request, not the directory scan,
+  // owns both UUIDs. A lost POST reply is reconciled with exactly the same H(body).
+  private void csv(JsonNode scope){
+    var csv=installation.csv(scope);
+    var authority=installation.authority;
+    var publication=authority.withdrawals.publication(csv);
+    if(publication.isEmpty())return;
+    var intent=obj().put("publicationId",publication.get().toString()).put("preflightHash",csv.proof().hash());
+    var key=arr().add("csv-admission").add(scope);
+    var commandKey=CsvPublication.commandKey(scope);
+    attempt(key,intent,fence->{
+      var saved=journal.control(commandKey,ObjectNode::deepCopy);
+      JsonNode request;
+      if(saved.has("request")){
+        require(intent.equals(saved.required("intent")));
+        request=saved.required("request");
+      }else{
+        var head=installation.csvHead(csv);
+        request=csv.request(publication.get(),head,UUID.randomUUID(),UUID.randomUUID());
+        csv.predecessor(request,journal.read(LotJournal.partition(request.required("lot"))));
+        fence.commit(check->journal.control(commandKey,s->{
+          require(saved.equals(s));
+          check.run();
+          CsvPublication.transition(s,Stage.REQUESTED);
+          s.set("intent",intent);
+          s.set("request",request);
+          return null;
+        }));
+      }
+      var lot=request.required("lot");
+      var prior=journal.read(LotJournal.partition(lot));
+      if(lot.equals(prior.path("lot"))){
+        require(!prior.has("revoked") && prior.has("csvGrantHash"));
+        verifyJournal(prior,null);
+        fence.commit(check->completeCsv(csv,request,check));
+        return;
+      }
+      csv.predecessor(request,prior);
+      require(csv.equals(installation.csv(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
+      var pair=installation.csvPair(request,submit->fence.commit(check->{
+        require(publication.equals(authority.withdrawals.publication(csv)));
+        authority.preventive(csv.proof(),()->{
+          check.run();
+          submit.run();
+        });
+      }));
+      var grant=authority.projectCsv(csv,request,pair,action->fence.commit(check->{
+        require(csv.equals(installation.csv(scope)));
+        check.run();
+        action.run();
+        advanceCsv(request,Stage.PROJECTED,check);
+      }));
+      var plan=installation.verify(lot);
+      require(plan.csv && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan)));
+      authority.installed(lot,grant);
+      require(grant.equals(authority.run(lot,LotRuntime.READ)));
+      fence.commit(check->{
+        require(csv.equals(installation.csv(scope)));
+        authority.commit(grant,()->runtime.activateCsv(csv,grant,check));
+        completeCsv(csv,request,check);
+      });
+    });
+  }
+
+  private void advanceCsv(JsonNode request,Stage stage,Runnable check){
+    journal.control(CsvPublication.commandKey(request.at("/lot/scope")),s->{
+      require(request.equals(s.required("request")));
+      check.run();
+      CsvPublication.transition(s,stage);
+      return null;
+    });
+  }
+
+  private void completeCsv(CsvPublication csv,JsonNode request,Runnable check){
+    advanceCsv(request,Stage.ACTIVE,check);
+    check.run();
+    installation.activated(csv);
   }
 
   // Persist the lookup before the first effect. A restarted worker must find the same
@@ -225,7 +315,7 @@ final class MappingWorker implements LotRuntime.Owner {
       });
       journal.control(key,s->{
         if(token.equals(s.path("token").asText())){
-          if(request.has("dueAt"))checkDeadline(s);
+          if(request.has("dueAt") || request.has("preflightHash"))checkDeadline(s);
           s.put("done",h(request)).remove("reconciling");
         }
         return null;
@@ -234,9 +324,12 @@ final class MappingWorker implements LotRuntime.Owner {
       journal.control(key,s->{
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
-        boolean ambiguous=request.has("dueAt") && PeriodicRunRepository.transientSql(failure);
+        boolean ambiguous=(request.has("dueAt") || request.has("preflightHash")) && PeriodicRunRepository.transientSql(failure);
         if(failure instanceof LotRuntime.Transient || ambiguous){
-          if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())s.put("reconciling",true);
+          if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong()
+              || request.has("preflightHash") && journal.control(CsvPublication.commandKey(key.required(1)),
+                  command->Stage.REQUESTED.name().equals(command.path("stage").textValue())))
+            s.put("reconciling",true);
           long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,
               failure instanceof LotRuntime.Transient retry?retry.after:null);
           if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
@@ -262,7 +355,21 @@ final class MappingWorker implements LotRuntime.Owner {
   @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
     var lot=state.required("lot");
     require(installation.periodicScope(lot.required("scope"))==(assigned!=null));
-    if(assigned==null)return;
+    if(assigned==null){
+      var scope=lot.required("scope");
+      require(installation.csvScope(scope)==state.has("csvGrantHash"));
+      if(state.has("csvGrantHash")){
+        var csv=installation.csv(scope);
+        var request=journal.control(CsvPublication.commandKey(scope),s->s.required("request"));
+        require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());
+        var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
+        var grant=csv.validate(request,pair,clock.instant());
+        require(h(grant).equals(str(state,"csvGrantHash")));
+        installation.authority.installed(lot,grant);
+        if(state.has("outcome"))verifyCsvReplay(csv,grant,state);
+      }
+      return;
+    }
     require(installation.periodicEnabled());
     var slot=installation.slot(PeriodicAssent.id(lot,"ingestionRunId"));
     slot.checkJournal(state,assigned);
@@ -271,6 +378,17 @@ final class MappingWorker implements LotRuntime.Owner {
     assigned.bind(state,grant);
     PeriodicAssent.bind(slot.preflight(),slot.request(),grant,Clock.systemUTC().instant());
     installation.authority.installed(lot,grant);
+  }
+
+  // A lost response may have already caused promotion. Read UDP on replay
+  // without changing the grant base or requiring visibility for a first delivery.
+  private void verifyCsvReplay(CsvPublication csv,JsonNode grant,JsonNode state){
+    for(var job:state.required("jobs")){
+      if(!job.has("token") || job.path("attempts").asInt()<=1 && !job.has("session"))continue;
+      var head=call(()->installation.csvHead(csv));
+      if(!grant.required("base").equals(head))PeriodicAssent.promoted(grant,state.required("outcome"),head);
+      return;
+    }
   }
   @Override public void authorize(JsonNode lot,String capability){
     call(()->{installation.authorize(lot,capability);return null;});
@@ -301,25 +419,33 @@ final class MappingWorker implements LotRuntime.Owner {
     require(lease!=null && cursors.liveLot(lease));
     return cursors.state(lease).confirmed();
   }
-  @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after){
+  @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after,LotRuntime.Dispatch dispatch){
     var before=leases.get(LotJournal.partition(lot));
-    var page=call(()->installation.page(lot,plan,after));
+    var page=call(()->installation.page(lot,plan,after,dispatch));
     if(!plan.csv && installation.periodicScope(lot.required("scope"))){
       require(before!=null && cursors.liveLot(before));
       if(after==null)cursors.requireNewSnapshot(before,str(page.position().required("snapshot"),"snapshotId"));
     }
     return page;
   }
-  @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
-    return call(()->installation.metadata(lot,ordinal,row,contribution));
+  @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch){
+    return call(()->installation.metadata(lot,ordinal,row,contribution,dispatch));
   }
   @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
-  @Override public JsonNode send(String route,JsonNode document,String key,String fileHash){
-    if(fileHash!=null){
+  @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,LotRuntime.Dispatch dispatch){
+    if(dispatch!=LotRuntime.Dispatch.DIRECT){
       var lot=document.required("lot");
-      var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+      String scope=switch(route){
+        case LotRuntime.HANDOFF -> LotRuntime.WRITE;
+        case LotRuntime.UDP -> LotRuntime.UDP_WRITE;
+        case LotRuntime.ONBOARDING -> LotRuntime.ONBOARDING_WRITE;
+        default -> throw invalid();
+      };
+      var grant=call(()->installation.authority.run(lot,scope));
       installation.authority.installed(lot,grant);
-      require(fileHash.equals(str(grant.required("fileProof"),"fileHash")));
+      if(LotRuntime.HANDOFF.equals(route))require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
+      var credentials=installation.executionCredentials(grant,dispatch);
+      return call(()->gateway.postLot(route,document,key,credentials,fileHash));
     }
     return call(()->gateway.postLot(route,document,key,installation.credentials,fileHash));
   }

@@ -84,7 +84,7 @@ final class LotSource {
     var change=obj().put("mode","FULL_SNAPSHOT");
     var identity=obj();
     ObjectNode observation=null;
-    if(!api && root && row.has("stableId"))object=str(row,"stableId");
+    // CSV domain keys belong to the group. Even old staged rows use K on both wires.
     if(api){
       var snapshot=pos.required("snapshot");
       var item=tree(raw);
