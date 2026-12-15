@@ -163,7 +163,18 @@ final class CsvGrantVectors {
       var drift=((ObjectNode)proof.body().deepCopy()).put("generation","different");
       LotJournal.publish(dir.resolve(PeriodicPreflight.name(scope)),canonical(drift));
     }else revoked.set(true);
-    rejects(()->restarted.run(lot,"datalake.write"));
+    if(revoked.get()){
+      // Only the live admission token can persist a denial returned by the reader.
+      var admission=new CsvAdmission(store,scope,clock);
+      check(admission.apply(CsvAdmission.Event.FOUND));
+      try{
+        restarted.run(lot,"datalake.write");
+        throw new AssertionError("Expected owner denial");
+      }catch(MappingDecisions.CsvDenial denial){
+        admission.failed(denial);
+      }
+      check(store.control(scope,s->s.has("revoked") && s.has("denial")));
+    }else rejects(()->restarted.run(lot,"datalake.write"));
     revoked.set(false);
     for(String capability:new String[]{WRITE,UDP_WRITE,ONBOARDING_WRITE})rejects(()->authority.run(lot,capability));
   }

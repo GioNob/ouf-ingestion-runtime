@@ -21,7 +21,11 @@ final class MappingAuthority {
   private final MappingDecisions decisions;
   final MappingWithdrawals withdrawals;
   MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,String ingestionReader,String udpReader,MappingDecisions.Reader reader){
-    decisions=new MappingDecisions(reader,clock,journal);
+    this(directory,journal,clock,tenant,ingestionReader,udpReader,reader,reader);
+  }
+  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,String ingestionReader,String udpReader,
+                   MappingDecisions.Reader reader,MappingDecisions.Reader csvReader){
+    decisions=new MappingDecisions(reader,csvReader,clock,journal);
     withdrawals=new MappingWithdrawals(journal,clock,tenant,ingestionReader,udpReader);
     require(directory.isAbsolute() && Files.isDirectory(directory) && !tenant.isBlank());
     this.directory=directory;this.journal=journal;this.clock=clock;this.tenant=tenant;
@@ -192,13 +196,18 @@ final class MappingAuthority {
         && LotRuntime.checkpointProof(previous).equals(str(previous.at("/jobs/checkpoint"),"receipt"));
   }
 
-  JsonNode current(JsonNode scope){
+  JsonNode current(JsonNode scope){return current(scope,null);}
+  private JsonNode current(JsonNode scope,JsonNode expectedLot){
     require(tenant.equals(str(scope,"tenant")));
     var grant=load(directory.resolve(h(scope).substring(7)+".json"));
     if(grant.has("dueAt") || grant.has("base")){
       if(grant.has("fileProof")){
         var digest=h(load(directory.resolve(PeriodicPreflight.name(scope))));
-        require(journal.control(scope,s->digest.equals(str(s,"csvPreflight"))));
+        var lot=grant.required("lot");
+        require(scope.equals(grant.required("scope")) && (expectedLot==null || expectedLot.equals(lot))
+            && journal.control(scope,s->digest.equals(str(s,"csvPreflight")) && h(lot).equals(str(s,"activeLot"))
+                && h(grant).equals(str(s,"grantHash"))
+                && grant.required("publicationId").equals(s.required("expectedPublicationId"))));
       }
       String stem=h(grant.required("lot")).substring(7);
       require(h(load(directory.resolve(stem+".grant"))).equals(h(grant))
@@ -294,15 +303,20 @@ final class MappingAuthority {
     withdrawals.check(scope,sourceSequence,grant);
     return result;
   }
+  // Direct scope reads have no worker claim. Lot reads defer the veto to its owner.
   JsonNode valid(JsonNode scope){
-    var g=current(scope);
+    try{return valid(scope,null);}
+    catch(MappingDecisions.CsvDenial denial){denial.record(journal,scope);throw denial;}
+  }
+  private JsonNode valid(JsonNode scope,JsonNode expectedLot){
+    var g=current(scope,expectedLot);
     require(g!=null && clock.instant().isBefore(Instant.parse(str(g,"expiresAt")))
         && g.path("policyVerified").booleanValue() && g.path("historyVerified").booleanValue()
         && g.path("newPractice").booleanValue() && g.path("reserved").booleanValue());
     return g;
   }
   JsonNode run(JsonNode lot,String capability){
-    var g=valid(lot.required("scope"));
+    var g=valid(lot.required("scope"),lot);
     // Both live producers attest H(grant), including U's installation state and these exact bindings.
     require(g.path("udpInstalled").booleanValue() && h(lot).equals(h(g.required("lot")))
         && !uuid(g,"publicationId").equals(new UUID(0,0).toString())

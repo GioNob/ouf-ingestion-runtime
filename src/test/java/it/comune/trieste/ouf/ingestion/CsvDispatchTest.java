@@ -46,26 +46,52 @@ class CsvDispatchTest {
   private byte[] original;
   private SSLSession session;
   private Lifecycle lifecycle;
+  private String staging="object://test/file";
+  private int downloads,decisions;
+  private String denied,downloadScope;
+  private Runnable beforeDenial=()->{};
+  private String deniedRoute;
+
+  private String token(String name,Map<String,Object> extra)throws Exception{
+    var claims=new HashMap<String,Object>(extra);
+    claims.put("client_id","reader-i");
+    return IngestionIamHttpBoundaryTest.token(IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,
+        "synthetic",tenant,"SERVICE",name,
+        now.plusSeconds(3600),claims);
+  }
 
   @BeforeEach void setup()throws Exception{
+    byte[] bytes=CsvWorkersPostgresTest.csvBytes();
+    var c=CsvWorkersPostgresTest.candidate(bytes,staging);
+    scope=c.at("/mapping/scope");
+    tenant=str(scope,"tenant");
     for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
         LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE))
-      Files.writeString(dir.resolve(name),"synthetic");
+      Files.writeString(Path.of(CsvWorkersPostgresTest.csvDirectory(dir)).resolve(name),token(name,Map.of()));
+    Files.writeString(Path.of(CsvWorkersPostgresTest.apiDirectory(dir)).resolve(LotRuntime.WRITE),"synthetic");
     var leaf=mock(X509Certificate.class);
     when(leaf.getEncoded()).thenReturn(new byte[]{1});
     session=mock(SSLSession.class);
     when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{leaf});
-    byte[] bytes=CsvWorkersPostgresTest.csvBytes();
-    var c=CsvWorkersPostgresTest.candidate(bytes);
-    scope=c.at("/mapping/scope");
-    tenant=str(scope,"tenant");
     base=CsvGrantVectors.head(scope,partition);
     owners=new MappingActivation.Gateway(c,tenant,this::exchange){
+      @Override JsonNode candidate(JsonNode request,LotCredentials credentials){
+        assertEquals(dir.resolve("csv"),credentials.directory());
+        return CsvWorkersPostgresTest.approved(request);
+      }
       @Override JsonNode grant(JsonNode request,LotCredentials credentials){
         beforeGrant.run();
         return super.grant(request,credentials);
       }
       @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability){
+        assertEquals(dir.resolve("csv"),credentials.directory());
+        if(capability.endsWith(".ingestion-decision.read")){
+          decisions++;
+          if(capability.equals(denied)){
+            beforeDenial.run();
+            throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
+          }
+        }
         var result=super.mappingDocument(path,credentials,capability);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
           return lifecycle.decision((ObjectNode)result);
@@ -82,15 +108,18 @@ class CsvDispatchTest {
     for(var stream:template.required("events"))((ObjectNode)stream.get(0)).put("effectiveAt",now.minusSeconds(1).toString());
     var proof=PeriodicPreflight.of(without(template,"events"));
     when(reservations.csvReserved(scope)).thenReturn(true);
+    when(reservations.confirmed(scope)).thenReturn(true);
     when(reservations.read(scope,false)).thenReturn(proof);
     when(reservations.nextCsv(tenant,"")).thenReturn(Optional.of(scope));
     doAnswer(call->{
       CsvPublication csv=call.getArgument(0);
       when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
-    }).when(reservations).checked(any(CsvPublication.class));
+    }).when(reservations).checked(any(CsvPublication.class),anyLong());
     execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
+        downloads++;
+        downloadScope=capability;
         if(lifecycle!=null){
           assertNull(lifecycle.outcome);
           lifecycle.reads++;
@@ -102,6 +131,14 @@ class CsvDispatchTest {
     ReflectionTestUtils.setField(execution,"http",http);
     when(http.sendAsync(any(),any())).thenAnswer(call->{
       HttpRequest request=call.getArgument(0);
+      if(request.uri().getPath().equals(deniedRoute)){
+        sends.incrementAndGet();
+        var response=mock(HttpResponse.class);
+        when(response.sslSession()).thenReturn(Optional.of(session));
+        when(response.statusCode()).thenReturn(403);
+        when(response.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+        return CompletableFuture.completedFuture(response);
+      }
       if(lifecycle!=null)return lifecycle.receive(request);
       if(delivering && !request.uri().getPath().equals(LotRuntime.HANDOFF)){
         var doc=parse(requestBody(request));
@@ -133,17 +170,338 @@ class CsvDispatchTest {
   }
 
   private MappingInstallation replica(){
-    var i=new MappingInstallation(owners,execution,dir.toString(),2000000,dir.toString(),dir.toString(),cert,"",
+    var i=new MappingInstallation(owners,execution,dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
     i.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,"owner","other",cert,tenant),
         null,"",false,true,true);
-    i.configureCsv(partition);
+    i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     return i;
   }
 
   private MappingWorker worker(long seconds){
     return new MappingWorker(replica(),execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
+  }
+
+  private static RuntimeException database(String state){
+    return new org.springframework.dao.DataAccessResourceFailureException("fixture",new java.sql.SQLException("fixture",state));
+  }
+
+  @Test void noPublicationIsNeutralEvenAfterAReadOutage(){
+    var instance=replica();
+    var inbox=spy(instance.authority.withdrawals);
+    ReflectionTestUtils.setField(instance.authority,"withdrawals",inbox);
+    doReturn(Optional.empty()).when(inbox).publication(any());
+    var csv=reservations.csv(scope,partition);
+    doThrow(database("57P03")).doReturn(csv).when(reservations).csv(scope,partition);
+    worker(0).poll();
+    for(int second:List.of(10,11,12))
+      new MappingWorker(instance,execution,null,false,Clock.fixed(now.plusSeconds(second),ZoneOffset.UTC)).poll();
+    var waiting=admission();
+    assertEquals(1,waiting.required("attempts").asInt());
+    assertEquals(now.getEpochSecond(),waiting.required("start").asLong());
+    assertFalse(waiting.has("token") || waiting.has("stop") || waiting.has("done"));
+    assertEquals(0,heads);
+    worker(13).poll();
+    assertTrue(admission().has("done"));
+    assertEquals(2,admission().required("attempts").asInt());
+  }
+
+  @Test void staleActivationCannotStopOrRunTheSuccessorsLot(){
+    var completed=new AtomicReference<ObjectNode>();
+    var snapshot=new AtomicReference<ObjectNode>();
+    var first=new AtomicBoolean(true);
+    doAnswer(call->{
+      if(first.getAndSet(false)){
+        var id=LotJournal.partition(command().at("/request/lot"));
+        worker(1).poll();
+        assertTrue(installation.journal.read(id).at("/jobs/verify").isEmpty());
+        worker(91).poll();
+        completed.set(admission());
+        snapshot.set(installation.journal.read(id));
+        throw database("42501");
+      }
+      return null;
+    }).when(reservations).activated(any());
+    worker(0).poll();
+    assertTrue(completed.get().has("done"));
+    assertTrue(snapshot.get().at("/jobs/verify").has("receipt"));
+    assertEquals(completed.get(),admission());
+    assertEquals(snapshot.get(),installation.journal.read(LotJournal.partition(command().at("/request/lot"))));
+    assertEquals(1,posts);
+  }
+
+  @Test void activationBudgetExpiresEvenWhenDiscoveryNoLongerReturnsTheScope(){
+    doThrow(database("57P03")).when(reservations).activated(any());
+    worker(0).poll();
+    doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+    worker(RetryPolicy.SECONDS).poll();
+    worker(RetryPolicy.SECONDS+1).poll();
+    assertEquals("EXHAUSTED",str(admission(),"stop"));
+    assertTrue(installation.journal.read(LotJournal.partition(command().at("/request/lot"))).at("/jobs/verify").isEmpty());
+    verify(reservations,times(1)).activated(any());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","42501"})
+  void selectedReservationReadSharesTheAdmissionBudget(String state){
+    var csv=reservations.csv(scope,partition);
+    clearInvocations(reservations);
+    doThrow(database(state)).doReturn(csv).when(reservations).csv(scope,partition);
+    worker(0).poll();
+    var saved=admission();
+    worker(1).poll();
+    worker(2).poll();
+    verify(reservations,times(1)).csv(scope,partition);
+    assertEquals(1,saved.path("attempts").asInt());
+    assertEquals(saved,admission());
+    assertEquals(0,heads);
+    worker(10).poll();
+    if(state.equals("42501")){
+      assertEquals("INTERVENTION_REQUIRED",saved.path("stop").asText());
+      assertEquals(saved,admission());
+      verify(reservations,times(1)).csv(scope,partition);
+    }else{
+      assertTrue(saved.path("due").asLong()>=now.getEpochSecond()+5);
+      assertEquals(2,admission().path("attempts").asInt());
+      assertTrue(admission().has("done"));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","42501","lost","crash"})
+  void activeCommandAloneNeverAdmitsALot(String fault){
+    boolean committed=fault.equals("lost") || fault.equals("crash");
+    doAnswer(call->{
+      if(committed)doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+      if(fault.equals("crash"))throw new PeriodicPeers.Crash();
+      throw database(committed?"57P03":fault);
+    }).doNothing().when(reservations).activated(any());
+    if(fault.equals("crash"))assertThrows(PeriodicPeers.Crash.class,()->worker(0).poll());
+    else worker(0).poll();
+    var original=command();
+    assertEquals("ACTIVE",str(original,"stage"));
+    var id=LotJournal.partition(original.at("/request/lot"));
+    var pending=admission();
+    assertFalse(pending.has("done"));
+    worker(1).poll();
+    assertTrue(installation.journal.read(id).at("/jobs/verify").isEmpty());
+    assertEquals(pending,admission());
+    worker(fault.equals("crash")?91:10).poll();
+    assertEquals(original,command());
+    assertEquals(1,posts);
+    assertEquals(1,heads);
+    assertEquals(pending.path("start"),admission().path("start"));
+    var verify=installation.journal.read(id).at("/jobs/verify");
+    if(fault.equals("42501")){
+      assertEquals("INTERVENTION_REQUIRED",admission().path("stop").asText());
+      assertTrue(verify.isEmpty());
+      verify(reservations,times(1)).activated(any());
+    }else{
+      assertTrue(admission().has("done"));
+      assertEquals(2,admission().path("attempts").asInt());
+      assertTrue(verify.has("receipt"));
+    }
+  }
+
+  @Test void swappedOriginalsOfTwoAuthorizedLotsAreRejectedLocally(@TempDir Path otherDir)throws Exception{
+    var other=new CsvDispatchTest();
+    other.dir=otherDir;
+    other.staging="object://test/other";
+    other.setup();
+    worker(0).poll();
+    other.worker(0).poll();
+    var a=command().at("/request/lot");
+    var b=other.command().at("/request/lot");
+    var first=installation.verify(a);
+    var second=other.installation.verify(b);
+    assertNotEquals(first.execution.bindingRef(),second.execution.bindingRef());
+    assertEquals(owners.grant.required("fileProof"),other.owners.grant.required("fileProof"));
+    swap(a,first,second);
+    other.swap(b,second,first);
+
+    // Replacing a complete grant or just its publication must fail before
+    // either owner is asked for an assent, even with both valid archives.
+    int before=decisions;
+    var file=dir.resolve(h(scope).substring(7)+".json");
+    ObjectNode changed=owners.grant.deepCopy();
+    changed.set("publicationId",other.owners.grant.required("publicationId"));
+    for(var invalid:List.of(changed,other.owners.grant)){
+      LotJournal.publish(file,canonical(invalid));
+      assertThrows(IllegalArgumentException.class,()->installation.authority.run(a,LotRuntime.READ));
+    }
+    assertEquals(before,decisions);
+  }
+
+  private void swap(JsonNode lot,MappingPlan own,MappingPlan other){
+    var b=own.execution;
+    var changed=new ExecutionBundle(b.bundleId(),b.bundleVersion(),b.checksum(),b.sourceId(),
+        b.acquisitionMode(),other.execution.bindingRef(),b.configuration());
+    var mixed=new MappingPlan(own.bundle,MappingAuthority.archive(owners.evidence,owners.grant),changed);
+    int before=heads+decisions+downloads;
+    for(var plan:List.of(mixed,other))
+      assertThrows(IllegalArgumentException.class,()->installation.page(lot,plan,null,Runnable::run));
+    assertEquals(before,heads+decisions+downloads);
+    verifyNoInteractions(http);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"ouf.onboarding.ingestion-decision.read","ouf.authorization.ingestion-decision.read"})
+  void owner403AfterReadSurvivesRestart(String owner){
+    worker(0).poll();
+    worker(0).poll();
+    assertEquals(1,downloads);
+    denied=owner;
+    worker(1).poll();
+    denied=null;
+    worker(300).poll();
+    assertTrue(installation.journal.control(scope,s->s.has("revoked")).booleanValue());
+    assertEquals(0,sends.get());
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"onboarding,true","authorization,true","onboarding,false","authorization,false"})
+  void lateOwner403CannotRevokeSuccessor(String producer,boolean admission){
+    if(!admission)worker(0).poll();
+    denied="ouf."+producer+".ingestion-decision.read";
+    var succeeded=new AtomicReference<ObjectNode>();
+    var control=new AtomicReference<ObjectNode>();
+    beforeDenial=()->{
+      denied=null;
+      worker(91).poll();
+      var state=installation.journal.read(LotJournal.partition(owners.grant.required("lot")));
+      assertTrue(state.at(admission?"/jobs/verify":"/jobs/read").has("receipt"));
+      succeeded.set(state);
+      control.set(installation.journal.control(scope,ObjectNode::deepCopy));
+    };
+    worker(0).poll();
+    assertNotNull(succeeded.get());
+    assertEquals(h(succeeded.get()),h(installation.journal.read(LotJournal.partition(owners.grant.required("lot")))));
+    var actual=installation.journal.control(scope,ObjectNode::deepCopy);
+    assertFalse(actual.has("denial") || actual.has("revoked"));
+    assertEquals(control.get(),actual);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"57P03","55P03","53300"})
+  void nestedSqlOutagePausesAndResumesSameRead(String sqlState){
+    worker(0).poll();
+    var id=LotJournal.partition(owners.grant.required("lot"));
+    var error=new org.springframework.transaction.CannotCreateTransactionException("tx",
+        new org.springframework.jdbc.CannotGetJdbcConnectionException("db",new java.sql.SQLException("fixture",sqlState)));
+    doThrow(error).doReturn(true).when(reservations).csvReserved(scope);
+    var runtime=new LotRuntime(installation.journal,worker(1),Clock.fixed(now.plusSeconds(1),ZoneOffset.UTC),true,false);
+    assertTrue(runtime.tick(id));
+    var paused=installation.journal.read(id);
+    assertEquals(1,paused.at("/jobs/read/attempts").asInt());
+    assertFalse(paused.has("reconciliationRequired") || paused.at("/jobs/read").has("stop"));
+    assertTrue(paused.at("/jobs/read/due").asLong()>=now.getEpochSecond()+6);
+    worker(2).poll();
+    assertEquals(h(paused),h(installation.journal.read(id)));
+    worker(10).poll();
+    var read=installation.journal.read(id).at("/jobs/read");
+    assertEquals(2,read.path("attempts").asInt());
+    assertTrue(read.has("receipt"));
+    assertEquals(1,downloads);
+  }
+
+  @ParameterizedTest @ValueSource(strings={LotRuntime.UDP,LotRuntime.ONBOARDING,LotRuntime.HANDOFF})
+  void refusalStopsSiblingDeliveries(String route){
+    lifecycle=new Lifecycle();
+    deniedRoute=route;
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
+    assertEquals(1,sends.get());
+    deniedRoute=null;
+    var state=lifecycle.state();
+    assertTrue(state.path("revoked").asBoolean() && state.has("denial"));
+    assertEquals(state.at("/outcome/outcomeHash"),state.at("/jobs/measure/receipt"));
+    for(int step=0;step<4;step++)worker(240+step).poll();
+    assertEquals(h(state),h(lifecycle.state()));
+    assertEquals(route.equals(LotRuntime.UDP)?2:route.equals(LotRuntime.ONBOARDING)?3:4,lifecycle.effects.size());
+    assertEquals(0,lifecycle.promotions);
+  }
+
+  @Test void changedCommandCannotUseLostGrantReconciliation(){
+    lost=new EOFException();
+    worker(0).poll();
+    assertTrue(admission().path("reconciling").asBoolean());
+    installation.journal.control(CsvPublication.commandKey(scope),s->{
+      var request=s.withObject("/request");
+      request.withObject("/lot").put("ingestionRunId",UUID.randomUUID().toString());
+      request.put("commandHash",h(obj().set("lot",request.required("lot"))));
+      return null;
+    });
+    worker(240).poll();
+    assertEquals(1,posts);
+    assertTrue(admission().has("stop"));
+  }
+
+  @Test void contentHasDistinctOAuthScope(){
+    worker(0).poll();
+    worker(0).poll();
+    assertEquals(CsvPublication.CONTENT,str(owners.grant,"sourceCapability"));
+    assertEquals("ouf.internal.object-storage.read",downloadScope);
+  }
+
+  @Test void candidateAndFileUseRotatingScopeCredentialsOnly()throws Exception{
+    String candidate="ouf.onboarding.lot-candidate.read";
+    var creds=LotCredentials.csv(dir.resolve("csv"),installation.credentials,tenant,"reader-i");
+    var file=creds.directory().resolve(candidate);
+    var first=token(candidate,Map.of("jti","first"));
+    var second=token(candidate,Map.of("jti","second"));
+    var requests=new ArrayList<HttpRequest>();
+    var owner=new PublicationGatewayClient(JSON,"https://internal.invalid","unused",tenant,(request,handler)->{
+      requests.add(request);
+      var body=parse(requestBody(request));
+      assertEquals(3,body.size());
+      for(String key:List.of("scope","candidateHash","evidenceHash"))assertEquals(template.get(key),body.get(key));
+      assertEquals("https://internal.invalid/api/internal/v1/onboarding/lot-candidates/resolve",request.uri().toString());
+      assertTrue(request.headers().firstValue("Idempotency-Key").isEmpty());
+      var response=mock(HttpResponse.class);
+      when(response.statusCode()).thenReturn(200);
+      when(response.sslSession()).thenReturn(Optional.of(session));
+      when(response.body()).thenReturn(canonical(CsvWorkersPostgresTest.approved(body)));
+      return CompletableFuture.completedFuture(response);
+    });
+    var proof=PeriodicPreflight.of(without(template,"events"));
+    for(var jwt:List.of(first,second)){
+      Files.writeString(file,jwt);
+      CsvPublication.confirm(proof,owner,creds);
+      assertTrue(requests.getLast().headers().firstValue("Authorization").orElseThrow().equals("Bearer "+jwt));
+    }
+    for(var invalid:List.of(token(candidate,Map.of("source_id",str(scope,"sourceId"))),
+        token(candidate+" extra",Map.of()),token(CsvPublication.CONTENT,Map.of()))){
+      Files.writeString(file,invalid);
+      assertThrows(IllegalArgumentException.class,()->CsvPublication.confirm(proof,owner,creds));
+    }
+    assertEquals(2,requests.size());
+    var bytes=CsvWorkersPostgresTest.csvBytes();
+    var jwt=token("ouf.internal.object-storage.read",Map.of());
+    Files.writeString(dir.resolve("csv/ouf.internal.object-storage.read"),jwt);
+    var client=new ExecutionGatewayClient(JSON,null,"https://internal.invalid","unused");
+    var transport=mock(HttpClient.class);
+    ReflectionTestUtils.setField(client,"http",transport);
+    when(transport.sendAsync(any(),any())).thenAnswer(call->{
+      HttpRequest request=call.getArgument(0);
+      assertEquals("GET",request.method());
+      assertTrue(request.headers().firstValue("Authorization").orElseThrow().equals("Bearer "+jwt));
+      assertTrue(request.headers().firstValue("Idempotency-Key").isEmpty());
+      assertEquals("https://internal.invalid/internal/object-storage/v1/content?ref=object%3A%2F%2Ftest%2Ffile",request.uri().toString());
+      var response=mock(HttpResponse.class);
+      when(response.statusCode()).thenReturn(200);
+      when(response.sslSession()).thenReturn(Optional.of(session));
+      when(response.body()).thenReturn(bytes);
+      return CompletableFuture.completedFuture(response);
+    });
+    var b=PublishedExecutionMapper.map(owners.mappingPublication(owners.active).execution());
+    assertArrayEquals(bytes,client.lotCsv(b,creds,CsvPublication.CONTENT_SCOPE));
+  }
+
+  @Test void conclusionsNeverUseInternalHost(){
+    String id="api:"+"a".repeat(64);
+    var missing=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused");
+    ReflectionTestUtils.setField(missing,"http",http);
+    assertThrows(IllegalArgumentException.class,()->missing.lotConclusions(id,installation.credentials));
+    verifyNoInteractions(http);
+    assertThrows(RuntimePorts.GatewayFailure.class,()->execution.lotConclusions(id,installation.credentials));
+    verify(http).sendAsync(argThat(r->r.uri().toString().equals("https://exchange.invalid/api/internal/v1/handoffs/"+id)
+        && "GET".equals(r.method()) && r.headers().firstValue("Idempotency-Key").isEmpty()),any());
   }
 
   private static byte[] requestBody(HttpRequest http){
@@ -644,9 +1002,11 @@ class CsvDispatchTest {
     assertEquals(committed,installation.authority.pinned(command().required("request")).orElseThrow());
   }
 
-  @Test void transientResetPolicyIsConfinedToTheCsvGrant(){
+  @Test void transientResetPolicyIsConfinedToTheCsvGrant()throws Exception{
     var gateway=new PublicationGatewayClient(JSON,"https://test.invalid","unused",tenant,
         (request,handler)->CompletableFuture.failedFuture(new IOException("Received RST_STREAM: Internal error")));
+    Files.writeString(dir.resolve("ouf.udp.lot.ingestion.head.read"),"synthetic");
+    Files.writeString(dir.resolve("ouf.onboarding.lot-grant.request"),"synthetic");
     var credentials=new LotCredentials(dir,cert);
     assertThrows(IllegalArgumentException.class,()->gateway.lotHead(scope,partition,credentials));
     assertThrows(IllegalArgumentException.class,()->gateway.grant(obj().put("dueAt",now.toString()),credentials));

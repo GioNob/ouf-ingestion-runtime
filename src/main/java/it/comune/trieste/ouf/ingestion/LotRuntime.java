@@ -149,6 +149,8 @@ final class LotRuntime {
   }
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
+    // Check the actual lot under its partition lock, even if polling observed its predecessor.
+    if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
@@ -261,8 +263,19 @@ final class LotRuntime {
       }
       if(!current(s,c))return null;
       var job=(ObjectNode)s.path("jobs").get(c.name);
-      job.remove("token");
       long at=now();
+      boolean veto=s.has("csvGrantHash") && (failure instanceof MappingDecisions.CsvDenial
+          || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE
+          && f.safeCode().endsWith("_403"));
+      if(veto){
+        if(at>=c.tokenExpiry || at>=job.path("due").asLong())return null;
+        if(failure instanceof MappingDecisions.CsvDenial denial){
+          denial.record(store,s.at("/lot/scope"));
+          s.put("denial",denial.digest);
+        }else s.put("denial",h(arr().add(c.name).add(((RuntimePorts.GatewayFailure)failure).safeCode())));
+        s.put("revoked",true);
+      }
+      job.remove("token");
       // Only a live claim may publish. A late reply can still require reconciliation.
       if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong()){
         pause(c,job,failure,at);
@@ -270,14 +283,14 @@ final class LotRuntime {
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
       if(job.has("receipt"))job.remove("reconciling");
-      if(!s.has("reconciliationRequired") && !s.path("jobs").has("recheck"))advance(s);
+      if(!s.has("revoked") && !s.has("reconciliationRequired") && !s.path("jobs").has("recheck"))advance(s);
       return null;
     });
     return true;
   }
   private static void pause(Claim c,ObjectNode job,RuntimeException failure,long at){
     boolean periodic=c.snapshot.path("periodic").booleanValue();
-    boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && PeriodicRunRepository.transientSql(failure);
+    boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && DatabaseFailure.transientDatabase(failure);
     if(failure!=null && !(failure instanceof Transient) && !sql){
       job.put("stop","INTERVENTION_REQUIRED");
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()

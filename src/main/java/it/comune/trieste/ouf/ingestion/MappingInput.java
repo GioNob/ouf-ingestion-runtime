@@ -32,7 +32,11 @@ final class MappingInput {
       require(offset>=0 && offset<=count && str(plan.source.path("observed"),"fileHash").equals(config.get("expectedHash")));
       position.put("firstOrdinal",offset);
       position.set("fileProof",MappingInstallation.fileProof(plan,grant));
-      var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->gateway.lotCsv(bundle,credentials,sourceScope));
+      String oauth=grant.has("base")?CsvPublication.CONTENT_SCOPE:sourceScope;
+      var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->{
+        require(bundle.bindingRef().equals(ref) && hash.equals(str(grant.required("fileProof"),"fileHash")));
+        return gateway.lotCsv(bundle,credentials,oauth);
+      });
       try(var rows=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset)))){
         while(records.size()<512 && offset<count){
           var record=rows.next().orElseThrow();

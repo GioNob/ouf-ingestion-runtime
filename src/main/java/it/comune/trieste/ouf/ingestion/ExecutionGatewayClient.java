@@ -29,6 +29,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   private static final String HANDOFF_CONTRACT="/contracts/rc3/handoff-payload-v1.json";
   private final ObjectMapper json;private final RunExecutionRepository runs;private final URI gateway;private final Path token;private final HttpClient http;
   private final GatewayPacing pacing;
+  private URI exchangeGateway;
+  void configureExchange(String origin){
+    var uri=URI.create(origin);
+    LotJson.require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getRawUserInfo()==null
+        && uri.getRawQuery()==null && uri.getRawFragment()==null && Set.of("","/").contains(uri.getRawPath())
+        && uri.getPort()!=0 && uri.getPort()<=65535 && !uri.getHost().equalsIgnoreCase(gateway.getHost()));
+    exchangeGateway=uri;
+  }
   private final boolean rowDeliveryEnabled;
   private final FrozenContractValidator contracts;
   private final HttpClient sourceHttp=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
@@ -197,11 +205,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+after+"&limit=100";
   }
   JsonNode lotConclusions(String id,LotCredentials credentials){
-    LotJson.require(id.matches("api:[0-9a-f]{64}"));
+    LotJson.require(exchangeGateway!=null && credentials!=null && id.matches("api:[0-9a-f]{64}"));
     return LotJson.parse(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
         false,null,credentials,LotRuntime.WRITE).body());
   }
   byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String scope){
+    if(credentials!=null && credentials.tenant()!=null)LotJson.require(CsvPublication.CONTENT_SCOPE.equals(scope));
     String ref=bundle.bindingRef();
     var config=bundle.configuration();
     int size=Math.toIntExact(PublishedActivation.number(config,"expectedSize"));
@@ -325,7 +334,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       (LEGACY_HANDOFF_PATH.equals(path)||conflictReport)?pacing.handoff:null;
     HttpRequest request;
     try {
-      var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(timeout)
+      URI origin=outcomeRead && credentials!=null?exchangeGateway:gateway;
+      var builder=HttpRequest.newBuilder(origin.resolve(path)).timeout(timeout)
           .header("X-Correlation-ID",UUID.randomUUID().toString());
       if(body==null)builder.GET();
       else {
@@ -339,7 +349,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       headers.forEach(builder::header);
       if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
       if(lane!=null)lane.acquire();
-      request=builder.header("Authorization","Bearer "+WorkloadTokenFile.read(credentials==null?token:credentials.token(gateway,scope))).build();
+      request=builder.header("Authorization","Bearer "+(credentials==null?WorkloadTokenFile.read(token):credentials.read(origin,scope))).build();
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -390,9 +400,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
-      var type=retry?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:status==401||status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION;
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-      throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,type,wait);
+      throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,credentials);
     }
     return response;
   }

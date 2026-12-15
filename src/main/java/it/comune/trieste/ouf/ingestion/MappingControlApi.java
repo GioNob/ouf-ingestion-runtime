@@ -19,12 +19,16 @@ import java.time.Clock;
 final class MappingControlApi {
   private final MappingServiceIdentity identity;
   private final MappingWithdrawals controls;
-  MappingControlApi(MappingServiceIdentity identity,
+  private final PeriodicReservationRepository reservations;
+  private final PeriodicProfile periodic;
+  MappingControlApi(MappingServiceIdentity identity,PeriodicReservationRepository reservations,PeriodicProfile periodic,
       @Value("${ouf.ingestion.mapping-bundle.directory}") String directory,
       @Value("${ouf.ingestion.mapping-bundle.max-partition-bytes:33554432}") long limit,
       @Value("${ouf.ingestion.mapping-bundle.ingestion-reader}") String reader,
       @Value("${ouf.ingestion.mapping-bundle.udp-reader}") String udp){
     this.identity=identity;
+    this.reservations=reservations;
+    this.periodic=periodic;
     controls=new MappingWithdrawals(new LotJournal(Path.of(directory),limit),Clock.systemUTC(),identity.tenant,reader,udp);
   }
   @PostMapping(value={"/onboarding/withdrawals","/onboarding/withdrawals/lookup",
@@ -45,14 +49,34 @@ final class MappingControlApi {
     var body=parse(bytes);
     var keys=Collections.list(request.getHeaders("Idempotency-Key"));
     require(keys.size()==1);
-    identity.verify(request,body,"ouf.ingestion."+route.replace('/','.')+".write",
+    var profile=identity.verify(request,body,"ouf.ingestion."+route.replace('/','.')+".write",
         Map.of("recipient","INGESTION_RUNTIME","eventId",str(body,"eventId")),iam);
-    var result=controls.exchange(iam?"AUTHORIZATION":"ONBOARDING",route.endsWith("decisions"),lookup,body,keys.getFirst());
+    String owner=iam?"AUTHORIZATION":"ONBOARDING";
+    String source=str(body,"sourceId");
+    boolean csv=profile==MappingServiceIdentity.Profile.CSV;
+    require(csv==reservations.csvSource(identity.tenant,source));
+    var saved=controls.saved(owner,body);
+    if(!saved.isMissingNode()){
+      require(identity.tenant.equals(str(saved,"tenant")));
+      String original=str(saved,"sourceId");
+      // The inbox records cross-source collisions for both writes and lookups between API sources.
+      if(!source.equals(original))require(!csv && !reservations.csvSource(identity.tenant,original));
+    }
+    if(csv){
+      require(!periodic.contains(identity.tenant,source));
+      if(!lookup || !saved.isMissingNode()){
+        var event=lookup?saved:body;
+        var proof=reservations.control(event,!lookup && event.path("allowed").booleanValue());
+        MappingAuthority.service(proof.scope(),proof.body(),identity.tenant,identity.onboarding,
+            Set.of(MappingAuthority.PREFLIGHT),identity.certificate,MappingAuthority.PREFLIGHT);
+      }else require(reservations.confirmedSource(identity.tenant,source));
+    }
+    var result=controls.exchange(owner,route.endsWith("decisions"),lookup,body,keys.getFirst(),saved);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
-  ResponseEntity<Void> refused(Exception failure){
-    int code=failure instanceof MappingWithdrawals.Collision?409:(failure instanceof IllegalStateException || failure instanceof LotRuntime.Transient)?503:403;
-    return ResponseEntity.status(code).cacheControl(CacheControl.noStore()).build();
+  ResponseEntity<Void> refused(Exception failure,HttpServletRequest request){
+    int fallback=failure instanceof MappingWithdrawals.Collision?409:failure instanceof IllegalStateException?503:403;
+    return MappingApi.failureResponse(failure,fallback,MappingServiceIdentity.csvRequest(request)).build();
   }
 }

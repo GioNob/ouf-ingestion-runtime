@@ -91,7 +91,7 @@ final class PeriodicWorkerFixture {
     advanceToDue(journal().at("/jobs/"+job));
   }
   static RuntimeException disconnected(){
-    return new IllegalStateException(new java.sql.SQLTransientConnectionException("synthetic","08006"));
+    return new IllegalStateException(new java.sql.SQLTransientConnectionException("synthetic","08006",new java.net.SocketTimeoutException()));
   }
   final class Runs extends PeriodicRunRepository {
     Runs(){super(null);}

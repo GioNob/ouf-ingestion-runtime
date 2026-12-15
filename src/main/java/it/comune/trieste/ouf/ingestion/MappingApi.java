@@ -25,7 +25,11 @@ final class MappingApi {
     return parse(bytes);
   }
   private JsonNode authorize(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attributes){
-    identity.verify(request,scope,capability,attributes,false);
+    var profile=identity.verify(request,scope,capability,attributes,false);
+    if(capability.equals(MappingAuthority.CHECK)){
+      if(profile==MappingServiceIdentity.Profile.CSV)require(installation.csvScope(scope));
+      else require(!installation.reservations().csvSource(identity.tenant,str(scope,"sourceId")));
+    }
     var grant=capability.equals(MappingAuthority.CHECK)?installation.preventive(scope):installation.authority.valid(scope);
     MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
     return grant;
@@ -39,12 +43,12 @@ final class MappingApi {
     PeriodicPreflight proof;
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
-    if(!installation.periodicEnabled() && installation.periodicSource(proof.scope()))return preflightError(404);
-    identity.verifyPreflight(request,proof);
-    try{if(!installation.receive(proof))return preflightError(409);}
-    catch(org.springframework.dao.TransientDataAccessException | org.springframework.dao.DataAccessResourceFailureException unavailable){
-      return preflightError(503);
-    }
+    var profile=identity.verifyPreflight(request,proof);
+    if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
+        && installation.periodicSource(proof.scope()))return preflightError(404);
+    boolean accepted=profile==MappingServiceIdentity.Profile.CSV
+        ?installation.receiveCsv(proof):installation.receive(proof);
+    if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
   }
   private static ResponseEntity<JsonNode> preflightError(int status){
@@ -82,10 +86,27 @@ final class MappingApi {
     require(grant.equals(authorize(request,scope,MappingAuthority.DISTINCT,attrs)));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
+  static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback,boolean csv){
+    var database=DatabaseFailure.classify(failure);
+    int status=switch(database){
+      case TRANSIENT -> 503;
+      case INTERVENTION -> 500;
+      case OTHER -> switch(failure){
+        case RuntimePorts.CsvOwnerFailure permanent -> 500;
+        case RuntimePorts.GatewayFailure f when f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE -> 503;
+        case LotRuntime.Transient busy -> 503;
+        default -> fallback;
+      };
+    };
+    var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
+    if(!csv)return response;
+    if(database==DatabaseFailure.Kind.TRANSIENT)response.header("Retry-After","5");
+    else if(status==503 && failure instanceof RuntimePorts.GatewayFailure f)
+      response.header("Retry-After",Long.toString(f.retryAfter().map(RetryPolicy::seconds).orElse(5L)));
+    return response;
+  }
   @ExceptionHandler({RuntimeException.class,IOException.class})
-  ResponseEntity<Map<String,String>> refused(Exception failure){
-    boolean transientFailure=failure instanceof LotRuntime.Transient || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-    return ResponseEntity.status(transientFailure?503:403).cacheControl(CacheControl.noStore())
-        .body(Map.of("code","VALUE_EVIDENCE_MISSING"));
+  ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    return failureResponse(failure,403,MappingServiceIdentity.csvRequest(request)).body(Map.of("code","VALUE_EVIDENCE_MISSING"));
   }
 }

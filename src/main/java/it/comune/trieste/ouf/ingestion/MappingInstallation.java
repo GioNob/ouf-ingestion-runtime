@@ -33,10 +33,19 @@ class MappingInstallation implements MappingWorker.Installation {
   private String fetchScope="";
   private PeriodicRunRepository periodicRuns;
   private String csvPartition;
+  private LotCredentials csvCredentials;
+  private final String tenant,reader;
+  PeriodicReservationRepository reservations(){return reservations;}
   private boolean executionReady;
 
   @Autowired
-  void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition){
+  void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,
+      @Value("${ouf.ingestion.mapping-bundle.csv-token-directory:}") String directory,
+      @Value("${ouf.ingestion.mapping-bundle.exchange-gateway-url:}") String exchange){
+    if(!exchange.isBlank())gateway.configureExchange(exchange);
+    if(directory.isBlank())return;
+    require(!exchange.isBlank() && gateway!=null);
+    csvCredentials=LotCredentials.csv(Path.of(directory),credentials,tenant,reader);
     require(!partition.isBlank());
     csvPartition=partition;
   }
@@ -61,11 +70,11 @@ class MappingInstallation implements MappingWorker.Installation {
   }
 
   JsonNode csvHead(CsvPublication csv){
-    return publications.lotHead(csv.proof().scope(),csv.partition(),credentials);
+    return publications.lotHead(csv.proof().scope(),csv.partition(),csvCredentials);
   }
 
   JsonNode csvPair(JsonNode request,LotRuntime.Dispatch dispatch){
-    return authority.pinned(request).orElseGet(()->publications.grant(request,credentials.fenced(dispatch)));
+    return authority.pinned(request).orElseGet(()->publications.grant(request,csvCredentials.fenced(dispatch)));
   }
 
   void activated(CsvPublication csv){reservations.activated(csv);}
@@ -187,9 +196,12 @@ class MappingInstallation implements MappingWorker.Installation {
       @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
     this.publications=publications;this.gateway=gateway;this.vertical=vertical;this.checksums=checksums;
     journal=new LotJournal(Path.of(directory),limit);
+    this.tenant=tenant;
+    this.reader=ingestionReader;
     credentials=new LotCredentials(Path.of(tokens),cert);
     authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,ingestionReader,udpReader,
-        MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath));
+        MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath),
+        MappingDecisions.gateway(publications,this::csvCredentialsFor,onboardingPath,authorizationPath));
   }
 
   @Autowired
@@ -212,13 +224,16 @@ class MappingInstallation implements MappingWorker.Installation {
 
   boolean periodicEnabled(){return periodicEnabled;}
 
+  boolean receiveCsv(PeriodicPreflight preflight){
+    require(csvEnabled() && !periodicSource(preflight.scope())
+        && !MappingReservation.reserved(checksums,preflight.checksum()));
+    checkPeriodicAuthority(preflight);
+    long until=CsvPublication.confirm(preflight,publications,csvCredentials);
+    checkPeriodicAuthority(preflight);
+    return reservations.receive(preflight,csvPartition,until);
+  }
+
   boolean receive(PeriodicPreflight preflight){
-    var scope=preflight.scope();
-    if(!periodicSource(scope)){
-      require(csvEnabled() && !MappingReservation.reserved(checksums,preflight.checksum()));
-      checkPeriodicAuthority(preflight);
-      return reservations.receive(preflight,csvPartition);
-    }
     require(periodicEnabled && periodicProfile.assigned(preflight.scope()));
     checkPeriodicAuthority(preflight);
     return reservations.receive(preflight);
@@ -239,7 +254,7 @@ class MappingInstallation implements MappingWorker.Installation {
 
   JsonNode preventive(JsonNode scope){
     if(csvScope(scope)){
-      require(csvEnabled() && !periodicScope(scope));
+      require(csvEnabled() && !periodicScope(scope) && reservations.confirmed(scope));
       var proof=reservations.read(scope,false);
       checkPeriodicAuthority(proof);
       return proof.body();
@@ -285,6 +300,9 @@ class MappingInstallation implements MappingWorker.Installation {
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
+    boolean dynamic=csvScope(scope);
+    if(dynamic)require("CSV".equals(candidate.at("/mapping/source/mode").textValue()));
+    long until=dynamic?CsvPublication.confirm(PeriodicPreflight.of(grant),publications,csvCredentials):0;
     // Reuse the native checksum/profile validation only. This disabled view has no
     // published identity and is never persisted, scheduled or included in H.
     var view=obj().put("sourceStatus","DISABLED").put("publicationId",UNPUBLISHED.toString())
@@ -295,18 +313,25 @@ class MappingInstallation implements MappingWorker.Installation {
     var activation=publications.mappingPublication(view);
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
-    require(preventive(scope).equals(grant));
+    require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant);
     if(periodic!=null)reservations.checked(periodic);
-    else if(csvScope(scope)){
+    else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
       authority.preflightFile(csv.proof());
-      reservations.checked(csv);
+      reservations.checked(csv,until);
+      checkPeriodicAuthority(csv.proof());
+      require(System.currentTimeMillis()<until);
     }
     return attestation;
   }
-  private JsonNode runtimeEnvelope(String path){
-    var document=get(path);
+  private LotCredentials csvCredentialsFor(JsonNode scope){
+    require(csvEnabled() && !periodicSource(scope) && csvScope(scope));
+    return csvCredentials;
+  }
+  private JsonNode runtimeEnvelope(String path){return runtimeEnvelope(path,credentials);}
+  private JsonNode runtimeEnvelope(String path,LotCredentials selected){
+    var document=publications.mappingDocument(path,selected,LotRuntime.READ);
     require(document.isObject());
     var bundle=document.required("bundle");
     // Onboarding can already have decoded the stored JSON in RuntimePublicationEnvelope.body.
@@ -342,21 +367,23 @@ class MappingInstallation implements MappingWorker.Installation {
       require(dynamic==grant.has("base"));
       if(dynamic)requireCsvGrant(csv(scope),grant);
     }
+    var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
     String ref=escape(str(scope,"bundleRef"));
     var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
-        credentials,MappingAuthority.EVIDENCE);
+        selected,MappingAuthority.EVIDENCE);
     var archive=MappingAuthority.archive(doc,grant);
     String base="/api/onboarding/v1/runtime/publications/";
     beforeRead(lot,grant);
-    var active=publications.mappingPublication(runtimeEnvelope(base+escape(str(scope,"sourceId"))+"/active"));
+    var active=publications.mappingPublication(runtimeEnvelope(base+escape(str(scope,"sourceId"))+"/active",selected));
     beforeRead(lot,grant);
-    var publication=runtimeEnvelope(base+"resolve?bundleRef="+ref);
+    var publication=runtimeEnvelope(base+"resolve?bundleRef="+ref,selected);
     var published=publications.mappingPublication(publication);
     require(active.enabled() && active.equals(published)
         && published.publicationId().toString().equals(str(publication,"publicationId"))
         && !UNPUBLISHED.equals(published.publicationId()));
     beforeRead(lot,grant);
-    var mapping=get("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref);
+    var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
+        selected,LotRuntime.READ);
     var candidate=obj();
     candidate.set("publication",publication.required("bundle"));
     candidate.set("mapping",mapping);
@@ -456,7 +483,11 @@ class MappingInstallation implements MappingWorker.Installation {
       require(VerticalSourceAdapter.MODE.equals(bundle.acquisitionMode()) && profile.snapshot() && profile.snapshotBootstrap()
           && profile.version().equals(str(plan.source,"schemaVersion")));
     }
-    publications.mappingPins(nativeBundle);
+    // Both Semantic routes use the workload token, independent of the reserved CSV scope.
+    try{publications.mappingPins(nativeBundle);}
+    catch(RuntimePorts.GatewayFailure failure){
+      throw dynamic?failure.forCsvOwner():failure;
+    }
     return plan;
   }
   static void checkNative(JsonNode b,MappingPlan plan){
@@ -499,12 +530,47 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   @Override public MappingPlan verify(JsonNode lot){return resolve(lot);}
   LotCredentials executionCredentials(JsonNode grant,LotRuntime.Dispatch dispatch){
+    boolean dynamic=grant.has("base") && grant.has("fileProof");
+    if(dynamic)require(csvEnabled() && dispatch!=LotRuntime.Dispatch.DIRECT);
     if(dispatch==LotRuntime.Dispatch.DIRECT)return credentials;
-    return credentials.fenced(submit->authority.commit(grant,()->dispatch.start(submit)));
+    var selected=dynamic?csvCredentials:credentials;
+    return selected.fenced(submit->authority.commit(grant,()->dispatch.start(submit)));
   }
+  // Resolve all inputs locally before even querying the live owners. A second
+  // valid lot can have identical file bytes but a different staging reference.
+  private JsonNode original(CsvPublication csv,JsonNode lot,MappingPlan plan){
+    var scope=csv.proof().scope();
+    var state=journal.read(LotJournal.partition(lot));
+    require(lot.equals(state.required("lot")) && !state.has("revoked") && !state.has("outcome")
+        && plan.bundle.equals(state.required("bundle")) && plan.csv);
+    var request=journal.control(CsvPublication.commandKey(scope),s->{
+      require("ACTIVE".equals(str(s,"stage")) && h(s.required("request")).equals(str(s,"requestHash"))
+          && csv.proof().hash().equals(str(s.required("intent"),"preflightHash"))
+          && lot.equals(s.at("/request/lot")) && s.at("/request/publicationId").equals(s.at("/intent/publicationId")));
+      return s.required("request");
+    });
+    var pair=authority.pinned(request).orElseThrow(LotJson::invalid);
+    var grant=csv.validate(request,pair,Instant.now());
+    var b=plan.execution;
+    var published=JSON.<JsonNode>valueToTree(b.configuration().get("publishedBundle"));
+    var runtime=published.at("/extractionProfile/runtime");
+    require(h(grant).equals(str(state,"csvGrantHash")) && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan))
+        && str(scope,"sourceId").equals(b.sourceId()) && str(scope,"bundleRef").equals(CanonicalRecordPipeline.bundleRef(b))
+        && str(grant,"publicationId").equals(b.configuration().get("publicationId"))
+        && str(runtime,"stagingRef").equals(b.bindingRef())
+        && str(fileProof(plan,grant),"fileHash").equals(str(runtime,"contentHash"))
+        && str(grant.required("fileProof"),"onboardingVersionId").equals(str(published,"createdFromOnboardingVersion")));
+    authority.installed(lot,grant);
+    return grant;
+  }
+
   @Override public LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor,LotRuntime.Dispatch dispatch){
     require(plan.execution!=null);
+    var scope=lot.required("scope");
+    var pinned=csvScope(scope)?original(csv(scope),lot,plan):null;
     var grant=authority.run(lot,LotRuntime.READ);
+    require((pinned!=null)==(grant.has("base") && grant.has("fileProof")));
+    if(pinned!=null)require(pinned.equals(grant) && dispatch!=LotRuntime.Dispatch.DIRECT);
     authority.installed(lot,grant);
     // Only the read phase expects the predecessor. Checkpoint reconciliation expects the promoted lot.
     if(grant.has("dueAt"))require(h(head(lot)).equals(h(grant.required("base"))));

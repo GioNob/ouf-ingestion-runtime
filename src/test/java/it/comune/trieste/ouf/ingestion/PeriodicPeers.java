@@ -33,7 +33,7 @@ final class PeriodicPeers {
   final Path dir;
   final ObjectNode mapping=LotVectors.fixture("esempi/bundle-attesa").deepCopy();
   final ObjectNode scope=mapping.withObject("/scope");
-  final String source="workers-"+UUID.randomUUID(), tenant=str(scope,"tenant");
+  final String source="workers-"+UUID.randomUUID(), tenant;
   final String binding="gateway://sources/synthetic", collection="synthetic";
   final String endpoint="https://gateway.invalid";
   final PeriodicPreflight proof;
@@ -58,6 +58,11 @@ final class PeriodicPeers {
   final CountDownLatch requested=new CountDownLatch(1), requestRelease=new CountDownLatch(1);
 
   PeriodicPeers(Path dir) throws Exception {
+    this(dir,null);
+  }
+  PeriodicPeers(Path dir,String authenticatedTenant) throws Exception {
+    tenant=authenticatedTenant==null?str(scope,"tenant"):authenticatedTenant;
+    scope.put("tenant",tenant);
     this.dir=dir;
     var c8=data("preflight");
     assertEquals(str(c8,"preflightHash"),h(c8.required("P")));
