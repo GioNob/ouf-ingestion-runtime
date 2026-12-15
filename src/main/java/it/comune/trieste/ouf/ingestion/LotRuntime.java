@@ -137,19 +137,30 @@ final class LotRuntime {
   }
   private record Claim(String name,String token,long tokenExpiry,long deadline,ObjectNode snapshot){}
   private long now(){return clock.instant().getEpochSecond();}
+  private static boolean outcomeDelivered(JsonNode jobs){
+    return jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt");
+  }
+  static boolean closingCsv(JsonNode state){
+    var jobs=state.required("jobs");
+    if(!jobs.path("recheck").has("token") || !"COMPLETE".equals(state.at("/outcome/status").textValue())
+        || !outcomeDelivered(jobs))return false;
+    for(int i=0;i<state.required("handoffs").size();i++)if(!jobs.path("item-"+i).has("receipt"))return false;
+    return true;
+  }
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
     var now=now();
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
-    // Close and measure before draining a long handoff backlog. No dependency on ACK or visibility.
     var order=new ArrayList<String>();
     // A saved CSV receipt survives a crash or a veto. Only its pending authority
     // check may run until the next step is admitted, including final closure.
     if(jobs.has("recheck"))order.add("recheck");
     else {
       for(String name:List.of("verify","read","prepare","measure","udp","onboarding","feed","checkpoint"))if(jobs.has(name))order.add(name);
-      jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
+      // CSV items exist from RAW preparation, even while measurement or delivery is paused.
+      if(!s.has("csvGrantHash") || s.has("outcome") && outcomeDelivered(jobs))
+        jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
     }
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
@@ -692,7 +703,7 @@ final class LotRuntime {
     }
     checkpoint(s);
     if(prefix==s.path("rows").size() && s.path("closed").asBoolean() && "COMPLETE".equals(s.at("/outcome/status").textValue())
-        && jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt")){
+        && outcomeDelivered(jobs)){
       jobs.remove("feed");
       if(vertical){
         require(s.at("/checkpoint/page").asInt()==s.required("pages").size());
