@@ -21,7 +21,8 @@ enum CsvDelivery {
     for(int i=0;i<state.required("handoffs").size();i++){
       String name="item-"+i;
       var item=(ObjectNode)jobs.required(name);
-      if(!item.has("delivery")){
+      // A predecessor may have added the receipt without knowing this field: the receipt wins.
+      if(!item.has("delivery") || item.has("receipt") && !RECEIVED.name().equals(item.path("delivery").textValue())){
         // A legacy claim proves neither acceptance nor failure. Defer it behind untouched
         // rows even in a mixed journal, but keep replaying it until a real receipt arrives.
         if(item.has("receipt")){

@@ -145,8 +145,16 @@ final class MappingWorker implements LotRuntime.Owner {
                 && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));
           }
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
-          if(Thread.currentThread().isInterrupted() || nanos.getAsLong()-started>=passNanos)return;
-          var result=runtime.step(id);
+          if(Thread.currentThread().isInterrupted() || nanos.getAsLong()-started>=passNanos){
+            next=index; // Selected but not served: it opens the next pass.
+            return;
+          }
+          LotRuntime.Tick result;
+          try{result=runtime.step(id);}
+          catch(RuntimeException unsaved){
+            ticks++; // The claim may have run even if its result could not be saved.
+            throw unsaved;
+          }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
         }

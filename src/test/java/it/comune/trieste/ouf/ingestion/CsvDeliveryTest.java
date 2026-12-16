@@ -192,6 +192,16 @@ class CsvDeliveryTest {
     assertEquals(2,item(2).path("announcements").asInt());
   }
 
+  @Test void receiptAddedByAPredecessorWinsOverTheSavedState(){
+    stage(3);
+    item(0).put("delivery","ANNOUNCED").put("attempts",2).put("start",0).put("receipt","old");
+    item(1).put("delivery","ANNOUNCED").put("attempts",1).put("start",0).put("due",900);
+    seen.addAll(List.of(0,1,2));
+    assertEquals(CONTINUE,runtime.step(id));
+    assertEquals("RECEIVED",item(0).path("delivery").asText());
+    assertTrue(item(1).path("due").asLong()<900);
+  }
+
   @Test void repeated202BacksOffAndSpendsTheOriginalBudget(){
     stage(1);
     waiting=true;

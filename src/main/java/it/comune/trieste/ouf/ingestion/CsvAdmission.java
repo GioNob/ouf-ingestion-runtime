@@ -112,7 +112,8 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
         }
         case CONFIRMED -> {
           require(State.ACTIVE.name().equals(str(s,"state")));
-          LotRetry.progress(s);
+          if(!s.path("confirmed").booleanValue())LotRetry.progress(s);
+          s.put("confirmed",true);
           yield State.SQL_CONFIRMED;
         }
         case COMPLETE -> {

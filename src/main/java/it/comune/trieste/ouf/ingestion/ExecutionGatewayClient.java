@@ -333,7 +333,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean notice=path.endsWith("/schema-surveillance");
     boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
     GatewayPacing.Lane lane=lake?pacing.lake:row?pacing.rowHandoff:
-      (LEGACY_HANDOFF_PATH.equals(path)||conflictReport)?pacing.handoff:null;
+      (LEGACY_HANDOFF_PATH.equals(path)||LotRuntime.HANDOFF.equals(path) && !csvHandoff||conflictReport)?pacing.handoff:null;
     // Apply the CSV quota across rows. A single row's retry delay stays local to its job.
     var quota=csvHandoff?pacing.csvHandoff:lane;
     HttpRequest request;
