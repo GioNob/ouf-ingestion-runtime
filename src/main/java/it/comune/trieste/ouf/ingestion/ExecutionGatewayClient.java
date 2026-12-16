@@ -479,6 +479,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     catch(NumberFormatException overflow){return Long.MAX_VALUE;}
   }
 
+  // Conflicts that end alone: the RAW reference is read again, the previous lot can still be promoted.
+  private static final java.util.Set<String> UDP_WAITS=java.util.Set.of("UDP_RAW_REFERENCE_CHANGED","UDP_LOT_PREDECESSOR_PENDING");
+
   // The store gives a code to the conflicts that it proves. Without one, the same key is simply sent again.
   // On the rows a 409 without a code is a recorded, different content.
   private boolean rawChanging(boolean lake,byte[] body){
@@ -487,7 +490,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       var error=json.readTree(body);
       if(error!=null)code=error.path("code").textValue();
     }catch(IOException malformed){/* The same as a missing code. */}
-    return code==null?lake:"UDP_RAW_REFERENCE_CHANGED".equals(code);
+    return code==null?lake:UDP_WAITS.contains(code);
   }
   private boolean duplicateNotUsable(byte[] body){
     try {

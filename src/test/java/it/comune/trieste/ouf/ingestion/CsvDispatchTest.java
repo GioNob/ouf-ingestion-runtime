@@ -609,7 +609,8 @@ class CsvDispatchTest {
   @org.junit.jupiter.params.provider.CsvSource(delimiter='|',value={
       "/api/internal/v1/lake/objects|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}",
       "/api/internal/v1/lake/objects|{\"status\":409,\"error\":\"Conflict\"}",
-      LotRuntime.HANDOFF+"|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}"})
+      LotRuntime.HANDOFF+"|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}",
+      LotRuntime.HANDOFF+"|{\"code\":\"UDP_LOT_PREDECESSOR_PENDING\"}"})
   void rawMovedByUdpDuringTheCheckIsReadAgain(String route,String body){
     lifecycle=new Lifecycle();
     deniedRoute=route;
