@@ -48,6 +48,18 @@ final class GatewayPacing {
     return wait;
   }
 
+  // Remaining capacity paces the lane but does not forbid replay after the first receipt.
+  // Without a server wait, the local announcement ladder alone determines the next probe.
+  Duration announcementWait(HttpHeaders headers) {
+    if (headers.firstValue("Retry-After").isPresent()) return retryDelay(null, headers);
+    for (String prefix : new String[]{"X-RateLimit-", "RateLimit-"}) {
+      if (headers.firstValue(prefix + "Reset").isEmpty()) continue;
+      BigDecimal remaining = RetryPolicy.decimal(headers, prefix + "Remaining");
+      if (remaining == null || remaining.signum() == 0) return retryDelay(null, headers);
+    }
+    return null;
+  }
+
   final class Lane {
     private final long interval;
     private long next = System.nanoTime(), reset = next, advertisedInterval;

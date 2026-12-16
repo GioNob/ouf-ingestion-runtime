@@ -327,11 +327,15 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
+    boolean csvHandoff=LotRuntime.HANDOFF.equals(path) && headers.containsKey("X-OUF-File-Hash")
+        && credentials!=null && credentials.tenant()!=null;
     boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
     boolean notice=path.endsWith("/schema-surveillance");
     boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
     GatewayPacing.Lane lane=lake?pacing.lake:row?pacing.rowHandoff:
-      (LEGACY_HANDOFF_PATH.equals(path)||LotRuntime.HANDOFF.equals(path)||conflictReport)?pacing.handoff:null;
+      (LEGACY_HANDOFF_PATH.equals(path)||LotRuntime.HANDOFF.equals(path) && !csvHandoff||conflictReport)?pacing.handoff:null;
+    // One quota for the whole route. A single CSV row's retry delay stays local to its job.
+    var quota=csvHandoff?pacing.handoff:lane;
     HttpRequest request;
     try {
       URI origin=outcomeRead && credentials!=null?exchangeGateway:gateway;
@@ -348,7 +352,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       }
       headers.forEach(builder::header);
       if(idempotencyKey!=null)builder.header("Idempotency-Key",idempotencyKey);
-      if(lane!=null)lane.acquire();
+      if(quota!=null)quota.acquire();
       request=builder.header("Authorization","Bearer "+(credentials==null?WorkloadTokenFile.read(token):credentials.read(origin,scope))).build();
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
@@ -391,6 +395,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }
     if(credentials!=null)credentials.verify(response);
     int status=response.statusCode();
+    if(csvHandoff){
+      quota.observeQuota(response.headers());
+      if(status==202)throw new LotRuntime.Announced(pacing.announcementWait(response.headers()));
+    }
     boolean lotPost=LotRuntime.HANDOFF.equals(path)||LotRuntime.UDP.equals(path)||LotRuntime.ONBOARDING.equals(path);
     boolean retry=(lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
