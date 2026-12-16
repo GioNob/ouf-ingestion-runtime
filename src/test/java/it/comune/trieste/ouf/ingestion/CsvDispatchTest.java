@@ -51,6 +51,7 @@ class CsvDispatchTest {
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
+  private byte[] routeBody;
   private int routeStatus=403;
   private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
@@ -149,6 +150,16 @@ class CsvDispatchTest {
         when(response.sslSession()).thenReturn(Optional.of(session));
         when(response.statusCode()).thenReturn(routeStatus);
         when(response.headers()).thenReturn(routeHeaders);
+        if(routeBody!=null){
+          // Through the real handler: the client must choose to keep the body of this status.
+          var info=mock(HttpResponse.ResponseInfo.class);
+          when(info.statusCode()).thenReturn(routeStatus);
+          var body=((HttpResponse.BodyHandler<byte[]>)call.getArgument(1)).apply(info);
+          body.onSubscribe(mock(java.util.concurrent.Flow.Subscription.class));
+          body.onNext(List.of(java.nio.ByteBuffer.wrap(routeBody)));
+          body.onComplete();
+          when(response.body()).thenReturn(body.getBody().toCompletableFuture().join());
+        }
         return CompletableFuture.completedFuture(response);
       }
       if(lifecycle!=null)return lifecycle.receive(request);
@@ -560,13 +571,16 @@ class CsvDispatchTest {
   }
 
   // The state left by the previous version: no reason, and a service 403 recorded as a denial.
-  private void stopAsPredecessor(String stop,boolean denial){
+  private void stopAsPredecessor(String stop,boolean denial){stopAsPredecessor(stop,denial,null);}
+  // After a rollback the previous version leaves in place the reason of a wait that it does not know.
+  private void stopAsPredecessor(String stop,boolean denial,String reason){
     installation.journal.update(LotJournal.partition(owners.grant.required("lot")),s->{
       for(var node:s.required("jobs")){
         var job=(ObjectNode)node;
         if(job.has("receipt"))continue;
         job.remove(List.of("reason","since","token","alert"));
         job.put("stop",stop).put("attempts",128).put("start",now.getEpochSecond());
+        if(reason!=null)job.put("reason",reason).put("since",now.getEpochSecond());
       }
       if(denial)s.put("revoked",true).put("denial",h(arr().add("old")));
       return null;
@@ -575,12 +589,48 @@ class CsvDispatchTest {
   }
 
   @ParameterizedTest
-  @org.junit.jupiter.params.provider.CsvSource({"EXHAUSTED,false","INTERVENTION_REQUIRED,false","INTERVENTION_REQUIRED,true"})
-  void lotStoppedByThePreviousVersionRestartsByItself(String stop,boolean denial){
+  @org.junit.jupiter.params.provider.CsvSource({"EXHAUSTED,false,","INTERVENTION_REQUIRED,false,","INTERVENTION_REQUIRED,true,",
+      "EXHAUSTED,false,NETWORK","INTERVENTION_REQUIRED,false,TOKEN","INTERVENTION_REQUIRED,true,ACCESS"})
+  void lotStoppedByThePreviousVersionRestartsByItself(String stop,boolean denial,String reason){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
-    stopAsPredecessor(stop,denial);
+    stopAsPredecessor(stop,denial,reason);
     finishOnce(240);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"INVALID","DISCARDED","EXPIRED","REVOKED","UNKNOWN"})
+  void verdictOfThisVersionIsNeverReopened(String reason){
+    var job=obj().put("stop","INTERVENTION_REQUIRED").put("reason",reason);
+    assertFalse(LotRetry.reopen(job,1));
+    assertEquals(reason,job.path("reason").asText());
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource(delimiter='|',value={
+      "/api/internal/v1/lake/objects|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}",
+      "/api/internal/v1/lake/objects|{\"status\":409,\"error\":\"Conflict\"}",
+      LotRuntime.HANDOFF+"|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}"})
+  void rawMovedByUdpDuringTheCheckIsReadAgain(String route,String body){
+    lifecycle=new Lifecycle();
+    deniedRoute=route;
+    routeStatus=409;
+    routeBody=body.getBytes();
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
+    assertEquals(1,sends.get());
+    deniedRoute=null;
+    assertTrue(lifecycle.state().path("jobs").findValues("stop").isEmpty(),lifecycle.state().path("jobs")::toString);
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("SERVICE"));
+    finishOnce(240);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"UDP_RAW_PIN_DRIFT","UDP_LAKE_OBJECT_QUARANTINED"})
+  void provenRawConflictStillCloses(String code){
+    lifecycle=new Lifecycle();
+    deniedRoute="/api/internal/v1/lake/objects";
+    routeStatus=409;
+    routeBody=canonical(obj().put("code",code));
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("INVALID"));
   }
 
   @Test void realRefusalFoundInAnOldStopClosesAgain(){
@@ -607,13 +657,15 @@ class CsvDispatchTest {
     assertEquals(3,lifecycle.effects.size());
   }
 
-  @ParameterizedTest @ValueSource(strings={"EXHAUSTED","INTERVENTION_REQUIRED"})
-  void admissionStoppedByThePreviousVersionRestartsByItself(String stop){
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"EXHAUSTED,","INTERVENTION_REQUIRED,","INTERVENTION_REQUIRED,ACCESS"})
+  void admissionStoppedByThePreviousVersionRestartsByItself(String stop,String reason){
     headStatus=403;
     worker(0).poll();
     assertEquals("ACCESS",admission().path("reason").asText());
     installation.journal.control(arr().add("csv-admission").add(scope),s->{
       s.remove(List.of("reason","since","due"));
+      if(reason!=null)s.put("reason",reason).put("since",now.getEpochSecond());
       s.put("stop",stop).put("state","INTERVENTION_REQUIRED").put("attempts",128);
       return null;
     });

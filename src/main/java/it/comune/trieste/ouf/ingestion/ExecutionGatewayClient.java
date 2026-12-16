@@ -367,10 +367,11 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
       pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
-          ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
+          ?new BoundedBody(limit):source || rawRoute && info.statusCode()==409 || outcomeRead && info.statusCode()==404
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0])));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     HttpResponse<byte[]> response;
@@ -418,6 +419,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
+      if(rawRoute && status==409 && rawChanging(lake,response.body()))
+        throw new RuntimePorts.GatewayFailure(LotFailure.RAW_CHANGING,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
+            pacing.retryDelay(lane,response.headers()));
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
       throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,credentials);
     }
@@ -475,6 +479,16 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     catch(NumberFormatException overflow){return Long.MAX_VALUE;}
   }
 
+  // The store gives a code to the conflicts that it proves. Without one, the same key is simply sent again.
+  // On the rows a 409 without a code is a recorded, different content.
+  private boolean rawChanging(boolean lake,byte[] body){
+    String code=null;
+    if(body!=null)try{
+      var error=json.readTree(body);
+      if(error!=null)code=error.path("code").textValue();
+    }catch(IOException malformed){/* The same as a missing code. */}
+    return code==null?lake:"UDP_RAW_REFERENCE_CHANGED".equals(code);
+  }
   private boolean duplicateNotUsable(byte[] body){
     try {
       var error=json.readTree(body);

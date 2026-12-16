@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.ingestion;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Duration;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -22,8 +23,17 @@ record LotFailure(Reason reason,Duration after) {
       "ING_SOURCE_CURSOR_EXPIRED","ING_SOURCE_RESPONSE_TOO_LARGE");
   // The registry changed while it was being read: the next reading decides.
   private static final String CHANGING="ING_REFERENCE_BATCH_INCONSISTENT";
+  // UDP moved the RAW while it was proving it. The same request reads the new position.
+  static final String RAW_CHANGING="ING_LAKE_REFERENCE_CHANGING";
 
   boolean definitive(){return reason.definitive;}
+
+  /** A saved reason that closes the work. A name of a later version is not ours to reopen. */
+  static boolean verdict(JsonNode saved){
+    if(saved==null)return false;
+    for(var reason:Reason.values())if(reason.name().equals(saved.textValue()))return reason.definitive;
+    return true;
+  }
 
   /** A null failure is an operation that outlived its lease. */
   static LotFailure of(RuntimeException failure){
@@ -63,6 +73,7 @@ record LotFailure(Reason reason,Duration after) {
   private static Reason gateway(RuntimePorts.GatewayFailure f){
     String code=f.safeCode();
     if(f.errorClass()==AdapterSpi.ErrorClass.DATA || INVALID_CONTENT.contains(code))return Reason.INVALID;
+    if(RAW_CHANGING.equals(code))return Reason.SERVICE;
     // Only the execution routes carry the content of the lot. 409 is a recorded, different content on every route.
     if(f.httpStatus()==409 || Set.of(400,413,422).contains(f.httpStatus()) && code.startsWith("ING_EXECUTION_"))
       return Reason.INVALID;

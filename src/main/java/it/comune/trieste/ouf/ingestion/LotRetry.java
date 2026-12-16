@@ -94,14 +94,16 @@ final class LotRetry {
     return EXHAUSTED.equals(job.path("alert").textValue()) || EXHAUSTED.equals(job.path("stop").textValue());
   }
 
+  // This version stops only with a definitive reason. After a rollback the previous one adds its stop
+  // beside the reason of a wait, which it does not know.
   static boolean stoppedByPredecessor(ObjectNode job){
-    return job.has("stop") && !job.has("reason") && !job.has("receipt") && !job.has("done");
+    return job.has("stop") && !LotFailure.verdict(job.get("reason")) && !job.has("receipt") && !job.has("done");
   }
 
   /** The previous version also stopped for passing causes, without recording which. Ask once more. */
   static boolean reopen(ObjectNode job,long now){
     if(!stoppedByPredecessor(job))return false;
-    job.remove(List.of("stop","token","errorCode","errorLine"));
+    job.remove(List.of("stop","token","errorCode","errorLine","reason","since"));
     job.put("due",now);
     return true;
   }

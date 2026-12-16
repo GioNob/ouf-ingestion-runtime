@@ -152,6 +152,42 @@ class LotRetryTest {
     delay(journal().control(key,ObjectNode::deepCopy),2,15);
   }
 
+  // The process died between the write and the rename. The sender had no answer and will repeat.
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"true,true","true,false","false,true","false,false"})
+  void interruptedInboxWriteResumesByItself(boolean complete,boolean committed)throws Exception{
+    String id=h(arr().add("INGESTION_RUNTIME").add("row-model")).substring(7);
+    var target=dir.resolve(id+".control");
+    var pending=dir.resolve(id+".control.pending");
+    if(committed)journal().inbox(s->s.put("first",1));
+    byte[] before=committed?java.nio.file.Files.readAllBytes(target):null;
+    journal().inbox(s->s.put("second",2));
+    byte[] next=java.nio.file.Files.readAllBytes(target);
+    java.nio.file.Files.write(pending,complete?next:java.util.Arrays.copyOf(next,next.length/2));
+    if(committed)java.nio.file.Files.write(target,before);else java.nio.file.Files.delete(target);
+    // A read alone recovers a complete command, and a torn one leaves no trace.
+    assertEquals(complete,journal().inbox(s->s.has("second")).booleanValue());
+    assertFalse(java.nio.file.Files.exists(pending));
+    // The sender repeats the same command: one effect, nothing lost.
+    journal().inbox(s->s.put("second",2));
+    var saved=journal().inbox(ObjectNode::deepCopy);
+    assertEquals(2,saved.path("second").asInt());
+    assertEquals(committed,saved.has("first"));
+    assertArrayEquals(next,java.nio.file.Files.readAllBytes(target));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void interruptedWriteOfAnotherControlDoesNotStopTheFirstIndex(boolean complete)throws Exception{
+    var key=arr().add("other");
+    journal().control(key,s->s.put("conflict",true));
+    var file=dir.resolve(h(key).substring(7)+".control");
+    var pending=dir.resolve(h(key).substring(7)+".control.pending");
+    java.nio.file.Files.move(file,pending);
+    if(!complete)java.nio.file.Files.write(pending,new byte[]{'{'});
+    // A complete veto counts even if its rename was lost.
+    assertEquals(complete,journal().inbox(s->s.path("legacyBlocked").path(h(key).substring(7)).asBoolean()).booleanValue());
+  }
+
   @Test void repeatedSqlConfirmationIsNotProgress(){
     var scope=obj().put("tenant","test");
     var intent=obj().put("publicationId","same");
