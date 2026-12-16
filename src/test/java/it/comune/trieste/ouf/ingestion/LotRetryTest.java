@@ -148,6 +148,24 @@ class LotRetryTest {
     delay(journal().control(key,ObjectNode::deepCopy),2,15);
   }
 
+  @Test void repeatedSqlConfirmationIsNotProgress(){
+    var scope=obj().put("tenant","test");
+    var intent=obj().put("publicationId","same");
+    int[] waits={5,15,60};
+    for(int i=1;i<=3;i++){
+      var admission=new CsvAdmission(journal(),scope,clock);
+      assertTrue(admission.apply(CsvAdmission.Event.FOUND));
+      admission.apply(CsvAdmission.Event.READ,arr().add("proof"));
+      admission.apply(CsvAdmission.Event.PUBLISHED,intent);
+      admission.apply(CsvAdmission.Event.ACTIVE,obj().put("request","same"));
+      admission.apply(CsvAdmission.Event.CONFIRMED);
+      admission.failed(new LotRuntime.Transient(null));
+      var job=journal().control(arr().add("csv-admission").add(scope),ObjectNode::deepCopy);
+      delay(job,i,waits[i-1]);
+      resume(job);
+    }
+  }
+
   @Test void periodicTakeoversChargeAttemptsButOnlyConfirmedFailuresRaiseDelay()throws Exception{
     var f=new PeriodicWorkerFixture(dir);
     f.crashAfterFiles=true;

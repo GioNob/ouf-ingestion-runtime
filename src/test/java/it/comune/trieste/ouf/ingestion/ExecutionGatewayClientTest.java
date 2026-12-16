@@ -127,6 +127,17 @@ class ExecutionGatewayClientTest {
     } finally {server.stop(0);}
   }
 
+  @Test void lotHandoffsShareTheHandoffLimiter() throws Exception {
+    var pacing=new GatewayPacing(k->k.endsWith(".handoff-per-minute")?"1":null);
+    pacing.handoff.acquire();
+    var client=new ExecutionGatewayClient(new com.fasterxml.jackson.databind.ObjectMapper(),null,"http://127.0.0.1:1","unused",pacing,true);
+    var document=LotJson.obj();
+    document.set("lot",LotVectors.fixture("esempi/esito").required("lot"));
+    document.putObject("item").put("handoffId","one");
+    document.putObject("payload").put("handoffId","one");
+    assertThatThrownBy(()->client.postLot(LotRuntime.HANDOFF,document,"handoff:"+"0".repeat(64),null,"sha256:"+"0".repeat(64))).hasMessage("ING_GATEWAY_PACING_WAIT");
+  }
+
   @Test void interruptedRowAckIsRetriedWithTheSameRequest() throws Exception {
     Path token=directory.resolve("token");
     Files.writeString(token,"fixture-token");

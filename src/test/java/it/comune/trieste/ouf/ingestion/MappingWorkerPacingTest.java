@@ -114,14 +114,44 @@ class MappingWorkerPacingTest {
     verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
   }
 
-  @Test void oneTickPerPassRotatesBeforeResumingTheFirstPartition()throws Exception{
-    var store=new LotJournal(dir,2000000);
-    var instance=mock(MappingInstallation.class);
+  @Test void readyPartitionIsServedEvenWhenAnIdleOneConsumesThePass()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var worker=twoPartitions(store,16,10);
+    var ids=store.partitions();
+    store.update(ids.getFirst(),s->s.put("finished",true));
+    var elapsed=new AtomicLong();
+    doAnswer(call->{
+      elapsed.addAndGet(ids.getFirst().equals(call.getArgument(0))?7_000_000L:4_000_000L);
+      return call.callRealMethod();
+    }).when(store).read(anyString());
+    worker.pollWithTimer(elapsed::get);
+    assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("attempts"));
+    worker.pollWithTimer(elapsed::get);
+    assertTrue(store.read(ids.getLast()).at("/jobs/verify").has("receipt"));
+  }
+
+  @Test void unsavedResultStillCountsAgainstThePass()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var worker=twoPartitions(store,1,30000);
+    var ids=store.partitions();
+    var updates=new AtomicInteger();
+    doAnswer(call->{
+      if(updates.incrementAndGet()==2)throw new LotRuntime.Transient(null);
+      return call.callRealMethod();
+    }).when(store).update(anyString(),any());
+    worker.poll();
+    assertEquals(1,store.read(ids.getFirst()).at("/jobs/verify/attempts").asInt());
+    assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("attempts"));
+  }
+
+  private MappingInstallation instance;
+  private MappingWorker twoPartitions(LotJournal store,int ticks,long millis)throws Exception{
+    instance=mock(MappingInstallation.class);
     setField(instance,"journal",store);
     setField(instance,"authority",mock(MappingAuthority.class));
     var plan=LotVectors.plan("liste");
     when(instance.verify(any())).thenReturn(plan);
-    var worker=new MappingWorker(instance,null,null,false,Clock.systemUTC(),1,30000);
+    var worker=new MappingWorker(instance,null,null,false,Clock.systemUTC(),ticks,millis);
     for(String key:List.of("first","second")){
       var input=(ObjectNode)LotVectors.fixture("esempi/esito").required("lot");
       input.put("partitionKey",key);
@@ -130,6 +160,12 @@ class MappingWorkerPacingTest {
       input.set("bundleHash",plan.bundle.required("bundleHash"));
       worker.activate(input);
     }
+    return worker;
+  }
+
+  @Test void oneTickPerPassRotatesBeforeResumingTheFirstPartition()throws Exception{
+    var store=new LotJournal(dir,2000000);
+    var worker=twoPartitions(store,1,30000);
     var ids=store.partitions();
     worker.poll();
     assertTrue(store.read(ids.getFirst()).at("/jobs/verify").has("receipt"));

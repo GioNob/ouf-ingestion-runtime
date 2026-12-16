@@ -256,7 +256,9 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean retry=(!periodic || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
+   // Reads can always be repeated: a restarting peer answers 502 or 504 through the Gateway.
+   // Only a write without proven deduplication keeps the narrower set.
+   boolean retry=(!writing || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
