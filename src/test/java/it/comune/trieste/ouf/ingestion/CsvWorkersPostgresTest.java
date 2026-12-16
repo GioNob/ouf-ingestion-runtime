@@ -247,7 +247,10 @@ class CsvWorkersPostgresTest {
     var key=arr().add("csv-admission").add(scope);
     var journal=first.installation.journal;
     var paused=journal.control(key,ObjectNode::deepCopy);
-    assertTrue(paused.path("due").asLong()>=now.getEpochSecond()+135);
+    // The second claim saved the activation before failing: that progress restarts the ladder.
+    assertEquals(1,paused.path("consecutiveFailures").asInt());
+    long due=paused.path("due").asLong()-now.getEpochSecond();
+    assertTrue(due>=125 && due<=126,"due "+due);
     new Replica(1).worker.poll();
     assertEquals(paused,journal.control(key,ObjectNode::deepCopy));
     assertTrue(journal.read(LotJournal.partition(owners.saved.required("lot"))).at("/jobs/verify").isEmpty());

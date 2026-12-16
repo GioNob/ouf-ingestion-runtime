@@ -11,7 +11,7 @@ import java.util.*;
 
 final class LotRecovery {
   private static final class Crash extends Error {}
-  private static final class Peer implements Owner {
+  static final class Peer implements Owner {
     final MappingPlan plan;
     Peer(){this("attesa");}
     Peer(String name){plan=plan(name);}

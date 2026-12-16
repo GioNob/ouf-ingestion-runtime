@@ -1055,7 +1055,19 @@ class CsvDispatchTest {
     assertEquals("ACTIVE",command().path("stage").textValue());
   }
 
-  @ParameterizedTest @ValueSource(ints={403,502,504})
+  @ParameterizedTest @ValueSource(ints={502,504})
+  void peerRestartDuringHeadReadIsRetried(int status){
+    headStatus=status;
+    worker(0).poll();
+    assertFalse(admission().has("stop"));
+    assertFalse(command().has("request"));
+    headStatus=200;
+    worker(240).poll();
+    assertEquals(2,heads);
+    assertEquals("ACTIVE",command().path("stage").textValue());
+  }
+
+  @ParameterizedTest @ValueSource(ints={403})
   void permanentHeadFailureDoesNotReconcileGrant(int status){
     headStatus=status;
     worker(0).poll();

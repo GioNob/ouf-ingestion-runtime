@@ -77,6 +77,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             s.put("stop","EXHAUSTED").remove("token");
             yield State.INTERVENTION_REQUIRED;
           }
+          LotRetry.initialize(s);
           s.put("start",start).put("attempts",attempts+1).put("token",token).put("due",Math.min(end,at+90));
           yield State.FOUND;
         }
@@ -98,17 +99,21 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
         case PUBLISHED -> {
           require(State.READ.name().equals(str(s,"state")));
           require(!s.has("intent") || evidence.equals(s.required("intent")));
+          if(!s.has("intent"))LotRetry.progress(s);
           s.set("intent",evidence);
           yield State.READ;
         }
         case ACTIVE -> {
           require(State.READ.name().equals(str(s,"state")) && s.has("intent"));
           require(!s.has("requestHash") || h(evidence).equals(str(s,"requestHash")));
+          if(!s.has("requestHash"))LotRetry.progress(s);
           s.put("requestHash",h(evidence));
           yield State.ACTIVE;
         }
         case CONFIRMED -> {
           require(State.ACTIVE.name().equals(str(s,"state")));
+          if(!s.path("confirmed").booleanValue())LotRetry.progress(s);
+          s.put("confirmed",true);
           yield State.SQL_CONFIRMED;
         }
         case COMPLETE -> {
@@ -130,7 +135,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             yield State.INTERVENTION_REQUIRED;
           }
           if(sql || s.has("intent"))s.put("reconciling",true);
-          long delay=RetryPolicy.delay(attempts,0,failure instanceof LotRuntime.Transient retry?retry.after:null);
+          long delay=LotRetry.failure(s,failure instanceof LotRuntime.Transient retry?retry.after:null);
           if(delay>=end-at || attempts>=RetryPolicy.ATTEMPTS){
             s.put("stop","EXHAUSTED");
             yield State.INTERVENTION_REQUIRED;

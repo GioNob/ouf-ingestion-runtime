@@ -1,0 +1,180 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.util.ReflectionTestUtils.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.Path;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class MappingWorkerPacingTest {
+  @TempDir Path dir;
+
+  // Reuse the two-row HTTP fixture without changing its single-step dispatch tests.
+  private final CsvDispatchTest csv=new CsvDispatchTest();
+  private MappingInstallation installation;
+  private ExecutionGatewayClient gateway;
+  private Clock clock;
+  private String id;
+  private JsonNode lot;
+
+  private void staged()throws Exception{
+    csv.dir=dir;
+    csv.setup();
+    installation=spy((MappingInstallation)getField(csv,"installation"));
+    gateway=(ExecutionGatewayClient)getField(csv,"execution");
+    clock=Clock.fixed((Instant)getField(csv,"now"),ZoneOffset.UTC);
+    setField(csv,"delivering",true);
+    var worker=new MappingWorker(installation,gateway,null,false,clock);
+    worker.poll();
+    worker.poll();
+    id=installation.journal.partitions().getFirst();
+    var state=installation.journal.read(id);
+    assertEquals("STAGED",state.at("/jobs/read/receipt").asText());
+    lot=state.required("lot");
+  }
+
+  @Test void fourTicksPersistTwoRowsWithElevenFreshChecksEach()throws Exception{
+    staged();
+    var checks=(AtomicInteger)getField(csv,"checks");
+    var counts=new ArrayList<Integer>();
+    doAnswer(call->{
+      checks.set(100);
+      return call.callRealMethod();
+    }).when(installation).authorize(lot,LotRuntime.WRITE);
+    doAnswer(call->{
+      var receipt=call.callRealMethod();
+      counts.add(100-checks.get());
+      return receipt;
+    }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
+
+    new MappingWorker(installation,gateway,null,false,clock,4,30000).poll();
+    assertEquals(List.of(11,11),counts);
+    var state=installation.journal.read(id);
+    assertEquals(2,state.required("handoffs").size());
+    assertFalse(state.at("/jobs").has("recheck"));
+    assertFalse(state.at("/jobs").has("measure"));
+    new MappingWorker(installation,gateway,null,false,clock).poll();
+    assertTrue(installation.journal.read(id).at("/jobs").has("measure"));
+  }
+
+  @Test void revokeDuringFirstRecheckPreventsSecondWrite()throws Exception{
+    staged();
+    var worker=new MappingWorker(installation,gateway,null,false,clock,8,30000);
+    doAnswer(call->{
+      call.callRealMethod();
+      assertEquals("prepare",installation.journal.read(id).at("/jobs/recheck/after").asText());
+      worker.revoke(lot);
+      return null;
+    }).when(installation).authorize(lot,LotRuntime.READ);
+    worker.poll();
+    var state=installation.journal.read(id);
+    assertTrue(state.has("revoked"));
+    assertEquals(1,state.required("handoffs").size());
+    verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
+  }
+
+  @Test void elapsedLimitLeavesTheReceiptForTheNextPass()throws Exception{
+    staged();
+    var elapsed=new AtomicLong();
+    doAnswer(call->{
+      var receipt=call.callRealMethod();
+      elapsed.set(5_000_000_000L);
+      return receipt;
+    }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
+    var worker=new MappingWorker(installation,gateway,null,false,clock,16,5000);
+    worker.pollWithTimer(elapsed::get);
+    var state=installation.journal.read(id);
+    assertEquals(1,state.required("handoffs").size());
+    assertEquals("prepare",state.at("/jobs/recheck/after").asText());
+    new MappingWorker(installation,gateway,null,false,clock).poll();
+    assertFalse(installation.journal.read(id).at("/jobs").has("recheck"));
+  }
+
+  @Test void retryAfterEndsThePassAndSurvivesRestart()throws Exception{
+    staged();
+    var journal=spy(installation.journal);
+    setField(installation,"journal",journal);
+    doThrow(new LotRuntime.Transient(Duration.ofSeconds(180)))
+        .when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
+    new MappingWorker(installation,gateway,null,false,clock,16,30000).poll();
+    var paused=installation.journal.read(id);
+    assertEquals(clock.instant().getEpochSecond()+180,paused.at("/jobs/prepare/due").asLong());
+    assertEquals(1,paused.at("/jobs/prepare/attempts").asInt());
+    verify(journal,times(2)).update(eq(id),any()); // claim and pause, no empty claim
+    new MappingWorker(installation,gateway,null,false,Clock.offset(clock,Duration.ofSeconds(179)),16,30000).poll();
+    assertEquals(paused,installation.journal.read(id));
+    verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs={7_000_000L,11_000_000L})
+  void readyPartitionIsServedEvenWhenAnIdleOneConsumesThePass(long slow)throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var worker=twoPartitions(store,16,10);
+    var ids=store.partitions();
+    store.update(ids.getFirst(),s->s.put("finished",true));
+    var elapsed=new AtomicLong();
+    doAnswer(call->{
+      elapsed.addAndGet(ids.getFirst().equals(call.getArgument(0))?slow:4_000_000L);
+      return call.callRealMethod();
+    }).when(store).read(anyString());
+    worker.pollWithTimer(elapsed::get);
+    assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("attempts"));
+    worker.pollWithTimer(elapsed::get);
+    assertTrue(store.read(ids.getLast()).at("/jobs/verify").has("receipt"));
+  }
+
+  @Test void unsavedResultStillCountsAgainstThePass()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var worker=twoPartitions(store,1,30000);
+    var ids=store.partitions();
+    var updates=new AtomicInteger();
+    doAnswer(call->{
+      if(updates.incrementAndGet()==2)throw new LotRuntime.Transient(null);
+      return call.callRealMethod();
+    }).when(store).update(anyString(),any());
+    worker.poll();
+    assertEquals(1,store.read(ids.getFirst()).at("/jobs/verify/attempts").asInt());
+    assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("attempts"));
+  }
+
+  private MappingInstallation instance;
+  private MappingWorker twoPartitions(LotJournal store,int ticks,long millis)throws Exception{
+    instance=mock(MappingInstallation.class);
+    setField(instance,"journal",store);
+    setField(instance,"authority",mock(MappingAuthority.class));
+    var plan=LotVectors.plan("liste");
+    when(instance.verify(any())).thenReturn(plan);
+    var worker=new MappingWorker(instance,null,null,false,Clock.systemUTC(),ticks,millis);
+    for(String key:List.of("first","second")){
+      var input=(ObjectNode)LotVectors.fixture("esempi/esito").required("lot");
+      input.put("partitionKey",key);
+      input.set("scope",plan.bundle.required("scope"));
+      input.set("revision",plan.bundle.at("/model/revision"));
+      input.set("bundleHash",plan.bundle.required("bundleHash"));
+      worker.activate(input);
+    }
+    return worker;
+  }
+
+  @Test void oneTickPerPassRotatesBeforeResumingTheFirstPartition()throws Exception{
+    var store=new LotJournal(dir,2000000);
+    var worker=twoPartitions(store,1,30000);
+    var ids=store.partitions();
+    worker.poll();
+    assertTrue(store.read(ids.getFirst()).at("/jobs/verify").has("receipt"));
+    assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("receipt"));
+    worker.poll();
+    assertTrue(store.read(ids.getLast()).at("/jobs/verify").has("receipt"));
+    assertFalse(store.read(ids.getFirst()).at("/jobs/read").has("attempts"));
+    verify(instance,times(2)).periodicSources();
+  }
+}

@@ -128,6 +128,7 @@ final class LotRuntime {
       var history=sessions.addObject().put("operation",operation);
       history.set("previous",job.deepCopy());
       history.set("grant",JSON.valueToTree(request));
+      LotRetry.initialize(job);
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
           .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
@@ -176,9 +177,10 @@ final class LotRuntime {
         job.put("stop","EXHAUSTED");
         continue;
       }
-      if(job.path("due").asLong()>now)continue;
+      if(job.path("due").asLong()>now || job.path("notBefore").asLong()>now)continue;
       String token=UUID.randomUUID().toString();
       long tokenExpiry=Math.min(end,now+90);
+      LotRetry.initialize(job);
       job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",tokenExpiry);
       return new Claim(name,token,tokenExpiry,end,s.deepCopy());
     }
@@ -189,9 +191,9 @@ final class LotRuntime {
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   private interface Receipt extends Commit {}
-  boolean tick(String id){
-    return tick(id,null,null);
-  }
+  enum Tick { IDLE, YIELD, CONTINUE }
+  boolean tick(String id){return step(id)!=Tick.IDLE;}
+  Tick step(String id){return tick(id,null,null);}
   @FunctionalInterface interface CheckpointVerifier {
     // Empty only for a proven RUNNING slot. A normal, enabled claim must do the write.
     Optional<java.util.function.Consumer<Runnable>> verify(JsonNode state,String proof);
@@ -199,15 +201,15 @@ final class LotRuntime {
   void reconcileCheckpoint(JsonNode lot,CheckpointVerifier verify){
     tick(LotJournal.partition(lot),lot,verify);
   }
-  private boolean tick(String id,JsonNode lot,CheckpointVerifier verify){
-    if(!enabled)return false;
+  private Tick tick(String id,JsonNode lot,CheckpointVerifier verify){
+    if(!enabled)return Tick.IDLE;
     var c=store.update(id,s->{
       if(verify!=null)require(s.path("periodic").booleanValue() && lot.equals(s.path("lot")));
       var claim=claim(s);
       if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
       return claim;
     });
-    if(c==null)return false;
+    if(c==null)return Tick.IDLE;
     Commit result=null;
     RuntimeException error=null;
     boolean checkingJournal=true;
@@ -249,26 +251,27 @@ final class LotRuntime {
     final Commit commit=result;
     final RuntimeException failure=error;
     final boolean invalidJournal=checkingJournal;
-    store.update(id,s->{
+    return store.update(id,s->{
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
         // Record the acknowledged effect even if revoked in flight. A replaced
         // token cannot write, and this transition never advances the prefix.
         var jobs=s.withObject("/jobs");
         var job=(ObjectNode)jobs.get(c.name);
-        if(job==null || !c.token.equals(job.path("token").textValue()) || job.has("stop"))return null;
+        if(job==null || !c.token.equals(job.path("token").textValue()) || job.has("stop"))return Tick.YIELD;
         job.remove("token");
         commit.apply(s,job);
+        LotRetry.progress(job);
         jobs.putObject("recheck").put("after",c.name).put("start",now());
-        return null;
+        return s.has("revoked")?Tick.YIELD:Tick.CONTINUE;
       }
-      if(!current(s,c))return null;
+      if(!current(s,c))return Tick.YIELD;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       long at=now();
       boolean veto=s.has("csvGrantHash") && (failure instanceof MappingDecisions.CsvDenial
           || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE
           && f.safeCode().endsWith("_403"));
       if(veto){
-        if(at>=c.tokenExpiry || at>=job.path("due").asLong())return null;
+        if(at>=c.tokenExpiry || at>=job.path("due").asLong())return Tick.YIELD;
         if(failure instanceof MappingDecisions.CsvDenial denial){
           denial.record(store,s.at("/lot/scope"));
           s.put("denial",denial.digest);
@@ -277,16 +280,21 @@ final class LotRuntime {
       }
       job.remove("token");
       // Only a live claim may publish. A late reply can still require reconciliation.
-      if(failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong()){
+      boolean paused=failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong();
+      if(paused){
         pause(c,job,failure,at);
         if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
-      if(job.has("receipt"))job.remove("reconciling");
+      if(job.has("receipt")){
+        LotRetry.progress(job);
+        job.remove("reconciling");
+      }
       if(!s.has("revoked") && !s.has("reconciliationRequired") && !s.path("jobs").has("recheck"))advance(s);
-      return null;
+      if(paused || job.has("stop") || s.has("finished") || s.has("reconciliationRequired"))return Tick.YIELD;
+      if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
+      return Tick.CONTINUE;
     });
-    return true;
   }
   private static void pause(Claim c,ObjectNode job,RuntimeException failure,long at){
     boolean periodic=c.snapshot.path("periodic").booleanValue();
@@ -303,7 +311,7 @@ final class LotRuntime {
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
     Duration after=failure instanceof Transient retry?retry.after:null;
     int attempts=job.path("attempts").asInt();
-    long delay=RetryPolicy.delay(attempts,0,after);
+    long delay=LotRetry.failure(job,after);
     if(after!=null)job.put("notBefore",at+Math.min(Long.MAX_VALUE-at,RetryPolicy.seconds(after)));
     if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-at)
       job.put("stop","EXHAUSTED");
@@ -413,6 +421,7 @@ final class LotRuntime {
           if(page.path("items").isEmpty())return inspect(s);
           return (state,job)->{
             job.set("pending",page);
+            LotRetry.progress(job);
             job.put("due",now());
           };
         }
@@ -424,7 +433,11 @@ final class LotRuntime {
             state.set("after",pending.required("nextAfter"));
             state.set("feedMore",pending.required("hasMore"));
             if(job.path("progress").asBoolean())state.withObject("/jobs").putObject("feed");
-            else job.remove(List.of("resolved","pending","checked"));
+            else {
+              job.remove(List.of("resolved","pending","checked"));
+              LotRetry.progress(job);
+              job.put("due",now());
+            }
           };
         }
         return reconcile(s,pending);
@@ -576,6 +589,9 @@ final class LotRuntime {
     var pages=state.withArray("pages");
     ((ObjectNode)pages.get(pages.size()-1)).put("prepared",true);
   }
+  // A valid pending answer has no server cadence, but every probe spends one of the
+  // 128 attempts: a fixed short wait would exhaust a slow lot in minutes. The wait
+  // grows while nothing moves and restarts from the first step on any progress.
   // One lookup per empty page. The rotating index, attempt and deadline survive restart.
   private Commit inspect(ObjectNode s){
     int size=s.required("handoffs").size();
@@ -589,12 +605,14 @@ final class LotRuntime {
       var status=owner.conclusions(lot,str(s.required("handoffs").required(i).required("item"),"handoffId"));
       var conclusion=LotFeed.conclusion(s,i,status);
       return (state,feed)->{
-        feed.put("probe",(i+1)%size).put("due",now()+RetryPolicy.delay(feed.path("attempts").asInt(),0,null));
+        feed.put("probe",(i+1)%size);
         var target=state.withObject("/jobs/item-"+i);
         if(conclusion!=null){
+          if(!conclusion.equals(target.path("conclusion")))LotRetry.progress(feed);
           if("TERMINAL_DISCARD".equals(str(conclusion,"disposition")))target.set("discard",conclusion);
           else target.set("conclusion",conclusion);
         }
+        feed.put("due",now()+LotRetry.failure(feed,null));
         // No feed position, no definitive. A discarded HELD lot remains isolated.
       };
     }
@@ -617,11 +635,12 @@ final class LotRuntime {
           if(observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
             state.withObject("/jobs/"+key).set("discard",observed);
             job.put("stop","INTERVENTION_REQUIRED");
-          }else job.put("due",now()+RetryPolicy.delay(job.path("attempts").asInt(),0,null));
+          }else job.put("due",now()+LotRetry.failure(job,null));
         };
       }
       return (state,job)->{
         job.withObject("/checked").set(key,d);
+        LotRetry.progress(job);
         job.put("due",now());
       };
     }
@@ -632,6 +651,7 @@ final class LotRuntime {
         jobs.withObject("/"+key).set("definitive",checked.required(key));
       }
       job.put("resolved",true).put("progress",!resolved.isEmpty()).put("due",now());
+      LotRetry.progress(job);
     };
   }
   static String checkpointProof(JsonNode s){
