@@ -1,0 +1,77 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Instant;
+import java.util.Optional;
+
+/**
+ * The state a person must see, carried to Onboarding on the decision it is already asked for.
+ * WAITING and RUNNING travel with the next check. After a CLOSED no check follows, so it is repeated
+ * while the mandate can still be valid: after that Onboarding closes the run from its own facts.
+ */
+final class LotNotice {
+  static final String HEADER="X-OUF-Lot-State";
+  private static final long VALIDITY=86400;
+  private LotNotice(){}
+  private static JsonNode key(JsonNode scope){return arr().add("lot-state").add(scope);}
+
+  static ObjectNode of(JsonNode state){
+    JsonNode waiting=null;
+    for(var job:state.path("jobs")){
+      if(job.has("receipt"))continue;
+      if(job.has("stop"))return notice(LotRetry.State.CLOSED,job);
+      boolean announced=CsvDelivery.ANNOUNCED.name().equals(job.path("delivery").textValue())
+          && LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue());
+      if(job.has("reason") && !announced
+          && (waiting==null || job.path("since").asLong()<waiting.path("since").asLong()))waiting=job;
+    }
+    return waiting==null?notice(LotRetry.State.RUNNING,obj()):notice(LotRetry.State.WAITING,waiting);
+  }
+
+  static ObjectNode notice(LotRetry.State state,JsonNode job){
+    var notice=obj().put("state",state.name());
+    if(state==LotRetry.State.RUNNING)return notice;
+    notice.put("reason",job.path("reason").asText(LotFailure.Reason.INTERNAL.name()))
+        .put("since",Instant.ofEpochSecond(job.path("since").asLong()).toString());
+    if(state==LotRetry.State.WAITING)
+      notice.put("nextAttemptAt",Instant.ofEpochSecond(
+          Math.max(job.path("due").asLong(),job.path("notBefore").asLong())).toString());
+    return notice;
+  }
+
+  static void save(LotJournal journal,JsonNode scope,JsonNode lotId,ObjectNode notice,long now){
+    if(lotId!=null)notice.set("lotId",lotId);
+    journal.control(key(scope),s->{
+      boolean running=LotRetry.State.RUNNING.name().equals(str(notice,"state"));
+      if(notice.equals(s.path("notice")) || running && !s.has("notice"))return null;
+      s.set("notice",notice);
+      s.remove("repeat");
+      // The owner already knows its own refusal and the end of the mandate.
+      if(LotRetry.State.CLOSED.name().equals(str(notice,"state"))
+          && LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue()))
+        LotRetry.initialize(s.putObject("repeat").put("start",now).put("due",now));
+      return null;
+    });
+  }
+
+  static Optional<String> header(LotJournal journal,JsonNode scope){
+    return journal.control(key(scope),s->s.has("notice")
+        ?Optional.of(new String(canonical(s.get("notice")),java.nio.charset.StandardCharsets.US_ASCII)):Optional.empty());
+  }
+
+  /** Charge the repetition before sending it, so that a restart keeps the cadence. */
+  static boolean repeat(LotJournal journal,JsonNode scope,long now){
+    return journal.control(key(scope),s->{
+      if(!(s.get("repeat") instanceof ObjectNode repeat))return false;
+      if(now-repeat.path("start").asLong()>=VALIDITY){
+        s.remove("repeat");
+        return false;
+      }
+      if(repeat.path("due").asLong()>now)return false;
+      LotRetry.pause(repeat,LotFailure.of(null),now);
+      return true;
+    });
+  }
+}

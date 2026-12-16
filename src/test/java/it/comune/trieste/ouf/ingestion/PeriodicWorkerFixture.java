@@ -182,7 +182,7 @@ final class PeriodicWorkerFixture {
         pair.putObject("command").set("lot",lot);
         return pair;
       }
-      @Override JsonNode mappingDocument(String path,LotCredentials c,String capability){
+      @Override JsonNode mappingDocument(String path,LotCredentials c,String capability,String lotState){
         boolean onboarding=path.contains("/onboarding/");
         var answer=(ObjectNode)first.required(onboarding?"O":"A").deepCopy();
         answer.set("scope",scope);

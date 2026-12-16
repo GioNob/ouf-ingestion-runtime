@@ -162,8 +162,8 @@ final class MappingWithdrawals {
         for(var e:root.path(owner)){
           if(!source(e).equals(src))continue;
           long seq=LotFeed.position(e.required("sequence"));
+          if(withdrawn(e,bundle))throw invalid();
           if(!e.has("producer")){
-            require(!str(e,"bundleRef").equals(bundle));
             withdrawals.put(seq,e);
             continue;
           }
@@ -173,16 +173,15 @@ final class MappingWithdrawals {
           counts.merge(streamKey,1L,Long::sum);
           heads.merge(streamKey,seq,Math::max);
           if(!str(e,"bundleRef").equals(bundle))continue;
-          require(e.path("allowed").booleanValue());
           head=Math.max(head,LotFeed.position(e.required("withdrawalHead")));
           var stream=streams.computeIfAbsent(owner,k->new TreeMap<>());
           require(stream.isEmpty() || str(e,"scope").equals(str(stream.firstEntry().getValue(),"scope")));
           stream.put(seq,e);
         }
       }
-      require(counts.equals(heads));
-      require(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
-      for(var stream:streams.values())require(stream.lastKey()==stream.size());
+      complete(counts.equals(heads));
+      complete(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
+      for(var stream:streams.values())complete(stream.lastKey()==stream.size());
       if(exactHead)require(withdrawals.size()==expected);
       if(grant!=null){
         if(grant.has("base") && grant.has("fileProof") && !streams.containsKey("AUTHORIZATION"))
@@ -193,12 +192,27 @@ final class MappingWithdrawals {
       return null;
     });
   }
+  // Events arrive one by one and out of order. A gap is filled by the producer, not a refusal.
+  private static void complete(boolean stream){if(!stream)throw new LotRuntime.Transient(null);}
+  // A withdrawal of the bundle, or a decision that denies it to this reader.
+  private boolean withdrawn(JsonNode event,String bundle){
+    return str(event,"bundleRef").equals(bundle) && (!event.has("producer")
+        || reader.equals(readerOf(event)) && !event.path("allowed").booleanValue());
+  }
+  boolean withdrawn(JsonNode scope){
+    return store.inbox(root->{
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION"))for(var event:root.path(owner))
+        if(source(event).equals(source(scope)) && withdrawn(event,str(scope,"bundleRef")))return true;
+      return false;
+    });
+  }
   private void project(JsonNode grant,Map<String,TreeMap<Long,JsonNode>> streams){
     JsonNode revision=null,version=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var events=grant.required("events").required(owner);
       var stream=streams.get(owner);
-      require(stream!=null && events.isArray() && events.size()==stream.size());
+      complete(stream!=null && stream.size()>=events.size());
+      require(events.isArray() && events.size()==stream.size());
       long head=0;
       for(int i=0;i<events.size();i++){
         var wire=stream.get(i+1L);

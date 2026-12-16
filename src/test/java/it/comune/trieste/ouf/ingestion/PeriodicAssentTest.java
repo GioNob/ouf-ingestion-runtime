@@ -313,7 +313,7 @@ class PeriodicAssentTest {
         && f.db().path("commits").asInt()==1 && f.reads==1 && f.receipts==0);
   }
 
-  @Test void lateSuccessCannotPublishAndFullDeadlineStillStops(@TempDir Path dir)throws Exception{
+  @Test void lateSuccessCannotPublishAndAFullDayNeverStops(@TempDir Path dir)throws Exception{
     var f=lateCheckpoint(Files.createDirectory(dir.resolve("late")),false,91);
     var job=f.journal().at("/jobs/checkpoint");
     check(!job.has("receipt") && !job.has("stop") && job.path("reconciling").asBoolean());
@@ -321,7 +321,11 @@ class PeriodicAssentTest {
     f.poll(true);
     check(f.journal().path("finished").asBoolean() && f.db().path("commits").asInt()==1);
     var spent=lateCheckpoint(Files.createDirectory(dir.resolve("spent")),true,RetryPolicy.SECONDS);
-    check("EXHAUSTED".equals(spent.journal().at("/jobs/checkpoint/stop").asText()));
+    check(!spent.journal().at("/jobs/checkpoint").has("stop"));
+    spent.databaseDown=false;
+    spent.retryJob("checkpoint");
+    spent.poll(true);
+    check(spent.journal().path("finished").asBoolean() && spent.db().path("commits").asInt()==1);
   }
 
   @Test void activationOutageChargesEachRereadOnlyWhenDueAcrossRestarts(@TempDir Path dir)throws Exception{
@@ -352,7 +356,7 @@ class PeriodicAssentTest {
     f.poll(true);
     var waiting=f.store.control(key,ObjectNode::deepCopy);
     check(waiting.path("attempts").asInt()==15 && waiting.path("start").equals(outage.path("start"))
-        && waiting.path("due").asLong()>=outage.path("due").asLong()+900
+        && waiting.path("due").asLong()>=outage.path("due").asLong()+720
         && waiting.path("reconciling").asBoolean() && !waiting.has("stop") && !waiting.has("done"));
     check(f.slotReads==calls+1 && f.selections==1 && f.journal().isEmpty() && f.reads==0
         && f.grants==1 && f.db().path("starts").asInt()==1);
@@ -366,17 +370,16 @@ class PeriodicAssentTest {
         && f.db().path("starts").asInt()==1 && f.grants==1 && f.journal().at("/jobs/verify").has("receipt"));
   }
 
-  @Test void spentActivationCannotRediscoverRun(@TempDir Path dir)throws Exception{
+  @Test void spentActivationIsReconciledWithoutASecondRun(@TempDir Path dir)throws Exception{
     var f=new PeriodicWorkerFixture(dir);
     f.loseStart=true;
     f.poll(true);
     var key=f.control("periodic-start");
     f.store.control(key,s->s.put("attempts",RetryPolicy.ATTEMPTS).put("due",0));
-    int calls=f.selections+f.slotReads;
     f.poll(true);
     f.poll(true);
-    check(calls==f.selections+f.slotReads && f.journal().isEmpty()
-        && f.store.control(key,s->"EXHAUSTED".equals(s.path("stop").asText())));
+    check(f.store.control(key,s->h(f.request).equals(s.path("done").asText()) && !s.has("stop"))
+        && f.journal().path("lot").equals(f.lot) && f.db().path("starts").asInt()==1 && f.grants==1);
   }
 
   @Test void activationRecoveryHonorsVetoDuringPause(@TempDir Path dir)throws Exception{
@@ -433,7 +436,7 @@ class PeriodicAssentTest {
     check(f.selections==calls+1 && f.grants==1 && f.reads==1);
   }
 
-  @Test void exhaustedCheckpointStaysPausedAndIntegrityFailureIsTerminal(@TempDir Path dir)throws Exception{
+  @Test void spentCheckpointIsReconciledWithoutASecondCommit(@TempDir Path dir)throws Exception{
     check(!DatabaseFailure.transientDatabase(new IllegalStateException(new java.sql.SQLException("synthetic","23505"))));
     check(!DatabaseFailure.transientDatabase(new IllegalStateException()));
     var f=new PeriodicWorkerFixture(dir);
@@ -444,8 +447,8 @@ class PeriodicAssentTest {
     f.store.update(f.key,s->s.withObject("/jobs/checkpoint").put("attempts",RetryPolicy.ATTEMPTS).put("due",0));
     f.poll(false);
     f.poll(true);
-    check("EXHAUSTED".equals(f.journal().at("/jobs/checkpoint/stop").asText())
-        && f.receipts==0 && !f.journal().has("finished") && f.db().path("commits").asInt()==1);
+    check(!f.journal().at("/jobs/checkpoint").has("stop")
+        && f.journal().path("finished").asBoolean() && f.db().path("commits").asInt()==1);
   }
 
   @Test void checkpointReplyLostRequiresExactRecovery(@TempDir Path dir)throws Exception{

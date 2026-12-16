@@ -4,8 +4,9 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Clock;
-import java.util.UUID;
+import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** One journal control per scope, including the first SQL read. See docs/CSV_ADMISSION.md. */
 record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) {
@@ -34,6 +35,10 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
     });
   }
 
+  private void report(ObjectNode s,LotRetry.State state){
+    LotNotice.save(journal,scope,null,LotNotice.notice(state,s),now());
+  }
+
   private long now(){return clock.instant().getEpochSecond();}
 
   private void check(ObjectNode s){
@@ -49,20 +54,21 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
     });
   }
 
-  boolean apply(Event event){return apply(event,null,null);}
-  boolean apply(Event event,JsonNode evidence){return apply(event,evidence,null);}
-  void failed(RuntimeException failure){apply(Event.FAILURE,null,failure);}
+  boolean apply(Event event){return apply(event,null);}
+  boolean apply(Event event,JsonNode evidence){return apply(event,evidence,null,null);}
+  void failed(RuntimeException failure,Supplier<LotFailure.Reason> closure){
+    apply(Event.FAILURE,null,failure,LotFailure.of(failure,closure));
+  }
 
-  private boolean apply(Event event,JsonNode evidence,RuntimeException failure){
+  private boolean apply(Event event,JsonNode evidence,RuntimeException failure,LotFailure verdict){
     return journal.control(key(scope),s->{
       long at=now();
+      if(event==Event.FOUND && LotRetry.reopen(s,at))MappingDecisions.CsvDenial.reopen(journal,scope);
       if(s.has("stop") || s.has("done")){
         if(event==Event.FOUND || event==Event.FAILURE)return false;
         throw new LotRuntime.Transient(null);
       }
-      long start=s.path("start").asLong(at);
       int attempts=s.path("attempts").asInt();
-      long end=start+RetryPolicy.SECONDS;
       if(event!=Event.FOUND){
         if(!token.equals(s.path("token").asText())){
           if(event==Event.FAILURE)return false;
@@ -72,13 +78,8 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
       }
       State next=switch(event){
         case FOUND -> {
-          if(s.path("due").asLong()>at)yield null;
-          if(at>=end || attempts>=RetryPolicy.ATTEMPTS){
-            s.put("stop","EXHAUSTED").remove("token");
-            yield State.INTERVENTION_REQUIRED;
-          }
-          LotRetry.initialize(s);
-          s.put("start",start).put("attempts",attempts+1).put("token",token).put("due",Math.min(end,at+90));
+          if(LotRetry.state(s,at)!=LotRetry.State.READY)yield null;
+          LotRetry.claim(s,token,at,90);
           yield State.FOUND;
         }
         case READ -> {
@@ -92,6 +93,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
           require(State.READ.name().equals(str(s,"state")) && !s.has("intent"));
           s.remove("token");
           s.remove("due");
+          s.remove(List.of("reason","since"));
           if(attempts==1)s.remove("start");
           s.put("attempts",attempts-1);
           yield State.READ;
@@ -119,6 +121,8 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
         case COMPLETE -> {
           require(State.SQL_CONFIRMED.name().equals(str(s,"state")));
           s.put("done",h(s.required("intent"))).remove("reconciling");
+          LotRetry.progress(s);
+          report(s,LotRetry.State.RUNNING);
           s.remove("token");
           s.remove("due");
           yield State.COMPLETED;
@@ -128,19 +132,14 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             if(at>=s.path("due").asLong())yield null;
             denial.record(journal,scope);
           }
-          s.remove("token");
-          boolean sql=DatabaseFailure.transientDatabase(failure);
-          if(!sql && !(failure instanceof LotRuntime.Transient)){
-            s.put("stop","INTERVENTION_REQUIRED");
+          if(verdict.definitive()){
+            LotRetry.close(s,verdict.reason(),at);
+            report(s,LotRetry.State.CLOSED);
             yield State.INTERVENTION_REQUIRED;
           }
-          if(sql || s.has("intent"))s.put("reconciling",true);
-          long delay=LotRetry.failure(s,failure instanceof LotRuntime.Transient retry?retry.after:null);
-          if(delay>=end-at || attempts>=RetryPolicy.ATTEMPTS){
-            s.put("stop","EXHAUSTED");
-            yield State.INTERVENTION_REQUIRED;
-          }
-          s.put("due",at+delay);
+          if(verdict.reason()==LotFailure.Reason.DATABASE || s.has("intent"))s.put("reconciling",true);
+          LotRetry.pause(s,verdict,at);
+          report(s,LotRetry.State.WAITING);
           yield State.PAUSED;
         }
       };

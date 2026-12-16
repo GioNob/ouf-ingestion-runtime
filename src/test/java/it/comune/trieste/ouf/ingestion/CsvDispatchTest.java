@@ -51,17 +51,20 @@ class CsvDispatchTest {
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
+  private byte[] routeBody;
   private int routeStatus=403;
   private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
   private boolean localKeyEnabled;
+  private final List<String> notices=new ArrayList<>();
 
-  private String token(String name,Map<String,Object> extra)throws Exception{
+  private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
+  private String token(String name,Map<String,Object> extra,Instant exp)throws Exception{
     var claims=new HashMap<String,Object>(extra);
     claims.put("client_id","reader-i");
     return IngestionIamHttpBoundaryTest.token(IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,
         "synthetic",tenant,"SERVICE",name,
-        now.plusSeconds(3600),claims);
+        exp,claims);
   }
 
   @BeforeEach void setup()throws Exception{setupCandidate(null);}
@@ -91,16 +94,18 @@ class CsvDispatchTest {
         beforeGrant.run();
         return super.grant(request,credentials);
       }
-      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability){
+      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability,String lotState){
         assertEquals(dir.resolve("csv"),credentials.directory());
         if(capability.endsWith(".ingestion-decision.read")){
           decisions++;
+          if(capability.startsWith("ouf.onboarding"))notices.add(lotState==null?"":str(parse(lotState.getBytes()),"state")
+              +parse(lotState.getBytes()).path("reason").asText());
           if(capability.equals(denied)){
             beforeDenial.run();
             throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
           }
         }
-        var result=super.mappingDocument(path,credentials,capability);
+        var result=super.mappingDocument(path,credentials,capability,lotState);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
           return lifecycle.decision((ObjectNode)result);
         if(capability.equals("ouf.authorization.ingestion-decision.read") && checks.decrementAndGet()==0){
@@ -145,6 +150,16 @@ class CsvDispatchTest {
         when(response.sslSession()).thenReturn(Optional.of(session));
         when(response.statusCode()).thenReturn(routeStatus);
         when(response.headers()).thenReturn(routeHeaders);
+        if(routeBody!=null){
+          // Through the real handler: the client must choose to keep the body of this status.
+          var info=mock(HttpResponse.ResponseInfo.class);
+          when(info.statusCode()).thenReturn(routeStatus);
+          var body=((HttpResponse.BodyHandler<byte[]>)call.getArgument(1)).apply(info);
+          body.onSubscribe(mock(java.util.concurrent.Flow.Subscription.class));
+          body.onNext(List.of(java.nio.ByteBuffer.wrap(routeBody)));
+          body.onComplete();
+          when(response.body()).thenReturn(body.getBody().toCompletableFuture().join());
+        }
         return CompletableFuture.completedFuture(response);
       }
       if(lifecycle!=null)return lifecycle.receive(request);
@@ -240,15 +255,17 @@ class CsvDispatchTest {
     assertEquals(1,posts);
   }
 
-  @Test void activationBudgetExpiresEvenWhenDiscoveryNoLongerReturnsTheScope(){
-    doThrow(database("57P03")).when(reservations).activated(any());
+  @Test void spentActivationBudgetKeepsRetryingWhenDiscoveryNoLongerReturnsTheScope(){
+    doThrow(database("57P03")).doNothing().when(reservations).activated(any());
     worker(0).poll();
     doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
-    worker(RetryPolicy.SECONDS).poll();
-    worker(RetryPolicy.SECONDS+1).poll();
-    assertEquals("EXHAUSTED",str(admission(),"stop"));
-    assertTrue(installation.journal.read(LotJournal.partition(command().at("/request/lot"))).at("/jobs/verify").isEmpty());
-    verify(reservations,times(1)).activated(any());
+    installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",128));
+    worker(240).poll();
+    assertTrue(admission().has("done"));
+    assertFalse(admission().has("stop"));
+    assertEquals(now.getEpochSecond()+240,admission().path("start").asLong());
+    assertEquals(127,admission().path("cumulative").asInt());
+    verify(reservations,times(2)).activated(any());
   }
 
   @ParameterizedTest @ValueSource(strings={"57P03","42501"})
@@ -265,15 +282,10 @@ class CsvDispatchTest {
     assertEquals(saved,admission());
     assertEquals(0,heads);
     worker(10).poll();
-    if(state.equals("42501")){
-      assertEquals("INTERVENTION_REQUIRED",saved.path("stop").asText());
-      assertEquals(saved,admission());
-      verify(reservations,times(1)).csv(scope,partition);
-    }else{
-      assertTrue(saved.path("due").asLong()>=now.getEpochSecond()+5);
-      assertEquals(2,admission().path("attempts").asInt());
-      assertTrue(admission().has("done"));
-    }
+    assertEquals("DATABASE",saved.path("reason").asText());
+    assertTrue(saved.path("due").asLong()>=now.getEpochSecond()+5);
+    assertEquals(2,admission().path("attempts").asInt());
+    assertTrue(admission().has("done"));
   }
 
   @ParameterizedTest @ValueSource(strings={"57P03","42501","lost","crash"})
@@ -300,15 +312,9 @@ class CsvDispatchTest {
     assertEquals(1,heads);
     assertEquals(pending.path("start"),admission().path("start"));
     var verify=installation.journal.read(id).at("/jobs/verify");
-    if(fault.equals("42501")){
-      assertEquals("INTERVENTION_REQUIRED",admission().path("stop").asText());
-      assertTrue(verify.isEmpty());
-      verify(reservations,times(1)).activated(any());
-    }else{
-      assertTrue(admission().has("done"));
-      assertEquals(2,admission().path("attempts").asInt());
-      assertTrue(verify.has("receipt"));
-    }
+    assertTrue(admission().has("done"));
+    assertEquals(2,admission().path("attempts").asInt());
+    assertTrue(verify.has("receipt"));
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
@@ -509,16 +515,188 @@ class CsvDispatchTest {
   }
 
   @ParameterizedTest @ValueSource(strings={"ouf.onboarding.ingestion-decision.read","ouf.authorization.ingestion-decision.read"})
-  void owner403AfterReadSurvivesRestart(String owner){
+  void service403WaitsAndResumesAfterRestart(String owner){
+    lifecycle=new Lifecycle();
     worker(0).poll();
     worker(0).poll();
     assertEquals(1,downloads);
     denied=owner;
     worker(1).poll();
+    var waiting=lifecycle.state();
+    assertFalse(waiting.has("revoked"));
+    assertEquals("ACCESS",waiting.at("/jobs/prepare/reason").asText());
+    assertEquals(now.getEpochSecond()+1,waiting.at("/jobs/prepare/since").asLong());
     denied=null;
-    worker(300).poll();
-    assertTrue(installation.journal.control(scope,s->s.has("revoked")).booleanValue());
-    assertEquals(0,sends.get());
+    finishOnce(300);
+    assertFalse(installation.journal.control(scope,s->s.has("revoked") || s.has("denial")).booleanValue());
+  }
+
+  // Every effect reached the owner exactly once, unless the test lost its reply.
+  private void finishOnce(long from){
+    for(int i=0;i<32 && !lifecycle.state().path("finished").asBoolean();i++)worker(from+i*60L).poll();
+    assertTrue(lifecycle.state().path("finished").asBoolean(),lifecycle.state().path("jobs")::toString);
+    assertEquals(2,lifecycle.state().path("prefix").asInt());
+    assertEquals(6,lifecycle.effects.size());
+    assertEquals(1,lifecycle.promotions);
+    for(int count:lifecycle.attempts.values())assertEquals(1,count);
+  }
+
+  @ParameterizedTest @ValueSource(strings={LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE,"datalake.write"})
+  void expiredTokenWaitsForItsReplacement(String name)throws Exception{
+    lifecycle=new Lifecycle();
+    var file=dir.resolve("csv").resolve(name);
+    var valid=Files.readString(file);
+    Files.writeString(file,token(name,Map.of(),now.minusSeconds(1)));
+    ObjectNode state=null;
+    for(int i=0;i<20;i++){
+      worker(i).poll();
+      state=lifecycle.state();
+      if(state.path("jobs").findValuesAsText("reason").contains("TOKEN"))break;
+    }
+    assertTrue(state.path("jobs").findValuesAsText("reason").contains("TOKEN"),state.path("jobs")::toString);
+    assertTrue(state.path("jobs").findValues("stop").isEmpty());
+    installation.journal.update(LotJournal.partition(state.required("lot")),s->{
+      for(var job:s.required("jobs"))if(job.has("reason"))((ObjectNode)job).put("attempts",128);
+      return null;
+    });
+    // Half an hour with the same expired token, across a restart at every attempt.
+    for(int at=60;at<1800;at+=60)worker(at).poll();
+    assertEquals(0,lifecycle.promotions);
+    assertTrue(lifecycle.state().path("jobs").findValues("stop").isEmpty());
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("alert").contains("EXHAUSTED"));
+    assertEquals("WAITINGTOKEN",notices.getLast());
+    Files.writeString(file,valid);
+    finishOnce(1800);
+    assertTrue(notices.contains("RUNNING"));
+  }
+
+  // The state left by the previous version: no reason, and a service 403 recorded as a denial.
+  private void stopAsPredecessor(String stop,boolean denial){stopAsPredecessor(stop,denial,null);}
+  // After a rollback the previous version leaves in place the reason of a wait that it does not know.
+  private void stopAsPredecessor(String stop,boolean denial,String reason){
+    installation.journal.update(LotJournal.partition(owners.grant.required("lot")),s->{
+      for(var node:s.required("jobs")){
+        var job=(ObjectNode)node;
+        if(job.has("receipt"))continue;
+        job.remove(List.of("reason","since","token","alert"));
+        job.put("stop",stop).put("attempts",128).put("start",now.getEpochSecond());
+        if(reason!=null)job.put("reason",reason).put("since",now.getEpochSecond());
+      }
+      if(denial)s.put("revoked",true).put("denial",h(arr().add("old")));
+      return null;
+    });
+    if(denial)installation.journal.control(scope,s->{s.put("revoked",true).put("denial",h(arr().add("old")));return null;});
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"EXHAUSTED,false,","INTERVENTION_REQUIRED,false,","INTERVENTION_REQUIRED,true,",
+      "EXHAUSTED,false,NETWORK","INTERVENTION_REQUIRED,false,TOKEN","INTERVENTION_REQUIRED,true,ACCESS"})
+  void lotStoppedByThePreviousVersionRestartsByItself(String stop,boolean denial,String reason){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    stopAsPredecessor(stop,denial,reason);
+    finishOnce(240);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"INVALID","DISCARDED","EXPIRED","REVOKED","UNKNOWN"})
+  void verdictOfThisVersionIsNeverReopened(String reason){
+    var job=obj().put("stop","INTERVENTION_REQUIRED").put("reason",reason);
+    assertFalse(LotRetry.reopen(job,1));
+    assertEquals(reason,job.path("reason").asText());
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource(delimiter='|',value={
+      "/api/internal/v1/lake/objects|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}",
+      "/api/internal/v1/lake/objects|{\"status\":409,\"error\":\"Conflict\"}",
+      LotRuntime.HANDOFF+"|{\"code\":\"UDP_RAW_REFERENCE_CHANGED\"}",
+      LotRuntime.HANDOFF+"|{\"code\":\"UDP_LOT_PREDECESSOR_PENDING\"}"})
+  void rawMovedByUdpDuringTheCheckIsReadAgain(String route,String body){
+    lifecycle=new Lifecycle();
+    deniedRoute=route;
+    routeStatus=409;
+    routeBody=body.getBytes();
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
+    assertEquals(1,sends.get());
+    deniedRoute=null;
+    assertTrue(lifecycle.state().path("jobs").findValues("stop").isEmpty(),lifecycle.state().path("jobs")::toString);
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("SERVICE"));
+    finishOnce(240);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"UDP_RAW_PIN_DRIFT","UDP_LAKE_OBJECT_QUARANTINED"})
+  void provenRawConflictStillCloses(String code){
+    lifecycle=new Lifecycle();
+    deniedRoute="/api/internal/v1/lake/objects";
+    routeStatus=409;
+    routeBody=canonical(obj().put("code",code));
+    for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("INVALID"));
+  }
+
+  @Test void realRefusalFoundInAnOldStopClosesAgain(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    stopAsPredecessor("INTERVENTION_REQUIRED",true);
+    lifecycle.veto="ONBOARDING";
+    worker(240).poll();
+    assertTrue(lifecycle.state().path("refused").asBoolean());
+    lifecycle.veto=null;
+    var closed=lifecycle.state();
+    for(int i=1;i<5;i++)worker(240+i*3600L).poll();
+    assertEquals(closed,lifecycle.state());
+    assertEquals(3,lifecycle.effects.size());
+  }
+
+  @Test void explicitRevocationIsNeverReopened(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    worker(0).revoke(owners.grant.required("lot"));
+    var closed=lifecycle.state();
+    for(int i=0;i<5;i++)worker(i*RetryPolicy.SECONDS).poll();
+    assertEquals(closed,lifecycle.state());
+    assertEquals(3,lifecycle.effects.size());
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"EXHAUSTED,","INTERVENTION_REQUIRED,","INTERVENTION_REQUIRED,ACCESS"})
+  void admissionStoppedByThePreviousVersionRestartsByItself(String stop,String reason){
+    headStatus=403;
+    worker(0).poll();
+    assertEquals("ACCESS",admission().path("reason").asText());
+    installation.journal.control(arr().add("csv-admission").add(scope),s->{
+      s.remove(List.of("reason","since","due"));
+      if(reason!=null)s.put("reason",reason).put("since",now.getEpochSecond());
+      s.put("stop",stop).put("state","INTERVENTION_REQUIRED").put("attempts",128);
+      return null;
+    });
+    headStatus=200;
+    worker(1).poll();
+    assertTrue(admission().has("done"));
+    assertEquals(1,posts);
+  }
+
+  @Test void refusedRowDoesNotStopItsSiblingAndTheStopIsRepeatedToOnboarding(){
+    readyForRows();
+    deniedRoute=LotRuntime.HANDOFF;
+    routeStatus=409;
+    worker(0).poll();
+    deniedRoute=null;
+    assertEquals("INVALID",lifecycle.state().at("/jobs/item-0/reason").asText());
+    worker(1).poll();
+    assertEquals("ANNOUNCED",lifecycle.state().at("/jobs/item-1/delivery").asText());
+    assertEquals("CLOSEDINVALID",notices.getLast());
+    installation.journal.update(LotJournal.partition(owners.grant.required("lot")),s->{
+      s.withObject("/jobs/item-1").put("receipt","done").put("delivery","RECEIVED");
+      return null;
+    });
+    worker(2).poll();
+    int before=notices.size();
+    for(int second=3;second<900;second+=30)worker(second).poll();
+    int repeated=notices.size()-before;
+    assertTrue(repeated>=3 && repeated<=6,"repeated="+repeated);
+    assertEquals(Set.of("CLOSEDINVALID"),new HashSet<>(notices.subList(before,notices.size())));
+    assertTrue(lifecycle.state().at("/jobs/item-0").has("stop"));
   }
 
   @ParameterizedTest
@@ -567,19 +745,17 @@ class CsvDispatchTest {
   }
 
   @ParameterizedTest @ValueSource(strings={LotRuntime.UDP,LotRuntime.ONBOARDING,LotRuntime.HANDOFF})
-  void refusalStopsSiblingDeliveries(String route){
+  void serviceRefusalWaitsWithoutRepeatingEffects(String route){
     lifecycle=new Lifecycle();
     deniedRoute=route;
     for(int step=0;step<20 && sends.get()==0;step++)worker(step).poll();
     assertEquals(1,sends.get());
     deniedRoute=null;
     var state=lifecycle.state();
-    assertTrue(state.path("revoked").asBoolean() && state.has("denial"));
-    assertEquals(state.at("/outcome/outcomeHash"),state.at("/jobs/measure/receipt"));
-    for(int step=0;step<4;step++)worker(240+step).poll();
-    assertEquals(h(state),h(lifecycle.state()));
+    assertFalse(state.path("revoked").asBoolean() || state.has("denial"));
+    assertTrue(state.path("jobs").findValues("stop").isEmpty());
     assertEquals(route.equals(LotRuntime.UDP)?2:route.equals(LotRuntime.ONBOARDING)?3:4,lifecycle.effects.size());
-    assertEquals(0,lifecycle.promotions);
+    finishOnce(240);
   }
 
   @Test void changedCommandCannotUseLostGrantReconciliation(){
@@ -633,7 +809,8 @@ class CsvDispatchTest {
     for(var invalid:List.of(token(candidate,Map.of("source_id",str(scope,"sourceId"))),
         token(candidate+" extra",Map.of()),token(CsvPublication.CONTENT,Map.of()))){
       Files.writeString(file,invalid);
-      assertThrows(IllegalArgumentException.class,()->CsvPublication.confirm(proof,owner,creds));
+      assertEquals("ING_WORKLOAD_TOKEN_INVALID",assertThrows(RuntimePorts.GatewayFailure.class,
+          ()->CsvPublication.confirm(proof,owner,creds)).safeCode());
     }
     assertEquals(2,requests.size());
     var bytes=CsvWorkersPostgresTest.csvBytes();
@@ -800,7 +977,8 @@ class CsvDispatchTest {
         assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
         assertEquals(0,handoffs);
         assertEquals(h(without(doc,"outcomeHash")),key);
-        if(route.equals(LotRuntime.UDP) && previous==null)outcome=doc;
+        // The two deliveries are independent: either may be the first.
+        if(outcome==null)outcome=doc;
         assertEquals(outcome,doc);
         if(route.equals(LotRuntime.ONBOARDING))promoting=true;
         ack.put("outcomeHash",key);
@@ -1047,18 +1225,33 @@ class CsvDispatchTest {
     assertEquals(3,lifecycle.effects.size());
   }
 
-  @Test void recheckExhaustionSurvivesRestartWithReceiptIntact(){
+  @Test void recheckResumesAfterASpentBudgetWithReceiptIntact(){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
     lifecycle.unavailable=true;
     worker(0).poll();
     lifecycle.unavailable=false;
-    worker(RetryPolicy.SECONDS).poll();
-    worker(RetryPolicy.SECONDS+1).poll();
-    assertEquals("EXHAUSTED",lifecycle.state().at("/jobs/recheck/stop").asText());
     assertTrue(lifecycle.state().at("/jobs/udp").has("receipt"));
     assertEquals(3,lifecycle.effects.size());
-    assertFalse(lifecycle.state().path("finished").asBoolean());
+    installation.journal.update(LotJournal.partition(owners.grant.required("lot")),
+        s->s.withObject("/jobs/recheck").put("attempts",128));
+    finishOnce(240);
+  }
+
+  // The mandate of a CSV lot cannot be renewed. Its end is a fact shared with Onboarding.
+  @Test void endOfTheMandateClosesTheWaitingLot(){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    denied="ouf.onboarding.ingestion-decision.read";
+    worker(0).poll();
+    denied=null;
+    worker(3700).poll();
+    var closed=lifecycle.state();
+    assertEquals("EXPIRED",closed.at("/jobs/recheck/reason").asText());
+    assertFalse(closed.has("reconciliationRequired"));
+    worker(5000).poll();
+    assertEquals(closed,lifecycle.state());
+    assertEquals(3,lifecycle.effects.size());
   }
 
   @Test void restartCannotReopenAcquisitionAfterOutcome(){
@@ -1163,24 +1356,31 @@ class CsvDispatchTest {
   }
 
   @ParameterizedTest @ValueSource(ints={403})
-  void permanentHeadFailureDoesNotReconcileGrant(int status){
+  void refusedHeadReadWaitsBeforeTheGrant(int status){
     headStatus=status;
     worker(0).poll();
-    worker(240).poll();
-    assertEquals(1,heads);
+    assertEquals("ACCESS",admission().path("reason").textValue());
     assertEquals(0,posts);
-    assertEquals("INTERVENTION_REQUIRED",admission().path("stop").textValue());
+    headStatus=200;
+    worker(240).poll();
+    assertEquals(2,heads);
+    assertEquals(1,posts);
+    assertTrue(admission().has("done"));
   }
 
-  @Test void pendingInstallationCannotResetSpentBudget(){
+  @Test void pendingInstallationContinuesAfterASpentBudget(){
     headStatus=503;
     worker(0).poll();
-    worker(RetryPolicy.SECONDS).poll();
+    installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",128));
+    worker(240).poll();
     headStatus=200;
-    worker(RetryPolicy.SECONDS+1).poll();
-    assertEquals("EXHAUSTED",admission().path("stop").textValue());
-    assertEquals(1,heads);
-    assertEquals(0,posts);
+    worker(241).poll();
+    assertFalse(admission().has("stop"));
+    assertEquals("EXHAUSTED",admission().path("alert").textValue());
+    worker(480).poll();
+    assertTrue(admission().has("done"));
+    assertEquals(3,heads);
+    assertEquals(1,posts);
   }
 
   @Test void admissionExpiresAfterPersistingRequestBeforeHttp(){
@@ -1276,31 +1476,31 @@ class CsvDispatchTest {
     assertEquals(committed,installation.authority.pinned(command().required("request")).orElseThrow());
   }
 
-  @Test void transientResetPolicyIsConfinedToTheCsvGrant()throws Exception{
+  @Test void lostConnectionIsTemporaryOnEveryCredentialedRoute()throws Exception{
     var gateway=new PublicationGatewayClient(JSON,"https://test.invalid","unused",tenant,
         (request,handler)->CompletableFuture.failedFuture(new IOException("Received RST_STREAM: Internal error")));
     Files.writeString(dir.resolve("ouf.udp.lot.ingestion.head.read"),"synthetic");
     Files.writeString(dir.resolve("ouf.onboarding.lot-grant.request"),"synthetic");
     var credentials=new LotCredentials(dir,cert);
-    assertThrows(IllegalArgumentException.class,()->gateway.lotHead(scope,partition,credentials));
-    assertThrows(IllegalArgumentException.class,()->gateway.grant(obj().put("dueAt",now.toString()),credentials));
+    for(Runnable call:List.<Runnable>of(()->gateway.lotHead(scope,partition,credentials),
+        ()->gateway.grant(obj().put("dueAt",now.toString()),credentials)))
+      assertEquals(LotFailure.Reason.NETWORK,LotFailure.of(assertThrows(RuntimePorts.GatewayFailure.class,call::run)).reason());
   }
 
-  @Test void resetCannotRenewTheGrantBudget(){
+  @Test void lostGrantIsReplayedAfterASpentBudget(){
     lost=new IOException("Received RST_STREAM: Internal error");
     worker(0).poll();
     assertTrue(admission().path("reconciling").asBoolean());
     worker(RetryPolicy.SECONDS).poll();
-    worker(RetryPolicy.SECONDS+240).poll();
-    assertEquals("EXHAUSTED",admission().path("stop").textValue());
-    assertEquals(1,posts);
+    assertTrue(admission().has("done"));
+    assertEquals(2,posts);
     assertArrayEquals(original,canonical(command().required("request")));
   }
 
   @ParameterizedTest @ValueSource(strings={"tls","wrappedTls","unknown","protocol",
       "Protocol error","Flow control error","Stream is closed","Frame size error","Compression state not updated",
       "TCP Connection error on CONNECT","Negotiated TLS parameters not acceptable","Use HTTP/1.1 for request","Unknown error: 14"})
-  void permanentFailureIsNotAResponseLoss(String kind){
+  void tlsAndProtocolFailuresReplayTheSameGrant(String kind){
     bodyFailure=true;
     lost=switch(kind){
       case "tls" -> new javax.net.ssl.SSLHandshakeException("synthetic");
@@ -1310,9 +1510,11 @@ class CsvDispatchTest {
       default -> new IOException("Received RST_STREAM: "+kind);
     };
     worker(0).poll();
+    assertEquals(kind.toLowerCase().contains("tls") && !kind.startsWith("Negotiated")?"TLS":"NETWORK",admission().path("reason").textValue());
     worker(240).poll();
-    assertEquals(1,posts);
-    assertEquals("INTERVENTION_REQUIRED",admission().path("stop").textValue());
+    assertEquals(2,posts);
+    assertArrayEquals(original,canonical(command().required("request")));
+    assertTrue(admission().has("done"));
   }
 
   @ParameterizedTest @ValueSource(strings={"revoke","takeover","handoff","expiry"})

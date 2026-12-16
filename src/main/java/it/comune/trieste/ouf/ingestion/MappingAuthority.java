@@ -35,7 +35,9 @@ final class MappingAuthority {
       var bytes=in.readNBytes(2097153);
       require(bytes.length<=2097152);
       return parse(bytes);
-    }catch(IOException unavailable){throw invalid();}
+    }
+    // A projection not yet mounted or not readable says nothing about its content.
+    catch(IOException unavailable){throw new LotRuntime.Transient(null);}
   }
   List<Path> commands() throws IOException{
     try(var files=Files.list(directory)){
@@ -63,7 +65,9 @@ final class MappingAuthority {
   }
   JsonNode preventive(JsonNode scope){
     require(tenant.equals(str(scope,"tenant")));
-    var proof=load(directory.resolve(h(scope).substring(7)+".preflight"));
+    var file=directory.resolve(h(scope).substring(7)+".preflight");
+    require(Files.exists(file,LinkOption.NOFOLLOW_LINKS));
+    var proof=load(file);
     exactFields(proof,"scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash","generation",
         "reserved","policyVerified","historyVerified","newPractice","candidateHash","evidenceHash",
         "onboardingClient","gatewayCertificateSha256");
@@ -235,7 +239,10 @@ final class MappingAuthority {
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       for(var e:grant.required("events").required(owner)){
         if(e.path("revoked").booleanValue() && scope.equals(e.path("scope"))){
-          journal.control(scope,state->{state.put("revoked",true).put("denial",h(e));return null;});
+          journal.control(scope,state->{
+            new MappingDecisions.CsvDenial(h(e)).record(state);
+            return null;
+          });
           throw invalid();
         }
       }
@@ -326,6 +333,19 @@ final class MappingAuthority {
         && has(g.required("capabilities"),TextNode.valueOf(capability)));
     return g;
   }
+  // Only facts that nobody can undo. The grant cannot be renewed for the same lot.
+  LotFailure.Reason closure(JsonNode lot,Instant now){
+    return closure(now,lot.required("scope"),directory.resolve(h(lot).substring(7)+".grant"));
+  }
+  /** Before the lot exists, the checked preflight fixes the end of the mandate. */
+  LotFailure.Reason admissionClosure(JsonNode scope,Instant now){
+    return closure(now,scope,directory.resolve(PeriodicPreflight.name(scope)));
+  }
+  private LotFailure.Reason closure(Instant now,JsonNode scope,Path mandate){
+    if(journal.control(scope,state->state.has("revoked")) || withdrawals.withdrawn(scope))return LotFailure.Reason.REVOKED;
+    return now.isBefore(Instant.parse(str(load(mandate),"expiresAt")))?null:LotFailure.Reason.EXPIRED;
+  }
+  void announce(JsonNode scope){decisions.announce(scope);}
   void commit(JsonNode grant,Runnable publish){
     var scope=grant.required("scope");
     journal.control(scope,state->{

@@ -11,6 +11,7 @@ import java.util.concurrent.ThreadLocalRandom;
 final class RetryPolicy {
   static final int ATTEMPTS = 128, SECONDS = 86400;
   private static final long[] BACKOFF = {5, 15, 60, 300, 900};
+  static final int LONGEST = BACKOFF.length;
   private RetryPolicy() {}
 
   static long delay(int attempt, long minimum, Duration retryAfter) {

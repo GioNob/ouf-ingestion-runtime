@@ -14,13 +14,54 @@ abilita un job. La tabella si applica sotto il lock del controllo, per token.
 | Comando attivo | Aggiornamento SQL confermato | Attivazione SQL confermata per la stessa riserva, impronta, partizione e binding. |
 | Comando attivo | Commit riuscito con risposta persa | Pausa se il guasto è temporaneo. Anche se la selezione SQL ora esclude la riserva, il lotto la identifica. Alla ripresa si riconcilia con lo stesso aggiornamento idempotente che conserva la prima data. |
 | Attivazione SQL confermata | Token valido entro il termine | Completata. Si registra la prova legata a intento, richiesta e lotto. |
-| In corso | Guasto temporaneo | In pausa fino a T tra due tentativi, secondo RetryPolicy, incluso Retry-After. A budget esaurito si richiede intervento. |
-| In corso | Guasto permanente, ignoto o deriva | Richiede intervento. Nessuna ripresa automatica. |
+| In corso | Guasto temporaneo | In pausa fino a T tra due tentativi, secondo RetryPolicy, incluso Retry-After. A budget esaurito si apre una nuova finestra e resta l'avviso `alert: EXHAUSTED`. |
+| In corso | Rifiuto, ritiro, fine del mandato o dati non validi | Chiusa (`INTERVENTION_REQUIRED`) con `reason`. Nessuna ripresa automatica. |
 | In corso | Riavvio o subentro | Prima della scadenza del token nessuna presa. Dopo la scadenza un solo nuovo token, stesso budget, riconciliazione dai fatti persistiti. Le risposte del vecchio token non avanzano lo stato. |
-| In pausa fino a T | Polling, riavvio o subentro | Attesa invariata fino a T. Poi nuova presa entro il budget originale. |
-| Richiede intervento | Polling, riavvio o subentro | Stato invariato, anche dopo un commit SQL. |
+| In pausa fino a T | Polling, riavvio o subentro | Attesa invariata fino a T. Poi nuova presa. |
+| Chiusa con `reason` | Polling, riavvio o subentro | Stato invariato, anche dopo un commit SQL. |
+| Chiusa senza `reason` | Polling | Fermo della versione precedente: si riapre una volta e si rivaluta. |
 | Completata | Polling, riavvio o subentro | Solo il lotto corrispondente può acquisire un job. Restano tutti i controlli di autorità e revoca. |
 
-Il tentativo dura al massimo 90 secondi nel budget di 128 tentativi e 24 ore.
+Il tentativo dura al massimo 90 secondi. La finestra di 128 tentativi e 24 ore
+non chiude: dopo di essa si riprova ogni 15 minuti al massimo.
 Le attese avvengono senza lock e senza transazioni aperte. Se manca la
 conferma della scrittura nel journal non si autorizza il lotto.
+
+## Attesa e chiusura di ammissioni, lotti e comandi
+
+`LotFailure` è l'unica classificazione degli errori, `LotRetry` l'unica macchina
+a stati: pronta, in corso, in attesa, chiusa, conclusa.
+
+- **In attesa**, senza limite finché il mandato è valido: token assente, scaduto o
+  di un altro ambito (`TOKEN`), 403 del servizio (`ACCESS`), certificati e TLS
+  (`TLS`), rete (`NETWORK`), risposta non leggibile o errore del servizio
+  (`SERVICE`), database (`DATABASE`), esito non ancora pronto (`PENDING`),
+  installazione (`CONFIGURATION`), errore interno (`INTERNAL`).
+- **Chiusa**: rifiuto esplicito `allowed:false`, ritiro o revoca (`REVOKED`), fine
+  del mandato del lotto (`EXPIRED`), scarto deciso (`DISCARDED`), dati o contenuto
+  non validi (`INVALID`). Un 401 o un 403 non prova mai una revoca.
+
+Il controllo conserva `reason`, `since` (secondi) e `due`, il prossimo tentativo.
+La ripetizione usa sempre la stessa chiave e, dal secondo tentativo, rilegge
+prima la testa di UDP.
+
+Un fermo senza `reason` viene dalla versione precedente. Si riapre da solo una
+volta. Nessun effetto precede la decisione attuale dei due titolari, quindi un
+rifiuto vero richiude il lotto. Una revoca esplicita non si riapre. La versione
+precedente legge lo stesso journal e ignora i campi nuovi.
+
+## Stato del lotto verso Onboarding
+
+La lettura `GET /api/internal/v1/onboarding/ingestion-decision` porta
+l'intestazione facoltativa `X-OUF-Lot-State`, un oggetto JSON ASCII:
+
+```json
+{"lotId":"...","nextAttemptAt":"2026-01-01T00:15:00Z","reason":"TOKEN","since":"2026-01-01T00:00:00Z","state":"WAITING"}
+```
+
+`state` vale `WAITING`, `RUNNING` (ripresa) o `CLOSED`. `lotId` manca prima della
+creazione del lotto, `nextAttemptAt` è solo in `WAITING`, `reason` e `since`
+mancano in `RUNNING`. Una chiusura `INVALID` si ripete con attesa crescente per
+24 ore, perché dopo non ci sono altre letture. Le altre chiusure sono già fatti
+di Onboarding. L'intestazione non autorizza nulla. Il Gateway deve lasciarla
+passare e Onboarding deve leggerla: senza questi due passi resta senza effetto.

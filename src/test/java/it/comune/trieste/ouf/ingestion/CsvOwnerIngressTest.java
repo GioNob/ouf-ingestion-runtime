@@ -229,7 +229,8 @@ class CsvOwnerIngressTest {
             csv,"ouf.authorization.ingestion-decision.read"),
         "Object Storage",()->execution.lotCsv(bundle,csv,CsvPublication.CONTENT_SCOPE),
         "Data Lake",()->execution.lotRaw(lot,"type","object",new byte[]{1},"raw:"+"a".repeat(64),csv,"datalake.write"));
-    calls.forEach((name,call)->assertAll(name,()->assertOwnerResponse(expected,assertThrows(RuntimePorts.GatewayFailure.class,call))));
+    // A RAW conflict that the store does not explain may be a RAW moved during the check: it waits.
+    calls.forEach((name,call)->assertAll(name,()->assertOwnerResponse(name.equals("Data Lake") && status==409?503:expected,assertThrows(RuntimePorts.GatewayFailure.class,call))));
     verify(http,times(4)).sendAsync(any(),any());
     doThrow(confirmation).when(gateway).candidate(any(),any());
     preflight(expected,Map.of(),"OWNER");

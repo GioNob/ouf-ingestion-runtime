@@ -59,12 +59,13 @@ final class LotJournal {
   <T> T control(JsonNode scope,Function<ObjectNode,T> action){
     return change(h(scope).substring(7),true,action);
   }
-  // The deduplication index and the veto are one atomic replacement. A leftover
-  // write is ambiguous even if the previous committed file appears empty.
+  // The deduplication index and the veto are one atomic replacement. A crash before the rename leaves
+  // a write that nobody was told about. Complete, it is the next state: finish it, the sender repeats
+  // and finds its command. Torn, it never took effect: drop it, the sender repeats and it is applied once.
   <T> T inbox(Function<ObjectNode,T> action){
     String id=h(arr().add("INGESTION_RUNTIME").add("row-model")).substring(7);
     return change(id,true,s->{
-      if(!Files.notExists(directory.resolve(id+".control.pending")))throw unavailable();
+      recover(id,s);
       if(!s.has("indexed")){
         indexWithdrawals(s);
         s.put("indexed",true);
@@ -72,17 +73,37 @@ final class LotJournal {
       return action.apply(s);
     });
   }
+  private void recover(String id,ObjectNode committed){
+    var target=directory.resolve(id+".control");
+    var pending=pending(target);
+    if(Files.notExists(pending))return;
+    var next=interrupted(id);
+    try{
+      if(next==null)Files.delete(pending);
+      else{
+        replace(pending,target);
+        committed.removeAll();
+        committed.setAll(next);
+      }
+    }catch(IOException e){throw unavailable();}
+  }
+  /** The complete content of an interrupted write, or null when it is missing or torn. */
+  private ObjectNode interrupted(String id){
+    try{
+      var next=readFile(pending(directory.resolve(id+".control")),id);
+      return next.isEmpty()?null:next;
+    }catch(IllegalArgumentException | ClassCastException | NullPointerException torn){return null;}
+  }
   // One-time import from the previous source-scoped journal, with the old writers drained.
   // Never answer ABSENT for a legacy ID merely because this recipient index is new.
   private void indexWithdrawals(ObjectNode root){
     var events=root.withObject("/ONBOARDING");
     try(var files=Files.list(directory)){
-      for(var file:files.toList()){
-        String name=file.getFileName().toString();
-        if(name.endsWith(".control.pending"))throw unavailable();
-        if(!name.matches("[0-9a-f]{64}[.]control"))continue;
-        String id=name.substring(0,64);
-        var old=readFile(file,id);
+      var ids=files.map(file->file.getFileName().toString()).filter(name->name.matches("[0-9a-f]{64}[.]control([.]pending)?"))
+          .map(name->name.substring(0,64)).distinct().toList();
+      for(String id:ids){
+        var next=interrupted(id);
+        var old=next==null?readFile(directory.resolve(id+".control"),id):next;
         if(!old.has("withdrawn") && !old.has("gap") && !old.has("conflict"))continue;
         if(old.has("conflict") || old.has("gap"))root.withObject("/legacyBlocked").put(id,true);
         for(var event:old.path("events")){
@@ -137,16 +158,19 @@ final class LotJournal {
     publish(target,data);
   }
   static void publish(Path target,byte[] data)throws IOException{
-    var directory=target.getParent();
-    var pending=target.resolveSibling(target.getFileName()+".pending");
+    var pending=pending(target);
     try(var file=FileChannel.open(pending,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)){
       var buffer=ByteBuffer.wrap(data);
       while(buffer.hasRemaining())file.write(buffer);
       file.force(true);
     }
+    replace(pending,target);
+  }
+  private static Path pending(Path target){return target.resolveSibling(target.getFileName()+".pending");}
+  private static void replace(Path pending,Path target)throws IOException{
     Files.move(pending,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
     if(!System.getProperty("os.name").startsWith("Windows")){
-      try(var dir=FileChannel.open(directory,StandardOpenOption.READ)){dir.force(true);}
+      try(var dir=FileChannel.open(target.getParent(),StandardOpenOption.READ)){dir.force(true);}
     }
   }
   private static IllegalStateException unavailable(){return new IllegalStateException("ING_LOT_STORE_UNAVAILABLE");}

@@ -171,7 +171,7 @@ final class CsvGrantVectors {
         restarted.run(lot,"datalake.write");
         throw new AssertionError("Expected owner denial");
       }catch(MappingDecisions.CsvDenial denial){
-        admission.failed(denial);
+        admission.failed(denial,()->null);
       }
       check(store.control(scope,s->s.has("revoked") && s.has("denial")));
     }else rejects(()->restarted.run(lot,"datalake.write"));

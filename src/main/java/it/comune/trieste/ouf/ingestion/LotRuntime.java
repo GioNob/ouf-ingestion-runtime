@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.time.*;
 import java.util.*;
+import org.slf4j.*;
 
 /** One finite operation per tick. Acquisition progress is distinct from the committed prefix. */
 final class LotRuntime {
@@ -40,18 +41,24 @@ final class LotRuntime {
     default void verifyJournal(JsonNode state,PeriodicGeneration assigned){require(assigned==null);}
     default void lease(JsonNode lot){}
     default long basePage(JsonNode lot){return 0;}
+    /** Recorded facts only: a refusal by a person, a withdrawal or the end of the mandate. Null while the lot is valid. */
+    default LotFailure.Reason closure(JsonNode lot){return null;}
+    /** What a person must see: a stop, a wait with its reason, or the return to work. Never fails. */
+    default void report(JsonNode state){}
     void checkpoint(JsonNode state,String proof);
 
   }
   static final class Transient extends RuntimeException {
     final Duration after;
-    Transient(Duration after){super("ING_LOT_TRANSIENT");this.after=after;}
+    Transient(Duration after){this(after,null);}
+    Transient(Duration after,RuntimeException cause){super("ING_LOT_TRANSIENT",cause);this.after=after;}
   }
   // A verified CSV handoff 202 has no receipt body. Keep it out of the gateway failure path.
   static final class Announced extends RuntimeException {
     final Duration after;
     Announced(Duration after){super(null,null,false,false);this.after=after;}
   }
+  private static final Logger LOG=LoggerFactory.getLogger(LotRuntime.class);
   private final LotJournal store;
   private final Owner owner;
   private final Clock clock;
@@ -114,6 +121,7 @@ final class LotRuntime {
     store.update(LotJournal.partition(lot),s->{
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
+      s.remove("denial");
       return null;
     });
   }
@@ -126,7 +134,7 @@ final class LotRuntime {
     store.update(LotJournal.partition(lot),s->{
       require(s.path("lot").equals(lot) && !s.has("revoked"));
       var job=(ObjectNode)s.path("jobs").required(operation);
-      require("EXHAUSTED".equals(job.path("stop").textValue()) && !job.has("receipt")
+      require(LotRetry.spent(job) && !job.has("receipt")
           && job.path("session").asInt()==request.expectedSession);
       var sessions=s.withArray("sessions");
       for(var entry:sessions)require(!request.decisionRef.equals(entry.at("/grant/decisionRef").textValue()));
@@ -137,7 +145,7 @@ final class LotRuntime {
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
           .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
-      job.remove(List.of("stop","token"));
+      job.remove(List.of("stop","token","alert","reason","since"));
       return null;
     });
   }
@@ -154,7 +162,9 @@ final class LotRuntime {
     return true;
   }
   private Claim claim(ObjectNode s){
-    if(s.isEmpty() || s.has("revoked") || s.has("reconciliationRequired") || s.path("finished").asBoolean())return null;
+    if(s.isEmpty() || s.path("finished").asBoolean())return null;
+    reopen(s);
+    if(s.has("revoked") || s.has("reconciliationRequired"))return null;
     // Check the actual lot under its partition lock, even if polling observed its predecessor.
     if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
@@ -173,24 +183,31 @@ final class LotRuntime {
     }
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
-      if(job.has("receipt") || job.has("stop"))continue;
-      int attempts=job.path("attempts").asInt();
-      long start=job.path("start").asLong(now);
-      long end=start+job.path("seconds").asInt(RetryPolicy.SECONDS);
-      if(job.has("token") && job.path("due").asLong()>now)continue;
-      if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || now>=end){
-        job.remove("token");
-        job.put("stop","EXHAUSTED");
-        continue;
-      }
-      if(job.path("due").asLong()>now || job.path("notBefore").asLong()>now)continue;
+      if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
       String token=UUID.randomUUID().toString();
-      long tokenExpiry=Math.min(end,now+90);
-      LotRetry.initialize(job);
-      job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",tokenExpiry);
-      return new Claim(name,token,tokenExpiry,end,s.deepCopy());
+      if(LotRetry.claim(job,token,now,LEASE))
+        LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
+            .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
+      long end=job.path("start").asLong()+job.path("seconds").asInt(RetryPolicy.SECONDS);
+      return new Claim(name,token,now+LEASE,end,s.deepCopy());
     }
     return null;
+  }
+  private static final int LEASE=90;
+  // The previous version stopped a CSV lot for an expired token, a service 403 or a closed connection, and
+  // did not record which. Ask once more: no effect precedes the live decision of both owners, so a real
+  // refusal closes the lot again. An explicit revocation has no denial and is never reopened.
+  private void reopen(ObjectNode s){
+    boolean old=false;
+    for(var job:s.path("jobs"))old|=LotRetry.stoppedByPredecessor((ObjectNode)job);
+    if(s.has("revoked")){
+      if(!s.has("csvGrantHash") || !MappingDecisions.CsvDenial.reopen(s))return;
+      old=true;
+    }
+    if(old && s.has("csvGrantHash"))MappingDecisions.CsvDenial.reopen(store,s.at("/lot/scope"));
+    if(!old)return;
+    s.remove("reconciliationRequired");
+    for(var job:s.path("jobs"))LotRetry.reopen((ObjectNode)job,now());
   }
   private static boolean current(ObjectNode s,Claim c){
     return !s.has("revoked") && !s.path("jobs").path(c.name).has("stop") && c.token.equals(s.path("jobs").path(c.name).path("token").asText());
@@ -258,6 +275,8 @@ final class LotRuntime {
     catch(RuntimeException failure){error=failure;}
     final Commit commit=result;
     final RuntimeException failure=error;
+    final var verdict=failure==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(failure)
+        :LotFailure.of(failure,()->owner.closure(c.snapshot.required("lot")));
     final boolean invalidJournal=checkingJournal;
     return store.update(id,s->{
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
@@ -270,31 +289,27 @@ final class LotRuntime {
         commit.apply(s,job);
         LotRetry.progress(job);
         jobs.putObject("recheck").put("after",c.name).put("start",now());
+        if(waited(c))owner.report(s);
         return s.has("revoked")?Tick.YIELD:Tick.CONTINUE;
       }
       if(!current(s,c))return Tick.YIELD;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       long at=now();
-      boolean veto=s.has("csvGrantHash") && (failure instanceof MappingDecisions.CsvDenial
-          || failure instanceof RuntimePorts.GatewayFailure f && f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE
-          && f.safeCode().endsWith("_403"));
-      if(veto){
+      if(s.has("csvGrantHash") && failure instanceof MappingDecisions.CsvDenial denial){
         if(at>=c.tokenExpiry || at>=job.path("due").asLong())return Tick.YIELD;
-        if(failure instanceof MappingDecisions.CsvDenial denial){
-          denial.record(store,s.at("/lot/scope"));
-          s.put("denial",denial.digest);
-        }else s.put("denial",h(arr().add(c.name).add(((RuntimePorts.GatewayFailure)failure).safeCode())));
-        s.put("revoked",true);
+        denial.record(store,s.at("/lot/scope"));
+        denial.record(s);
       }
       job.remove("token");
       // Only a live claim may publish. A late reply can still require reconciliation.
       // An announcement only schedules the next probe: late or not, keep the wait asked by the server.
       boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
       if(paused){
-        pause(c,job,failure,at);
-        if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
+        pause(c,job,failure,verdict,at);
+        if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
+      if(paused || job.has("stop") || waited(c))owner.report(s);
       if(job.has("receipt")){
         LotRetry.progress(job);
         job.remove("reconciling");
@@ -305,11 +320,13 @@ final class LotRuntime {
       return Tick.CONTINUE;
     });
   }
-  private static void pause(Claim c,ObjectNode job,RuntimeException failure,long at){
+  private static boolean waited(Claim c){
+    return c.snapshot.path("jobs").path(c.name).has("reason");
+  }
+  private static void pause(Claim c,ObjectNode job,RuntimeException failure,LotFailure verdict,long at){
     boolean periodic=c.snapshot.path("periodic").booleanValue();
-    boolean sql=(periodic || c.snapshot.has("csvGrantHash")) && failure!=null && DatabaseFailure.transientDatabase(failure);
-    if(failure!=null && !(failure instanceof Transient) && !sql){
-      job.put("stop","INTERVENTION_REQUIRED");
+    if(verdict.definitive()){
+      LotRetry.close(job,verdict.reason(),at);
       if(failure instanceof CsvLocalKey.Refusal refusal)job.put("errorCode",refusal.getMessage());
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
           && failure instanceof AdapterSpi.AdapterException error && error.errorLine()>0
@@ -318,16 +335,7 @@ final class LotRuntime {
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
-    Duration after=failure instanceof Transient retry?retry.after:null;
-    long delay=LotRetry.failure(job,after);
-    schedule(c,job,at,delay,after);
-  }
-  private static void schedule(Claim c,ObjectNode job,long at,long delay,Duration after){
-    int attempts=job.path("attempts").asInt();
-    if(after!=null)job.put("notBefore",at+Math.min(Long.MAX_VALUE-at,RetryPolicy.seconds(after)));
-    if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-at)
-      job.put("stop","EXHAUSTED");
-    else job.put("due",at+delay);
+    LotRetry.pause(job,verdict,at);
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))
@@ -414,7 +422,9 @@ final class LotRuntime {
         owner.authorize(lot,udp?UDP_WRITE:ONBOARDING_WRITE);
         var out=s.required("outcome");
         var ack=owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c));
-        require(ack.size()==3 && ack.path("duplicate").isBoolean() && str(ack,"outcomeHash").equals(str(out,"outcomeHash")));
+        acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("receiptRef").isTextual()
+            && !ack.path("receiptRef").asText().isBlank()
+            && str(out,"outcomeHash").equals(ack.path("outcomeHash").textValue()));
         String receipt=str(ack,"receiptRef");
         return (Receipt)(state,job)->job.put("receipt",receipt);
       }
@@ -481,18 +491,19 @@ final class LotRuntime {
           require(s.has("csvGrantHash") && fileHash!=null);
           return (Announcement)(state,job)->{
             CsvDelivery.ANNOUNCED.save(job);
-            LotRetry.progress(job);
+            LotRetry.announced(job);
             int streak=Math.incrementExact(job.path("announcements").asInt());
             job.put("announcements",streak);
-            long at=now(), delay=RetryPolicy.delay(streak,0,pending.after), left=c.deadline-at;
+            long at=now(), delay=LotRetry.delay(streak,pending.after), left=c.deadline-at;
             // Waiting is the protocol here: bring the last probe forward, with a minute left to run it,
             // instead of giving up early. Never before the wait asked by the server.
-            long floor=Math.max(5,pending.after==null?0:RetryPolicy.seconds(pending.after));
+            long floor=Math.max(5,pending.after==null?0:LotRetry.seconds(pending.after));
             if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
-            schedule(c,job,at,delay,pending.after);
+            LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after);
           };
         }
-        require(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue());
+        acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue()
+            && ack.path("receiptRef").isTextual() && !ack.path("receiptRef").asText().isBlank());
         String receipt=str(ack,"receiptRef");
         long acknowledged=clock.millis();
         return (Receipt)(state,job)->{
@@ -501,6 +512,10 @@ final class LotRuntime {
         };
       }
     }
+  }
+  // An unreadable receipt leaves the outcome unknown. The same key is sent again, never a new effect.
+  private static void acknowledged(boolean valid){
+    if(!valid)throw new RuntimePorts.GatewayFailure("ING_LOT_RECEIPT_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
   }
   private static void verifyRaw(JsonNode state,int index){
     var payload=state.required("handoffs").required(index).required("payload");
@@ -646,11 +661,12 @@ final class LotRuntime {
           if("TERMINAL_DISCARD".equals(str(conclusion,"disposition")))target.set("discard",conclusion);
           else target.set("conclusion",conclusion);
         }
-        feed.put("due",now()+LotRetry.failure(feed,null));
+        LotRetry.pause(feed,LotFailure.of(null),now());
         // No feed position, no definitive. A discarded HELD lot remains isolated.
       };
     }
-    return (state,job)->job.put("stop","INTERVENTION_REQUIRED");
+    // Every row has its conclusion and the feed has nothing more to deliver.
+    return (state,job)->LotRetry.close(job,LotFailure.Reason.DISCARDED,now());
   }
   private Commit reconcile(ObjectNode s,JsonNode page){
     var resolved=LotFeed.decode(s,page);
@@ -668,8 +684,8 @@ final class LotRuntime {
         return (state,job)->{
           if(observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
             state.withObject("/jobs/"+key).set("discard",observed);
-            job.put("stop","INTERVENTION_REQUIRED");
-          }else job.put("due",now()+LotRetry.failure(job,null));
+            LotRetry.close(job,LotFailure.Reason.DISCARDED,now());
+          }else LotRetry.pause(job,LotFailure.of(null),now());
         };
       }
       return (state,job)->{

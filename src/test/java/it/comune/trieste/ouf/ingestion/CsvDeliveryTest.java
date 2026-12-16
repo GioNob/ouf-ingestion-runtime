@@ -173,18 +173,20 @@ class CsvDeliveryTest {
     finish();
   }
 
-  @Test void legacyRowsKeepTheirPauseUntilTheFirstReceiptAndExhaustionSurvivesIt(){
+  @Test void legacyRowsKeepTheirPauseUntilTheFirstReceiptAndAnOldExhaustionRestarts(){
     stage(4);
     for(int i=0;i<count;i++)item(i).put("attempts",3).put("start",0).put("due",100);
     item(3).put("stop","EXHAUSTED").put("attempts",128);
-    assertEquals(IDLE,runtime.step(id));
+    assertEquals(CONTINUE,runtime.step(id));
+    assertEquals(List.of(3),sends);
+    assertFalse(item(3).has("stop"));
+    assertEquals(127,item(3).path("cumulative").asInt());
+    item(3).put("due",5000);
     for(int i=0;i<count;i++)assertEquals("ANNOUNCED",item(i).path("delivery").asText());
     seen.addAll(List.of(0,1,2,3));
     millis=100_000;
     assertEquals(CONTINUE,runtime.step(id));
     assertEquals(0,item(1).path("announcements").asInt());
-    assertEquals("EXHAUSTED",item(3).path("stop").asText());
-    assertEquals(128,item(3).path("attempts").asInt());
     assertEquals(CONTINUE,runtime.step(id));
     item(2).put("due",500).put("announcements",2);
     assertEquals(CONTINUE,runtime.step(id));
@@ -202,7 +204,7 @@ class CsvDeliveryTest {
     assertTrue(item(1).path("due").asLong()<900);
   }
 
-  @Test void repeated202BacksOffAndSpendsTheOriginalBudget(){
+  @Test void repeated202BacksOffAndNeverStops(){
     stage(1);
     waiting=true;
     item(0).put("attempts",125).put("start",0).put("delivery","PENDING");
@@ -215,10 +217,17 @@ class CsvDeliveryTest {
       millis=due*1000;
     }
     runtime.step(id);
-    assertEquals("EXHAUSTED",item(0).path("stop").asText());
     assertEquals(128,item(0).path("attempts").asInt());
-    assertEquals(IDLE,runtime.step(id));
-    assertEquals(3,sends.size());
+    millis=item(0).required("due").asLong()*1000;
+    assertEquals(CONTINUE,runtime.step(id));
+    assertEquals(4,sends.size());
+    assertFalse(item(0).has("stop"));
+    assertEquals("EXHAUSTED",item(0).path("alert").asText());
+    assertEquals(1,item(0).path("since").asLong()); // the first 202
+    waiting=false;
+    millis=item(0).required("due").asLong()*1000;
+    finish();
+    assertFalse(item(0).has("alert"));
   }
 
   @Test void lastProbeFitsTheRemainingTimeAndAReceiptStillReleasesTheRow(){
@@ -261,14 +270,17 @@ class CsvDeliveryTest {
     assertTrue(item(0).path("due").asLong()>=3600+180);
   }
 
-  @Test void elapsedDayStopsAnAnnouncedRow(){
+  @Test void elapsedDayKeepsProbingAnAnnouncedRow(){
     stage(1);
     waiting=true;
     runtime.step(id);
     millis=86_400_000;
-    assertEquals(IDLE,runtime.step(id));
-    assertEquals("EXHAUSTED",item(0).path("stop").asText());
-    assertEquals(1,sends.size());
+    assertEquals(CONTINUE,runtime.step(id));
+    assertFalse(item(0).has("stop"));
+    assertEquals(2,sends.size());
+    waiting=false;
+    millis*=2;
+    finish();
   }
 
   @Test void severalHoursOfWaitingCanStillRecover(){
@@ -278,7 +290,7 @@ class CsvDeliveryTest {
       assertEquals(CONTINUE,runtime.step(id));
       assertTrue(sends.size()<RetryPolicy.ATTEMPTS);
       long due=item(0).required("due").asLong();
-      if(sends.size()>=5)assertTrue(due-millis/1000>=900 && due-millis/1000<=1080);
+      if(sends.size()>=5)assertTrue(due-millis/1000>=720 && due-millis/1000<=900);
       millis=due*1000;
     }
     waiting=false;

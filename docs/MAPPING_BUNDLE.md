@@ -32,7 +32,7 @@ Volume privato della singola installazione, directory assoluta preesistente `ouf
 
 I registra prima la pagina autorizzata. CSV conserva una riga proiettata con i valori originali. API conserva i byte dell'item separati dalla vista properties. Ogni contributo usa lotOccurrence, lineage, chiave idempotente e RAW per tipo. L'identità dei figli senza chiave stabile deriva da H della riga, nodo, passo e indici. La costruzione delle relazioni e delle identità urbane compete a UDP.
 
-I calcola l'esito alla chiusura e mantiene due consegne indipendenti. Il feed parte da 0. I verifica posizioni e identità, consulta separatamente le conclusioni dei conflitti e persiste prima la pagina, poi le decisioni, infine il cursore. Solo il prefisso contiguo con ACK e definitivi aggiorna il checkpoint di pagina `ouf.delta-position.v1` nel journal v2. Per il solo snapshot iniziale il job checkpoint riconcilia la ricevuta SQL e aggiorna la posizione nativa in transazione. Il profilo di retry usa RetryPolicy, massimo 128 tentativi e 24 ore inclusa la durata. Il fermo per esaurimento resta durevole. Il file di stato contiene RAW e identificativi protetti e non va pubblicato o registrato nei log.
+I calcola l'esito alla chiusura e mantiene due consegne indipendenti. Il feed parte da 0. I verifica posizioni e identità, consulta separatamente le conclusioni dei conflitti e persiste prima la pagina, poi le decisioni, infine il cursore. Solo il prefisso contiguo con ACK e definitivi aggiorna il checkpoint di pagina `ouf.delta-position.v1` nel journal v2. Per il solo snapshot iniziale il job checkpoint riconcilia la ricevuta SQL e aggiorna la posizione nativa in transazione. Il profilo di retry usa RetryPolicy, con finestre di 128 tentativi e 24 ore. Una finestra esaurita lascia un avviso e le prove continuano ogni 15 minuti al massimo (vedi [attesa e chiusura](CSV_ADMISSION.md)). Il file di stato contiene RAW e identificativi protetti e non va pubblicato o registrato nei log.
 
 ## Ritmo del worker
 
@@ -50,7 +50,7 @@ Il limite è cooperativo e usa il tempo monotono. Un giro già avviato mantiene
 i propri timeout e può terminare oltre il limite. `poll-ms` resta la pausa
 fra passaggi. Il worker non attende la scadenza di un job dentro il ciclo.
 
-`attempts` continua a consumare il budget di ogni operazione. I guasti
+`attempts` conta i tentativi della finestra corrente di ogni operazione. I guasti
 transitori e le sonde del feed senza progresso fanno crescere
 `consecutiveFailures`. Un nuovo risultato persistito
 azzera la serie. Ripetere le stesse letture, ruotare la sonda o ritrovare
@@ -58,8 +58,8 @@ lo stesso intento CSV conserva la serie. Un journal precedente mantiene
 `due` e `notBefore`. Alla prima presa si usa il vecchio conteggio come stima
 prudente perché lo storico non distingue i guasti dai progressi.
 Con feed vuoto o conclusione ancora provvisoria l'attesa parte da 5 secondi e
-cresce finché nulla avanza, perché ogni sonda consuma un tentativo e una
-cadenza fissa esaurirebbe i 128 tentativi in pochi minuti.
+cresce finché nulla avanza, perché una
+cadenza fissa caricherebbe UDP senza motivo.
 
 ## Prove storiche di ondata 2 e ritorno
 

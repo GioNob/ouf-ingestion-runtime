@@ -191,12 +191,17 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       default -> throw LotJson.invalid();
     };
     LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
-    return LotJson.parse(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
+    return reply(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
         Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash)).body());
+  }
+  // A truncated or foreign reply does not prove a failure of the effect, nor invalid data of the lot.
+  private static JsonNode reply(byte[] body){
+    try{return LotJson.parse(body);}
+    catch(IllegalArgumentException malformed){throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);}
   }
   JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials credentials){
     String path=feedPath(lot,after);
-    return LotJson.parse(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
+    return reply(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
         credentials,LotRuntime.WRITE).body());
   }
   static String feedPath(JsonNode lot,String after){
@@ -206,7 +211,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   JsonNode lotConclusions(String id,LotCredentials credentials){
     LotJson.require(exchangeGateway!=null && credentials!=null && id.matches("api:[0-9a-f]{64}"));
-    return LotJson.parse(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
+    return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
         false,null,credentials,LotRuntime.WRITE).body());
   }
   byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String scope){
@@ -254,9 +259,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         "contentHash",digest,"idempotencyKey",key);
     LotJson.require("datalake.write".equals(scope));
     var headers=lotHeaders(LAKE_PATH,LotJson.JSON.valueToTree(body),key,null);
-    var receipt=LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
+    var receipt=reply(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
         key,credentials,scope,headers).body());
-    LotSource.verifiedRaw(receipt,type,digest);
+    try{LotSource.verifiedRaw(receipt,type,digest);}
+    catch(IllegalArgumentException unusable){
+      String stored=receipt.path("contentHash").textValue();
+      if(stored!=null && !digest.equals(stored))throw failure("ING_LAKE_CONTENT_DIVERGED",AdapterSpi.ErrorClass.CONFIGURATION);
+      throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }
     return receipt;
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
@@ -357,10 +367,11 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(IOException invalid){throw failure("ING_EXECUTION_SERIALIZATION_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
       pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
-          ?new BoundedBody(limit):source || outcomeRead && info.statusCode()==404
+          ?new BoundedBody(limit):source || rawRoute && info.statusCode()==409 || outcomeRead && info.statusCode()==404
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0])));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     HttpResponse<byte[]> response;
@@ -386,7 +397,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(credentials!=null && e instanceof TimeoutException && (body==null || source || idempotencyKey!=null))
         throw new RuntimePorts.GatewayFailure("ING_LOT_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
             pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
-      if(credentials!=null && !transportFailure)throw LotJson.invalid();
+      if(credentials!=null && !transportFailure)throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       if(lake && !(e.getCause() instanceof IOException))
         throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       if(row && !transportFailure)
@@ -408,6 +419,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
+      if(rawRoute && status==409 && rawChanging(lake,response.body()))
+        throw new RuntimePorts.GatewayFailure(LotFailure.RAW_CHANGING,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
+            pacing.retryDelay(lane,response.headers()));
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
       throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,credentials);
     }
@@ -465,6 +479,19 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     catch(NumberFormatException overflow){return Long.MAX_VALUE;}
   }
 
+  // Conflicts that end alone: the RAW reference is read again, the previous lot can still be promoted.
+  private static final java.util.Set<String> UDP_WAITS=java.util.Set.of("UDP_RAW_REFERENCE_CHANGED","UDP_LOT_PREDECESSOR_PENDING");
+
+  // The store gives a code to the conflicts that it proves. Without one, the same key is simply sent again.
+  // On the rows a 409 without a code is a recorded, different content.
+  private boolean rawChanging(boolean lake,byte[] body){
+    String code=null;
+    if(body!=null)try{
+      var error=json.readTree(body);
+      if(error!=null)code=error.path("code").textValue();
+    }catch(IOException malformed){/* The same as a missing code. */}
+    return code==null?lake:UDP_WAITS.contains(code);
+  }
   private boolean duplicateNotUsable(byte[] body){
     try {
       var error=json.readTree(body);

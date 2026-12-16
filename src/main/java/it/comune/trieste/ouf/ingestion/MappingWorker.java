@@ -114,7 +114,7 @@ final class MappingWorker implements LotRuntime.Owner {
           var renewal=JSON.treeToValue(request.required("renewal"),LotRuntime.Renewal.class);
           String operation=str(request,"operation");
           var job=state.path("jobs").path(operation);
-          if(lot.equals(state.path("lot")) && "EXHAUSTED".equals(job.path("stop").textValue())
+          if(lot.equals(state.path("lot")) && job instanceof ObjectNode waiting && LotRetry.spent(waiting)
               && job.path("session").asInt()==renewal.expectedSession())
             command(request,()->renew(lot,operation,renewal));
         }
@@ -160,6 +160,8 @@ final class MappingWorker implements LotRuntime.Owner {
             throw unsaved;
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
+          else if(state.has("csvGrantHash") && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state")))
+            repeat(state.at("/lot/scope"));
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
         }
         catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
@@ -175,13 +177,28 @@ final class MappingWorker implements LotRuntime.Owner {
   // owns both UUIDs. A lost POST reply is reconciled with exactly the same H(body).
   private void csv(JsonNode scope){
     var admission=new CsvAdmission(journal,scope,clock);
-    if(!admission.apply(Event.FOUND))return;
+    if(!admission.apply(Event.FOUND)){
+      repeat(scope);
+      return;
+    }
     try{
       call(()->{admit(scope,admission);return null;});
     }catch(RuntimeException failure){
-      admission.failed(failure);
+      admission.failed(failure,()->installation.authority.admissionClosure(scope,clock.instant()));
       throw failure;
     }
+  }
+
+  // A closed lot performs no further check. Repeat its state, so that a lost message does not hide the stop.
+  private void repeat(JsonNode scope){
+    if(LotNotice.repeat(journal,scope,clock.instant().getEpochSecond()))installation.authority.announce(scope);
+  }
+  @Override public LotFailure.Reason closure(JsonNode lot){return installation.authority.closure(lot,clock.instant());}
+  @Override public void report(JsonNode state){
+    if(!state.has("csvGrantHash"))return;
+    try{
+      LotNotice.save(journal,state.at("/lot/scope"),state.at("/lot/lotId"),LotNotice.of(state),clock.instant().getEpochSecond());
+    }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
   }
 
   private void admit(JsonNode scope,CsvAdmission fence){
@@ -366,15 +383,10 @@ final class MappingWorker implements LotRuntime.Owner {
     String token=UUID.randomUUID().toString();
     long now=clock.instant().getEpochSecond();
     boolean acquired=journal.control(key,s->{
+      LotRetry.reopen(s,now);
+      // The previous version kept the token of a paused command.
       if(s.has("stop") || s.has("done") || s.path("due").asLong()>now)return false;
-      long start=s.path("start").asLong(now);
-      int attempts=s.path("attempts").asInt();
-      if(now-start>=RetryPolicy.SECONDS || attempts>=RetryPolicy.ATTEMPTS){
-        s.put("stop","EXHAUSTED");
-        return false;
-      }
-      LotRetry.initialize(s);
-      s.put("start",start).put("attempts",attempts+1).put("token",token).put("due",Math.min(start+RetryPolicy.SECONDS,now+90));
+      LotRetry.claim(s,token,now,90);
       return true;
     });
     if(!acquired)return;
@@ -400,15 +412,14 @@ final class MappingWorker implements LotRuntime.Owner {
       journal.control(key,s->{
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
-        boolean ambiguous=request.has("dueAt") && DatabaseFailure.transientDatabase(failure);
-        if(failure instanceof LotRuntime.Transient || ambiguous){
+        boolean ambiguous=request.has("dueAt") && DatabaseFailure.classify(failure)!=DatabaseFailure.Kind.OTHER;
+        var verdict=LotFailure.of(failure);
+        if(verdict.definitive())LotRetry.close(s,verdict.reason(),at);
+        else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
-          long delay=LotRetry.failure(s,failure instanceof LotRuntime.Transient retry?retry.after:null);
-          if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
-            s.put("stop","EXHAUSTED");
-          else s.put("due",at+delay);
-        }else s.put("stop","INTERVENTION_REQUIRED");
+          LotRetry.pause(s,verdict,at);
+        }
         return null;
       });
       throw failure;
@@ -421,7 +432,7 @@ final class MappingWorker implements LotRuntime.Owner {
   private static <T> T call(Supplier<T> request){
     try{return request.get();}
     catch(RuntimePorts.GatewayFailure f){
-      if(f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)throw new LotRuntime.Transient(f.retryAfter().orElse(null));
+      if(f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)throw new LotRuntime.Transient(f.retryAfter().orElse(null),f);
       throw f;
     }
   }
