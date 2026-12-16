@@ -204,7 +204,8 @@ class MappingInstallation implements MappingWorker.Installation {
     credentials=new LotCredentials(Path.of(tokens),cert);
     authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,ingestionReader,udpReader,
         MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath),
-        MappingDecisions.gateway(publications,this::csvCredentialsFor,onboardingPath,authorizationPath));
+        MappingDecisions.gateway(publications,this::csvCredentialsFor,onboardingPath,authorizationPath,
+            scope->LotNotice.header(journal,scope)));
   }
 
   @Autowired

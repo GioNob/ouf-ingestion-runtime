@@ -73,7 +73,7 @@ final class MappingActivation {
       resolved=active.deepCopy().put("bundle",b.toPrettyString());
     }
     JsonNode grant;
-    @Override JsonNode mappingDocument(String path,LotCredentials credentials,String scope){
+    @Override JsonNode mappingDocument(String path,LotCredentials credentials,String scope,String lotState){
       if(path.startsWith("/api/internal/v1/onboarding/ingestion-decision?"))return MappingExchange.answer("ONBOARDING",grant);
       if(path.startsWith("/api/internal/v1/authorization/ingestion-decision?"))return MappingExchange.answer("AUTHORIZATION",grant);
       if(path.contains("/mapping-evidence/"))return evidence;

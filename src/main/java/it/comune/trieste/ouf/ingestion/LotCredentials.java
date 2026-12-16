@@ -48,34 +48,41 @@ record LotCredentials(Path directory,String certificateSha256,LotRuntime.Dispatc
     try{
       file=file.toRealPath();
       require(file.startsWith(directory));
-    }catch(java.nio.file.NoSuchFileException absent){
-      throw new RuntimePorts.GatewayFailure("ING_WORKLOAD_TOKEN_UNREADABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-    }catch(java.io.IOException invalidPath){throw invalid();}
+    }catch(java.io.IOException | IllegalArgumentException unreadable){throw unusable("ING_WORKLOAD_TOKEN_UNREADABLE");}
     String token=WorkloadTokenFile.read(file);
     // Reject a misprojected credential locally. Signature, issuer, audience
     // and certificate binding remain mandatory at the authenticated Gateway.
+    // The issuer replaces the file: never send this token, but never close the work that needs it.
+    try{check(scope,token);}
+    catch(java.io.IOException | IllegalArgumentException malformed){throw unusable("ING_WORKLOAD_TOKEN_INVALID");}
+    return token;
+  }
+  private static RuntimePorts.GatewayFailure unusable(String code){
+    return new RuntimePorts.GatewayFailure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+  }
+  private void check(String scope,String token)throws java.io.IOException{
     String[] parts=token.split("[.]",-1);
     require(parts.length==3 && !parts[0].isEmpty() && !parts[2].isEmpty());
-    JsonNode claims;
-    try{
-      claims=JSON.readTree(Base64.getUrlDecoder().decode(parts[1]));
-    }catch(java.io.IOException | IllegalArgumentException malformed){throw invalid();}
+    JsonNode claims=JSON.readTree(Base64.getUrlDecoder().decode(parts[1]));
     require(claims!=null && claims.isObject() && !claims.has("source_id")
         && scope.equals(str(claims,"scope")) && tenant.equals(str(claims,"tenant_id"))
         && "SERVICE".equals(str(claims,"ouf_actor_type"))
         && client.equals(str(claims,claims.has("client_id")?"client_id":"azp"))
         && (!claims.has("azp") || client.equals(str(claims,"azp")))
-        && claims.path("exp").isIntegralNumber() && claims.path("exp").canConvertToLong()
-        && java.time.Instant.now().getEpochSecond()<claims.path("exp").longValue());
-    return token;
+        && claims.path("exp").isIntegralNumber() && claims.path("exp").canConvertToLong());
+    if(java.time.Instant.now().getEpochSecond()>=claims.path("exp").longValue())
+      throw unusable("ING_WORKLOAD_TOKEN_EXPIRED");
   }
   void verify(HttpResponse<?> response){
-    var chain=response.sslSession().orElseThrow().getLocalCertificates();
-    require(chain!=null && chain.length>0 && chain[0] instanceof X509Certificate);
+    // A certificate being replaced leaves the outcome unknown. The caller replays the same key.
     try{
+      var chain=response.sslSession().orElseThrow().getLocalCertificates();
+      require(chain!=null && chain.length>0 && chain[0] instanceof X509Certificate);
       var leaf=(X509Certificate)chain[0];
       leaf.checkValidity();
       require(certificateSha256.equals(digest(leaf.getEncoded())));
-    }catch(java.security.cert.CertificateException invalidCertificate){throw invalid();}
+    }catch(java.security.cert.CertificateException | IllegalArgumentException | NoSuchElementException mismatch){
+      throw unusable("ING_WORKLOAD_CERTIFICATE_MISMATCH");
+    }
   }
 }

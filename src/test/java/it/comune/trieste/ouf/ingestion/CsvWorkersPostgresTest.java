@@ -99,7 +99,7 @@ class CsvWorkersPostgresTest {
       JsonNode saved;
       int requests;
       Owners(){super(c,str(scope,"tenant"));}
-      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability){
+      @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability,String lotState){
         String ref=java.net.URLEncoder.encode(str(scope,"bundleRef"),java.nio.charset.StandardCharsets.UTF_8);
         String decision="/ingestion-decision?scopeHash="+h(scope).substring(7);
         String internal="/api/internal/v1/";
@@ -112,7 +112,7 @@ class CsvWorkersPostgresTest {
             runtime+str(scope,"sourceId")+"/active",READ,runtime+"resolve?bundleRef="+ref,READ);
         assertEquals(routes.get(path),capability);
         assertTrue(grant!=null);
-        return super.mappingDocument(path,credentials,capability);
+        return super.mappingDocument(path,credentials,capability,lotState);
       }
       @Override JsonNode lotHead(JsonNode s,String key,LotCredentials credentials){
         assertEquals(scope,s);assertEquals(partition,key);return base;

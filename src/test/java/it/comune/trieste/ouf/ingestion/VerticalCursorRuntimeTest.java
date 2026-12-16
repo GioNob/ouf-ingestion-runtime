@@ -1607,22 +1607,36 @@ class VerticalCursorRuntimeTest {
       .param("id",notice).query(String.class).single()).isEqualTo("owner-notice");
   }
 
-  @Test void v4ExpiredNoticeDeliveryBudgetStaysStoppedAcrossDispatchers(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void v4NoticeIsRetriedAfterADayOfFaultsAndAnOldStopRestarts(boolean oldStop){
     enableSchemaChange();observed="changed";poll();
     var notice=state().get("notice_id");
     db.sql("""
       update ouf_ingestion.api_schema_notice set started_at=clock_timestamp()-interval '25 hours',
-        retry_at=clock_timestamp(),attempts=2 where notice_id=:id
-      """).param("id",notice).update();
+        retry_at=clock_timestamp(),attempts=128,stopped=:old where notice_id=:id
+      """).param("id",notice).param("old",oldStop).update();
     var gateway=mock(ExecutionGatewayClient.class);
+    when(gateway.schemaNoticeV4(eq(source),anyMap()))
+        .thenThrow(RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",403,null,null)).thenReturn("owner-notice");
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
-    verifyNoInteractions(gateway);
-    assertThat(db.sql("select stopped,attempts from ouf_ingestion.api_schema_notice where notice_id=:id")
-      .param("id",notice).query().singleRow()).containsEntry("stopped",true).containsEntry("attempts",2);
+    verify(gateway,times(1)).schemaNoticeV4(eq(source),anyMap());
+    assertThat(db.sql("select stopped,retry_at<=clock_timestamp()+interval '900 seconds' as soon,attempts<128 as room from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query().singleRow()).containsEntry("stopped",false).containsEntry("soon",true).containsEntry("room",true);
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
-    assertThat(db.sql("select count(*) from ouf_ingestion.runtime_issue where source_id=:source and issue_code='ING_SCHEMA_NOTICE_DELIVERY_STOPPED'")
-      .param("source",source).query(Integer.class).single()).isOne();
+    if(!oldStop)assertThat(noticeIssue()).isEqualTo("OPEN");
+    db.sql("update ouf_ingestion.api_schema_notice set retry_at=clock_timestamp() where notice_id=:id").param("id",notice).update();
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    verify(gateway,times(2)).schemaNoticeV4(eq(source),anyMap());
+    assertThat(db.sql("select delivered_version=version from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query(Boolean.class).single()).isTrue();
+    if(!oldStop)assertThat(noticeIssue()).isEqualTo("RESOLVED");
+  }
+  private String noticeIssue(){
+    return db.sql("select status from ouf_ingestion.runtime_issue where source_id=:source and issue_code='ING_SCHEMA_NOTICE_DELIVERY_DELAYED'")
+      .param("source",source).query(String.class).single();
   }
 
   @Test void v4StopsWhenTheOwnerChangesNoticeIdentity(){

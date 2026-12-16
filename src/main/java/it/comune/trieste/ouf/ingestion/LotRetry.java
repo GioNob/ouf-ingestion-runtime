@@ -2,11 +2,26 @@ package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Duration;
+import java.util.List;
 
-/** Journal-only state. Call under the same lock as the claim or its fenced result. */
+/**
+ * Journal-only life cycle of one operation. Call under the same lock as the claim or its fenced result.
+ * READY -> RUNNING -> DONE | WAITING | CLOSED, WAITING -> READY when due, CLOSED is final.
+ * A budget spent without an answer never closes: it opens a new window and leaves an alert.
+ */
 final class LotRetry {
-  private static final String STREAK="consecutiveFailures";
+  enum State { READY, RUNNING, WAITING, CLOSED, DONE }
+  static final String EXHAUSTED="EXHAUSTED";
+  private static final String STREAK="consecutiveFailures",STOP="INTERVENTION_REQUIRED";
+  private static final long MAX_WAIT=900;
   private LotRetry(){}
+
+  static State state(ObjectNode job,long now){
+    if(job.has("receipt") || job.has("done"))return State.DONE;
+    if(job.has("stop"))return State.CLOSED;
+    if(job.path("due").asLong()>now)return job.has("token")?State.RUNNING:State.WAITING;
+    return job.path("notBefore").asLong()>now?State.WAITING:State.READY;
+  }
 
   // Before incrementing attempts (or renewing a session), preserve the old ladder.
   // Old command controls retained the token even while paused. Without a streak
@@ -15,13 +30,79 @@ final class LotRetry {
     if(!job.has(STREAK))job.put(STREAK,job.path("attempts").asInt());
   }
 
-  static void progress(ObjectNode job){
-    job.put(STREAK,0);
+  /** READY -> RUNNING. True when the previous window ended without an answer. */
+  static boolean claim(ObjectNode job,String token,long now,long lease){
+    initialize(job);
+    int attempts=job.path("attempts").asInt();
+    long start=job.path("start").asLong(now);
+    boolean spent=attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS)
+        || now-start>=job.path("seconds").asInt(RetryPolicy.SECONDS);
+    if(spent){
+      // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
+      int closed=Math.max(0,attempts-1);
+      job.put("cumulative",job.path("cumulative").asLong()+closed).put("alert",EXHAUSTED);
+      job.remove(List.of("maxAttempts","seconds"));
+      attempts-=closed;
+      start=now;
+    }
+    job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",now+lease);
+    return spent;
   }
 
-  static long failure(ObjectNode job,Duration after){
+  static void progress(ObjectNode job){
+    job.put(STREAK,0);
+    job.remove(List.of("reason","since","alert"));
+  }
+
+  /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
+  static void announced(ObjectNode job){
+    job.put(STREAK,0);
+    if(!LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue()))job.remove(List.of("reason","since"));
+  }
+
+  /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
+  static void pause(ObjectNode job,LotFailure failure,long now){
     int streak=Math.incrementExact(job.required(STREAK).intValue());
     job.put(STREAK,streak);
-    return RetryPolicy.delay(streak,0,after);
+    pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after());
+  }
+
+  static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after){
+    job.remove("token");
+    if(!job.has("since"))job.put("since",now);
+    job.put("reason",reason.name()).put("due",now+delay);
+    if(after!=null)job.put("notBefore",now+seconds(after));
+  }
+
+  static long delay(int streak,Duration after){
+    long delay=RetryPolicy.delay(streak,0,null);
+    // The random part must not push the last step beyond the maximum wait.
+    if(delay>MAX_WAIT)delay=2*MAX_WAIT-delay;
+    return after==null?delay:Math.max(delay,seconds(after));
+  }
+
+  static long seconds(Duration after){return Math.min(RetryPolicy.SECONDS,RetryPolicy.seconds(after));}
+
+  /** The stop stays readable to the previous version. The reason distinguishes a verdict of this one. */
+  static void close(ObjectNode job,LotFailure.Reason reason,long now){
+    job.remove("token");
+    job.put("stop",STOP).put("reason",reason.name()).put("since",now);
+  }
+
+  /** A person may grant a new session while the automatic attempts continue. */
+  static boolean spent(ObjectNode job){
+    return EXHAUSTED.equals(job.path("alert").textValue()) || EXHAUSTED.equals(job.path("stop").textValue());
+  }
+
+  static boolean stoppedByPredecessor(ObjectNode job){
+    return job.has("stop") && !job.has("reason") && !job.has("receipt") && !job.has("done");
+  }
+
+  /** The previous version also stopped for passing causes, without recording which. Ask once more. */
+  static boolean reopen(ObjectNode job,long now){
+    if(!stoppedByPredecessor(job))return false;
+    job.remove(List.of("stop","token","errorCode","errorLine"));
+    job.put("due",now);
+    return true;
   }
 }

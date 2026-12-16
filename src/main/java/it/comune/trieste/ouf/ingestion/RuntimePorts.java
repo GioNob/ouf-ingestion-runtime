@@ -65,6 +65,7 @@ public final class RuntimePorts {private RuntimePorts(){}
       super(safeCode);this.safeCode=safeCode;this.errorClass=errorClass;this.retryAfter=retryAfter;this.httpStatus=httpStatus;
       if(retryAfter!=null&&(retryAfter.isNegative()||retryAfter.isZero()))throw new IllegalArgumentException("ING_RETRY_AFTER_INVALID");
     }
+    int httpStatus(){return httpStatus;}
     public String safeCode(){return safeCode;}public AdapterSpi.ErrorClass errorClass(){return errorClass;}public Optional<Duration> retryAfter(){return Optional.ofNullable(retryAfter);}
   }
   // Keep owner HTTP 500 distinct from local validation errors, with no automatic retry.

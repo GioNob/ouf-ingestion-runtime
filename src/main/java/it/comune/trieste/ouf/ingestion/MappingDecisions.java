@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.*;
 import java.util.*;
 
@@ -12,8 +13,19 @@ final class MappingDecisions {
   static final class CsvDenial extends IllegalArgumentException {
     final String digest;
     CsvDenial(String digest){super("ING_CSV_OWNER_DENIED");this.digest=digest;}
+    // The marker tells the explicit refusal of an owner from a denial of the previous version,
+    // which also recorded here a service 403.
+    void record(ObjectNode s){s.put("revoked",true).put("denial",digest).put("refused",true);}
     void record(LotJournal journal,JsonNode scope){
-      journal.control(scope,s->{s.put("revoked",true).put("denial",digest);return null;});
+      journal.control(scope,s->{record(s);return null;});
+    }
+    static boolean reopen(ObjectNode s){
+      if(!s.has("revoked") || !s.has("denial") || s.has("refused"))return false;
+      s.remove(List.of("revoked","denial"));
+      return true;
+    }
+    static void reopen(LotJournal journal,JsonNode scope){
+      journal.control(scope,s->{reopen(s);return null;});
     }
   }
   interface Reader { JsonNode read(String owner,JsonNode scope); }
@@ -38,15 +50,25 @@ final class MappingDecisions {
   }
   static Reader gateway(PublicationGatewayClient gateway,java.util.function.Function<JsonNode,LotCredentials> credentials,
                         String onboardingPath,String authorizationPath){
+    return gateway(gateway,credentials,onboardingPath,authorizationPath,scope->Optional.empty());
+  }
+  static Reader gateway(PublicationGatewayClient gateway,java.util.function.Function<JsonNode,LotCredentials> credentials,
+                        String onboardingPath,String authorizationPath,
+                        java.util.function.Function<JsonNode,Optional<String>> notice){
     require("/api/internal/v1/onboarding/ingestion-decision".equals(onboardingPath)
         && "/api/internal/v1/authorization/ingestion-decision".equals(authorizationPath));
     return (owner,scope)->{
       boolean onboarding="ONBOARDING".equals(owner);
       String path=onboarding?onboardingPath:authorizationPath;
       String capability=onboarding?"ouf.onboarding.ingestion-decision.read":"ouf.authorization.ingestion-decision.read";
-      return gateway.mappingDocument(path+"?scopeHash="+h(scope).substring(7),credentials.apply(scope),capability);
+      // Only Onboarding shows the state of the lot. An older Onboarding ignores the optional header.
+      return gateway.mappingDocument(path+"?scopeHash="+h(scope).substring(7),credentials.apply(scope),capability,
+          onboarding?notice.apply(scope).orElse(null):null);
     };
   }
+
+  /** Repeats the state of a closed lot. The answer is not an authorization and is ignored. */
+  void announce(JsonNode scope){csvReader.read("ONBOARDING",scope);}
 
   void check(JsonNode grant){
     var scope=grant.required("scope");
@@ -55,18 +77,12 @@ final class MappingDecisions {
     var selected=csv?csvReader:reader;
     var answers=new LinkedHashMap<String,JsonNode>();
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
-      JsonNode answer;
-      try{answer=selected.read(owner,scope);}
-      catch(RuntimePorts.GatewayFailure failure){
-        if(csv && failure.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE
-            && failure.safeCode().endsWith("_403")){
-          throw new CsvDenial(h(arr().add(owner).add(hash).add(403)));
-        }
-        throw failure;
-      }
-      require(answer.isObject() && answer.size()==9 && owner.equals(str(answer,"producer"))
-          && "INGESTION_RUNTIME".equals(str(answer,"recipient")) && scope.equals(answer.required("scope"))
-          && answer.path("allowed").isBoolean());
+      // A 401 or 403 concerns the caller, not the mandate: only an explicit answer refuses it.
+      var answer=selected.read(owner,scope);
+      if(!(answer.isObject() && answer.size()==9 && owner.equals(answer.path("producer").textValue())
+          && "INGESTION_RUNTIME".equals(answer.path("recipient").textValue()) && scope.equals(answer.path("scope"))
+          && answer.path("allowed").isBoolean()))
+        throw new RuntimePorts.GatewayFailure("ING_DECISION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       long seq=LotFeed.position(answer.required("sequence"));
       long version=LotFeed.position(answer.required("version"));
       require(seq>0 && version>0);

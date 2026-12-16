@@ -191,12 +191,17 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       default -> throw LotJson.invalid();
     };
     LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
-    return LotJson.parse(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
+    return reply(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
         Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash)).body());
+  }
+  // A truncated or foreign reply does not prove a failure of the effect, nor invalid data of the lot.
+  private static JsonNode reply(byte[] body){
+    try{return LotJson.parse(body);}
+    catch(IllegalArgumentException malformed){throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);}
   }
   JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials credentials){
     String path=feedPath(lot,after);
-    return LotJson.parse(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
+    return reply(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
         credentials,LotRuntime.WRITE).body());
   }
   static String feedPath(JsonNode lot,String after){
@@ -206,7 +211,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   JsonNode lotConclusions(String id,LotCredentials credentials){
     LotJson.require(exchangeGateway!=null && credentials!=null && id.matches("api:[0-9a-f]{64}"));
-    return LotJson.parse(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
+    return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
         false,null,credentials,LotRuntime.WRITE).body());
   }
   byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String scope){
@@ -254,9 +259,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         "contentHash",digest,"idempotencyKey",key);
     LotJson.require("datalake.write".equals(scope));
     var headers=lotHeaders(LAKE_PATH,LotJson.JSON.valueToTree(body),key,null);
-    var receipt=LotJson.parse(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
+    var receipt=reply(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
         key,credentials,scope,headers).body());
-    LotSource.verifiedRaw(receipt,type,digest);
+    try{LotSource.verifiedRaw(receipt,type,digest);}
+    catch(IllegalArgumentException unusable){
+      String stored=receipt.path("contentHash").textValue();
+      if(stored!=null && !digest.equals(stored))throw failure("ING_LAKE_CONTENT_DIVERGED",AdapterSpi.ErrorClass.CONFIGURATION);
+      throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }
     return receipt;
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
@@ -386,7 +396,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(credentials!=null && e instanceof TimeoutException && (body==null || source || idempotencyKey!=null))
         throw new RuntimePorts.GatewayFailure("ING_LOT_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
             pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
-      if(credentials!=null && !transportFailure)throw LotJson.invalid();
+      if(credentials!=null && !transportFailure)throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       if(lake && !(e.getCause() instanceof IOException))
         throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       if(row && !transportFailure)

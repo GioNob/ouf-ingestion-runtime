@@ -1,0 +1,76 @@
+package it.comune.trieste.ouf.ingestion;
+
+import java.time.Duration;
+import java.util.Set;
+import java.util.function.Supplier;
+
+/**
+ * The only classification of a failure in lots, admissions and commands.
+ * A failure closes the work only when it proves a refusal or invalid data. Anything else waits.
+ */
+record LotFailure(Reason reason,Duration after) {
+  enum Reason {
+    TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
+    DATABASE(false), CONFIGURATION(false), INTERNAL(false),
+    REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true);
+    final boolean definitive;
+    Reason(boolean definitive){this.definitive=definitive;}
+  }
+  // The owner of the effect has compared the content, or the content itself cannot be sent.
+  private static final Set<String> INVALID_CONTENT=Set.of("ING_LAKE_CONTENT_DIVERGED","ING_LAKE_CONTENT_INVALID",
+      "ING_EXECUTION_REQUEST_TOO_LARGE","ING_SOURCE_REQUEST_INVALID","ING_SOURCE_REQUEST_REJECTED",
+      "ING_SOURCE_CURSOR_EXPIRED","ING_SOURCE_RESPONSE_TOO_LARGE");
+  // The registry changed while it was being read: the next reading decides.
+  private static final String CHANGING="ING_REFERENCE_BATCH_INCONSISTENT";
+
+  boolean definitive(){return reason.definitive;}
+
+  /** A null failure is an operation that outlived its lease. */
+  static LotFailure of(RuntimeException failure){
+    return switch(failure){
+      case null -> new LotFailure(Reason.PENDING,null);
+      case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);
+      case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->
+          new LotFailure(gateway(cause),wait.after);
+      case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after);
+      case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null));
+      case RuntimeException f when DatabaseFailure.classify(f)!=DatabaseFailure.Kind.OTHER ->
+          new LotFailure(Reason.DATABASE,null);
+      case AdapterSpi.AdapterException f -> new LotFailure(switch(f.errorClass()){
+        case DATA -> Reason.INVALID;
+        case AUTH_ROUTE -> Reason.ACCESS;
+        case TRANSIENT_SOURCE -> Reason.SERVICE;
+        case CONFIGURATION -> Reason.CONFIGURATION;
+        case PROGRAMMING -> Reason.INTERNAL;
+      },null);
+      case ValuePins.BindingFailure f when ValuePins.BindingFailure.UNRESOLVABLE.equals(f.itemCode) ->
+          new LotFailure(Reason.SERVICE,null);
+      case IllegalArgumentException f -> new LotFailure(CHANGING.equals(f.getMessage())?Reason.SERVICE:Reason.INVALID,null);
+      default -> new LotFailure(Reason.INTERNAL,null);
+    };
+  }
+
+  /** A failed check proves nothing about the mandate by itself: the recorded facts of the owners come first. */
+  static LotFailure of(RuntimeException failure,Supplier<Reason> closure){
+    var verdict=of(failure);
+    if(verdict.reason==Reason.REVOKED)return verdict;
+    try{
+      var closed=closure.get();
+      return closed==null?verdict:new LotFailure(closed,null);
+    }catch(RuntimeException unreadable){return verdict;}
+  }
+
+  private static Reason gateway(RuntimePorts.GatewayFailure f){
+    String code=f.safeCode();
+    if(f.errorClass()==AdapterSpi.ErrorClass.DATA || INVALID_CONTENT.contains(code))return Reason.INVALID;
+    // Only the execution routes carry the content of the lot. 409 is a recorded, different content on every route.
+    if(f.httpStatus()==409 || Set.of(400,413,422).contains(f.httpStatus()) && code.startsWith("ING_EXECUTION_"))
+      return Reason.INVALID;
+    if(f.httpStatus()==401 || code.contains("TOKEN"))return Reason.TOKEN;
+    if(f.httpStatus()==403)return Reason.ACCESS;
+    if(code.contains("TLS") || code.contains("CERTIFICATE"))return Reason.TLS;
+    if(f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE)return Reason.ACCESS;
+    if(f.httpStatus()>0 || f instanceof RuntimePorts.CsvOwnerFailure)return Reason.SERVICE;
+    return f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE?Reason.NETWORK:Reason.CONFIGURATION;
+  }
+}

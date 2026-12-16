@@ -21,7 +21,8 @@ class LotRetryTest {
   }
   private void delay(JsonNode job,int step,int seconds){
     long wait=job.required("due").asLong()-now();
-    assertTrue(wait>=seconds && wait<=seconds+seconds/5,"delay "+wait);
+    // The random part never exceeds the maximum wait of 15 minutes.
+    assertTrue(seconds==900?wait>=720 && wait<=900:wait>=seconds && wait<=seconds+seconds/5,"delay "+wait);
     assertEquals(step,job.required("consecutiveFailures").asInt());
   }
 
@@ -75,7 +76,7 @@ class LotRetryTest {
     assertEquals(initial.required("attempts").asInt()+7,checked.required("attempts").asInt());
   }
 
-  @Test void quietFeedSlowsDownAndLastsTheWholeDay(){
+  @Test void quietFeedSlowsDownAndContinuesAfterTheWholeDay(){
     var peer=new LotRecovery.Peer();
     peer.silent=true;
     var lot=LotVectors.fixture("esempi/esito").required("lot");
@@ -95,13 +96,16 @@ class LotRetryTest {
     }
     // A short fixed cadence would spend the 128 attempts in about eleven minutes.
     long start=journal().read(id).at("/jobs/feed/start").asLong();
-    for(int i=0;i<128 && !journal().read(id).at("/jobs/feed").has("stop");i++){
+    for(int i=0;i<160;i++){
       LotRecovery.drain(new LotRuntime(journal(),peer,clock,true,true),id);
       var job=journal().read(id).at("/jobs/feed");
-      if(!job.has("stop"))resume(job);
+      assertFalse(job.has("stop"));
+      resume(job);
     }
-    assertEquals("EXHAUSTED",journal().read(id).at("/jobs/feed/stop").asText());
-    assertTrue(now()-start>=RetryPolicy.SECONDS-1200);
+    assertTrue(now()-start>RetryPolicy.SECONDS);
+    assertEquals("EXHAUSTED",journal().read(id).at("/jobs/feed/alert").asText());
+    assertTrue(journal().read(id).at("/jobs/feed/attempts").asInt()<RetryPolicy.ATTEMPTS);
+    assertEquals(166,peer.lookups);
   }
 
   @Test void legacyPauseKeepsItsDueAndItsNextStep(){
@@ -130,7 +134,7 @@ class LotRetryTest {
       assertTrue(admission.apply(CsvAdmission.Event.FOUND));
       admission.apply(CsvAdmission.Event.READ,binding);
       if(i==3)admission.apply(CsvAdmission.Event.PUBLISHED,intent);
-      admission.failed(new LotRuntime.Transient(null));
+      admission.failed(new LotRuntime.Transient(null),()->null);
       var job=journal().control(key,ObjectNode::deepCopy);
       delay(job,i==3?1:i,i==2?15:5);
       assertEquals(i,job.required("attempts").asInt());
@@ -141,10 +145,10 @@ class LotRetryTest {
     clock=Clock.offset(clock,Duration.ofSeconds(91));
     var current=new CsvAdmission(journal(),scope,clock);
     assertTrue(current.apply(CsvAdmission.Event.FOUND));
-    stale.failed(new LotRuntime.Transient(null));
+    stale.failed(new LotRuntime.Transient(null),()->null);
     current.apply(CsvAdmission.Event.READ,binding);
     current.apply(CsvAdmission.Event.PUBLISHED,intent);
-    current.failed(new LotRuntime.Transient(null));
+    current.failed(new LotRuntime.Transient(null),()->null);
     delay(journal().control(key,ObjectNode::deepCopy),2,15);
   }
 
@@ -159,7 +163,7 @@ class LotRetryTest {
       admission.apply(CsvAdmission.Event.PUBLISHED,intent);
       admission.apply(CsvAdmission.Event.ACTIVE,obj().put("request","same"));
       admission.apply(CsvAdmission.Event.CONFIRMED);
-      admission.failed(new LotRuntime.Transient(null));
+      admission.failed(new LotRuntime.Transient(null),()->null);
       var job=journal().control(arr().add("csv-admission").add(scope),ObjectNode::deepCopy);
       delay(job,i,waits[i-1]);
       resume(job);

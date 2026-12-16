@@ -209,15 +209,17 @@ final class LotRecovery {
     var late=new LotRuntime(store,p,clock(25),true,true);
     late.activate(paused);
     drain(late,pausedId);
-    check("EXHAUSTED".equals(store.read(pausedId).at("/jobs/verify/stop").asText()));
+    // More than a day of outage leaves an alert, never a stop.
+    check("EXHAUSTED".equals(store.read(pausedId).at("/jobs/verify/alert").asText())
+        && !store.read(pausedId).at("/jobs/verify").has("stop"));
     rejects(()->late.activate(paused.deepCopy().put("ingestionRunId",UUID.randomUUID().toString())));
     var grant=new Renewal("human","verified outage","decision-1",1,60,0);
     rejects(()->late.renew(paused,"verify",grant,(l,o,g)->{throw invalid();}));
     late.renew(paused,"verify",grant,(l,o,g)->check(g.equals(grant)));
     rejects(()->late.renew(paused,"verify",grant,(l,o,g)->{}));
     drain(late,pausedId);
-    check("EXHAUSTED".equals(store.read(pausedId).at("/jobs/verify/stop").asText()));
-    check(store.read(pausedId).at("/jobs/verify/cumulative").asInt()==1);
+    check(!store.read(pausedId).at("/jobs/verify").has("stop"));
+    check(store.read(pausedId).at("/jobs/verify/cumulative").asInt()==2);
     check(store.read(pausedId).at("/sessions/0/grant/decisionRef").asText().equals("decision-1"));
     var revoked=lot.deepCopy().put("partitionKey","revoked");
     rt.activate(revoked);
