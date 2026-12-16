@@ -34,6 +34,33 @@ I registra prima la pagina autorizzata. CSV conserva una riga proiettata con i v
 
 I calcola l'esito alla chiusura e mantiene due consegne indipendenti. Il feed parte da 0. I verifica posizioni e identità, consulta separatamente le conclusioni dei conflitti e persiste prima la pagina, poi le decisioni, infine il cursore. Solo il prefisso contiguo con ACK e definitivi aggiorna il checkpoint di pagina `ouf.delta-position.v1` nel journal v2. Per il solo snapshot iniziale il job checkpoint riconcilia la ricevuta SQL e aggiorna la posizione nativa in transazione. Il profilo di retry usa RetryPolicy, massimo 128 tentativi e 24 ore inclusa la durata. Il fermo per esaurimento resta durevole. Il file di stato contiene RAW e identificativi protetti e non va pubblicato o registrato nei log.
 
+## Ritmo del worker
+
+Ogni passaggio serve una volta l'ammissione CSV, il lavoro periodico e i comandi.
+Poi il worker alterna le partizioni, con una nuova presa durevole e tutte le
+verifiche per ogni operazione. Una partizione senza lavoro pronto o appena
+sospesa esce dalla rotazione fino al prossimo passaggio. Il cursore di rotazione
+resta in memoria. I token, le scadenze e i progressi restano nel journal.
+
+Le proprietà sotto `ouf.ingestion.mapping-bundle` accettano valori positivi.
+`max-ticks-per-poll` vale 16, sufficienti per otto coppie CSV `prepare` e
+`recheck` a regime. `max-work-ms` vale 5000 e limita il tempo dedicato alle
+partizioni prima di tornare agli altri compiti anche se il Gateway è lento.
+Il limite è cooperativo e usa il tempo monotono. Un giro già avviato mantiene
+i propri timeout e può terminare oltre il limite. `poll-ms` resta la pausa
+fra passaggi. Il worker non attende la scadenza di un job dentro il ciclo.
+
+`attempts` continua a consumare il budget di ogni operazione. I guasti
+transitori e le sonde del feed senza progresso fanno crescere
+`consecutiveFailures`. Un nuovo risultato persistito
+azzera la serie. Ripetere le stesse letture, ruotare la sonda o ritrovare
+lo stesso intento CSV conserva la serie. Un journal precedente mantiene
+`due` e `notBefore`. Alla prima presa si usa il vecchio conteggio come stima
+prudente perché lo storico non distingue i guasti dai progressi.
+Con feed vuoto o conclusione ancora provvisoria l'attesa parte da 5 secondi e
+cresce finché nulla avanza, perché ogni sonda consuma un tentativo e una
+cadenza fissa esaurirebbe i 128 tentativi in pochi minuti.
+
 ## Prove storiche di ondata 2 e ritorno
 
 `MappingActivation` esercita il controllo preventivo e l'attivazione CSV e SCHEMA con Gateway simulato. Copre entrambe le rappresentazioni di `bundle`, alterazione di un byte, JSON con contenuto residuo, variazione del mapping e dell'UUID, replay dopo riavvio e comportamento del decoder v1. I dinieghi verificati lasciano invariato il file di controllo. La risoluzione remota dei pin è simulata.

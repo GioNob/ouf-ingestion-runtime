@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.slf4j.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,13 +45,25 @@ final class MappingWorker implements LotRuntime.Owner {
   private final Map<String,VerticalCursorRepository.Lease> leases=new HashMap<>();
   private final VerticalCursorRepository cursors;
   private final Clock clock;
+  private final int maxTicks;
+  private final long passNanos;
   @Autowired
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
-      @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
-    this(installation,gateway,cursors,vertical,Clock.systemUTC());
+      @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical,
+      @Value("${ouf.ingestion.mapping-bundle.max-ticks-per-poll:16}") int maxTicks,
+      @Value("${ouf.ingestion.mapping-bundle.max-work-ms:5000}") long maxWorkMs){
+    this(installation,gateway,cursors,vertical,Clock.systemUTC(),maxTicks,maxWorkMs);
   }
+  // Single-step entry point for callers that inspect each durable transition.
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       boolean vertical,Clock clock){
+    this(installation,gateway,cursors,vertical,clock,1,5000);
+  }
+  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
+      boolean vertical,Clock clock,int maxTicks,long maxWorkMs){
+    require(maxTicks>0 && maxWorkMs>0);
+    this.maxTicks=maxTicks;
+    passNanos=Math.multiplyExact(maxWorkMs,1_000_000L);
     this.clock=clock;
     this.cursors=cursors;
     this.installation=installation;this.gateway=gateway;
@@ -64,7 +77,10 @@ final class MappingWorker implements LotRuntime.Owner {
   }
 
   @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
-  void poll(){
+  void poll(){pollWithTimer(System::nanoTime);}
+
+  void pollWithTimer(LongSupplier nanos){
+    if(Thread.currentThread().isInterrupted())return;
     JsonNode failedAdmission=null;
     try{
       var selected=installation.nextCsv(csvAfter);
@@ -76,11 +92,13 @@ final class MappingWorker implements LotRuntime.Owner {
         failedAdmission=null;
       }
     }catch(RuntimeException refused){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
+    if(Thread.currentThread().isInterrupted())return;
     try{
       var sources=installation.periodicSources();
       if(!sources.isEmpty())periodic(sources.get(Math.floorMod(sourceIndex++,sources.size())));
     }
     catch(RuntimeException denied){LOG.warn("ING_PERIODIC_SLOT_UNAVAILABLE");}
+    if(Thread.currentThread().isInterrupted())return;
     // Only the legacy lane consumes commands from a directory scan.
     try{
       var commands=installation.authority.commands();
@@ -102,10 +120,19 @@ final class MappingWorker implements LotRuntime.Owner {
         }
       }
     }catch(IOException|RuntimeException refused){LOG.warn("ING_LOT_COMMAND_UNAVAILABLE");}
+    // Run discovery, periodic work and commands once per pass. Rotate after
+    // every claim, including the last one before a time or tick boundary.
+    long started=nanos.getAsLong();
     try{
       var ids=journal.partitions();
-      for(int i=0;i<ids.size();i++){
-        var id=ids.get(Math.floorMod(next++,ids.size()));
+      var ready=new ArrayDeque<Integer>();
+      for(int i=0;i<ids.size();i++)ready.addLast((next+i)%ids.size());
+      int ticks=0;
+      while(!ready.isEmpty() && ticks<maxTicks && !Thread.currentThread().isInterrupted()
+          && nanos.getAsLong()-started<passNanos){
+        int index=ready.removeFirst();
+        next=(index+1)%ids.size();
+        var id=ids.get(index);
         try{
           var state=journal.read(id);
           // A late worker must not advance its successor's job in this poll.
@@ -118,7 +145,10 @@ final class MappingWorker implements LotRuntime.Owner {
                 && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));
           }
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
-          if(runtime.tick(id))return;
+          if(Thread.currentThread().isInterrupted() || nanos.getAsLong()-started>=passNanos)return;
+          var result=runtime.step(id);
+          if(result!=LotRuntime.Tick.IDLE)ticks++;
+          if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
         }
         catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
       }
@@ -331,6 +361,7 @@ final class MappingWorker implements LotRuntime.Owner {
         s.put("stop","EXHAUSTED");
         return false;
       }
+      LotRetry.initialize(s);
       s.put("start",start).put("attempts",attempts+1).put("token",token).put("due",Math.min(start+RetryPolicy.SECONDS,now+90));
       return true;
     });
@@ -348,6 +379,7 @@ final class MappingWorker implements LotRuntime.Owner {
       journal.control(key,s->{
         if(token.equals(s.path("token").asText())){
           if(request.has("dueAt"))checkDeadline(s);
+          LotRetry.progress(s);
           s.put("done",h(request)).remove("reconciling");
         }
         return null;
@@ -360,8 +392,7 @@ final class MappingWorker implements LotRuntime.Owner {
         if(failure instanceof LotRuntime.Transient || ambiguous){
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
-          long delay=RetryPolicy.delay(s.path("attempts").asInt(),0,
-              failure instanceof LotRuntime.Transient retry?retry.after:null);
+          long delay=LotRetry.failure(s,failure instanceof LotRuntime.Transient retry?retry.after:null);
           if(delay>=s.path("start").asLong()+RetryPolicy.SECONDS-at || s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS)
             s.put("stop","EXHAUSTED");
           else s.put("due",at+delay);
