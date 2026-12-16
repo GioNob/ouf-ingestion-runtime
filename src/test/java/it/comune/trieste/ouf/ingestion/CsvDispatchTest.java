@@ -51,6 +51,8 @@ class CsvDispatchTest {
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
+  private int routeStatus=403;
+  private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
   private boolean localKeyEnabled;
 
@@ -141,8 +143,8 @@ class CsvDispatchTest {
         sends.incrementAndGet();
         var response=mock(HttpResponse.class);
         when(response.sslSession()).thenReturn(Optional.of(session));
-        when(response.statusCode()).thenReturn(403);
-        when(response.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+        when(response.statusCode()).thenReturn(routeStatus);
+        when(response.headers()).thenReturn(routeHeaders);
         return CompletableFuture.completedFuture(response);
       }
       if(lifecycle!=null)return lifecycle.receive(request);
@@ -742,7 +744,7 @@ class CsvDispatchTest {
     final Map<String,Integer> attempts=new HashMap<>();
     final Set<String> afterPromotion=new HashSet<>();
     JsonNode outcome,promoted;
-    boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight;
+    boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
     int reads,handoffs,promotions;
     String veto,expectedReceipt;
 
@@ -792,7 +794,8 @@ class CsvDispatchTest {
           promotions++;
         }
         ack.put("durable",true);
-        expectedReceipt="/jobs/item-"+(handoffs-1)+"/receipt";
+        int index=waitForList?doc.at("/payload/lotOccurrence/ordinal").asInt():handoffs-1;
+        expectedReceipt="/jobs/item-"+index+"/receipt";
       }else{
         assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
         assertEquals(0,handoffs);
@@ -809,8 +812,10 @@ class CsvDispatchTest {
       }
       var response=(HttpResponse<byte[]>)mock(HttpResponse.class);
       when(response.sslSession()).thenReturn(Optional.of(session));
-      when(response.statusCode()).thenReturn(raw || item?201:200);
-      when(response.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+      boolean pending=waitForList && item && promoted==null;
+      if(pending)expectedReceipt=null;
+      when(response.statusCode()).thenReturn(pending?202:raw || item?201:200);
+      when(response.headers()).thenReturn(pending?routeHeaders:GatewayPacing.NO_HEADERS);
       when(response.body()).thenReturn(canonical(ack));
       if(revokeInFlight && route.equals(LotRuntime.UDP)){
         return new CompletableFuture<>(){
@@ -827,6 +832,96 @@ class CsvDispatchTest {
   @ParameterizedTest @ValueSource(booleans={false,true})
   void outcomeBeforeHandoffsAndPromotionSurviveEveryRestart(boolean lostReplies){
     runThroughPromotion(lostReplies);
+  }
+
+  private void readyForRows(){
+    lifecycle=new Lifecycle();
+    lifecycle.waitForList=true;
+    worker(0).poll();
+    for(int i=0;i<16 && !lifecycle.state().at("/jobs/onboarding").has("receipt");i++)worker(0).poll();
+    assertEquals("onboarding",lifecycle.state().at("/jobs/recheck/after").asText());
+    worker(0).poll();
+  }
+
+  @Test void pendingRowContinuesInTheSamePassAndFirstReceiptWakesIt(){
+    readyForRows();
+    routeHeaders=HttpHeaders.of(Map.of("X-RateLimit-Remaining",List.of("100"),
+        "X-RateLimit-Reset",List.of("60")),(k,v)->true);
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    var state=lifecycle.state();
+    assertEquals(2,lifecycle.handoffs);
+    assertEquals("ANNOUNCED",state.at("/jobs/item-0/delivery").asText());
+    assertEquals("RECEIVED",state.at("/jobs/item-1/delivery").asText());
+    assertEquals("item-1",state.at("/jobs/recheck/after").asText());
+    assertEquals(0,state.path("prefix").asInt());
+    assertEquals(now.getEpochSecond(),state.at("/jobs/item-0/due").asLong());
+    for(int i=0;i<3;i++)worker(0).poll();
+    assertTrue(lifecycle.state().path("finished").asBoolean());
+    assertEquals(6,lifecycle.effects.size());
+    assertEquals(2,lifecycle.state().at("/jobs/item-0/attempts").asInt());
+  }
+
+  @ParameterizedTest @ValueSource(ints={408,429,503})
+  void rowFailureYieldsAndDoesNotBlockAnotherRow(int status){
+    readyForRows();
+    deniedRoute=LotRuntime.HANDOFF;
+    routeStatus=status;
+    routeHeaders=HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true);
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    var state=lifecycle.state();
+    assertEquals(1,sends.get());
+    assertEquals("PENDING",state.at("/jobs/item-0/delivery").asText());
+    assertEquals(1,state.at("/jobs/item-0/consecutiveFailures").asInt());
+    assertTrue(state.at("/jobs/item-0/notBefore").asLong()>=now.getEpochSecond()+180);
+    deniedRoute=null;
+    worker(1).poll();
+    assertEquals("ANNOUNCED",lifecycle.state().at("/jobs/item-1/delivery").asText());
+  }
+
+  @Test void verticalAndOutcome202StillPause(){
+    routeStatus=202;
+    var doc=obj();
+    String key="api:"+"a".repeat(64);
+    doc.putObject("item").put("handoffId",key);
+    doc.putObject("payload").put("handoffId",key).putObject("apiObservation");
+    deniedRoute=LotRuntime.HANDOFF;
+    assertThrows(LotRuntime.Transient.class,()->worker(0).send(LotRuntime.HANDOFF,doc,key,null,LotRuntime.Dispatch.DIRECT));
+    readyForRows();
+    var outcome=lifecycle.state().required("outcome");
+    for(String route:List.of(LotRuntime.UDP,LotRuntime.ONBOARDING)){
+      deniedRoute=route;
+      assertThrows(LotRuntime.Transient.class,()->worker(0).send(route,outcome,str(outcome,"outcomeHash"),null,Runnable::run));
+    }
+  }
+
+  @Test void pendingRowHonoursBothServerWaitAndExhaustedQuota(){
+    readyForRows();
+    deniedRoute=LotRuntime.HANDOFF;
+    routeStatus=202;
+    routeHeaders=HttpHeaders.of(Map.of("Retry-After",List.of("45"),
+        "RateLimit-Remaining",List.of("0"),"RateLimit-Reset",List.of("180")),(k,v)->true);
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    var state=lifecycle.state();
+    assertEquals("ANNOUNCED",state.at("/jobs/item-0/delivery").asText());
+    assertTrue(state.at("/jobs/item-0/notBefore").asLong()>=now.getEpochSecond()+45);
+    assertEquals(1,sends.get());
+    assertEquals("PENDING",state.at("/jobs/item-1/delivery").asText());
+    assertTrue(state.at("/jobs/item-1/notBefore").asLong()>now.getEpochSecond()+90);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void restartDuringAnnouncementPreservesPriorityAndRevocation(boolean revoke){
+    readyForRows();
+    worker(0).poll();
+    var state=lifecycle.state();
+    assertEquals("ANNOUNCED",state.at("/jobs/item-0/delivery").asText());
+    assertFalse(state.at("/jobs/item-0").has("receipt"));
+    if(revoke)worker(1).revoke(state.required("lot"));
+    worker(60).poll();
+    assertEquals(revoke?1:2,lifecycle.handoffs);
+    for(int i=0;i<4;i++)worker(61).poll();
+    assertEquals(!revoke,lifecycle.state().path("finished").asBoolean());
+    assertEquals(revoke?5:7,lifecycle.attempts.values().stream().mapToInt(Integer::intValue).sum());
   }
 
   private void runThroughPromotion(boolean lostReplies){

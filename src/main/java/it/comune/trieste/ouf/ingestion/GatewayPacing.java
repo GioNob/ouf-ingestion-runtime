@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 final class GatewayPacing {
   final int batchBytes, batchItems;
   final Duration fallbackTtl;
-  final Lane lake, handoff, rowHandoff, references;
+  final Lane lake, handoff, rowHandoff, csvHandoff, references;
   private final long capNanos, otherInterval;
   static final HttpHeaders NO_HEADERS = HttpHeaders.of(java.util.Map.of(), (k,v) -> true);
 
@@ -31,6 +31,7 @@ final class GatewayPacing {
     int handoffsPerMinute = positive(properties, "handoff-per-minute", 60);
     handoff = new Lane(handoffsPerMinute);
     rowHandoff = new Lane(handoffsPerMinute);
+    csvHandoff = new Lane(handoffsPerMinute);
     references = new Lane(positive(properties, "references-per-minute", 60));
   }
   private static int positive(Function<String,String> properties, String name, int developmentDefault) {
@@ -46,6 +47,18 @@ final class GatewayPacing {
     Duration wait = RetryPolicy.serverWait(headers, Instant.now(), lane == null ? otherInterval : lane.interval, capNanos);
     if (lane != null) lane.postpone(System.nanoTime(), wait.toNanos());
     return wait;
+  }
+
+  // Remaining capacity paces the lane but does not forbid replay after the first receipt.
+  // Without a server wait, the local announcement ladder alone determines the next probe.
+  Duration announcementWait(HttpHeaders headers) {
+    if (headers.firstValue("Retry-After").isPresent()) return retryDelay(null, headers);
+    for (String prefix : new String[]{"X-RateLimit-", "RateLimit-"}) {
+      if (headers.firstValue(prefix + "Reset").isEmpty()) continue;
+      BigDecimal remaining = RetryPolicy.decimal(headers, prefix + "Remaining");
+      if (remaining == null || remaining.signum() == 0) return retryDelay(null, headers);
+    }
+    return null;
   }
 
   final class Lane {

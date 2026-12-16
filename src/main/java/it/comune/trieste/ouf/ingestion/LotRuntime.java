@@ -47,6 +47,11 @@ final class LotRuntime {
     final Duration after;
     Transient(Duration after){super("ING_LOT_TRANSIENT");this.after=after;}
   }
+  // A verified CSV handoff 202 has no receipt body. Keep it out of the gateway failure path.
+  static final class Announced extends RuntimeException {
+    final Duration after;
+    Announced(Duration after){super(null,null,false,false);this.after=after;}
+  }
   private final LotJournal store;
   private final Owner owner;
   private final Clock clock;
@@ -162,8 +167,9 @@ final class LotRuntime {
     else {
       for(String name:List.of("verify","read","prepare","measure","udp","onboarding","feed","checkpoint"))if(jobs.has(name))order.add(name);
       // CSV items exist from RAW preparation, even while measurement or delivery is paused.
-      if(!s.has("csvGrantHash") || s.has("outcome") && outcomeDelivered(jobs))
+      if(!s.has("csvGrantHash"))
         jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
+      else if(s.has("outcome") && outcomeDelivered(jobs))CsvDelivery.order(s,order,now);
     }
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
@@ -191,6 +197,7 @@ final class LotRuntime {
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   private interface Receipt extends Commit {}
+  private interface Announcement extends Commit {}
   enum Tick { IDLE, YIELD, CONTINUE }
   boolean tick(String id){return step(id)!=Tick.IDLE;}
   Tick step(String id){return tick(id,null,null);}
@@ -241,7 +248,8 @@ final class LotRuntime {
         };
       }else{
         result=perform(c);
-        if(!(result instanceof Receipt && state.has("csvGrantHash"))){
+        // A 202 used to exit directly from send. It adds neither a READ nor a receipt recheck.
+        if(!(result instanceof Announcement) && !(result instanceof Receipt && state.has("csvGrantHash"))){
           if(now()>=c.tokenExpiry)throw new Transient(null);
           owner.authorize(state.required("lot"),READ);
         }
@@ -310,8 +318,11 @@ final class LotRuntime {
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
     Duration after=failure instanceof Transient retry?retry.after:null;
-    int attempts=job.path("attempts").asInt();
     long delay=LotRetry.failure(job,after);
+    schedule(c,job,at,delay,after);
+  }
+  private static void schedule(Claim c,ObjectNode job,long at,long delay,Duration after){
+    int attempts=job.path("attempts").asInt();
     if(after!=null)job.put("notBefore",at+Math.min(Long.MAX_VALUE-at,RetryPolicy.seconds(after)));
     if(attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS) || delay>=c.deadline-at)
       job.put("stop","EXHAUSTED");
@@ -462,11 +473,26 @@ final class LotRuntime {
               && fileHash.equals(str(proof,"fileHash")) && proof.equals(s.required("fileProof"))
               && ("handoff:"+technical.substring(7)).equals(str(item,"key")));
         }
-        var ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
+        JsonNode ack;
+        try{
+          ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
+        }catch(Announced pending){
+          require(s.has("csvGrantHash") && fileHash!=null);
+          return (Announcement)(state,job)->{
+            CsvDelivery.ANNOUNCED.save(job);
+            LotRetry.progress(job);
+            int streak=Math.incrementExact(job.path("announcements").asInt());
+            job.put("announcements",streak);
+            schedule(c,job,now(),RetryPolicy.delay(streak,0,pending.after),pending.after);
+          };
+        }
         require(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue());
         String receipt=str(ack,"receiptRef");
         long acknowledged=clock.millis();
-        return (Receipt)(state,job)->job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
+        return (Receipt)(state,job)->{
+          job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
+          if(state.has("csvGrantHash"))CsvDelivery.received(state.withObject("/jobs"),job,now());
+        };
       }
     }
   }
@@ -576,9 +602,11 @@ final class LotRuntime {
     return (Receipt)(state,current)->{
       var jobs=state.withObject("/jobs");
       var handoffs=state.withArray("handoffs");
-      jobs.putObject("item-"+handoffs.size()).put("queuedMs",clock.millis()).put("key",entry.idempotencyKey())
-          .put("occurrenceRef",entry.occurrenceRef()).set("rawReceipt",n.rawReceipt());
-      if(plan.csv)jobs.withObject("/item-"+handoffs.size()).put("fileHash",str(page.at("/position/fileProof"),"fileHash"));
+      var item=jobs.putObject("item-"+handoffs.size()).put("queuedMs",clock.millis()).put("key",entry.idempotencyKey())
+          .put("occurrenceRef",entry.occurrenceRef());
+      item.set("rawReceipt",n.rawReceipt());
+      if(plan.csv)item.put("fileHash",str(page.at("/position/fileProof"),"fileHash"));
+      if(state.has("csvGrantHash"))CsvDelivery.PENDING.save(item);
       row.withArray("items").add(handoffs.size());
       state.withArray("rows").set(ordinal,row);
       handoffs.add(entry.message());
