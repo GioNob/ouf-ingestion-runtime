@@ -114,14 +114,16 @@ class MappingWorkerPacingTest {
     verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
   }
 
-  @Test void readyPartitionIsServedEvenWhenAnIdleOneConsumesThePass()throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs={7_000_000L,11_000_000L})
+  void readyPartitionIsServedEvenWhenAnIdleOneConsumesThePass(long slow)throws Exception{
     var store=spy(new LotJournal(dir,2000000));
     var worker=twoPartitions(store,16,10);
     var ids=store.partitions();
     store.update(ids.getFirst(),s->s.put("finished",true));
     var elapsed=new AtomicLong();
     doAnswer(call->{
-      elapsed.addAndGet(ids.getFirst().equals(call.getArgument(0))?7_000_000L:4_000_000L);
+      elapsed.addAndGet(ids.getFirst().equals(call.getArgument(0))?slow:4_000_000L);
       return call.callRealMethod();
     }).when(store).read(anyString());
     worker.pollWithTimer(elapsed::get);

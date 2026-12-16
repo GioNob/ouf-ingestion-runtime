@@ -128,11 +128,15 @@ final class MappingWorker implements LotRuntime.Owner {
       var ready=new ArrayDeque<Integer>();
       for(int i=0;i<ids.size();i++)ready.addLast((next+i)%ids.size());
       int ticks=0;
+      boolean opening=true;
       while(!ready.isEmpty() && ticks<maxTicks && !Thread.currentThread().isInterrupted()
           && nanos.getAsLong()-started<passNanos){
         int index=ready.removeFirst();
         next=(index+1)%ids.size();
         var id=ids.get(index);
+        // The first partition is always served: a slow one cannot reopen every pass unserved.
+        boolean guaranteed=opening;
+        opening=false;
         try{
           var state=journal.read(id);
           // A late worker must not advance its successor's job in this poll.
@@ -145,7 +149,7 @@ final class MappingWorker implements LotRuntime.Owner {
                 && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));
           }
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
-          if(Thread.currentThread().isInterrupted() || nanos.getAsLong()-started>=passNanos){
+          if(Thread.currentThread().isInterrupted() || !guaranteed && nanos.getAsLong()-started>=passNanos){
             next=index; // Selected but not served: it opens the next pass.
             return;
           }
