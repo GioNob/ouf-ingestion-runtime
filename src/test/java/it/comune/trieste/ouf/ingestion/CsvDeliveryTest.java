@@ -19,7 +19,7 @@ class CsvDeliveryTest {
   private final List<Integer> sends=new ArrayList<>();
   private final Map<Integer,String> keys=new HashMap<>();
   private final Map<Integer,JsonNode> documents=new HashMap<>();
-  private long millis;
+  private long millis,elapsed=1600;
   private int count,lose=-1;
   private boolean unavailable,waiting;
   private Duration after;
@@ -74,7 +74,7 @@ class CsvDeliveryTest {
       call.<LotRuntime.Dispatch>getArgument(4).start(()->sends.add(i));
       assertEquals(key,keys.computeIfAbsent(i,k->key));
       assertEquals(message,documents.computeIfAbsent(i,k->message.deepCopy()));
-      millis+=1600;
+      millis+=elapsed;
       if(unavailable)throw new LotRuntime.Transient(Duration.ofSeconds(180));
       boolean duplicate=!seen.add(i);
       if(lose==i){seen.remove(i);lose=-1;}
@@ -219,6 +219,30 @@ class CsvDeliveryTest {
     assertEquals(128,item(0).path("attempts").asInt());
     assertEquals(IDLE,runtime.step(id));
     assertEquals(3,sends.size());
+  }
+
+  @Test void lastProbeFitsTheRemainingTimeAndAReceiptStillReleasesTheRow(){
+    stage(2);
+    millis=86_400_000-520_000;
+    item(0).put("delivery","ANNOUNCED").put("attempts",9).put("announcements",9).put("start",0).put("due",1);
+    item(1).put("delivery","ANNOUNCED").put("attempts",1).put("announcements",1).put("start",0).put("due",86_400-480);
+    assertEquals(CONTINUE,runtime.step(id));
+    assertFalse(item(0).has("stop"));
+    assertTrue(item(0).path("due").asLong()<86_400);
+    seen.add(1);
+    millis=(86_400-480)*1000L;
+    finish();
+  }
+
+  @Test void late202KeepsTheServerWait(){
+    stage(1);
+    waiting=true;
+    after=Duration.ofSeconds(180);
+    elapsed=3600_000;
+    runtime.step(id);
+    assertEquals("ANNOUNCED",item(0).path("delivery").asText());
+    assertEquals(3600+180,item(0).path("notBefore").asLong());
+    assertTrue(item(0).path("due").asLong()>=3600+180);
   }
 
   @Test void elapsedDayStopsAnAnnouncedRow(){

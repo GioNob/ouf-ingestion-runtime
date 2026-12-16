@@ -288,7 +288,8 @@ final class LotRuntime {
       }
       job.remove("token");
       // Only a live claim may publish. A late reply can still require reconciliation.
-      boolean paused=failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong();
+      // An announcement only schedules the next probe: late or not, keep the wait asked by the server.
+      boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
       if(paused){
         pause(c,job,failure,at);
         if(invalidJournal && "INTERVENTION_REQUIRED".equals(job.path("stop").asText()))
@@ -483,7 +484,10 @@ final class LotRuntime {
             LotRetry.progress(job);
             int streak=Math.incrementExact(job.path("announcements").asInt());
             job.put("announcements",streak);
-            schedule(c,job,now(),RetryPolicy.delay(streak,0,pending.after),pending.after);
+            long at=now(), delay=RetryPolicy.delay(streak,0,pending.after), left=c.deadline-at;
+            // Waiting is the protocol here: bring the last probe inside the remaining time instead of giving up early.
+            if(pending.after==null && left>1)delay=Math.min(delay,left-1);
+            schedule(c,job,at,delay,pending.after);
           };
         }
         require(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue());

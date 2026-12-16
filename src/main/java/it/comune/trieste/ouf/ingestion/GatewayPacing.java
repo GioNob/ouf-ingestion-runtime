@@ -15,7 +15,7 @@ import org.springframework.stereotype.Component;
 final class GatewayPacing {
   final int batchBytes, batchItems;
   final Duration fallbackTtl;
-  final Lane lake, handoff, rowHandoff, csvHandoff, references;
+  final Lane lake, handoff, rowHandoff, references;
   private final long capNanos, otherInterval;
   static final HttpHeaders NO_HEADERS = HttpHeaders.of(java.util.Map.of(), (k,v) -> true);
 
@@ -31,7 +31,6 @@ final class GatewayPacing {
     int handoffsPerMinute = positive(properties, "handoff-per-minute", 60);
     handoff = new Lane(handoffsPerMinute);
     rowHandoff = new Lane(handoffsPerMinute);
-    csvHandoff = new Lane(handoffsPerMinute);
     references = new Lane(positive(properties, "references-per-minute", 60));
   }
   private static int positive(Function<String,String> properties, String name, int developmentDefault) {
