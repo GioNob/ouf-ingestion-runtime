@@ -234,6 +234,22 @@ class CsvDeliveryTest {
     finish();
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(longs={0,45,400})
+  void lastProbeRunsBeforeTheDeadlineAndKeepsTheServerFloor(long server){
+    stage(1);
+    waiting=true;
+    if(server>0)after=Duration.ofSeconds(server);
+    millis=86_400_000-520_000;
+    item(0).put("delivery","ANNOUNCED").put("attempts",9).put("announcements",9).put("start",0).put("due",1);
+    assertEquals(CONTINUE,runtime.step(id));
+    long due=item(0).path("due").asLong();
+    assertTrue(due>=millis/1000+server && due<=86_400-60,"due="+due);
+    waiting=false;
+    millis=due*1000+1050; // worker cadence
+    finish();
+  }
+
   @Test void late202KeepsTheServerWait(){
     stage(1);
     waiting=true;

@@ -485,8 +485,10 @@ final class LotRuntime {
             int streak=Math.incrementExact(job.path("announcements").asInt());
             job.put("announcements",streak);
             long at=now(), delay=RetryPolicy.delay(streak,0,pending.after), left=c.deadline-at;
-            // Waiting is the protocol here: bring the last probe inside the remaining time instead of giving up early.
-            if(pending.after==null && left>1)delay=Math.min(delay,left-1);
+            // Waiting is the protocol here: bring the last probe forward, with a minute left to run it,
+            // instead of giving up early. Never before the wait asked by the server.
+            long floor=Math.max(5,pending.after==null?0:RetryPolicy.seconds(pending.after));
+            if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
             schedule(c,job,at,delay,pending.after);
           };
         }
