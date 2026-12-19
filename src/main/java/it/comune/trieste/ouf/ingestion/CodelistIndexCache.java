@@ -19,6 +19,8 @@ final class CodelistIndexCache {
   private final Map<Key,JsonNode> receipts=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Key,JsonNode> entry){return size()>64;}
   });
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private CodelistSemanticClient semantic;
   private final JdbcTemplate db;
   final boolean enabled;
   @Value("${ouf.ingestion.activation.tenant-id:}") String tenant;
@@ -75,7 +77,9 @@ final class CodelistIndexCache {
       require(counts.path("total").longValue()==counts.path("matched").longValue()+counts.path("unmatched").longValue()
           +counts.path("missing").asLong() && counts.path("ambiguous").longValue()<=counts.path("unmatched").longValue());
     }
-    var index=artifact(key,str(rule.required("vocabulary"),"indexHash"));
+    var vocabulary=rule.required("vocabulary");
+    var index=semantic==null ? artifact(key,str(vocabulary,"indexHash"))
+        : semantic.read(tenant,source,vocabulary);
     var match=rule.required("match");
     var resolver=new CodelistResolver(published,pin,index,
         match.has("localMapHash")?artifact(key,str(match,"localMapHash")):null);

@@ -32,9 +32,13 @@ final class ConfiguredValueMapping {
       var rule=resolver.rule;
       var property=LotJson.str(rule,"propertyIri");
       boolean changed=source.containsKey(name);
+      boolean incomplete=false;
       for(String pointer:List.of("/match/descriptionField","/validity/field")){
         var dep=rule.at(pointer);
-        if(!dep.isMissingNode())changed|=source.containsKey(sourceName(dep.asText()));
+        if(dep.isMissingNode())continue;
+        boolean present=source.containsKey(sourceName(dep.asText()));
+        changed|=present;
+        incomplete|=!present;
       }
       if(!changed && partial)return;
       if(!source.containsKey(name))throw new LotRuntime.Transient(null);
@@ -43,6 +47,8 @@ final class ConfiguredValueMapping {
         if(partial)mapped.put(property,null);
         return;
       }
+      // Unknown codes can short-circuit lookup before the resolver reads the context.
+      if(incomplete)throw new LotRuntime.Transient(null);
       var proof=resolver.resolve(LotJson.JSON.valueToTree(original),observed,k->{
         String field=sourceName(k);
         if(!source.containsKey(field))throw new LotRuntime.Transient(null);

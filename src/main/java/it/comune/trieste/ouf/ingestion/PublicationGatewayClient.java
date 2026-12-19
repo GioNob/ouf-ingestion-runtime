@@ -174,7 +174,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   if(!source.equals(result.sourceId())||!reference.equals(result.bundleId()+":"+result.bundleVersion()+":"+result.checksum()))throw new IllegalArgumentException("ING_HISTORICAL_REFERENCE_MISMATCH");
   verifyReferences(result,Resolution.HISTORICAL);return result;
  }
- @Autowired private CodelistIndexCache codelists;
+ @Autowired(required=false) private CodelistIndexCache codelists;
  @org.springframework.beans.factory.annotation.Autowired private org.springframework.beans.factory.ObjectProvider<VerticalPollWorker> vertical;
  @Override public void preflight(ExecutionBundle bundle){
   if("PULL".equals(bundle.acquisitionMode()) && bundle.configuration().get("extractionProfile") instanceof Map<?,?> extraction

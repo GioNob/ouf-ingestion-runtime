@@ -14,7 +14,7 @@ public final class CanonicalRecordPipeline {
   private static final Logger LOG=LoggerFactory.getLogger(CanonicalRecordPipeline.class);
   private static final String ENVELOPE="/contracts/rc3/canonical-data-envelope-v1.json",LINEAGE="/contracts/rc3/lineage-record-v1.json",HANDOFF="/contracts/rc3/handoff-payload-v1.json";
   private final ObjectMapper json;private final FrozenContractValidator contracts;private final DurablePipelineRepository durable;private final QuarantineService quarantine;private final RuntimePorts.DataLakePort lake;private final Clock clock;
-  @org.springframework.beans.factory.annotation.Autowired private CodelistIndexCache codelists;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) private CodelistIndexCache codelists;
   private static Map<String,Object> proofs(Command c,Config cfg,RecordMetadata metadata,String observed,Map<String,Object> mapped){
     if(!cfg.mapping().controlled() || metadata.operation()!=Operation.UPSERT)return null;
     var result=cfg.mapping().resolve(c.record().payload(),observed,mapped,cfg.changeProfile().mode()!=ChangeMode.FULL_SNAPSHOT);

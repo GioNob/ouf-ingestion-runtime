@@ -39,7 +39,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
   boolean csvLocalKeyEnabled;
-  @Autowired CodelistIndexCache codelists;
+  @Autowired(required=false) CodelistIndexCache codelists;
 
   @Autowired
   void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,

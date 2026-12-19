@@ -19,6 +19,20 @@ class CodelistResolverTest {
   static CodelistResolver resolver(JsonNode v){
     return new CodelistResolver(v.required("published"),v.required("descriptor"),v.required("index"),v.get("localMap"));
   }
+  @Test void semanticPagesAreBoundToThePublishedIndex()throws Exception{
+    var vector=vector(6);
+    var index=vector.required("index");
+    var pin=vector.at("/published/rule/vocabulary");
+    var manifest=without(index,"concepts").put("indexHash",h(index)).put("order","IRI_UTF16");
+    var pages=manifest.putArray("pages");
+    for(var concept:index.required("concepts")){
+      pages.addObject().put("ordinal",pages.size()-1).put("count",1).put("hash",h(arr().add(concept)));
+    }
+    assertEquals(index,CodelistSemanticClient.assemble(pin,manifest,
+        (ordinal,hash)->arr().add(index.required("concepts").get(ordinal.intValue()))));
+    assertThrows(IllegalArgumentException.class,()->CodelistSemanticClient.assemble(pin,manifest,
+        (ordinal,hash)->arr().add(obj())));
+  }
   @Test void manifest()throws Exception{
     var files=parse(Files.readAllBytes(ROOT.resolve("manifest.json"))).required("files");
     assertEquals(31,files.size());
@@ -31,10 +45,17 @@ class CodelistResolverTest {
       for(var mutation:v.path("reject")){
         var invalid=v.deepCopy();
         String path=str(mutation,"path");
-        int split=path.lastIndexOf('/');
-        var parent=(ObjectNode)invalid.at(path.substring(0,split));
-        String key=path.substring(split+1);
-        if(mutation.has("remove"))parent.remove(key);else parent.set(key,mutation.required("set"));
+        var pointer=com.fasterxml.jackson.core.JsonPointer.compile(path);
+        var parent=invalid.at(pointer.head());
+        if(parent instanceof com.fasterxml.jackson.databind.node.ArrayNode array){
+          int index=pointer.last().getMatchingIndex();
+          assertTrue(index>=0 && index<array.size(),path);
+          if(mutation.has("remove"))array.remove(index);else array.set(index,mutation.required("set"));
+        }else{
+          var object=(ObjectNode)parent;
+          String key=pointer.last().getMatchingProperty();
+          if(mutation.has("remove"))object.remove(key);else object.set(key,mutation.required("set"));
+        }
         assertThrows(RuntimeException.class,()->verify(invalid),path);
       }
     }
