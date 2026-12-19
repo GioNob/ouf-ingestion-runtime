@@ -174,6 +174,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   if(!source.equals(result.sourceId())||!reference.equals(result.bundleId()+":"+result.bundleVersion()+":"+result.checksum()))throw new IllegalArgumentException("ING_HISTORICAL_REFERENCE_MISMATCH");
   verifyReferences(result,Resolution.HISTORICAL);return result;
  }
+ @Autowired(required=false) private CodelistIndexCache codelists;
  @org.springframework.beans.factory.annotation.Autowired private org.springframework.beans.factory.ObjectProvider<VerticalPollWorker> vertical;
  @Override public void preflight(ExecutionBundle bundle){
   if("PULL".equals(bundle.acquisitionMode()) && bundle.configuration().get("extractionProfile") instanceof Map<?,?> extraction
@@ -201,8 +202,15 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   if(published.get("semanticMapping") instanceof Map<?,?> mapping
       && (mapping.containsKey("compositions") || mapping.get("propertyMappings") instanceof List<?> properties
           && properties.stream().anyMatch(p -> p instanceof Map<?,?> field
-              && (field.containsKey("transformParams") || "VALUE_MAP_V1".equals(field.get("transform"))))))
-    new ConfiguredValueMapping(PublishedExecutionMapper.map(bundle).configuration(),pins);
+              && (field.containsKey("transformParams") || field.containsKey("codelist")
+                  || "VALUE_MAP_V2".equals(field.get("transform")) || "VALUE_MAP_V1".equals(field.get("transform")))))){
+    var mapped=PublishedExecutionMapper.map(bundle);
+    if(CodelistIndexCache.vertical(mapped)){
+      LotJson.require(VerticalSourceAdapter.MODE.equals(mapped.acquisitionMode()) && codelists!=null
+          && (mode!=Resolution.PREPARATION || codelists.enabled));
+    }
+    new ConfiguredValueMapping(mapped.configuration(),pins,List.of(),codelists,bundle.sourceId());
+  }
  }
  Map<String,Object> resolveBatch(byte[] body){return exchange(ReferenceBatch.PATH,body,200);}
  Map<String,Object> resolveOne(ReferenceBatch.Pin pin){

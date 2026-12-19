@@ -39,6 +39,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
   boolean csvLocalKeyEnabled;
+  @Autowired(required=false) CodelistIndexCache codelists;
 
   @Autowired
   void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,
@@ -301,6 +302,7 @@ class MappingInstallation implements MappingWorker.Installation {
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
+    if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
@@ -464,7 +466,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
       PeriodicPreflight periodic){
     var bundle=PublishedExecutionMapper.map(activation.execution());
-    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled);
+    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled,codelists);
     var scope=archive.scope();
     var nativeBundle=activation.execution();
     boolean dynamic=periodic==null && csvScope(scope);
@@ -497,6 +499,7 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   static void checkNative(JsonNode b,MappingPlan plan){
     if(plan.localKey)CsvLocalKey.publication(b,plan);
+    if(plan.controlled)require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));
     var mapping=plan.bundle;
     String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");
     String policy=str(mapping,"authorityPolicyRef");

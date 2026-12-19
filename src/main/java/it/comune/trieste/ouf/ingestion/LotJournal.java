@@ -50,6 +50,9 @@ final class LotJournal {
       var stored=(ObjectNode)parse(Files.readAllBytes(file));
       String hash=stored.remove("checksum").asText();
       require(h(stored).equals(hash) && id.equals(stored.has("controlId")?str(stored,"controlId"):partition(stored.path("lot"))));
+      if(stored.has("journalVersion"))require(stored.get("journalVersion").isIntegralNumber());
+      int version=stored.path("journalVersion").asInt(1);
+      require(version==1 || version==2 && CodelistIndexCache.present(stored.at("/bundle/include")));
       return stored;
     }catch(IOException e){throw unavailable();}
   }

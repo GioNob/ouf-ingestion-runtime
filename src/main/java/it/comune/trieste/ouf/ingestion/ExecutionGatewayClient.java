@@ -210,7 +210,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+after+"&limit=100";
   }
   JsonNode lotConclusions(String id,LotCredentials credentials){
-    LotJson.require(exchangeGateway!=null && credentials!=null && id.matches("api:[0-9a-f]{64}"));
+    LotJson.require(exchangeGateway!=null && credentials!=null
+        && (id.matches("api:[0-9a-f]{64}") || UUID.fromString(id).toString().equals(id)));
     return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
         false,null,credentials,LotRuntime.WRITE).body());
   }
@@ -505,7 +506,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   static String hash(byte[] content){try{return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));}catch(Exception e){throw new IllegalStateException("ING_HASH_FAILED",e);}}
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private static RuntimePorts.GatewayFailure failure(String code,AdapterSpi.ErrorClass type){return new RuntimePorts.GatewayFailure(code,type);}
-  private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]>{
+  static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]>{
     private final int limit;private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();private Flow.Subscription subscription;
     BoundedBody(int limit){this.limit=limit;}public CompletionStage<byte[]> getBody(){return result;}
     public void onSubscribe(Flow.Subscription s){subscription=s;s.request(1);}

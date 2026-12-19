@@ -19,6 +19,46 @@ final class ConfiguredValueMapping {
   }
 
   private final List<Target> targets = new ArrayList<>();
+  private final Map<String,CodelistResolver> controlled=new LinkedHashMap<>();
+  private static String sourceName(String path){
+    if(!path.startsWith("/"))return path;
+    LotJson.require(!path.substring(1).contains("/"));
+    return path.substring(1).replace("~1","/").replace("~0","~");
+  }
+  boolean controlled(){return !controlled.isEmpty();}
+  Map<String,Object> resolve(Map<String,?> source,String observed,Map<String,Object> mapped,boolean partial){
+    var proofs=new LinkedHashMap<String,Object>();
+    controlled.forEach((name,resolver)->{
+      var rule=resolver.rule;
+      var property=LotJson.str(rule,"propertyIri");
+      boolean changed=source.containsKey(name);
+      boolean incomplete=false;
+      for(String pointer:List.of("/match/descriptionField","/validity/field")){
+        var dep=rule.at(pointer);
+        if(dep.isMissingNode())continue;
+        boolean present=source.containsKey(sourceName(dep.asText()));
+        changed|=present;
+        incomplete|=!present;
+      }
+      if(!changed && partial)return;
+      if(!source.containsKey(name))throw new LotRuntime.Transient(null);
+      Object original=source.get(name);
+      if(original==null || original instanceof String s && CellWhitespace.trim(s).isEmpty()){
+        if(partial)mapped.put(property,null);
+        return;
+      }
+      // Unknown codes can short-circuit lookup before the resolver reads the context.
+      if(incomplete)throw new LotRuntime.Transient(null);
+      var proof=resolver.resolve(LotJson.JSON.valueToTree(original),observed,k->{
+        String field=sourceName(k);
+        if(!source.containsKey(field))throw new LotRuntime.Transient(null);
+        return LotJson.JSON.valueToTree(source.get(field));
+      });
+      if(proof.has("iri"))mapped.put(property,proof.get("iri").textValue());
+      proofs.put(property,proof);
+    });
+    return proofs;
+  }
   private final Set<String> transformations = new LinkedHashSet<>();
   private final Collection<?> included;
   private final ValuePins pins;
@@ -29,6 +69,10 @@ final class ConfiguredValueMapping {
   }
 
   ConfiguredValueMapping(Map<String,Object> config, ValuePins pins, Collection<String> evidenceFields) {
+    this(config,pins,evidenceFields,null,null);
+  }
+  ConfiguredValueMapping(Map<String,Object> config, ValuePins pins, Collection<String> evidenceFields,
+                         CodelistIndexCache cache,String sourceId) {
     this.pins = pins;
     this.evidenceFields = evidenceFields;
     included = list(config.getOrDefault("expectedFieldNames", List.of()));
@@ -37,6 +81,32 @@ final class ConfiguredValueMapping {
       var property = object(raw);
       String field = string(property,"sourceField");
       String rule = property.containsKey("transform") ? string(property,"transform") : "IDENTITY";
+      if("VALUE_MAP_V2".equals(rule)){
+        var publication=LotJson.JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(config.get("publishedBundle"));
+        require(cache!=null && cache.tenant!=null && !cache.tenant.isBlank() && sourceId!=null
+            && LotJson.has(publication.path("extensions"),LotJson.JSON.getNodeFactory().textNode(CodelistResolver.PROFILE)));
+        var leaf=LotJson.JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(property);
+        var published=leaf.required("codelist");
+        var policy=published.required("rule");
+        String iri=string(property,"targetPropertyIri");
+        require(absolute(iri) && seen.add(iri) && included.contains(field) && !evidenceFields.contains(field)
+            && sourceName(LotJson.str(policy,"field")).equals(field) && iri.equals(LotJson.str(policy,"propertyIri"))
+            && "record".equals(LotJson.str(policy,"node")) && !property.containsKey("transformParams")
+            && LotJson.str(policy,"valueMapRef").equals(string(property,"valueMapRef")));
+        var dependencies=new HashSet<String>();
+        for(String path:List.of("/match/descriptionField","/validity/field")){
+          var dep=policy.at(path);
+          if(dep.isMissingNode())continue;
+          require(included.contains(sourceName(dep.asText())) && !field.equals(sourceName(dep.asText()))
+              && LotJson.has(leaf.path("dependsOn"),dep));
+          dependencies.add(dep.asText());
+        }
+        require(dependencies.size()==leaf.path("dependsOn").size());
+        require(controlled.put(field,cache.compile(cache.tenant,sourceId,published,leaf.required("descriptor")))==null);
+        transformations.add(rule);
+        continue;
+      }
+      require(!property.containsKey("codelist"));
       Map<Object,Object> effective = new LinkedHashMap<>(params(property,"transformParams"));
       if (property.containsKey("valueMapRef") && "VALUE_MAP_V1".equals(rule)) {
         Object alias = property.get("valueMapRef");
@@ -59,7 +129,7 @@ final class ConfiguredValueMapping {
       };
       add(seen,target,value,false);
     }
-    if (targets.isEmpty()) throw new IllegalArgumentException("ING_PROPERTY_MAPPING_REQUIRED");
+    if (targets.isEmpty() && !controlled()) throw new IllegalArgumentException("ING_PROPERTY_MAPPING_REQUIRED");
   }
 
   private void add(Set<String> seen, String target, Expression value, boolean preserveNull) {

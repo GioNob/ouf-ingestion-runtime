@@ -50,7 +50,8 @@ final class PeriodicAssent {
             due,LotFeed.position(lot.required("revision")),prior,base,id(lot,"lotId"),id(lot,"ingestionRunId")))));
     require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
-        && grant.isObject() && grant.size()==29 && grant.path("udpInstalled").booleanValue());
+        && grant.isObject() && grant.size()==(p.body().has("extensions")?30:29)
+        && grant.path("extensions").equals(p.body().path("extensions")) && grant.path("udpInstalled").booleanValue());
     bind(p,request,grant,now);
     execution(p,grant,fetchScope,now);
     return grant;

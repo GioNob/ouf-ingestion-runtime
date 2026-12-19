@@ -16,6 +16,7 @@ final class LotCells {
   private final ArrayNode cells=row.putArray("cells");
   private final Map<String,String> listChanges;
   private boolean cardinality=true;
+  private String observedAt;
   private JsonNode input;
 
   LotCells(MappingPlan plan,Map<String,String> changes){
@@ -25,7 +26,9 @@ final class LotCells {
   }
   static ObjectNode blocked(String code){return obj().put("block",code);}
   ObjectNode read(byte[] raw){return read(raw,false);}
-  ObjectNode read(byte[] raw,boolean apiItem){
+  ObjectNode read(byte[] raw,boolean apiItem){return read(raw,apiItem,null);}
+  ObjectNode read(byte[] raw,boolean apiItem,String acquired){
+    observedAt=acquired;
     try(var parser=JSON.createParser(raw)){
       require(parser.nextToken()==JsonToken.START_OBJECT);
       input=token(parser,"");
@@ -60,6 +63,7 @@ final class LotCells {
             require(contributions.size()==1);
             return row;
           }
+          observedAt=item.path("changedAt").textValue();
           input=item.required("properties");
           require(input.isObject());
           row.put("rootId",str(item,"id"));
@@ -175,7 +179,7 @@ final class LotCells {
   }
   static boolean usableIdentity(JsonNode cells,Set<String> identity){
     var remaining=new HashSet<>(identity);
-    for(var cell:cells)if(!missing(cell.path("value")))remaining.remove(str(cell,"field"));
+    for(var cell:cells)if(!missing(cell.path(cell.has("resolution")?"original":"value")))remaining.remove(str(cell,"field"));
     return remaining.isEmpty();
   }
   // UDP compares spelling within the group. Relation keys still use the typed reader values.
@@ -192,8 +196,8 @@ final class LotCells {
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();
     for(var f:fields)for(var cell:cells){
-      if(f.equals(cell.path("field")) && cell.path("index").equals(JSON.valueToTree(index)) && cell.has("value")){
-        var v=cell.path("value");
+      if(f.equals(cell.path("field")) && cell.path("index").equals(JSON.valueToTree(index)) && (cell.has("value") || cell.has("resolution"))){
+        var v=cell.path(cell.has("resolution")?"original":"value");
         values.add(v.isTextual()?TextNode.valueOf(CellWhitespace.trim(v.asText())):v);
       }
     }
@@ -266,6 +270,18 @@ final class LotCells {
     };
     if(!missing)cell.set("comparison",raw.isTextual()?TextNode.valueOf(text):raw);
     if(!type)warnings.add("TYPE");
+    var resolver=plan.resolvers.get(f);
+    if(resolver!=null){
+      require(type);
+      JsonNode original=numeric?parse(raw.asText().getBytes(java.nio.charset.StandardCharsets.UTF_8)):raw;
+      var proof=resolver.resolve(original,observedAt,k->get(k,index));
+      cell.set("original",original);
+      cell.set("comparison",original);
+      cell.set("resolution",proof);
+      if(proof.has("iri"))cell.set("value",proof.get("iri"));
+      else warnings.add("UNRESOLVED_CODE");
+      return;
+    }
     try{
       JsonNode scalar=numeric?decimal(new BigDecimal(text)):raw;
       if(schema.has("enum") && !has(schema.get("enum"),numeric?scalar:cell.path("comparison")))warnings.add("ENUM");

@@ -190,8 +190,16 @@ public class VerticalCursorRepository {
     issue(l,"API_RETRY_EXHAUSTED");
     runs.pause(l.claim,"ING_RETRY_EXHAUSTED");
   }
-  @Transactional public boolean beginRead(Lease l){
+  @Transactional public boolean beginRead(Lease l){return beginRead(l,false);}
+  @Transactional public boolean beginRead(Lease l,boolean controlled){
     fence(l);
+    if(controlled){
+      return db.sql("""
+        update ouf_ingestion.api_cursor set codelist_v1=true,retry_attempts=retry_attempts+1,
+          retry_started_at=coalesce(retry_started_at,clock_timestamp())
+        where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp())
+        """).param("s",l.scope).update()==1;
+    }
     int changed=db.sql("""
       update ouf_ingestion.api_cursor set retry_attempts=retry_attempts+1,retry_started_at=coalesce(retry_started_at,clock_timestamp())
       where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp()) and retry_attempts<retry_limit
@@ -206,6 +214,19 @@ public class VerticalCursorRepository {
   @Transactional public boolean transientFailure(Lease l,String code,Duration wait){
     fence(l);
     int attempts=db.sql("select retry_attempts from ouf_ingestion.api_cursor where scope_id=:s").param("s",l.scope).query(Integer.class).single();
+    if(db.sql("select codelist_v1 from ouf_ingestion.api_cursor where scope_id=:s").param("s",l.scope).query(Boolean.class).single()){
+      boolean spent=db.sql("""
+        select retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+        from ouf_ingestion.api_cursor where scope_id=:s
+        """).param("s",l.scope).query(Boolean.class).single();
+      long backoff=Math.max(spent?900:LotRetry.delay(attempts,null),wait==null?0:RetryPolicy.seconds(wait));
+      db.sql("""
+        update ouf_ingestion.api_cursor set retry_run=:r,retry_at=clock_timestamp()+:d*interval '1 second',
+          incident_id=coalesce(incident_id,:i) where scope_id=:s
+        """).param("r",l.claim.runId()).param("d",backoff).param("i",UUID.randomUUID()).param("s",l.scope).update();
+      issue(l,spent?"API_RETRY_EXHAUSTED":code.replaceFirst("^ING_",""));
+      return true;
+    }
     long delay=RetryPolicy.delay(attempts,0,wait);
     db.sql("""
       update ouf_ingestion.api_cursor set retry_run=:r,retry_at=case when :d>3155760000 then 'infinity'::timestamptz
@@ -229,7 +250,7 @@ public class VerticalCursorRepository {
   private boolean expireRead(Lease l){
     int changed=db.sql("""
       update ouf_ingestion.api_cursor set block_code='RETRY_EXHAUSTED',exhausted_run=:r,incident_id=coalesce(incident_id,:i)
-      where scope_id=:s and retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+      where scope_id=:s and not codelist_v1 and retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
       """).param("s",l.scope).param("r",l.claim.runId()).param("i",UUID.randomUUID()).update();
     if(changed==1)pauseRead(l);
     return changed==1;
@@ -242,7 +263,7 @@ public class VerticalCursorRepository {
       where c.scope_id=:s and i.issue_id=c.incident_id and i.issue_id is distinct from c.notice_id and i.status='OPEN'
       """).param("s",l.scope).update();
     int changed=db.sql("""
-      update ouf_ingestion.api_cursor set retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null,incident_id=null,
+      update ouf_ingestion.api_cursor set codelist_v1=false,retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null,incident_id=null,
         exhausted_run=null,recovery_session=null,retry_limit=128,retry_seconds=86400
       where scope_id=:s and retry_started_at is not null
       """).param("s",l.scope).update();
