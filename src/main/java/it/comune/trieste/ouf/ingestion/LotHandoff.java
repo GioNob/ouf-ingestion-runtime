@@ -27,8 +27,9 @@ final class LotHandoff {
 
   static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
     var entry=reconstruct(plan,lot,row,contribution,n);
-    CONTRACTS.validate("/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
-    CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);
+    CodelistValue.validate(CONTRACTS,"/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
+    CONTRACTS.validateDefinition(plan.controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
+        "/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);
     return entry;
   }
 
@@ -61,6 +62,7 @@ final class LotHandoff {
     payload.set("changeRepresentation",change);
     if(n.apiObservation!=null)payload.set("apiObservation",n.apiObservation);
     var values=obj();
+    var proofs=obj();
     var node=str(projection,"node");
     for(var cell:row.path("cells")){
       String field=str(cell,"field");
@@ -70,6 +72,10 @@ final class LotHandoff {
       ((ObjectNode)cell).put("lineageId",n.lineageId.toString());
       if(!"UPSERT".equals(n.operation) || CsvLocalKey.technical(leaf))continue;
       String property=str(leaf.path("target"),"propertyIri");
+      if(cell.has("resolution")){
+        require(plan.resolvers.containsKey(field) && !proofs.has(property));
+        proofs.set(property,cell.required("resolution"));
+      }
       if(cell.hasNonNull("value")){
         require(!values.has(property));
         if(leaf.has("nativeList"))values.put(property,CellWhitespace.trim(str(cell,"original")));
@@ -80,7 +86,10 @@ final class LotHandoff {
     var curated=upsert?values:obj().put("operation",n.operation).put("sourceObjectId",n.sourceObjectId);
     if(!upsert && identity.hasNonNull("sourceRevision"))curated.set("sourceRevision",identity.get("sourceRevision"));
     String contentHash;
-    if(plan.csv)contentHash=h(curated);
+    if(plan.controlled && upsert && !proofs.isEmpty()){
+      payload.set("codeResolutions",proofs);
+      contentHash=h(CodelistValue.content(values,proofs));
+    }else if(plan.csv)contentHash=h(curated);
     else {
       try{contentHash=digest(JSON.writeValueAsBytes(parse(canonical(curated))));}
       catch(java.io.IOException malformed){throw invalid();}

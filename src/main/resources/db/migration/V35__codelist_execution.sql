@@ -1,0 +1,37 @@
+-- Protected, content-addressed staging. The owner writes complete immutable objects only.
+create table ouf_ingestion.codelist_artifact (
+  tenant text not null, source_id text not null, digest text not null, content bytea not null,
+  available boolean not null default false, installed_at timestamptz not null default clock_timestamp(),
+  primary key (tenant,source_id,digest)
+);
+alter table ouf_ingestion.api_cursor add column codelist_v1 boolean not null default false;
+
+create table ouf_ingestion.codelist_work (
+  tenant text not null, source_id text not null, work_key text not null, kind text not null
+    check (kind in ('FIRST_LOT','RECOVERY')),
+  operation_id uuid not null, dependency text not null, request bytea not null,
+  created_at timestamptz not null default clock_timestamp(), due timestamptz not null default clock_timestamp(),
+  fence bigint not null default 0, lease_until timestamptz, session_no bigint not null default 1,
+  started_at timestamptz, attempts bigint not null default 0, cumulative bigint not null default 0,
+  incident_open boolean not null default false, spent boolean not null default false, retry_after timestamptz, reason text,
+  checkpoint bytea, prepared bytea, result bytea, finished_at timestamptz,
+  primary key (tenant,source_id,work_key), unique(tenant,source_id,operation_id)
+);
+create index codelist_due on ouf_ingestion.codelist_work(kind,due,work_key) where finished_at is null;
+create table ouf_ingestion.codelist_history (
+  tenant text not null, source_id text not null, work_key text not null, session_no bigint not null,
+  started_at timestamptz not null, ended_at timestamptz not null default clock_timestamp(),
+  attempts bigint not null, cumulative bigint not null, change_ref text not null,
+  primary key(tenant,source_id,work_key,session_no),unique(tenant,source_id,work_key,change_ref),
+  foreign key(tenant,source_id,work_key) references ouf_ingestion.codelist_work
+);
+create table ouf_ingestion.codelist_first_page (
+  tenant text not null, source_id text not null, work_key text not null, ordinal bigint not null,
+  evidence_ref text not null, expires_at timestamptz not null, digest text not null, content bytea not null,
+  primary key(tenant,source_id,work_key,ordinal),
+  foreign key(tenant,source_id,work_key) references ouf_ingestion.codelist_work
+);
+create view ouf_ingestion.codelist_pressure as
+  select tenant,source_id,kind,dependency,reason,count(*) as affected,min(created_at) as oldest,
+    bool_or(incident_open) as incident_open
+  from ouf_ingestion.codelist_work where finished_at is null group by tenant,source_id,kind,dependency,reason;

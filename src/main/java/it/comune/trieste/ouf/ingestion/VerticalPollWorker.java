@@ -37,7 +37,12 @@ public class VerticalPollWorker {
     if(lease.isEmpty()){runs.release(claim);return;}
     var l=lease.get();
     try{
-      var result=slice(adapter,b,profile,l,correlation);
+      Slice result;
+      try{result=slice(adapter,b,profile,l,correlation);}
+      catch(LotRuntime.Transient unavailable){
+        cursors.transientFailure(l,"ING_CODELIST_DEPENDENCY",unavailable.after);
+        result=Slice.MORE;
+      }
       if("WATERMARK".equals(profile.mode()))cursors.finishWatermarkSlice(l);
       switch(result){
         case PAUSED -> { /* The delivery owner was fenced and paused in the reconciliation transaction. */ }
@@ -76,7 +81,10 @@ public class VerticalPollWorker {
     var claim=l.claim();
     if(!p.snapshotBootstrap() && "FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))
       states.advancePhase(claim.runId(),"CATCH_UP");
-    if(!cursors.beginRead(l))return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:Slice.END;
+    boolean controlled=CodelistIndexCache.vertical(b);
+    if(!(controlled?cursors.beginRead(l,true):cursors.beginRead(l)))
+      return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:controlled?Slice.MORE:Slice.END;
+    if(controlled)pipeline.validateConfiguration(b);
     if("WATERMARK".equals(p.mode()))cursors.beginWatermarkSlice(l,workerInstance);
     var read=readOutcomes(b,l,deadline);
     if(read!=null)return read;

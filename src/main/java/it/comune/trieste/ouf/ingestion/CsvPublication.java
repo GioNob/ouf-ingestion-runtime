@@ -107,7 +107,8 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     var command=pair.required("command");
     require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
         && lot.equals(command.required("lot")) && h(command).equals(str(request,"commandHash"))
-        && grant.isObject() && grant.size()==26 && grant.path("udpInstalled").booleanValue()
+        && grant.isObject() && grant.size()==(proof.body().has("extensions")?27:26)
+        && grant.path("extensions").equals(proof.body().path("extensions")) && grant.path("udpInstalled").booleanValue()
         && grant.required("fileProof").equals(binding.required("fileProof"))
         && request.required("publicationId").equals(grant.at("/events/ONBOARDING/0/eventId")));
     PeriodicAssent.bind(proof,request,grant,now);

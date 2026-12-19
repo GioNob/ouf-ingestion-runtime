@@ -68,7 +68,7 @@ final class MappingAuthority {
     var file=directory.resolve(h(scope).substring(7)+".preflight");
     require(Files.exists(file,LinkOption.NOFOLLOW_LINKS));
     var proof=load(file);
-    exactFields(proof,"scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash","generation",
+    exactFields(without(proof,"extensions"),"scope","withdrawalSequence","expiresAt","attestationExpiresAt","bundleHash","generation",
         "reserved","policyVerified","historyVerified","newPractice","candidateHash","evidenceHash",
         "onboardingClient","gatewayCertificateSha256");
     var until=Instant.parse(str(proof,"expiresAt"));
@@ -226,7 +226,7 @@ final class MappingAuthority {
         "bundleHash","candidateHash","evidenceHash","attestationExpiresAt","onboardingClient","gatewayCertificateSha256",
         "events","withdrawalSequence","publicationId","attestationRefs","udpInstalled","lot","capabilities","sourceCapability",
         "lakeCapability","listChanges","scopeId","snapshotGeneration","reviewLots","reviewFields","recovery","fileProof",
-        "commandHash","receiptId","base","dueAt");
+        "commandHash","receiptId","base","dueAt","extensions");
     grant.fieldNames().forEachRemaining(k->require(keys.contains(k)));
     long sourceSequence=LotFeed.position(grant.required("withdrawalSequence"));
     withdrawals.check(scope,sourceSequence);
@@ -433,7 +433,11 @@ final class MappingAuthority {
   static MappingPlan.Archive archive(JsonNode doc,JsonNode grant){
     require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
     var original=without(doc,"attestations");
-    exactFields(original,"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+    if(CodelistIndexCache.present(doc.at("/model/plan/leaves"))){
+      require(arr().add(CodelistResolver.PROFILE).equals(grant.path("extensions"))
+          && grant.required("extensions").equals(doc.required("extensions")));
+    }else require(!doc.has("extensions"));
+    exactFields(without(original,"extensions"),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
         "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
         "receiptRef","thsApproval","nativeDecision");
     require(JSON.valueToTree(MappingPlan.PROFILE).equals(doc.path("contracts"))

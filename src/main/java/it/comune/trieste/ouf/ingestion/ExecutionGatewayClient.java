@@ -210,7 +210,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         +"&ingestionRunId="+escape(LotJson.str(lot,"ingestionRunId"))+"&after="+after+"&limit=100";
   }
   JsonNode lotConclusions(String id,LotCredentials credentials){
-    LotJson.require(exchangeGateway!=null && credentials!=null && id.matches("api:[0-9a-f]{64}"));
+    LotJson.require(exchangeGateway!=null && credentials!=null
+        && (id.matches("api:[0-9a-f]{64}") || UUID.fromString(id).toString().equals(id)));
     return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
         false,null,credentials,LotRuntime.WRITE).body());
   }

@@ -17,6 +17,10 @@ final class MappingPlan {
   final JsonNode bundle, source;
   final Map<String,JsonNode> fields=new LinkedHashMap<>(), columns=new HashMap<>(), nodes=new HashMap<>();
   final Map<String,Map<String,String>> maps=new HashMap<>();
+  final Map<String,CodelistResolver> resolvers=new HashMap<>();
+  private final Map<String,JsonNode> indexed=new HashMap<>();
+  private final CodelistIndexCache cache;
+  final boolean controlled;
   final Set<String> required=new HashSet<>();
   final boolean csv;
   final boolean localKey;
@@ -29,17 +33,28 @@ final class MappingPlan {
     this(document,a,execution,false);
   }
   MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled){
+    this(document,a,execution,localKeyEnabled,null);
+  }
+  MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled,CodelistIndexCache cache){
+    this.cache=cache;
     this.execution=execution;
+    controlled=CodelistIndexCache.present(document.path("include"));
+    if(controlled){
+      require(cache!=null);
+      CONTRACTS.validate(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json",document);
+      CONTRACTS.validate(CodelistResolver.BASE+"row-model.v2.codelist-v1.schema.json",a.model);
+      require(localKeyEnabled || !CsvLocalKey.present(document.path("include")));
+    }
     bundle=document.deepCopy();
     localKey=localKeyEnabled && (CsvLocalKey.present(bundle.path("include"))
         || CsvLocalKey.present(a.model.at("/plan/leaves")));
     if(localKey){
-      CsvLocalKey.schema(bundle,false);
+      if(!controlled)CsvLocalKey.schema(bundle,false);
       // Check the unprojected, approved leaves before clearing alternatives.
       CsvLocalKey.validatePlan(a.model);
-      CsvLocalKey.schema(a.model,true);
+      if(!controlled)CsvLocalKey.schema(a.model,true);
       CsvLocalKey.verifyBinding(a.model);
-    }else CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
+    }else if(!controlled)CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
     require(PROFILE.equals(a.contracts) && a.scope.equals(bundle.get("scope"))
         && a.bundleHash.equals(str(bundle,"bundleHash")) && h(without(bundle,"bundleHash")).equals(a.bundleHash)
         && a.generation.equals(str(bundle,"generation")) && a.onboardingVersionId.equals(str(bundle,"onboardingVersionId"))
@@ -50,7 +65,7 @@ final class MappingPlan {
         && "FULL_SNAPSHOT".equals(a.changeRepresentationProfile)
         && a.changeRepresentationProfile.equals(str(bundle,"changeRepresentationProfile")));
     var model=a.model;
-    if(!localKey)CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
+    if(!localKey && !controlled)CONTRACTS.validate("/ondata2/ouf.row-model.v2.schema.json",model);
     source=model.required("source").deepCopy();
     csv="CSV".equals(str(source,"mode"));
     var ref=bundle.required("model");
@@ -92,6 +107,18 @@ final class MappingPlan {
       if("EXCLUDE".equals(str(l,"action")))continue;
       ObjectNode leaf=l.deepCopy();
       leaf.putArray("alternatives");
+      if(leaf.at("/codelist/rule").isObject()){
+        var modelRule=leaf.required("codelist");
+        var published=bundle.required("include").required(include.size()).required("codelist");
+        var decision=published.required("approval");
+        same(decision,approval,"channel","receiptRef","basisHash","rulesHash");
+        require(a.receiptRef.equals("ths:row-model:"+str(decision,"decisionId"))
+            && without(modelRule,"evidenceRef").equals(without(published,"approval"))
+            && model.required("evidence").valueStream().anyMatch(e->
+                has(leaf.path("evidenceRefs"),e.required("id")) && e.required("ref").equals(modelRule.required("evidenceRef"))));
+        cache.verifyReceipt(a.scope,modelRule,model,bundle);
+        leaf.set("codelist",published);
+      }
       include.add(leaf);
       String f=str(leaf,"field");
       require(fields.put(f,leaf)==null);
@@ -140,6 +167,9 @@ final class MappingPlan {
       require(size<=786432 && bytes<=1048576 && has(manifest.path("valueMaps"),pin)
           && ref.endsWith("@"+publication) && str(def,"targetVocabulary").equals(str(pin,"targetVocabulary"))
           && h(def).substring(7).equals(str(pin,"definitionSha256")));
+      if("INDEX_REF".equals(def.path("kind").textValue())){
+        require(controlled && !def.has("entries") && indexed.put(ref,pin)==null);
+      }
       var codes=new HashMap<String,String>();
       String previous="";
       for(var entry:def.path("entries")){
@@ -199,11 +229,31 @@ final class MappingPlan {
         require(deps.contains(k) && (csv || context(k).equals(context(f))) && "LIST".equals(fields.get(k).at("/nativeList/kind").asText()));
       }
     }
-    if(reader.startsWith("VALUE_MAP"))require(maps.containsKey(str(l,"valueMapRef")));
+    if(reader.startsWith("VALUE_MAP")){
+      String ref=str(l,"valueMapRef");
+      require(maps.containsKey(ref) && indexed.containsKey(ref)==l.at("/codelist/rule").isObject());
+    }
     require("VALUE_MAP_V2".equals(reader)==l.has("codelist"));
     if(!l.has("codelist"))return;
     var c=l.path("codelist");
     String ref=str(l,"valueMapRef");
+    if(indexed.containsKey(ref)){
+      var rule=c.required("rule");
+      same(rule,l.required("target"),"propertyIri","node");
+      same(rule,l,"field","valueMapRef");
+      require(Set.of("string","integer","boolean").contains(str(col,"type")));
+      var expected=new HashSet<String>();
+      for(String path:List.of("/match/descriptionField","/validity/field")){
+        var dep=rule.at(path);
+        if(!dep.isMissingNode())expected.add(dep.asText());
+      }
+      require(expected.equals(deps));
+      for(String k:deps)require((csv || context(k).equals(context(f))) && "string".equals(str(columns.get(k),"type"))
+          && !CsvLocalKey.technical(fields.get(k)));
+      var scope=bundle.required("scope");
+      resolvers.put(f,cache.compile(str(scope,"tenant"),str(scope,"sourceId"),c,indexed.get(ref)));
+      return;
+    }
     var codes=maps.get(ref).keySet();
     require(text && str(c,"propertyIri").equals(l.at("/target/propertyIri").asText()) && has(l.path("evidenceRefs"),c.path("evidenceRef")));
     for(var pin:bundle.path("valueMaps"))if(ref.equals(str(pin,"valueMapRef")))

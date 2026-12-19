@@ -1,0 +1,129 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.*;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.stereotype.Component;
+
+@Component
+final class CodelistRecoveryRepository {
+  private final JdbcTemplate db;
+  private final TransactionTemplate tx;
+  private final int limit;
+  CodelistRecoveryRepository(JdbcTemplate db,TransactionTemplate tx,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-capacity:10000}") int limit){
+    this.db=db;
+    this.tx=tx;
+    this.limit=limit;
+  }
+  record Claim(String tenant,String source,String key,long fence,JsonNode request,JsonNode checkpoint,
+               JsonNode prepared,boolean spent,long attempts){
+    @Override public String toString(){return "Codelist claim "+fence;}
+  }
+  static boolean admits(long retained,long incoming,long limit){
+    return incoming>0 && retained>=0 && retained<=limit-incoming;
+  }
+  boolean enqueue(String kind,String key,String dependency,JsonNode request){
+    String tenant=str(request,"tenant"),source=str(request,"sourceId");
+    return Boolean.TRUE.equals(tx.execute(status->{
+      db.queryForList("select pg_advisory_xact_lock(hashtextextended(?,0))",h(arr().add(tenant).add(source).add(kind)));
+      var existing=db.query("""
+          select request from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
+          """,(r,n)->parse(r.getBytes(1)),tenant,source,key);
+      if(!existing.isEmpty()){
+        var previous=existing.getFirst();
+        if("RECOVERY".equals(kind)){
+          var prior=without(previous,"eventId");
+          var repeated=without(request,"eventId");
+          for(String k:List.of("operationId","createdAt")){
+            prior.remove(k);
+            repeated.remove(k);
+          }
+          require(prior.equals(repeated));
+        }else require(previous.equals(request));
+        return true;
+      }
+      long count=db.queryForObject("""
+          select count(*) from ouf_ingestion.codelist_work where tenant=? and source_id=? and kind=? and finished_at is null
+          """,Long.class,tenant,source,kind);
+      if(!admits(count,1,limit))return false;
+      db.update("""
+          insert into ouf_ingestion.codelist_work(tenant,source_id,work_key,kind,operation_id,dependency,request)
+          values(?,?,?,?,?,?,?)
+          """,tenant,source,key,kind,UUID.fromString(str(request,"operationId")),dependency,canonical(request));
+      return true;
+    }));
+  }
+  private static JsonNode optional(byte[] bytes){return bytes==null?null:parse(bytes);}
+  Optional<Claim> claim(String kind){
+    return db.query("""
+        with candidate as (
+          select tenant,source_id,work_key from ouf_ingestion.codelist_work
+          where kind=? and finished_at is null and due<=clock_timestamp()
+            and (lease_until is null or lease_until<=clock_timestamp())
+          order by due,tenant,source_id,work_key limit 1 for update skip locked
+        )
+        update ouf_ingestion.codelist_work w set fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
+          started_at=coalesce(started_at,clock_timestamp()),attempts=attempts+1,cumulative=cumulative+1,
+          spent=spent or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false)
+        from candidate c where (w.tenant,w.source_id,w.work_key)=(c.tenant,c.source_id,c.work_key)
+        returning w.tenant,w.source_id,w.work_key,w.fence,w.request,w.checkpoint,w.prepared,w.spent,w.attempts
+        """,(r,n)->new Claim(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),parse(r.getBytes(5)),
+            optional(r.getBytes(6)),optional(r.getBytes(7)),r.getBoolean(8),r.getLong(9)),kind).stream().findFirst();
+  }
+  private static final String LIVE="""
+       where tenant=? and source_id=? and work_key=? and fence=? and lease_until>clock_timestamp() and finished_at is null
+      """;
+  private void update(Claim c,String sql,Object... values){
+    var args=new ArrayList<>(Arrays.asList(values));
+    Collections.addAll(args,c.tenant,c.source,c.key,c.fence);
+    if(db.update("update ouf_ingestion.codelist_work set "+sql+" "+LIVE,args.toArray())!=1)
+      throw new IllegalStateException("ING_CODELIST_FENCE_LOST");
+  }
+  void prepare(Claim c,JsonNode completion){
+    update(c,"prepared=?",canonical(completion));
+  }
+  void finish(Claim c,JsonNode result){
+    update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=null",canonical(result));
+  }
+  void page(Claim c,JsonNode page,JsonNode checkpoint,boolean last){
+    tx.executeWithoutResult(status->{
+      update(c,"checkpoint=?,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,finished_at=case when ? then clock_timestamp() end",
+          canonical(checkpoint),last);
+      db.update("""
+          insert into ouf_ingestion.codelist_first_page(tenant,source_id,work_key,ordinal,evidence_ref,expires_at,digest,content)
+          values(?,?,?,?,?,?::timestamptz,?,?)
+          """,c.tenant,c.source,c.key,checkpoint.required("pages").longValue(),str(c.request,"evidenceRef"),
+          str(c.request,"expiresAt"),h(page),canonical(page));
+    });
+  }
+  void pause(Claim c,RuntimeException failure){
+    var reason=LotFailure.of(failure);
+    long after=reason.after()==null?0:RetryPolicy.seconds(reason.after());
+    long delay=LotRetry.delay((int)Math.min(5,c.attempts),null);
+    update(c,"""
+        lease_until=null,reason=?,incident_open=incident_open or spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
+        spent=spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
+        retry_after=clock_timestamp()+?*interval '1 second',
+        due=clock_timestamp()+greatest(?,case when spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
+          then 900 else ? end)*interval '1 second'
+        """,reason.reason().name(),after,after,delay);
+  }
+  // The owner supplies a new, stable condition identity only after a healthy probe or a governed change.
+  boolean resume(Claim c,String change){
+    return Boolean.TRUE.equals(tx.execute(status->{
+      int inserted=db.update("""
+          insert into ouf_ingestion.codelist_history(tenant,source_id,work_key,session_no,started_at,attempts,cumulative,change_ref)
+          select tenant,source_id,work_key,session_no,started_at,attempts,cumulative,?
+          from ouf_ingestion.codelist_work
+          """+LIVE+" and spent on conflict do nothing",change,c.tenant,c.source,c.key,c.fence);
+      if(inserted==0)return false;
+      update(c,"session_no=session_no+1,attempts=0,started_at=null,spent=false,lease_until=null,due=greatest(clock_timestamp(),retry_after)");
+      return true;
+    }));
+  }
+}

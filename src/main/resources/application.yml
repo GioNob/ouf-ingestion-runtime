@@ -1,3 +1,6 @@
+ouf.ingestion.codelist-v1-enabled: false
+ouf.ingestion.codelist-first-lot-enabled: false
+ouf.ingestion.codelist-recovery-enabled: false
 spring:
   http.converters.preferred-json-mapper: jackson2
   application.name: ouf-ingestion-runtime

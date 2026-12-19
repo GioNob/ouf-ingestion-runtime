@@ -54,7 +54,8 @@ public final class FrozenContractValidator {
   }
 
   private void validateNode(JsonNode schema,JsonNode value,String path,SchemaDocument document){
-    boolean extended="/ondata2/".equals(document.resourceBase());
+    boolean profile="/contracts/ouf.codelist.v1/".equals(document.resourceBase());
+    boolean extended=profile || "/ondata2/".equals(document.resourceBase());
     if(extended && schema.isBoolean()){if(!schema.booleanValue())fail(path);return;}
     if(extended && schema.has("not")&&isValid(schema.get("not"),value,path,document))fail(path);
     if(schema.has("$ref")){
@@ -115,11 +116,33 @@ public final class FrozenContractValidator {
   private void validateObject(JsonNode schema,JsonNode value,String path,SchemaDocument document){
     if(schema.has("minProperties")&&value.size()<schema.get("minProperties").intValue())fail(path);
     if(schema.has("required"))for(JsonNode required:schema.get("required"))if(!value.has(required.asText()))fail(path+"."+required.asText());
+    if("/contracts/ouf.codelist.v1/".equals(document.resourceBase())){
+      schema.path("dependentRequired").fields().forEachRemaining(e->{
+        if(value.has(e.getKey()))for(var key:e.getValue())if(!value.has(key.asText()))fail(path);
+      });
+      value.fields().forEachRemaining(e->{
+        if(schema.has("propertyNames"))validateNode(schema.get("propertyNames"),json.getNodeFactory().textNode(e.getKey()),path,document);
+        boolean known=schema.path("properties").has(e.getKey());
+        var patterns=schema.path("patternProperties").fields();
+        while(patterns.hasNext()){
+          var pattern=patterns.next();
+          if(java.util.regex.Pattern.compile(pattern.getKey()).matcher(e.getKey()).find()){
+            known=true;
+            validateNode(pattern.getValue(),e.getValue(),path+".*",document);
+          }
+        }
+        if(!known && schema.has("additionalProperties"))validateNode(schema.get("additionalProperties"),e.getValue(),path,document);
+      });
+    }
     JsonNode properties=schema.get("properties");
     if(properties!=null){Iterator<String> names=properties.fieldNames();while(names.hasNext()){String n=names.next();if(value.has(n))validateNode(properties.get(n),value.get(n),path+"."+n,document);}}
-    if(schema.path("additionalProperties").isBoolean()&&!schema.get("additionalProperties").booleanValue()&&properties!=null){Iterator<String> names=value.fieldNames();while(names.hasNext()){String n=names.next();if(!properties.has(n))fail(path);}}
+    if(!"/contracts/ouf.codelist.v1/".equals(document.resourceBase())&&schema.path("additionalProperties").isBoolean()&&!schema.get("additionalProperties").booleanValue()&&properties!=null){Iterator<String> names=value.fieldNames();while(names.hasNext()){String n=names.next();if(!properties.has(n))fail(path);}}
   }
   private void validateArray(JsonNode schema,JsonNode value,String path,SchemaDocument document){
+    if("/contracts/ouf.codelist.v1/".equals(document.resourceBase())){
+      if(schema.has("contains") && value.valueStream().noneMatch(n->isValid(schema.get("contains"),n,path,document)))fail(path);
+      if(schema.has("maxItems") && value.size()>schema.get("maxItems").intValue())fail(path);
+    }
     if("/ondata2/".equals(document.resourceBase())&&schema.has("maxItems")&&value.size()>schema.get("maxItems").intValue())fail(path);
     if(schema.has("minItems")&&value.size()<schema.get("minItems").intValue())fail(path);
     if(schema.path("uniqueItems").asBoolean(false)){Set<JsonNode> seen=new HashSet<>();for(JsonNode item:value)if(!seen.add(item))fail(path);}

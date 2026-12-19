@@ -460,7 +460,7 @@ final class MappingWorker implements LotRuntime.Owner {
         if(state.has("bundle")){
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
           if(local)CsvLocalKey.verifyJournal(state,csv.binding(),grant,
-              installation.authority.checkedLocalCsv(grant,state.required("bundle")));
+              installation.authority.checkedLocalCsv(grant,state.required("bundle")),installation.codelists);
         }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }
@@ -581,6 +581,12 @@ final class MappingWorker implements LotRuntime.Owner {
     leases.remove(key);
   }
   @Override public JsonNode conclusions(JsonNode lot,String id){
+    if(!id.startsWith("api:")){
+      var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+      installation.authority.installed(lot,grant);
+      var credentials=installation.executionCredentials(grant,submit->submit.run());
+      return call(()->gateway.lotConclusions(id,credentials));
+    }
     return call(()->gateway.lotConclusions(id,installation.credentials));
   }
 }
