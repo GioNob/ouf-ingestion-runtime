@@ -1,0 +1,141 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static java.nio.file.StandardOpenOption.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.*;
+import java.nio.file.attribute.*;
+import java.util.*;
+import java.util.function.*;
+
+/**
+ * Caller holds the partition lock. The atomic .lot head commits exactly a prefix of
+ * .lot.log. Force the frame before publishing the head. Anything beyond the head
+ * is uncommitted, even a complete frame. Back up both files under the same lock.
+ */
+final class LotLog {
+  private final long limit;
+  private final Map<Path,Cursor> cache=Collections.synchronizedMap(new LinkedHashMap<>(){
+    protected boolean removeEldestEntry(Map.Entry<Path,Cursor> e){return size()>8;}
+  });
+
+  private final IntConsumer written;
+  LotLog(long limit,IntConsumer written){this.limit=limit;this.written=written;}
+  private record Stamp(Object key,FileTime modified,long size){}
+  private static Stamp stamp(Path path)throws IOException{
+    var a=Files.readAttributes(path,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+    require(a.isRegularFile());
+    return new Stamp(a.fileKey(),a.lastModifiedTime(),a.size());
+  }
+  private static final class Cursor {
+    final ObjectNode state=obj();
+    long number,end,bytes=2;
+    String hash;
+    Stamp stamp;
+    Cursor(String id){hash=id;}
+    ObjectNode head(){
+      var head=obj().put("lotLog",1).put("sequence",number).put("end",end).put("hash",hash);
+      return head.put("checksum",h(head));
+    }
+  }
+
+  <T> T change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
+    Path log=target.resolveSibling(target.getFileName()+".log");
+    Cursor c=cache.remove(target);
+    if(Files.notExists(target)){
+      c=new Cursor(id);
+    }else{
+      require(Files.size(target)<=Math.max(limit,512));
+      var raw=Files.readAllBytes(target);
+      var head=parse(raw);
+      if(!head.has("lotLog")){
+        var original=legacy.get();
+        require(!original.has("controlId"));
+        c=new Cursor(id);
+        var delta=new LotDelta(c.state);
+        delta.root().setAll(original);
+        append(target,log,id,c,delta.changes());
+      }else{
+        require(raw.length<=512 && Arrays.equals(raw,canonical(head)));
+        var current=stamp(log);
+        if(c==null || !Arrays.equals(raw,canonical(c.head())) || !current.equals(c.stamp)){
+          c=replay(log,id,head.required("end").asLong());
+          require(Arrays.equals(raw,canonical(c.head())));
+          c.stamp=current;
+        }
+      }
+    }
+    var delta=new LotDelta(c.state);
+    T result=detach(action.apply(delta.root()));
+    var changes=delta.changes();
+    if(!changes.isEmpty())append(target,log,id,c,changes);
+    if(c.number>0)cache.put(target,c);
+    return result;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> T detach(T result){
+    if(result instanceof com.fasterxml.jackson.databind.JsonNode node)return (T)node.deepCopy();
+    return result;
+  }
+
+  private void apply(Cursor c,String id,byte[] data){
+    var record=parse(data);
+    require(Arrays.equals(data,canonical(record)) && record.size()==3
+        && record.path("sequence").isIntegralNumber() && record.path("sequence").longValue()==c.number+1
+        && c.hash.equals(str(record,"previous")) && record.path("changes").isArray()
+        && !record.path("changes").isEmpty());
+    c.bytes+=LotDelta.apply(c.state,record.required("changes"));
+    require(c.bytes+85<=limit && !c.state.has("controlId") && !c.state.has("checksum")
+        && id.equals(LotJournal.partition(c.state.required("lot"))));
+    var version=c.state.path("journalVersion");
+    require(version.isMissingNode() || version.isIntegralNumber() &&
+        (version.longValue()==1 || version.longValue()==2 && CodelistIndexCache.present(c.state.at("/bundle/include"))));
+    c.hash=digest(data);
+    c.number++;
+    c.end=Math.addExact(c.end,4L+data.length);
+  }
+
+  private Cursor replay(Path log,String id,long end)throws IOException{
+    var c=new Cursor(id);
+    try(var file=FileChannel.open(log,READ,LinkOption.NOFOLLOW_LINKS)){
+      require(end>0 && end<=file.size());
+      while(c.end<end){
+        require(end-c.end>=4);
+        int size=read(file,4).getInt();
+        require(size>0 && size<=end-c.end-4 && size<=maxFrame());
+        apply(c,id,read(file,size).array());
+      }
+    }
+    return c;
+  }
+  private static ByteBuffer read(FileChannel file,int length)throws IOException{
+    var buffer=ByteBuffer.allocate(length);
+    while(buffer.hasRemaining())if(file.read(buffer)<0)throw new EOFException();
+    return buffer.flip();
+  }
+  private long maxFrame(){return Math.min(limit,Integer.MAX_VALUE)*16+1024;}
+
+  private void append(Path target,Path log,String id,Cursor c,com.fasterxml.jackson.databind.JsonNode changes)throws IOException{
+    var record=obj().put("sequence",c.number+1).put("previous",c.hash);
+    record.set("changes",changes);
+    byte[] data=canonical(record);
+    require(data.length<=maxFrame());
+    long offset=c.end;
+    // Parse a detached copy. A callback may retain references to its input or result.
+    apply(c,id,data);
+    try(var file=FileChannel.open(log,CREATE,WRITE,LinkOption.NOFOLLOW_LINKS)){
+      require(file.size()>=offset);
+      if(file.size()>offset)file.truncate(offset);
+      file.position(offset);
+      var frame=ByteBuffer.allocate(4+data.length).putInt(data.length).put(data).flip();
+      while(frame.hasRemaining())written.accept(file.write(frame));
+      file.force(true);
+    }
+    c.stamp=stamp(log);
+    LotJournal.publish(target,canonical(c.head()),written);
+  }
+}
