@@ -39,7 +39,7 @@ final class LotJournal {
   }
   ObjectNode read(String id){
     require(id.matches("[0-9a-f]{64}"));
-    return update(id,state->state);
+    return change(id,false,state->state);
   }
   ObjectNode evidence(JsonNode lot){
     var current=read(partition(lot));
