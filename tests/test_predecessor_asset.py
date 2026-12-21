@@ -178,7 +178,10 @@ class Predecessor(unittest.TestCase):
         self.assertIn("permissions: {actions: read, contents: write}", publisher)
         self.assertIn("runs-on: ubuntu-24.04", publisher)
         self.assertRegex(publisher, r"actions/checkout@[a-f0-9]{40}")
-        self.assertEqual(producer.count("github.event_name == 'push' && github.ref == 'refs/heads/main'"), 2)
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertEqual(producer.count(f"if: github.event_name == 'pull_request' || ({main_push})"), 2)
+        self.assertIn("GH_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || ("
+                      + main_push + ")) && github.token || '' }}", producer)
 
 
 if __name__ == "__main__":

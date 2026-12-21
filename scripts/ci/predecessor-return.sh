@@ -43,7 +43,9 @@ verify() {
   git ls-tree --name-only "$revision:src/main/resources/db/migration" | \
     grep -E '^V.+__.+\.sql$' | LC_ALL=C sort > "$scratch/$role.migrations"
 }
-python3 scripts/ci/predecessor_asset.py recover "$previous" "$scratch"
+if [[ -n "${GH_TOKEN:-}" ]]; then
+  python3 scripts/ci/predecessor_asset.py recover "$previous" "$scratch"
+fi
 unset GH_TOKEN
 if [[ ! -f "$scratch/old.id" ]]; then
   build old "$previous"
