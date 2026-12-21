@@ -160,7 +160,9 @@ final class MappingWorker implements LotRuntime.Owner {
             throw unsaved;
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
-          else if(state.has("csvGrantHash") && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state")))
+          // A definitive failure yields. Send its due notice after the partition lock is released.
+          if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
+              result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
             repeat(state.at("/lot/scope"));
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
         }

@@ -693,6 +693,8 @@ class CsvDispatchTest {
     worker(0).poll();
     deniedRoute=null;
     assertEquals("INVALID",lifecycle.state().at("/jobs/item-0/reason").asText());
+    assertFalse(lifecycle.state().has("hold"));
+    assertEquals("CLOSEDINVALID",notices.getLast());
     worker(1).poll();
     assertEquals("ANNOUNCED",lifecycle.state().at("/jobs/item-1/delivery").asText());
     assertEquals("CLOSEDINVALID",notices.getLast());
