@@ -231,8 +231,11 @@ final class MappingAuthority {
     long sourceSequence=LotFeed.position(grant.required("withdrawalSequence"));
     withdrawals.check(scope,sourceSequence);
     require(journal.control(scope,state->!state.has("revoked")));
-    decisions.check(grant);
-    return pin(scope,grant,request,sourceSequence);
+    boolean renew=request==null && grant.has("base") && grant.has("fileProof")
+        && expired(Instant.parse(str(grant,"expiresAt")));
+    if(renew)require(CsvAdmission.completed(journal,grant.required("lot")));
+    var until=decisions.check(grant,renew);
+    return pin(scope,renew?new Reissued(grant,until):grant,request,sourceSequence);
   }
   private JsonNode pin(JsonNode scope,JsonNode grant,JsonNode request,long sourceSequence){
     // Keep an authenticated denial even when its positive predecessor is missing.
@@ -317,7 +320,8 @@ final class MappingAuthority {
   }
   private JsonNode valid(JsonNode scope,JsonNode expectedLot){
     var g=current(scope,expectedLot);
-    require(g!=null && clock.instant().isBefore(Instant.parse(str(g,"expiresAt")))
+    live(g);
+    require(g!=null
         && g.path("policyVerified").booleanValue() && g.path("historyVerified").booleanValue()
         && g.path("newPractice").booleanValue() && g.path("reserved").booleanValue());
     return g;
@@ -333,9 +337,47 @@ final class MappingAuthority {
         && has(g.required("capabilities"),TextNode.valueOf(capability)));
     return g;
   }
-  // Only facts that nobody can undo. The grant cannot be renewed for the same lot.
+  // Only a live dual decision creates this proof. The deadline is deliberately
+  // outside JSON: neither disk nor a replay can mint one or change effect keys.
+  static final class Reissued extends ObjectNode {
+    final Instant until;
+    private Reissued(JsonNode original,Instant until){
+      super(JsonNodeFactory.instance);
+      original.properties().forEach(e->set(e.getKey(),e.getValue()));
+      this.until=until;
+    }
+  }
+  boolean expired(Instant until){return !clock.instant().isBefore(until);}
+  private void live(JsonNode grant){
+    if(grant instanceof Reissued proof){
+      if(expired(proof.until))throw new LotRuntime.Transient(null);
+    }else if(expired(Instant.parse(str(grant,"expiresAt")))){
+      if(grant.has("base") && grant.has("fileProof"))throw new LotRuntime.Transient(null);
+      throw invalid();
+    }
+  }
+
+  // The archived pair proves identity only. Recheck before reconciliation,
+  // then run() checks again for each capability.
+  JsonNode resume(CsvPublication csv,JsonNode request,JsonNode pair,Instant now){
+    var original=pair.required("grant");
+    if(now.isBefore(Instant.parse(str(original,"expiresAt"))))return csv.validate(request,pair,now);
+    require(request.equals(csv.request(PeriodicAssent.id(request,"publicationId"),request.required("base"),
+        PeriodicAssent.id(request.required("lot"),"lotId"),PeriodicAssent.id(request.required("lot"),"ingestionRunId"))));
+    var grant=run(request.required("lot"),LotRuntime.READ);
+    require(original.equals(grant) && grant.required("fileProof").equals(csv.binding().required("fileProof")));
+    if(!(grant instanceof Reissued))throw new LotRuntime.Transient(null);
+    return grant;
+  }
   LotFailure.Reason closure(JsonNode lot,Instant now){
-    return closure(now,lot.required("scope"),directory.resolve(h(lot).substring(7)+".grant"));
+    var scope=lot.required("scope");
+    if(journal.control(scope,state->state.has("revoked")) || withdrawals.withdrawn(scope))
+      return LotFailure.Reason.REVOKED;
+    return journal.control(scope,state->{
+      var pin=state.path("lotGrants").path(h(lot));
+      return pin.has("consentExpiresAt") && !now.isBefore(Instant.parse(str(pin,"consentExpiresAt")))
+          ?LotFailure.Reason.EXPIRED:null;
+    });
   }
   /** Before the lot exists, the checked preflight fixes the end of the mandate. */
   LotFailure.Reason admissionClosure(JsonNode scope,Instant now){
@@ -350,9 +392,16 @@ final class MappingAuthority {
     var scope=grant.required("scope");
     journal.control(scope,state->{
       require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
-          && clock.instant().isBefore(Instant.parse(str(state.required("installed"),"expiresAt")))
-          && clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
-      withdrawals.fenced(grant,publish);
+          && (grant instanceof Reissued || !expired(Instant.parse(str(state.required("installed"),"expiresAt")))));
+      withdrawals.fenced(grant,()->{
+        live(grant);
+        if(grant instanceof Reissued){
+          var pin=state.required("lotGrants").required(h(grant.required("lot")));
+          if(pin.has("consentExpiresAt") && expired(Instant.parse(str(pin,"consentExpiresAt"))))
+            throw new MappingDecisions.ConsentExpired();
+        }
+        publish.run();
+      });
       return null;
     });
   }
@@ -362,7 +411,8 @@ final class MappingAuthority {
       return state.required("installed");
     });
     String id=uuid(installed,"publicationId");
-    require(clock.instant().isBefore(Instant.parse(str(installed,"expiresAt")))
+    live(g);
+    require((g instanceof Reissued || !expired(Instant.parse(str(installed,"expiresAt"))))
         && (!g.has("publicationId") || id.equals(str(g,"publicationId")))
         && installed.required("attestationRefs").equals(g.required("attestationRefs"))
         && str(installed,"candidateHash").equals(str(g,"candidateHash")));
@@ -508,6 +558,11 @@ final class MappingAuthority {
   }
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
+    if(grant instanceof Reissued){
+      // resolve() already rehashed the complete candidate and checked active publication.
+      installed(grant.required("lot"),grant);
+      return;
+    }
     var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
     if(grant.has("base"))require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
   }

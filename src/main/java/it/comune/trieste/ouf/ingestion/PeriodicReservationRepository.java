@@ -223,7 +223,8 @@ class PeriodicReservationRepository {
         select preflight_json::text,preflight_hash,csv_binding::text from ouf_ingestion.periodic_reservation
         where preflight_name=:name and csv_partition=:partition and csv_binding is not null and csv_owner_hash=preflight_hash
           and csv_binding->>'stagingHash' is not null
-          and conflict_hash is null and verification_block_code is null and expires_at>clock_timestamp()
+          and conflict_hash is null and verification_block_code is null
+          and (expires_at>clock_timestamp() or csv_activated_at is not null)
         """).param("name",PeriodicPreflight.name(scope)).param("partition",partition).query((rs,n)->{
           var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
           require(scope.equals(proof.scope()) && proof.hash().equals(rs.getString(2)));

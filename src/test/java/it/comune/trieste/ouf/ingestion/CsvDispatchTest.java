@@ -204,7 +204,15 @@ class CsvDispatchTest {
   }
 
   private MappingWorker worker(long seconds){
-    return new MappingWorker(replica(),execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
+    var instance=replica();
+    var clock=Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC);
+    if(lifecycle!=null && lifecycle.longOutage){
+      var authority=instance.authority;
+      ReflectionTestUtils.setField(authority,"clock",clock);
+      ReflectionTestUtils.setField(authority.withdrawals,"clock",clock);
+      ReflectionTestUtils.setField(ReflectionTestUtils.getField(authority,"decisions"),"clock",clock);
+    }
+    return new MappingWorker(instance,execution,null,false,clock);
   }
 
   private static RuntimeException database(String state){
@@ -924,6 +932,8 @@ class CsvDispatchTest {
     boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
     int reads,handoffs,promotions;
     String veto,expectedReceipt;
+    boolean longOutage;
+    String renewal;
 
     ObjectNode state(){
       return installation.journal.read(LotJournal.partition(owners.grant.required("lot")));
@@ -932,6 +942,13 @@ class CsvDispatchTest {
 
     ObjectNode decision(ObjectNode answer){
       String owner=str(answer,"producer");
+      if(renewal!=null){
+        answer.put("effectiveAt",now.plusSeconds(90000).toString())
+            .put("expiresAt",now.plusSeconds(98000).toString()).putNull("consentExpiresAt");
+        if("EXPIRED".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(89999).toString());
+        if("FINITE".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(93000).toString());
+        if("INVALID".equals(renewal))answer.put("grantHash",h(arr().add("different")));
+      }
       if(expectedReceipt!=null){
         assertTrue(state().at(expectedReceipt).isValueNode(),"missing before decision "+expectedReceipt);
         expectedReceipt=null;
@@ -1238,20 +1255,60 @@ class CsvDispatchTest {
     finishOnce(240);
   }
 
-  // The mandate of a CSV lot cannot be renewed. Its end is a fact shared with Onboarding.
-  @Test void endOfTheMandateClosesTheWaitingLot(){
+  @Test void restartCannotExtendObservedConsent(){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
-    denied="ouf.onboarding.ingestion-decision.read";
-    worker(0).poll();
-    denied=null;
-    worker(3700).poll();
-    var closed=lifecycle.state();
-    assertEquals("EXPIRED",closed.at("/jobs/recheck/reason").asText());
-    assertFalse(closed.has("reconciliationRequired"));
-    worker(5000).poll();
-    assertEquals(closed,lifecycle.state());
+    lifecycle.longOutage=true;
+    lifecycle.renewal="FINITE";
+    var lot=owners.grant.required("lot");
+    var instance=replica();
+    var clock=Clock.fixed(now.plusSeconds(92000),ZoneOffset.UTC);
+    ReflectionTestUtils.setField(instance.authority,"clock",clock);
+    ReflectionTestUtils.setField(instance.authority.withdrawals,"clock",clock);
+    ReflectionTestUtils.setField(ReflectionTestUtils.getField(instance.authority,"decisions"),"clock",clock);
+    instance.authority.run(lot,LotRuntime.READ);
+    lifecycle.renewal="OK";
+    worker(93000).poll();
+    assertEquals("EXPIRED",lifecycle.state().at("/hold/reason").asText());
     assertEquals(3,lifecycle.effects.size());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"OK","VETO","REVOKED","INVALID","EXPIRED"})
+  void restartAfterTwentyFiveHoursOf403(String decision){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    var receipt=lifecycle.state().at("/jobs/udp/receipt");
+    assertTrue(receipt.isValueNode());
+    lifecycle.longOutage=true;
+    denied="ouf.onboarding.ingestion-decision.read";
+    for(long second=0;second<=90000;second+=900)worker(second).poll();
+    assertEquals("ACCESS",lifecycle.state().at("/jobs/recheck/reason").asText());
+    assertEquals(3,lifecycle.effects.size());
+    denied=null;
+    worker(91000).poll(); // The old positive answer is still expired.
+    assertEquals(3,lifecycle.effects.size());
+    assertFalse(lifecycle.state().has("hold"));
+    lifecycle.renewal=decision;
+    if("VETO".equals(decision))lifecycle.veto="AUTHORIZATION";
+    if("REVOKED".equals(decision))worker(92000).revoke(owners.grant.required("lot"));
+    if("OK".equals(decision)){
+      finishOnce(92000);
+      worker(95000).poll();
+      assertEquals(1,lifecycle.promotions);
+      assertEquals(1,lifecycle.reads);
+    }else{
+      worker(92000).poll();
+      var held=lifecycle.state();
+      assertEquals("HELD",held.at("/hold/state").asText());
+      assertEquals(decision,held.at("/hold/reason").asText());
+      assertTrue(held.at("/hold/alert").asText().contains("THS"));
+      lifecycle.renewal="OK";
+      lifecycle.veto=null;
+      worker(95000).poll();
+      assertEquals(held,lifecycle.state());
+      assertEquals(3,lifecycle.effects.size());
+    }
+    assertEquals(receipt,lifecycle.state().at("/jobs/udp/receipt"));
   }
 
   @Test void restartCannotReopenAcquisitionAfterOutcome(){

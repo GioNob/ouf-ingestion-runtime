@@ -70,7 +70,11 @@ final class MappingDecisions {
   /** Repeats the state of a closed lot. The answer is not an authorization and is ignored. */
   void announce(JsonNode scope){csvReader.read("ONBOARDING",scope);}
 
-  void check(JsonNode grant){
+  void check(JsonNode grant){check(grant,false);}
+
+  // D-166: each live producer re-attests the entire immutable grant (including
+  // installation, file and THS evidence), at the original decision version.
+  Instant check(JsonNode grant,boolean renew){
     var scope=grant.required("scope");
     String hash=h(grant);
     boolean csv=grant.has("base") && grant.has("fileProof");
@@ -79,7 +83,8 @@ final class MappingDecisions {
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       // A 401 or 403 concerns the caller, not the mandate: only an explicit answer refuses it.
       var answer=selected.read(owner,scope);
-      if(!(answer.isObject() && answer.size()==9 && owner.equals(answer.path("producer").textValue())
+      if(!(answer.isObject() && (answer.size()==9 || renew && answer.size()==10 && answer.has("consentExpiresAt"))
+          && owner.equals(answer.path("producer").textValue())
           && "INGESTION_RUNTIME".equals(answer.path("recipient").textValue()) && scope.equals(answer.path("scope"))
           && answer.path("allowed").isBoolean()))
         throw new RuntimePorts.GatewayFailure("ING_DECISION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -93,6 +98,7 @@ final class MappingDecisions {
       }
       answers.put(owner,answer);
     }
+    if(renew)return reissued(grant,answers);
     // A changed positive from the first producer must not mask a veto from the second.
     for(var entry:answers.entrySet()){
       String owner=entry.getKey();
@@ -114,5 +120,45 @@ final class MappingDecisions {
     for(var answer:answers.values())require(now.isBefore(Instant.parse(str(answer,"expiresAt")))
         && !now.isBefore(Instant.parse(str(answer,"effectiveAt"))));
     require(journal.control(scope,s->!s.has("revoked")));
+    return Instant.parse(str(grant,"expiresAt"));
+  }
+
+  static final class ConsentExpired extends RuntimeException {}
+  private Instant reissued(JsonNode grant,Map<String,JsonNode> answers){
+    Instant end=Instant.MAX;
+    Instant limit=Instant.MAX;
+    for(var entry:answers.entrySet()){
+      var answer=entry.getValue();
+      var events=grant.required("events").required(entry.getKey());
+      require(h(grant).equals(str(answer,"grantHash"))
+          && LotFeed.position(answer.required("sequence"))==events.size()
+          && LotFeed.position(answer.required("version"))==LotFeed.position(events.required(events.size()-1).required("version")));
+      var at=Instant.parse(str(answer,"effectiveAt"));
+      var until=Instant.parse(str(answer,"expiresAt"));
+      if(!answer.has("consentExpiresAt") || at.isBefore(Instant.parse(str(grant,"expiresAt")))
+          || at.isAfter(clock.instant()) || until.isAfter(at.plusSeconds(86400)) || !clock.instant().isBefore(until))
+        throw new LotRuntime.Transient(null);
+      if(!answer.get("consentExpiresAt").isNull()){
+        var consent=Instant.parse(str(answer,"consentExpiresAt"));
+        if(!clock.instant().isBefore(consent))throw new ConsentExpired();
+        if(consent.isBefore(limit))limit=consent;
+      }
+      if(until.isBefore(end))end=until;
+    }
+    // Never let a later answer remove or postpone an observed human deadline.
+    var observed=limit;
+    var bound=journal.control(grant.required("scope"),state->{
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
+      var pin=(ObjectNode)state.required("lotGrants").required(h(grant.required("lot")));
+      require(h(grant).equals(str(pin,"grant")));
+      var saved=pin.has("consentExpiresAt")?Instant.parse(str(pin,"consentExpiresAt")):Instant.MAX;
+      if(!observed.isBefore(saved))return saved;
+      pin.put("consentExpiresAt",observed.toString());
+      return observed;
+    });
+    if(!clock.instant().isBefore(bound))throw new ConsentExpired();
+    if(bound.isBefore(end))end=bound;
+    if(!clock.instant().isBefore(end))throw new LotRuntime.Transient(null);
+    return end;
   }
 }

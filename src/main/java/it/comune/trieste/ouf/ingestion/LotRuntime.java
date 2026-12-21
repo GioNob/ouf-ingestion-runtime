@@ -123,6 +123,10 @@ final class LotRuntime {
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
       s.remove("denial");
+      if(s.has("csvGrantHash") && !s.path("finished").asBoolean()){
+        hold(s,"REVOKED",now());
+        owner.report(s);
+      }
       return null;
     });
   }
@@ -165,7 +169,7 @@ final class LotRuntime {
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.path("finished").asBoolean())return null;
     reopen(s);
-    if(s.has("revoked") || s.has("reconciliationRequired"))return null;
+    if(s.has("revoked") || s.has("hold") || s.has("reconciliationRequired"))return null;
     // Check the actual lot under its partition lock, even if polling observed its predecessor.
     if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
@@ -308,6 +312,8 @@ final class LotRuntime {
       boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
       if(paused){
         pause(c,job,failure,verdict,at);
+        if(s.has("csvGrantHash") && verdict.definitive())
+          hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
@@ -321,6 +327,13 @@ final class LotRuntime {
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
     });
+  }
+  private static void hold(ObjectNode state,String reason,long at){
+    if(state.has("hold"))return;
+    state.putObject("hold").put("state","HELD").put("reason",reason).put("since",at)
+        .put("alert","Richiesta nuova conferma in THS");
+    LOG.atWarn().addKeyValue("event","CSV_HELD").addKeyValue("reason",reason)
+        .log("Lotto CSV sospeso. Richiesta nuova conferma in THS");
   }
   private static boolean waited(Claim c){
     return c.snapshot.path("jobs").path(c.name).has("reason");

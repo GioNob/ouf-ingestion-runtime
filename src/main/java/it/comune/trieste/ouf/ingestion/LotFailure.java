@@ -40,6 +40,7 @@ record LotFailure(Reason reason,Duration after) {
     return switch(failure){
       case null -> new LotFailure(Reason.PENDING,null);
       case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);
+      case MappingDecisions.ConsentExpired expired -> new LotFailure(Reason.EXPIRED,null);
       case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->
           new LotFailure(gateway(cause),wait.after);
       case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after);
