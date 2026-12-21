@@ -88,7 +88,13 @@ class CodelistResolverTest {
     }
     if(v.has("outcome")){
       require(h(without(v.get("outcome"),"outcomeHash")).equals(v.at("/outcome/outcomeHash").textValue()));
-      require(h(v.at("/handoff/payload")).equals(v.at("/handoff/contentHash").textValue()));
+      var handoff=v.required("handoff");
+      CONTRACTS.validateDefinition(CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json","lotHandoff",handoff);
+      var payload=handoff.required("payload");
+      require(h(payload).equals(handoff.at("/item/payloadHash").textValue()));
+      var digest=h(CodelistValue.content(payload.required("canonicalPayload"),payload.required("codeResolutions")));
+      require(digest.equals(v.at("/contentHashes/contentHash").textValue()));
+      require(digest.equals(v.at("/contentHashes/canonicalContentHash").textValue()));
     }
     for(String k:List.of("request","completion"))if(v.has(k))CONTRACTS.validate(CodelistRecoveryWorker.SCHEMA,v.get(k));
     if(v.has("request"))require(CodelistRecoveryWorker.key(v.get("request")).equals(v.at("/request/idempotencyKey").textValue()));
