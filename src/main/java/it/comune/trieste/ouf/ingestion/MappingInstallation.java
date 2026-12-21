@@ -69,7 +69,12 @@ class MappingInstallation implements MappingWorker.Installation {
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
     require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
-    checkPeriodicAuthority(csv.proof());
+    if(authority.expired(csv.proof().expiresAt()) && CsvAdmission.completed(journal,
+        journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot")))){
+      MappingAuthority.service(scope,csv.proof().body(),periodicIdentity.tenant,periodicIdentity.onboarding,
+          Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
+      require(journal.control(scope,s->!s.has("revoked") && csv.proof().hash().equals(str(s,"csvPreflight"))));
+    }else checkPeriodicAuthority(csv.proof());
     return csv;
   }
 
@@ -320,7 +325,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=authority.attest(candidate,grant);
+    var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null)reservations.checked(periodic);
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
@@ -550,7 +555,7 @@ class MappingInstallation implements MappingWorker.Installation {
       return s.required("request");
     });
     var pair=authority.pinned(request).orElseThrow(LotJson::invalid);
-    var grant=csv.validate(request,pair,Instant.now());
+    var grant=authority.resume(csv,request,pair,Instant.now());
     var b=plan.execution;
     var published=JSON.<JsonNode>valueToTree(b.configuration().get("publishedBundle"));
     var runtime=published.at("/extractionProfile/runtime");

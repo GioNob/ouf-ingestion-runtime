@@ -18,6 +18,12 @@ final class LotNotice {
   private static JsonNode key(JsonNode scope){return arr().add("lot-state").add(scope);}
 
   static ObjectNode of(JsonNode state){
+    // Keep the existing wire vocabulary. The journal distinguishes VETO from revocation.
+    if(state.has("hold")){
+      ObjectNode held=state.required("hold").deepCopy();
+      if("VETO".equals(str(held,"reason")))held.put("reason","REVOKED");
+      return notice(LotRetry.State.CLOSED,held);
+    }
     JsonNode waiting=null;
     for(var job:state.path("jobs")){
       if(job.has("receipt"))continue;
@@ -48,9 +54,9 @@ final class LotNotice {
       if(notice.equals(s.path("notice")) || running && !s.has("notice"))return null;
       s.set("notice",notice);
       s.remove("repeat");
-      // The owner already knows its own refusal and the end of the mandate.
+      // A closed lot has no more live checks to carry its notice.
       if(LotRetry.State.CLOSED.name().equals(str(notice,"state"))
-          && LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue()))
+          && (lotId!=null || LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue())))
         LotRetry.initialize(s.putObject("repeat").put("start",now).put("due",now));
       return null;
     });

@@ -229,7 +229,11 @@ final class MappingWithdrawals {
       }
       var last=stream.lastEntry().getValue();
       var until=Instant.parse(str(last,"freshUntil"));
-      require(!clock.instant().isBefore(Instant.parse(str(last,"effectiveAt"))) && clock.instant().isBefore(until)
+      // Live decisions replace freshness only. Keep the history and withdrawal fence.
+      if(grant instanceof MappingAuthority.Reissued proof && !clock.instant().isBefore(proof.until))
+        throw new LotRuntime.Transient(null);
+      require(!clock.instant().isBefore(Instant.parse(str(last,"effectiveAt")))
+          && (grant instanceof MappingAuthority.Reissued || clock.instant().isBefore(until))
           && !Instant.parse(str(grant,"expiresAt")).isAfter(until)
           && LotFeed.position(grant.required("withdrawalSequence"))>=head);
     }

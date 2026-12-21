@@ -447,7 +447,7 @@ final class MappingWorker implements LotRuntime.Owner {
         var request=journal.control(CsvPublication.commandKey(scope),s->s.required("request"));
         require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());
         var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
-        var grant=csv.validate(request,pair,clock.instant());
+        var grant=installation.authority.resume(csv,request,pair,clock.instant());
         require(h(grant).equals(str(state,"csvGrantHash")));
         installation.authority.installed(lot,grant);
         boolean local=csv.binding().has("localKeyLabels");

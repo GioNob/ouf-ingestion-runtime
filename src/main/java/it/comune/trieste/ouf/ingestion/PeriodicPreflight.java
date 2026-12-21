@@ -73,4 +73,12 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   }
 
   static String name(JsonNode scope) { return h(scope).substring(7) + ".preflight"; }
+
+  boolean sameMandate(PeriodicPreflight other) {
+    return identity(body).equals(identity(other.body));
+  }
+
+  private static JsonNode identity(JsonNode body) {
+    return without(without(body,"expiresAt"),"attestationExpiresAt");
+  }
 }
