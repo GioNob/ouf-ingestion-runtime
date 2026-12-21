@@ -80,10 +80,13 @@ final class MappingDecisions {
     boolean csv=grant.has("base") && grant.has("fileProof");
     var selected=csv?csvReader:reader;
     var answers=new LinkedHashMap<String,JsonNode>();
+    Instant end=Instant.MAX;
+    RuntimeException insufficient=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       // A 401 or 403 concerns the caller, not the mandate: only an explicit answer refuses it.
       var answer=selected.read(owner,scope);
-      if(!(answer.isObject() && (answer.size()==9 || renew && answer.size()==10 && answer.has("consentExpiresAt"))
+      if(!(answer.isObject() && answer.size()==(renew && answer.has("consentExpiresAt")?10:9)
+          && answer.has("grantHash") && answer.has("effectiveAt") && answer.has("expiresAt")
           && owner.equals(answer.path("producer").textValue())
           && "INGESTION_RUNTIME".equals(answer.path("recipient").textValue()) && scope.equals(answer.path("scope"))
           && answer.path("allowed").isBoolean()))
@@ -96,9 +99,22 @@ final class MappingDecisions {
         journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
         throw invalid();
       }
-      answers.put(owner,answer);
+      if(renew){
+        // Persist a tighter limit even if the other GET times out. Still collect
+        // an explicit veto when the first positive is insufficient.
+        try{
+          var until=reissued(grant,owner,answer);
+          if(until.isBefore(end))end=until;
+        }catch(LotRuntime.Transient | IllegalArgumentException failure){
+          if(insufficient==null || failure instanceof IllegalArgumentException)insufficient=failure;
+        }
+      }else answers.put(owner,answer);
     }
-    if(renew)return reissued(grant,answers);
+    if(renew){
+      if(insufficient!=null)throw insufficient;
+      if(!clock.instant().isBefore(end))throw new LotRuntime.Transient(null);
+      return end;
+    }
     // A changed positive from the first producer must not mask a veto from the second.
     for(var entry:answers.entrySet()){
       String owner=entry.getKey();
@@ -124,34 +140,37 @@ final class MappingDecisions {
   }
 
   static final class ConsentExpired extends RuntimeException {}
-  private Instant reissued(JsonNode grant,Map<String,JsonNode> answers){
-    Instant end=Instant.MAX;
-    Instant limit=Instant.MAX;
-    for(var entry:answers.entrySet()){
-      var answer=entry.getValue();
-      var events=grant.required("events").required(entry.getKey());
-      require(h(grant).equals(str(answer,"grantHash"))
-          && LotFeed.position(answer.required("sequence"))==events.size()
-          && LotFeed.position(answer.required("version"))==LotFeed.position(events.required(events.size()-1).required("version")));
-      var at=Instant.parse(str(answer,"effectiveAt"));
-      var until=Instant.parse(str(answer,"expiresAt"));
-      if(!answer.has("consentExpiresAt") || at.isBefore(Instant.parse(str(grant,"expiresAt")))
-          || at.isAfter(clock.instant()) || until.isAfter(at.plusSeconds(86400)) || !clock.instant().isBefore(until))
-        throw new LotRuntime.Transient(null);
-      if(!answer.get("consentExpiresAt").isNull()){
-        var consent=Instant.parse(str(answer,"consentExpiresAt"));
-        if(!clock.instant().isBefore(consent))throw new ConsentExpired();
-        if(consent.isBefore(limit))limit=consent;
-      }
-      if(until.isBefore(end))end=until;
-    }
-    // Never let a later answer remove or postpone an observed human deadline.
-    var observed=limit;
+  private Instant reissued(JsonNode grant,String owner,JsonNode answer){
+    var events=grant.required("events").required(owner);
+    var last=events.required(events.size()-1);
+    require(h(grant).equals(str(answer,"grantHash")) && LotFeed.position(last.required("sequence"))==events.size()
+        && LotFeed.position(answer.required("sequence"))==LotFeed.position(last.required("sequence"))
+        && LotFeed.position(answer.required("version"))==LotFeed.position(last.required("version")));
+    var at=Instant.parse(str(answer,"effectiveAt"));
+    var end=Instant.parse(str(answer,"expiresAt"));
+    if(!answer.has("consentExpiresAt") || at.isBefore(Instant.parse(str(grant,"expiresAt")))
+        || at.isAfter(clock.instant()) || end.isAfter(at.plusSeconds(86400)) || !clock.instant().isBefore(end))
+      throw new LotRuntime.Transient(null);
+    var value=answer.required("consentExpiresAt");
+    require(value.isNull() || value.isTextual() && value.textValue().endsWith("Z"));
+    var observed=value.isNull()?Instant.MAX:Instant.parse(value.textValue());
+    if(!clock.instant().isBefore(observed))throw new ConsentExpired();
     var bound=journal.control(grant.required("scope"),state->{
       require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
       var pin=(ObjectNode)state.required("lotGrants").required(h(grant.required("lot")));
       require(h(grant).equals(str(pin,"grant")));
       var saved=pin.has("consentExpiresAt")?Instant.parse(str(pin,"consentExpiresAt")):Instant.MAX;
+      if(!clock.instant().isBefore(saved))throw new ConsentExpired();
+      // The owners can have different deadlines. Legacy pins have only the minimum.
+      var limits=pin.withObject("/consentByOwner");
+      // With an older aggregate pin, at least one of the two answers must
+      // still account for that deadline. Never guess which owner set it.
+      if(limits.isEmpty() && observed.isAfter(saved)){
+        require("ONBOARDING".equals(owner));
+        return saved;
+      }
+      if(limits.hasNonNull(owner))require(!observed.isAfter(Instant.parse(str(limits,owner))));
+      limits.set(owner,value);
       if(!observed.isBefore(saved))return saved;
       pin.put("consentExpiresAt",observed.toString());
       return observed;

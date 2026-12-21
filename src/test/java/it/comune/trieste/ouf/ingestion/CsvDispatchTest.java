@@ -36,6 +36,7 @@ class CsvDispatchTest {
   private MappingInstallation installation;
   private JsonNode scope,base,committed;
   private ObjectNode template;
+  private JsonNode checkedCandidate;
   private String tenant;
   private int headStatus=200,grantStatus=200,heads,posts;
   private IOException lost;
@@ -126,7 +127,7 @@ class CsvDispatchTest {
     when(reservations.nextCsv(tenant,"")).thenReturn(Optional.of(scope));
     doAnswer(call->{
       CsvPublication csv=call.getArgument(0);
-      when(reservations.csv(scope,partition)).thenReturn(csv);
+      if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
     }).when(reservations).checked(any(CsvPublication.class),anyLong());
     execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
@@ -186,6 +187,7 @@ class CsvDispatchTest {
       return CompletableFuture.failedFuture(new EOFException());
     });
     installation=replica();
+    checkedCandidate=c.deepCopy();
     var local=installation.compatibility(c,proof.body());
     owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
         .put("consumer","UDP").put("attestationRef",udp));
@@ -946,7 +948,15 @@ class CsvDispatchTest {
         answer.put("effectiveAt",now.plusSeconds(90000).toString())
             .put("expiresAt",now.plusSeconds(98000).toString()).putNull("consentExpiresAt");
         if("EXPIRED".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(89999).toString());
-        if("FINITE".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(93000).toString());
+        if("AUTHORIZATION".equals(owner)){
+          if(Set.of("FINITE","SEQUENCE","VERSION").contains(renewal))
+            answer.put("consentExpiresAt",now.plusSeconds(93000).toString());
+          if("MISSING".equals(renewal))answer.remove("consentExpiresAt");
+          if("OFFSET".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(93000).atOffset(ZoneOffset.ofHours(1)).toString());
+          if("LATER".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(97000).toString());
+          if("SEQUENCE".equals(renewal))answer.put("sequence",answer.path("sequence").asLong()+1);
+          if("VERSION".equals(renewal))answer.put("version",answer.path("version").asLong()+1);
+        }
         if("INVALID".equals(renewal))answer.put("grantHash",h(arr().add("different")));
       }
       if(expectedReceipt!=null){
@@ -1255,7 +1265,8 @@ class CsvDispatchTest {
     finishOnce(240);
   }
 
-  @Test void restartCannotExtendObservedConsent(){
+  @ParameterizedTest @ValueSource(strings={"OK","LATER","SEQUENCE","VERSION","MISSING","OFFSET"})
+  void restartCannotExtendObservedConsent(String response){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
     lifecycle.longOutage=true;
@@ -1267,6 +1278,10 @@ class CsvDispatchTest {
     ReflectionTestUtils.setField(instance.authority.withdrawals,"clock",clock);
     ReflectionTestUtils.setField(ReflectionTestUtils.getField(instance.authority,"decisions"),"clock",clock);
     instance.authority.run(lot,LotRuntime.READ);
+    lifecycle.renewal=response;
+    if("MISSING".equals(response))
+      assertThrows(LotRuntime.Transient.class,()->instance.authority.run(lot,LotRuntime.READ));
+    else assertThrows(IllegalArgumentException.class,()->instance.authority.run(lot,LotRuntime.READ));
     lifecycle.renewal="OK";
     worker(93000).poll();
     assertEquals("EXPIRED",lifecycle.state().at("/hold/reason").asText());
@@ -1292,8 +1307,22 @@ class CsvDispatchTest {
     if("VETO".equals(decision))lifecycle.veto="AUTHORIZATION";
     if("REVOKED".equals(decision))worker(92000).revoke(owners.grant.required("lot"));
     if("OK".equals(decision)){
+      var frozen=reservations.csv(scope,partition);
+      var expiry=now.plusSeconds(98000).toString();
+      var next=PeriodicPreflight.of(without(template,"events").put("expiresAt",expiry).put("attestationExpiresAt",expiry));
+      when(reservations.read(scope,false)).thenReturn(next);
+      var hash=h(owners.grant);
+      var renewed=replica();
+      var clock=Clock.fixed(now.plusSeconds(92000),ZoneOffset.UTC);
+      ReflectionTestUtils.setField(renewed.authority,"clock",clock);
+      ReflectionTestUtils.setField(renewed.authority.withdrawals,"clock",clock);
+      var fresh=renewed.compatibility(checkedCandidate,next.body());
+      assertEquals(expiry,str(fresh,"expiresAt"));
+      assertEquals(fresh,renewed.compatibility(checkedCandidate,next.body()));
+      assertEquals(frozen,reservations.csv(scope,partition));
       finishOnce(92000);
       worker(95000).poll();
+      assertEquals(hash,h(owners.grant));
       assertEquals(1,lifecycle.promotions);
       assertEquals(1,lifecycle.reads);
     }else{

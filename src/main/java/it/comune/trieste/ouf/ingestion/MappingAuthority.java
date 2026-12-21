@@ -151,9 +151,16 @@ final class MappingAuthority {
 
   void preflightFile(PeriodicPreflight proof){
     journal.control(proof.scope(),state->{
-      require(!state.has("revoked") && (!state.has("csvPreflight") || proof.hash().equals(str(state,"csvPreflight"))));
+      require(!state.has("revoked"));
       var file=directory.resolve(PeriodicPreflight.name(proof.scope()));
       try{
+        if(state.has("csvPreflight") && !proof.hash().equals(str(state,"csvPreflight"))){
+          var original=PeriodicPreflight.of(load(file));
+          require(original.hash().equals(str(state,"csvPreflight")) && original.sameMandate(proof)
+              && proof.expiresAt().isAfter(original.expiresAt()));
+          // A technical CHECK cannot rewrite the command's original projection.
+          return null;
+        }
         if(Files.notExists(file))LotJournal.publish(file,canonical(proof.body()));
         require(h(load(file)).equals(proof.hash()));
       }catch(IOException unavailable){throw new IllegalStateException("ING_CSV_PREFLIGHT_UNAVAILABLE");}
@@ -362,6 +369,15 @@ final class MappingAuthority {
   JsonNode resume(CsvPublication csv,JsonNode request,JsonNode pair,Instant now){
     var original=pair.required("grant");
     if(now.isBefore(Instant.parse(str(original,"expiresAt"))))return csv.validate(request,pair,now);
+    require(pair.size()==2 && pair.required("command").size()==1
+        && request.required("lot").equals(pair.at("/command/lot"))
+        && h(pair.required("command")).equals(str(request,"commandHash"))
+        && request.required("commandHash").equals(original.required("commandHash"))
+        && request.required("publicationId").equals(original.required("publicationId"))
+        && request.required("base").equals(original.required("base")));
+    for(var field:csv.proof().body().properties())
+      if(!Set.of("expiresAt","attestationExpiresAt").contains(field.getKey()))
+        require(field.getValue().equals(original.required(field.getKey())));
     require(request.equals(csv.request(PeriodicAssent.id(request,"publicationId"),request.required("base"),
         PeriodicAssent.id(request.required("lot"),"lotId"),PeriodicAssent.id(request.required("lot"),"ingestionRunId"))));
     var grant=run(request.required("lot"),LotRuntime.READ);
@@ -527,6 +543,9 @@ final class MappingAuthority {
         str(doc,"sourceSchemaRef"),str(doc,"authorityPolicyRef"),str(doc,"changeRepresentationProfile"));
   }
   JsonNode attest(JsonNode candidate,JsonNode grant){
+    return attest(candidate,grant,false);
+  }
+  JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv){
     String hash=h(candidate);
     require(hash.equals(str(grant,"candidateHash")));
     var doc=candidate.required("evidence");
@@ -535,7 +554,13 @@ final class MappingAuthority {
     require(clock.instant().isBefore(Instant.parse(str(a,"expiresAt"))));
     for(String k:List.of("configurationHash","configRevision","bundleHash"))a.set(k,doc.required(k));
     return journal.control(doc.required("scope"),s->{
-      require(!s.has("revoked") && (!s.has("attestation") || a.equals(s.path("attestation"))));
+      require(!s.has("revoked"));
+      if(s.has("attestation") && !a.equals(s.required("attestation"))){
+        var prior=s.has("csvRenewal")?s.required("csvRenewal"):s.required("attestation");
+        require(csv && without(a,"expiresAt").equals(without(prior,"expiresAt"))
+            && !Instant.parse(str(a,"expiresAt")).isBefore(Instant.parse(str(prior,"expiresAt"))));
+        s.set("csvRenewal",a);
+      }
       if(grant.has("publicationId")){
         String id=uuid(grant,"publicationId");
         require(!s.has("expectedPublicationId") || id.equals(str(s,"expectedPublicationId")));
@@ -552,7 +577,7 @@ final class MappingAuthority {
         }
         return null;
       });
-      s.set("attestation",a);
+      if(!s.has("attestation"))s.set("attestation",a);
       return a;
     });
   }

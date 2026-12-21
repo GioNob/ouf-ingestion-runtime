@@ -325,7 +325,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=authority.attest(candidate,grant);
+    var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null)reservations.checked(periodic);
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
