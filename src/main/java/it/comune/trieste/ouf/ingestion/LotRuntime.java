@@ -312,7 +312,11 @@ final class LotRuntime {
       boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
       if(paused){
         pause(c,job,failure,verdict,at);
-        if(s.has("csvGrantHash") && verdict.definitive())
+        // A rejected execution handoff closes only its row. Journal and authority failures still fence the lot.
+        var cause=failure instanceof Transient ? failure.getCause() : failure;
+        boolean rejectedRow=!invalidJournal && c.name.startsWith("item-") && verdict.reason()==LotFailure.Reason.INVALID
+            && cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_");
+        if(s.has("csvGrantHash") && verdict.definitive() && !rejectedRow)
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
