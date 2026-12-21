@@ -57,6 +57,14 @@ final class CodelistRecoveryWorker {
       CONTRACTS.validate(SCHEMA,request);
       require(key(request).equals(claim.key()) && claim.key().equals(str(request,"idempotencyKey"))
           && claim.tenant().equals(str(request,"tenant")) && claim.source().equals(str(request,"sourceId")));
+      var prepared=claim.prepared();
+      if(prepared!=null){
+        var receipt=owner.reconcile(request,claim.fence());
+        if(receipt.isPresent()){
+          confirm(claim,prepared,receipt.get());
+          return;
+        }
+      }
       String status=owner.status(request,claim.fence());
       if(!"CURRENT".equals(status)){
         db.finish(claim,completion(request,status,null));
@@ -66,14 +74,7 @@ final class CodelistRecoveryWorker {
         var change=owner.verifiedChange(request);
         if(change.isPresent() && db.resume(claim,change.get()))return;
       }
-      var prepared=claim.prepared();
-      if(prepared!=null){
-        var receipt=owner.reconcile(request,claim.fence());
-        if(receipt.isPresent()){
-          confirm(claim,prepared,receipt.get());
-          return;
-        }
-      }else{
+      if(prepared==null){
         Input data=owner.authorizedRead(request,claim.fence());
         var target=request.required("target");
         var publication=data.published();
@@ -83,6 +84,7 @@ final class CodelistRecoveryWorker {
         require(target.required("ruleHash").equals(publication.required("ruleHash"))
             && target.required("indexHash").equals(rule.at("/vocabulary/indexHash"))
             && target.required("approvalRef").equals(publication.at("/approval/receiptRef")));
+        indexes.verifyRecoveryGeneration(claim.tenant(),claim.source(),publication,target);
         var resolver=indexes.compile(claim.tenant(),claim.source(),publication,data.descriptor());
         var proof=resolver.resolve(data.original(),data.observedAt(),data.context()::path);
         if("OBSERVED_AT".equals(rule.at("/validity/clock").textValue()) && request.hasNonNull("referenceDate"))

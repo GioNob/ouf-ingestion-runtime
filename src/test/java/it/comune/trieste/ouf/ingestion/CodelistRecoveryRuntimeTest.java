@@ -27,11 +27,14 @@ class CodelistRecoveryRuntimeTest {
     when(cache.compile(anyString(),anyString(),any(),any())).thenReturn(CodelistResolverTest.resolver(v));
     when(owner.apply(eq(request),any(),eq(1L))).thenThrow(new LotRuntime.Transient(null));
     worker.run(first);
+    verify(cache).verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),
+        v.required("published"),request.required("target"));
     var saved=ArgumentCaptor.forClass(JsonNode.class);
     verify(db).prepare(eq(first),saved.capture());
     var prepared=saved.getValue();
     assertEquals(v.at("/completion/value"),prepared.required("value"));
     var restarted=claim(request,2,prepared);
+    when(owner.status(request,2)).thenReturn("SUPERSEDED");
     when(owner.reconcile(request,2)).thenReturn(Optional.of(prepared));
     worker.run(restarted);
     verify(db).finish(restarted,prepared);

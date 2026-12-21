@@ -52,6 +52,9 @@ final class CodelistIndexCache {
     receipts.put(key,receipt);
     return receipt;
   }
+  void verifyRecoveryGeneration(String tenant,String source,JsonNode publication,JsonNode target){
+    require(str(target,"generation").equals(str(receipt(tenant,source,publication),"generation")));
+  }
   void verifyReceipt(JsonNode scope,JsonNode codelist,JsonNode model,JsonNode bundle){
     var receipt=receipt(str(scope,"tenant"),str(scope,"sourceId"),codelist);
     for(String k:List.of("analysisId","revision"))require(receipt.required(k).equals(model.required(k)));

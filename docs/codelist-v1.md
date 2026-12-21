@@ -16,9 +16,23 @@ La proiezione verticale proposta usa propertyMappings con transform VALUE_MAP_V2
 
 ## Acquisizione e recupero
 
-Abilitare ouf.ingestion.codelist-first-lot-enabled solo dopo aver collegato Source. Il servizio autorizzato chiama accept con mandato FIRST_API_LOT, operationId, tenant, sourceId, generation, lotRef, evidenceRef, expiresAt, collection, epoch, schemaVersion e fieldsSha256. Source deve verificare il mandato e la generazione a ogni lettura, limitare dimensioni e durata e fornire pagine ripetibili. La pagina e il checkpoint con impronta concatenata sono atomici. Non vengono creati handoff o cursori di esercizio. Il trasferimento protetto a Semantic e la gestione della conservazione alla scadenza restano da integrare.
+Con IAM attivo, abilitare separatamente `ouf.ingestion.codelist-first-lot-enabled` e `ouf.ingestion.codelist-recovery-enabled`, entrambi spenti per impostazione predefinita. Gli ingressi POST JSON sotto `/api/internal/v1/ingestion/codelist/` richiedono il certificato Gateway fissato da `ouf.ingestion.mapping-bundle.gateway-certificate-sha256`, tenant di attivazione, identità SERVICE dedicata e decisione IAM sulla fonte e generazione.
 
-Abilitare ouf.ingestion.codelist-recovery-enabled dopo avere qualificato Owner. L'ingresso accept riceve RECHECK_REQUESTED da UDP. Owner deve verificare identità, provenienza, autorità, revisione, versione dell'occorrenza, pubblicazione e generazione anche al momento dell'effetto. Deve restituire contesto e data dell'osservazione originale. Una risposta vuota di reconcile attesta l'assenza dell'effetto. Una risposta incerta deve sollevare un errore. La richiesta, la risposta preparata e il fence restano in PostgreSQL. Il destinatario deve impedire effetti tardivi e deduplicare con idempotencyKey. Le interfacce Source e Owner non hanno implementazioni di rete in questo modulo. Senza adattatori non c'è acquisizione o recupero operativo.
+| Rotta | Produttore | Scope esclusivo | Corpo |
+|---|---|---|---|
+| first-lot | Onboarding | ouf.ingestion.codelist.first-lot | Mandato FIRST_API_LOT con operationId UUID, tenant, sourceId, generation, lotRef, evidenceRef, expiresAt, collection, epoch, schemaVersion e fieldsSha256 |
+| recheck | UDP | ouf.ingestion.codelist.recheck | RECHECK_REQUESTED v1 |
+
+Configurare per ogni prefisso `ouf.ingestion.codelist-first-lot` e `ouf.ingestion.codelist-recovery` i suffissi `-client` (produttore), `-url` (rotta HTTPS completa del Gateway) e `-token-file` (credenziale dedicata in uscita). Il certificato client usa il contesto TLS della JVM. 429 indica pressione, 202 acquisizione durevole. UDP ripete la stessa richiesta con lo stesso operationId fino al 200 con RECHECK_COMPLETED.
+
+Il raccordo Gateway proposto richiede POST con action, request integrale e fence. La risposta 200 deve attestare authorized=true per la chiamata, requestHash=H(request), generation e fence identici. Il proprietario verifica mandato, provenienza e generazione sulla propria autorità. Fence zero vale solo per MANDATE e CHANGE.
+
+- MANDATE restituisce status CURRENT o REVOKED. SNAPSHOT verifica nuovamente il mandato, riceve e ripete cursor (inizialmente null), restituisce status CURRENT e page ripetibile. Il checkpoint è atomico con la pagina. Restano da integrare trasferimento riservato a Semantic e conservazione alla scadenza.
+- STATUS restituisce CURRENT o esito terminale v1. READ richiede CURRENT e restituisce status, originalRef, origin, target, published, descriptor, original, observedAt e context.
+- RECONCILE consulta il registro degli effetti anche dopo superamento, senza rileggere il dato sorgente. Restituisce status APPLIED con receipt o ABSENT provato. APPLY riceve completion e restituisce receipt. UDP deve verificare atomicamente autorità, revisione, versione, generazione e fence e deduplicare per idempotencyKey.
+- CHANGE può attestare un cambiamento verificato tramite changeRef stabile.
+
+Le rotte in uscita e le concessioni IAM devono essere qualificate con i proprietari prima dell’attivazione. Il contratto congelato definisce i messaggi di recupero, senza definire queste operazioni di trasporto.
 
 Nessun canale chatbot aggiunto. Limitare accesso a tabelle, backup, giornale, dati CURATED e handoff ai soggetti esplicitamente autorizzati sulla provenienza. Anche una proprietà OPEN può avere prove riservate. Non inoltrare esiti di lotto, log o prove a MCP. La sola proiezione ammessa è ouf.codelist.summary.v1.
 

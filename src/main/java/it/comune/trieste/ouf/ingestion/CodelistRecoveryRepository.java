@@ -59,6 +59,13 @@ final class CodelistRecoveryRepository {
     }));
   }
   private static JsonNode optional(byte[] bytes){return bytes==null?null:parse(bytes);}
+  Optional<JsonNode> result(JsonNode request){
+    return db.query("""
+        select result from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
+          and kind='RECOVERY' and operation_id=? and finished_at is not null and result is not null
+        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),
+        CodelistRecoveryWorker.key(request),UUID.fromString(str(request,"operationId"))).stream().findFirst();
+  }
   Optional<Claim> claim(String kind){
     return db.query("""
         with candidate as (
@@ -92,7 +99,18 @@ final class CodelistRecoveryRepository {
   }
   void page(Claim c,JsonNode page,JsonNode checkpoint,boolean last){
     tx.executeWithoutResult(status->{
-      update(c,"checkpoint=?,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,finished_at=case when ? then clock_timestamp() end",
+      if(c.attempts>1 || c.spent){
+        db.update("""
+            insert into ouf_ingestion.codelist_history(tenant,source_id,work_key,session_no,started_at,attempts,cumulative,change_ref)
+            select tenant,source_id,work_key,session_no,started_at,attempts-1,cumulative-1,?
+            from ouf_ingestion.codelist_work
+            """+LIVE,"page:"+checkpoint.required("pages").longValue(),c.tenant,c.source,c.key,c.fence);
+      }
+      update(c,"""
+          checkpoint=?,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,
+          session_no=session_no+case when attempts>1 or spent then 1 else 0 end,
+          attempts=0,started_at=null,spent=false,retry_after=null,finished_at=case when ? then clock_timestamp() end
+          """,
           canonical(checkpoint),last);
       db.update("""
           insert into ouf_ingestion.codelist_first_page(tenant,source_id,work_key,ordinal,evidence_ref,expires_at,digest,content)

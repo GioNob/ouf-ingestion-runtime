@@ -10,6 +10,72 @@ import org.junit.jupiter.api.Test;
 import static org.mockito.Mockito.*;
 
 class CodelistExecutionTest {
+  @Test void controlledOriginalCannotBeProjectedTwice()throws Exception{
+    var v=CodelistResolverTest.vector(2);
+    var rule=v.at("/published/rule");
+    String field=str(rule,"field");
+    var cache=mock(CodelistIndexCache.class);
+    cache.tenant=str(v.get("receipt"),"tenant");
+    when(cache.compile(anyString(),anyString(),any(),any())).thenReturn(CodelistResolverTest.resolver(v));
+    var controlled=Map.of("sourceField",field,"targetPropertyIri",str(rule,"propertyIri"),"transform","VALUE_MAP_V2",
+        "valueMapRef",str(rule,"valueMapRef"),"codelist",v.required("published"),"descriptor",v.required("descriptor"));
+    var alias=Map.of("sourceField",field,"targetPropertyIri","urn:test:copy","transform","IDENTITY");
+    var config=new HashMap<String,Object>();
+    config.put("expectedFieldNames",List.of(field));
+    config.put("publishedBundle",Map.of("extensions",List.of(CodelistResolver.PROFILE)));
+    config.put("propertyMappings",List.of(controlled));
+    org.junit.jupiter.api.function.Executable compile=()->new ConfiguredValueMapping(config,ValuePins.EMPTY,
+        List.of(),cache,str(v.get("receipt"),"sourceId"));
+    assertDoesNotThrow(compile);
+    for(var mappings:List.of(List.of(alias,controlled),List.of(controlled,alias))){
+      config.put("propertyMappings",mappings);
+      assertThrows(IllegalArgumentException.class,compile);
+    }
+    config.put("propertyMappings",List.of(controlled));
+    var part=Map.of("role","part","fieldName",field,"reader","IDENTITY");
+    config.put("compositions",List.of(Map.of("kind","CONSTRUCTOR","targetPropertyIri","urn:test:copy",
+        "constructorId","TEXT_JOIN_V1","inputs",List.of(part,part),"params",Map.of("separator","-"))));
+    assertThrows(IllegalArgumentException.class,compile);
+  }
+
+  @Test void authenticatedIngressQueuesOnlyBoundRequests()throws Exception{
+    var db=mock(CodelistRecoveryRepository.class);
+    var auth=mock(CodelistIngress.Identity.class);
+    var http=mock(jakarta.servlet.http.HttpServletRequest.class);
+    var request=CodelistResolverTest.vector(13).required("request");
+    var owner=mock(CodelistRecoveryWorker.Owner.class);
+    var worker=new CodelistRecoveryWorker(db,null,owner);
+    var api=new CodelistIngress.Recovery(auth,worker,db);
+    doThrow(new SecurityException()).when(auth).verify(http,request,true);
+    assertThrows(SecurityException.class,()->api.submit(http,request));
+    verifyNoInteractions(db);
+    doNothing().when(auth).verify(http,request,true);
+    when(db.enqueue(anyString(),anyString(),anyString(),any())).thenReturn(true);
+    assertEquals(202,api.submit(http,request).getStatusCode().value());
+    verify(db).enqueue(eq("RECOVERY"),eq(CodelistRecoveryWorker.key(request)),anyString(),eq(request));
+    var receipt=CodelistResolverTest.vector(13).required("completion");
+    when(db.result(request)).thenReturn(Optional.of(receipt));
+    assertEquals(receipt,api.submit(http,request).getBody());
+    var source=mock(CodelistPrepublicationReader.Source.class);
+    var first=new CodelistIngress.First(auth,new CodelistPrepublicationReader(db,source));
+    var mandate=obj().put("basis","FIRST_API_LOT").put("expiresAt",Instant.now().plusSeconds(60).toString());
+    for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection","evidenceRef","generation","lotRef"))
+      mandate.put(k,k);
+    when(source.authorized(mandate)).thenReturn(true);
+    assertEquals(202,first.submit(http,mandate).getStatusCode().value());
+    verify(auth).verify(http,mandate,false);
+    verify(db).enqueue(eq("FIRST_LOT"),anyString(),eq("epoch"),eq(mandate));
+  }
+
+  @Test void gatewayRejectsDifferentGenerationAndProvenance()throws Exception{
+    var request=CodelistResolverTest.vector(13).required("request");
+    var reply=obj().put("requestHash",h(request)).put("generation",request.at("/target/generation").asText())
+        .put("authorized",true).put("fence",1);
+    assertDoesNotThrow(()->CodelistGateway.check(request,reply,1));
+    assertThrows(RuntimeException.class,()->CodelistGateway.check(request,reply.deepCopy().put("generation","other"),1));
+    assertThrows(RuntimeException.class,()->CodelistGateway.check(request,reply.deepCopy().put("requestHash","other"),1));
+  }
+
   @Test void V03_preliminaryOnlyAndRevocation()throws Exception{
     var source=mock(CodelistPrepublicationReader.Source.class);
     var db=mock(CodelistRecoveryRepository.class);

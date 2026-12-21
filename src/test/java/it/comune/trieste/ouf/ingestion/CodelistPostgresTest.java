@@ -21,6 +21,23 @@ class CodelistPostgresTest {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
 
+  @Test void successfulPagesDoNotSpendIncidentBudget(){
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    String tenant=UUID.randomUUID().toString();
+    var mandate=obj().put("tenant",tenant).put("sourceId","src").put("operationId",tenant)
+        .put("evidenceRef","ref").put("expiresAt",Instant.now().plusSeconds(3600).toString());
+    assertTrue(store.enqueue("FIRST_LOT",tenant,"epoch",mandate));
+    for(int i=1;i<=128;i++)
+      store.page(store.claim("FIRST_LOT").orElseThrow(),obj(),obj().put("pages",i),false);
+    var next=new CodelistRecoveryRepository(db,tx,2).claim("FIRST_LOT").orElseThrow();
+    store.pause(next,new LotRuntime.Transient(null));
+    assertTrue(db.queryForObject("""
+        select attempts=1 and cumulative=129 and not spent and not incident_open
+          and due < clock_timestamp()+interval '10 seconds'
+        from ouf_ingestion.codelist_work where tenant=?
+        """,Boolean.class,tenant));
+  }
+
   @Test void V23_V24_V25_V29_V30_sharedFenceAndRestart()throws Exception{
     var store=new CodelistRecoveryRepository(db,tx,2);
     ObjectNode request=CodelistResolverTest.vector(13).required("request").deepCopy();

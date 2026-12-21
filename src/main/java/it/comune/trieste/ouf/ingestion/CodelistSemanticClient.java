@@ -86,6 +86,9 @@ final class CodelistSemanticClient {
   }
 
   private JsonNode post(JsonNode body){
+    return post(http,url,token,body);
+  }
+  static JsonNode post(HttpClient http,String url,String token,JsonNode body){
     var uri=URI.create(url);
     require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
         && uri.getQuery()==null && uri.getFragment()==null && !token.isBlank());

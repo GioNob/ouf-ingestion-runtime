@@ -19,6 +19,7 @@ final class ConfiguredValueMapping {
   }
 
   private final List<Target> targets = new ArrayList<>();
+  private final Set<String> projectedFields = new HashSet<>();
   private final Map<String,CodelistResolver> controlled=new LinkedHashMap<>();
   private static String sourceName(String path){
     if(!path.startsWith("/"))return path;
@@ -129,6 +130,7 @@ final class ConfiguredValueMapping {
       };
       add(seen,target,value,false);
     }
+    require(Collections.disjoint(projectedFields,controlled.keySet()));
     if (targets.isEmpty() && !controlled()) throw new IllegalArgumentException("ING_PROPERTY_MAPPING_REQUIRED");
   }
 
@@ -148,6 +150,7 @@ final class ConfiguredValueMapping {
   }
 
   private Expression field(String name, String id, Map<?,?> params, boolean composition) {
+    projectedFields.add(name);
     if (evidenceFields.contains(name)) throw new IllegalArgumentException("ING_PROVENANCE_MAPPING_INVALID");
     if ((composition || !included.isEmpty()) && !included.contains(name))
       throw new IllegalArgumentException("ING_MAPPING_SOURCE_FIELD_MISSING");
