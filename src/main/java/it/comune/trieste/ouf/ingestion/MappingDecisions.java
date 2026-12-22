@@ -33,9 +33,8 @@ final class MappingDecisions {
   private final Reader reader,csvReader;
   private final Clock clock;
   private final LotJournal journal;
-  // A positive may cross an internal transition only when the very next claim
-  // consumes its exact committed head. Neither a restart nor another worker's
-  // claim (even one with a lost reply) can recreate this in-memory proof.
+  // One effect, for the same grant and committed head, within the received
+  // validity. Any worker sharing this installation may take it once by remove.
   private record Positive(String hash,boolean renewal,Instant until){}
   private final Map<String,Positive> pending=Collections.synchronizedMap(new LinkedHashMap<>(){
     protected boolean removeEldestEntry(Map.Entry<String,Positive> entry){return size()>8;}
@@ -50,7 +49,10 @@ final class MappingDecisions {
     }
     void consumed(){positive=null;}
     void advance(String head){
-      if(positive!=null)pending.put(head,positive);
+      if(positive!=null){
+        pending.put(head,positive);
+        positive=null;
+      }
     }
     @Override public void close(){current.remove();}
   }
@@ -142,7 +144,8 @@ final class MappingDecisions {
     var replies=Map.of("ONBOARDING",onboarding,"AUTHORIZATION",authorization.join());
     var answers=new LinkedHashMap<String,JsonNode>();
     Instant end=Instant.MAX;
-    RuntimeException insufficient=null;
+    RuntimeException immediate=null,insufficient=null;
+    Duration longest=null;
     String denial=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       try{
@@ -151,11 +154,19 @@ final class MappingDecisions {
           if(denial==null)denial=h(answer);
         }else if(renew){
           // Record a tighter consent even if the other GET failed.
-          var until=reissued(grant,owner,answer);
-          if(until.isBefore(end))end=until;
+          try{
+            var until=reissued(grant,owner,answer);
+            if(until.isBefore(end))end=until;
+          }catch(LotRuntime.Transient | IllegalArgumentException failure){
+            // Sequential renewal deferred only these errors until both reads.
+            if(insufficient==null || failure instanceof IllegalArgumentException)insufficient=failure;
+          }
         }else answers.put(owner,answer);
       }catch(RuntimeException failure){
-        if(insufficient==null || stronger(failure,insufficient))insufficient=failure;
+        // Preserve sequential owner order. Only an explicit veto overrides it.
+        if(immediate==null)immediate=failure;
+        var after=LotFailure.of(failure).after();
+        if(after!=null && (longest==null || after.compareTo(longest)>0))longest=after;
       }
     }
     if(denial!=null){
@@ -164,6 +175,7 @@ final class MappingDecisions {
       journal.control(scope,s->{s.put("revoked",true).put("denial",digest);return null;});
       throw invalid();
     }
+    if(immediate!=null)throw waiting(immediate,longest);
     if(insufficient!=null)throw insufficient;
     if(renew){
       if(!clock.instant().isBefore(end))throw new LotRuntime.Transient(null);
@@ -193,11 +205,14 @@ final class MappingDecisions {
     return Instant.parse(str(grant,"expiresAt"));
   }
 
-  private static boolean stronger(RuntimeException next,RuntimeException first){
-    var a=LotFailure.of(next);
-    var b=LotFailure.of(first);
-    if(a.definitive()!=b.definitive())return a.definitive();
-    return a.after()!=null && (b.after()==null || a.after().compareTo(b.after())>0);
+  // The first error decides the reason, the longest wait asked by either owner decides the time.
+  private static RuntimeException waiting(RuntimeException failure,Duration longest){
+    var first=LotFailure.of(failure);
+    if(first.definitive() || longest==null || first.after()!=null && first.after().compareTo(longest)>=0)return failure;
+    if(failure instanceof RuntimePorts.GatewayFailure)return new LotRuntime.Transient(longest,failure);
+    if(failure instanceof LotRuntime.Transient)
+      return new LotRuntime.Transient(longest,failure.getCause() instanceof RuntimeException cause?cause:null);
+    return failure;
   }
 
   static final class ConsentExpired extends RuntimeException {}
@@ -210,18 +225,18 @@ final class MappingDecisions {
     var at=Instant.parse(str(answer,"effectiveAt"));
     var end=Instant.parse(str(answer,"expiresAt"));
     if(!answer.has("consentExpiresAt") || at.isBefore(Instant.parse(str(grant,"expiresAt")))
-        || at.isAfter(clock.instant()) || end.isAfter(at.plusSeconds(86400)) || !clock.instant().isBefore(end))
+        || at.isAfter(clock.instant()) || !end.isAfter(at) || end.isAfter(at.plusSeconds(86400)))
       throw new LotRuntime.Transient(null);
     var value=answer.required("consentExpiresAt");
     require(value.isNull() || value.isTextual() && value.textValue().endsWith("Z"));
     var observed=value.isNull()?Instant.MAX:Instant.parse(value.textValue());
-    if(!clock.instant().isBefore(observed))throw new ConsentExpired();
+    // The peer GET can outlive both deadlines. Commit restrictions before
+    // rejecting a stale decision, even when a previous pin has expired.
     var bound=journal.control(grant.required("scope"),state->{
       require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
       var pin=(ObjectNode)state.required("lotGrants").required(h(grant.required("lot")));
       require(h(grant).equals(str(pin,"grant")));
       var saved=pin.has("consentExpiresAt")?Instant.parse(str(pin,"consentExpiresAt")):Instant.MAX;
-      if(!clock.instant().isBefore(saved))throw new ConsentExpired();
       // The owners can have different deadlines. Legacy pins have only the minimum.
       var limits=pin.withObject("/consentByOwner");
       // With an older aggregate pin, at least one of the two answers must
@@ -230,7 +245,10 @@ final class MappingDecisions {
         require("ONBOARDING".equals(owner));
         return saved;
       }
-      if(limits.hasNonNull(owner))require(!observed.isAfter(Instant.parse(str(limits,owner))));
+      if(limits.hasNonNull(owner) && observed.isAfter(Instant.parse(str(limits,owner)))){
+        if(!clock.instant().isBefore(saved))return saved;
+        throw invalid();
+      }
       limits.set(owner,value);
       if(!observed.isBefore(saved))return saved;
       pin.put("consentExpiresAt",observed.toString());

@@ -1092,9 +1092,20 @@ class CsvDispatchTest {
     assertEquals(6,csv.calls.size());
     csv.calls.forEach((path,count)->{
       if(path.endsWith("ingestion-decision"))assertEquals(2*rows+5,count,path);
-      else if(path.endsWith("/active"))assertEquals(rows+3,count);
+      else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(rows+3,count);
       else assertEquals(1,count,path);
     });
+  }
+
+  @Test void changedUdpAttestationAtSameExpiryInvalidatesWarmEvidence(){
+    lifecycle=new Lifecycle();
+    var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000);
+    worker.poll();
+    assertEquals(1,lifecycle.effects.size());
+    owners.evidence.withObject("/attestations/1").put("compatible",false);
+    worker.poll();
+    assertEquals(1,lifecycle.effects.size());
+    assertEquals("INVALID",lifecycle.state().at("/jobs/prepare/reason").asText());
   }
 
   @Test void restartBetweenRowsRevalidatesThePublicationAndDetectsDrift(){
@@ -1134,7 +1145,7 @@ class CsvDispatchTest {
       assertEquals(second.bundle,pending.get().bundle);
     }
     assertEquals(6,calls.size());
-    calls.forEach((path,count)->assertEquals(path.endsWith("/resolve")?1:2,count,path));
+    calls.forEach((path,count)->assertEquals(path.endsWith("/resolve") && !path.contains("/mapping-evidence/")?1:2,count,path));
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
