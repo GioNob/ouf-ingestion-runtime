@@ -15,12 +15,17 @@ import java.util.function.Function;
  * A stable lock inode serializes commits; the network never runs under this lock.
  */
 final class LotJournal {
+  private final LotLog log;
   private final Path directory;
   private final long limit;
   LotJournal(Path directory,long limit){
+    this(directory,limit,n->{});
+  }
+  LotJournal(Path directory,long limit,java.util.function.IntConsumer written){
     require(directory.isAbsolute() && Files.isDirectory(directory) && limit>0);
     this.directory=directory;
     this.limit=limit;
+    log=new LotLog(limit,written);
   }
   static String partition(JsonNode lot){
     var s=lot.required("scope");
@@ -34,7 +39,7 @@ final class LotJournal {
   }
   ObjectNode read(String id){
     require(id.matches("[0-9a-f]{64}"));
-    return readFile(directory.resolve(id+".lot"),id);
+    return change(id,false,state->state);
   }
   ObjectNode evidence(JsonNode lot){
     var current=read(partition(lot));
@@ -126,9 +131,9 @@ final class LotJournal {
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
         var lock=channel.tryLock()){
       if(lock==null)throw new LotRuntime.Transient(null);
+      if(!control)return log.change(target,id,()->readFile(target,id),action);
       var state=readFile(target,id);
-      if(control)state.put("controlId",id);
-      else require(!state.has("controlId"));
+      state.put("controlId",id);
       String before=h(state);
       T result=action.apply(state);
       if(!before.equals(h(state)))write(target,state);
@@ -161,10 +166,13 @@ final class LotJournal {
     publish(target,data);
   }
   static void publish(Path target,byte[] data)throws IOException{
+    publish(target,data,n->{});
+  }
+  static void publish(Path target,byte[] data,java.util.function.IntConsumer written)throws IOException{
     var pending=pending(target);
     try(var file=FileChannel.open(pending,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)){
       var buffer=ByteBuffer.wrap(data);
-      while(buffer.hasRemaining())file.write(buffer);
+      while(buffer.hasRemaining())written.accept(file.write(buffer));
       file.force(true);
     }
     replace(pending,target);
