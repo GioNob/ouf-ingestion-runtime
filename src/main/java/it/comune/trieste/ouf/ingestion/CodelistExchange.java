@@ -36,28 +36,43 @@ final class CodelistExchange {
     validate(str(r,"response"),body);
     return body;
   }
-  static boolean retryable(int code){
-    return code==401 || code==408 || code==425 || code==429 || code>=500 && code<=599;
-  }
-  static boolean refused(int code){
-    return code>=400 && code<500 && !retryable(code);
-  }
   static void status(int code,List<String> after){
-    if(code==200)return;
-    if(!refused(code)){
-      Duration wait=null;
-      if(after.size()==1){
-        String header=after.getFirst().strip();
-        if(header.matches("[0-9]{1,18}"))wait=Duration.ofSeconds(Long.parseLong(header));
-        else try{
-          var date=java.time.ZonedDateTime.parse(header,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
-          wait=Duration.between(java.time.Instant.now(),date.toInstant());
-        }catch(java.time.DateTimeException invalid){ /* Ordinary backoff. */ }
-        if(wait!=null && !wait.isPositive())wait=null;
-      }
-      throw new LotRuntime.Transient(wait);
-    }
-    throw new Refusal(code);
+    if(code!=200)throw failure(code,after,"ING_CODELIST_REFUSED");
+  }
+  // Resolve contract-specific alternatives first. Diagnostic bodies cannot override this verdict.
+  static RuntimeException failure(int code,List<String> after,String reason){
+    if(code>=400 && code<500 && !Set.of(401,408,425,429).contains(code))
+      return new Refusal(code,reason);
+    return new LotRuntime.Transient(retryAfter(after));
+  }
+  static Duration retryAfter(List<String> values){
+    if(values.size()!=1)return null;
+    String header=values.getFirst().strip();
+    try{
+      var now=java.time.Instant.now();
+      Duration wait=header.matches("[0-9]+")?Duration.ofSeconds(Long.parseLong(header)):
+          Duration.between(now,java.time.ZonedDateTime.parse(header,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+      // An unusable date (beyond year 9999) must never overflow the durable timestamp.
+      return wait.isPositive() && wait.getSeconds()<253402300799L-now.getEpochSecond()?wait:null;
+    }catch(NumberFormatException | java.time.DateTimeException invalid){return null;}
+  }
+  static String legacyKey(JsonNode mandate){
+    return h(arr().add(str(mandate,"lotRef")).add(str(mandate,"generation")));
+  }
+  static JsonNode upgrade(JsonNode mandate){
+    String id=str(mandate,"operationId");
+    require(UUID.fromString(id).toString().equals(id));
+    var current=mandate.<ObjectNode>deepCopy();
+    current.put("operationId",operationId(mandate));
+    validate("firstLot",current);
+    context(current);
+    return current;
+  }
+  private static String operationId(JsonNode mandate){
+    var basis=without(mandate,"operationId");
+    basis.remove(List.of("expiresAt","evidenceRef","lotRef","purpose","proposal","extensions",
+        "unitProfileRef","schemaVersion","collection","fieldsSha256","basis","epoch"));
+    return h(arr().add(basis).add(mandate.required("proposal")).add(mandate.required("epoch")));
   }
   static ObjectNode context(JsonNode mandate){
     var lot=without(mandate,"operationId");
@@ -67,8 +82,7 @@ final class CodelistExchange {
     lot.set("field",mandate.required("field"));
     var proposal=mandate.required("proposal");
     require(proposal.required("field").equals(mandate.required("field"))
-        && str(mandate,"operationId").equals(h(arr().add(without(without(lot,"basis"),"epoch"))
-            .add(proposal).add(mandate.required("epoch")))));
+        && str(mandate,"operationId").equals(operationId(mandate)));
     lot.set("lotRef",mandate.required("lotRef"));
     require(("urn:ouf:evidence:"+h(lot).substring(7)).equals(str(mandate,"evidenceRef")));
     lot.set("evidenceRef",mandate.required("evidenceRef"));

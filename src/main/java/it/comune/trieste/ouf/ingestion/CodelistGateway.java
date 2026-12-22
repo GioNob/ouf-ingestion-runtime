@@ -118,9 +118,13 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
       status(result.statusCode(),result.headers().allValues("Retry-After"));
-      require(result.headers().allValues("Cache-Control").equals(List.of("no-store"))
-          && result.headers().allValues("Content-Type").equals(List.of("application/json")));
-      return response(name,result.statusCode(),PeriodicPreflight.parseObject(result.body()));
+      if(!result.headers().allValues("Cache-Control").equals(List.of("no-store"))
+          || !result.headers().allValues("Content-Type").equals(List.of("application/json")))
+        throw new LotRuntime.Transient(null);
+      JsonNode bodyReceived;
+      try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
+      catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(null);}
+      return response(name,result.statusCode(),bodyReceived);
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(null);

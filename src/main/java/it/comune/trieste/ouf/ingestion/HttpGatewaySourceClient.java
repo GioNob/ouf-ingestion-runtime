@@ -47,6 +47,8 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
     try{
       HttpResponse<InputStream> response=http.send(outbound,HttpResponse.BodyHandlers.ofInputStream());int status=response.statusCode();
       try(InputStream input=response.body()){
+        if(ExchangeScope.active() && (status<200 || status>=300))
+          throw CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_GATEWAY_"+status);
         byte[] bytes=input.readNBytes(maxResponseBytes+1);if(bytes.length>maxResponseBytes)throw failure("ING_GATEWAY_RESPONSE_TOO_LARGE",AdapterSpi.ErrorClass.DATA,null);
         if(status>=200&&status<300)return bytes;
       }

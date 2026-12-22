@@ -96,13 +96,15 @@ final class CodelistPrepublicationReader {
   void tick(){db.claim("FIRST_LOT").ifPresent(this::read);}
   void read(CodelistRecoveryRepository.Claim claim){
     try{
-      var mandate=claim.request();
+      var saved=claim.request();
+      boolean legacy=!str(saved,"operationId").startsWith("sha256:");
+      var mandate=legacy?CodelistExchange.upgrade(saved):saved;
       CodelistExchange.validate("firstLot",mandate);
       CodelistExchange.context(mandate);
-      require(claim.key().equals(str(mandate,"operationId")) && claim.tenant().equals(str(mandate,"tenant"))
+      require(claim.key().equals(legacy?CodelistExchange.legacyKey(saved):str(mandate,"operationId")) && claim.tenant().equals(str(mandate,"tenant"))
           && claim.source().equals(str(mandate,"sourceId")));
       fresh(mandate);
-      var prior=claim.checkpoint();
+      var prior=legacy?db.restorePages(claim,mandate):claim.checkpoint();
       String cursor=prior==null?null:prior.required("next").textValue();
       if(claim.spent() || claim.attempts()>1){
         String proof=source.probe(db.operation(claim),mandate,cursor,claim.fence());

@@ -23,9 +23,10 @@ record PeriodicSlotDispatcher(PeriodicProfile profile, PeriodicReservationReposi
     var attempt = claimed.get();
     try {
       var activation = slots.publication(attempt);
-      if(!profile.contains(activation.tenantId(),activation.sourceId()))throw new LotRuntime.Transient(null);
+      if(attempt.exchange() && !profile.contains(activation.tenantId(),activation.sourceId()))throw new LotRuntime.Transient(null);
       var scope = profile.scope(activation);
-      if(!profile.matches(activation,scope))throw new LotRuntime.Transient(null);
+      if(!attempt.exchange())require(profile.matches(activation,scope));
+      else if(!profile.matches(activation,scope))throw new LotRuntime.Transient(null);
       var proof = reservations.read(scope,true);
       var journal = installation.journal;
       String before = journal.inbox(root -> sourceEvidence(root,scope));
@@ -35,7 +36,8 @@ record PeriodicSlotDispatcher(PeriodicProfile profile, PeriodicReservationReposi
       return journal.control(scope,control -> {
         require(!control.has("revoked"));
         return journal.inbox(root -> {
-          if(!before.equals(sourceEvidence(root,scope)))throw new LotRuntime.Transient(null);
+          if(!attempt.exchange())require(before.equals(sourceEvidence(root,scope)));
+          else if(!before.equals(sourceEvidence(root,scope)))throw new LotRuntime.Transient(null);
           return Optional.of(slots.prepare(attempt,proof,verified));
         });
       });

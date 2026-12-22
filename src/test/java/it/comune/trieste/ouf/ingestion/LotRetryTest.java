@@ -206,6 +206,32 @@ class LotRetryTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={401,425,507,599,403,422})
+  void periodicGrantDoesNotLosePolicyOrBudgetOnRestart(int code)throws Exception{
+    var bootstrap=new PeriodicWorkerFixture(dir);
+    ObjectNode extended=bootstrap.proof.body().deepCopy();
+    extended.putArray("extensions").add(CodelistResolver.PROFILE);
+    var peer=new PeriodicWorkerFixture(dir,bootstrap.request,PeriodicPreflight.of(extended),null);
+    var key=peer.control("periodic-start");
+    peer.grantStatus=code;
+    peer.store.control(key,s->s.put("attempts",127).put("start",peer.clock.instant().getEpochSecond()));
+    peer.poll(true);
+    var saved=peer.store.control(key,ObjectNode::deepCopy);
+    assertEquals(1,peer.grants);
+    assertEquals(128,saved.path("attempts").asInt());
+    boolean closed=code==403 || code==422;
+    assertEquals(closed,saved.has("stop"));
+    if(!closed)assertTrue(saved.path("due").asLong()>=saved.path("start").asLong()+3600);
+    peer.elapsed+=1800;
+    peer.poll(true);
+    assertEquals(1,peer.grants);
+    peer.elapsed+=1810;
+    peer.poll(true);
+    assertEquals(closed?1:2,peer.grants);
+    assertFalse(peer.db().has("starts"));
+  }
+
   @Test void periodicTakeoversChargeAttemptsButOnlyConfirmedFailuresRaiseDelay()throws Exception{
     var f=new PeriodicWorkerFixture(dir);
     f.crashAfterFiles=true;

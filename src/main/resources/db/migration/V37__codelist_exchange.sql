@@ -34,9 +34,9 @@ create table ouf_ingestion.codelist_read_history (
 -- Previous workers persisted transport failures as verdicts. Leave deadlines,
 -- counters, ownership and the authority checks for the next claim intact.
 update ouf_ingestion.ing_schedule set periodic_block_code=null
-  where periodic_owned and periodic_block_code ~ '^ING_ACTIVATION_GATEWAY_(408|429|5[0-9]{2})$';
+  where periodic_owned and periodic_block_code ~ '^ING_ACTIVATION_GATEWAY_(401|408|425|429|5[0-9]{2})$';
 update ouf_ingestion.periodic_reservation set verification_block_code=null
-  where verification_block_code ~ '^ING_ACTIVATION_GATEWAY_(408|429|5[0-9]{2})$';
+  where verification_block_code ~ '^ING_ACTIVATION_GATEWAY_(401|408|425|429|5[0-9]{2})$';
 
 -- Only exchange-aware writers track verification across preflight renewal.
 alter table ouf_ingestion.periodic_reservation add column verification_started_at timestamptz;

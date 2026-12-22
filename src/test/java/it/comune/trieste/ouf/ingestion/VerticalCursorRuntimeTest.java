@@ -1009,19 +1009,25 @@ class VerticalCursorRuntimeTest {
         update ouf_ingestion.api_cursor set retry_started_at=now()-interval '25 hours',retry_attempts=3,
           retry_at=now()-interval '1 minute' where scope_id=:s
         """).param("s",lease.scope()).update();
-    assertThat(cursors.beginRead(lease,true)).isTrue();
-    assertThat(cursors.beginRead(lease,true)).isFalse();
-    assertThat(cursors.transientFailure(lease,"ING_CODELIST_DEPENDENCY",null)).isTrue();
+    var enabled=new VerticalCursorRepository(db,durable,quarantine,json,runs);
+    org.springframework.test.util.ReflectionTestUtils.setField(enabled,"codelists",true);
+    tx.executeWithoutResult(status->{
+      assertThat(enabled.beginRead(lease,true)).isTrue();
+      assertThat(enabled.beginRead(lease,true)).isFalse();
+      assertThat(enabled.transientFailure(lease,"ING_CODELIST_DEPENDENCY",null)).isTrue();
+    });
     assertThat(db.sql("""
         select retry_at between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
         from ouf_ingestion.api_cursor where scope_id=:s
         """).param("s",lease.scope()).query(Boolean.class).single()).isTrue();
     cursors.release(lease);
     runs.release(claim);
-    assertThat(runs.claim("early",Duration.ofMinutes(2))).isEmpty();
+    var reader=new RunExecutionRepository(db,json);
+    org.springframework.test.util.ReflectionTestUtils.setField(reader,"codelists",true);
+    assertThat(tx.execute(status->reader.claim("early",Duration.ofMinutes(2))).isEmpty()).isTrue();
     db.sql("update ouf_ingestion.api_cursor set retry_at=now()-interval '1 minute' where scope_id=:s")
         .param("s",lease.scope()).update();
-    assertThat(runs.claim("due",Duration.ofMinutes(2)).orElseThrow().runId()).isEqualTo(claim.runId());
+    assertThat(tx.execute(status->reader.claim("due",Duration.ofMinutes(2))).orElseThrow().runId()).isEqualTo(claim.runId());
   }
 
   @Test void pageAndOutcomeCommitsSurviveRollbackAndReplay()throws Exception{

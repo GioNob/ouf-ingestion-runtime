@@ -21,6 +21,7 @@ class CodelistExchangeTest {
     var installation=mock(MappingInstallation.class);
     var activation=mock(PublishedActivation.class);
     when(activation.tenantId()).thenReturn(tenant);
+    when(installation.exchange(proof.body())).thenReturn(true);
     var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,"client"));
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
@@ -85,7 +86,7 @@ class CodelistExchangeTest {
         assertEquals(expected,new CodelistIngress.Endpoint(){}.error(failure).getStatusCode().value());
       }
     }
-    assertEquals(expected,api.refused(denied,request).getStatusCode().value());
+    assertEquals(403,api.refused(denied,request).getStatusCode().value());
     request.setAttribute("codelistExchange",true);
     assertEquals(expected,api.refused(denied,request).getStatusCode().value());
   }
@@ -123,6 +124,7 @@ class CodelistExchangeTest {
     var installation=mock(MappingInstallation.class);
     when(installation.periodicEnabled()).thenReturn(true);
     var api=new MappingApi(installation,new MappingServiceIdentity(null,"producer","iam","cert","tenant-a"));
+    when(installation.exchange(any())).thenReturn(true);
     var stale=assertThrows(SecurityException.class,()->api.preflight(request));
     assertEquals("STALE_POLICY_BUNDLE",stale.getMessage());
     assertEquals(503,api.refused(stale,request).getStatusCode().value());
@@ -334,13 +336,16 @@ class CodelistExchangeTest {
     var clock=Clock.fixed(Instant.parse("2026-03-02T09:00:00Z"),ZoneOffset.UTC);
     var authority=new MappingAuthority(directory,new LotJournal(directory,20000000),clock,
         str(grant.required("scope"),"tenant"),"i","u",mock(MappingDecisions.Reader.class));
-    var ack=authority.attest(candidate,grant,true);
-    assertEquals(fixture("CHECK_I").at("/response/body"),ack);
-    ObjectNode evidence=candidate.required("evidence").deepCopy();
-    evidence.putArray("attestations").add(ack).add(fixture("CHECK_U").at("/response/body").deepCopy());
-    authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant));
-    ((ObjectNode)evidence.at("/attestations/1")).remove("extensions");
-    assertThrows(RuntimeException.class,()->authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant)));
+    ExchangeScope.run(true,()->{
+      var ack=authority.attest(candidate,grant,true);
+      assertEquals(fixture("CHECK_I").at("/response/body"),ack);
+      ObjectNode evidence=candidate.required("evidence").deepCopy();
+      evidence.putArray("attestations").add(ack).add(fixture("CHECK_U").at("/response/body").deepCopy());
+      authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant));
+      ((ObjectNode)evidence.at("/attestations/1")).remove("extensions");
+      assertThrows(RuntimeException.class,()->authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant)));
+      return null;
+    });
   }
   @Test void selectorsAreIdenticalAcrossTheMixedPractice(){
     for(String name:List.of("VERIFY","VERIFY_PAGE","VERIFY_FINAL")){
@@ -431,6 +436,25 @@ class CodelistExchangeTest {
     assertEquals("2",second.getHeaders().getFirst("OUF-Ready-Epoch"));
     assertEquals("SOURCE_RATE_LIMITED",second.getHeaders().getFirst("OUF-Ready-Cause"));
     verify(reader,never()).accept(any());
+  }
+  @Test void uuidMandateUsesTheSameOperationAcrossRestart(){
+    var current=fresh();
+    var old=current.deepCopy().put("operationId",UUID.randomUUID().toString());
+    assertEquals(current,CodelistExchange.upgrade(old));
+    var claim=new CodelistRecoveryRepository.Claim(str(old,"tenant"),str(old,"sourceId"),
+        h(arr().add(old.required("lotRef")).add(old.required("generation"))),7,old,null,null,false,2);
+    var store=mock(CodelistRecoveryRepository.class);
+    var peer=mock(CodelistPrepublicationReader.Source.class);
+    when(store.operation(claim)).thenReturn("MANDATE");
+    when(peer.probe("MANDATE",current,null,7)).thenReturn("ready");
+    when(peer.authorized(current)).thenReturn(true);
+    var page=fixture("SNAPSHOT").at("/response/body/page");
+    when(peer.authorizedSnapshot(current,null,7)).thenReturn(page);
+    new CodelistPrepublicationReader(store,peer).read(claim);
+    verify(store).page(eq(claim),eq(page),any(),eq(true));
+    verify(store,never()).pause(any(),any());
+    verify(peer).authorizedSnapshot(current,null,7);
+    assertThrows(RuntimeException.class,()->CodelistExchange.validate("firstLot",old));
   }
   @Test void exhaustedSnapshotProbesOnlyBoundCursor(){
     var mandate=fresh();

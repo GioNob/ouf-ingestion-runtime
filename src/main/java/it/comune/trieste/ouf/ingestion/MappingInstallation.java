@@ -251,7 +251,8 @@ class MappingInstallation implements MappingWorker.Installation {
     return reservations.receive(preflight,csvPartition,until);
   }
 
-  boolean exchange(JsonNode grant){return codelists!=null && codelists.enabled && grant.has("extensions");}
+  boolean exchangesEnabled(){return codelists!=null && codelists.enabled;}
+  boolean exchange(JsonNode grant){return exchangesEnabled() && grant.has("extensions");}
 
   boolean receive(PeriodicPreflight preflight){
     require(periodicEnabled && periodicProfile.assigned(preflight.scope()));
@@ -342,11 +343,15 @@ class MappingInstallation implements MappingWorker.Installation {
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
-    if(periodic!=null)reservations.checked(periodic);
+    if(periodic!=null){
+      if(exchange(grant))reservations.checkedExchange(periodic);
+      else reservations.checked(periodic);
+    }
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
       authority.preflightFile(csv.proof());
-      reservations.checked(csv,until);
+      if(exchange(grant))reservations.checkedExchange(csv,until);
+      else reservations.checked(csv,until);
       checkPeriodicAuthority(csv.proof());
       require(System.currentTimeMillis()<until);
     }

@@ -25,13 +25,6 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  // The existing verifier performs synchronous reads, including paged Semantic resolution.
  // Keep the fence local to this invocation, never to the shared client or the HTTP executor.
  private final ThreadLocal<PeriodicReads> periodicReads=new ThreadLocal<>();
- // Only synchronous reads within an authorized exchange use its HTTP policy.
- private static final ThreadLocal<Boolean> exchangeReads=new ThreadLocal<>();
- static <T> T duringExchange(boolean enabled,java.util.function.Supplier<T> action){
-   if(!enabled || exchangeReads.get()!=null)return action.get();
-   exchangeReads.set(true);
-   try{return action.get();}finally{exchangeReads.remove();}
- }
  private static final class PeriodicReads {
    final Runnable renew;
    long revision;
@@ -45,11 +38,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    var reads=new PeriodicReads(renew);
    periodicReads.set(reads);
    try {
-     var until=installation.verifyPeriodicPublication(activation,proof);
-     LotJson.require(reads.revision>0);
-     var head=lotHead(proof.scope(),installation.credentials);
-     installation.authority.preventive(proof);
-     return new VerifiedSlot(reads.revision,until,head);
+     return ExchangeScope.run(installation.exchange(proof.body()),()->{
+       var until=installation.verifyPeriodicPublication(activation,proof);
+       LotJson.require(reads.revision>0);
+       var head=lotHead(proof.scope(),installation.credentials);
+       installation.authority.preventive(proof);
+       return new VerifiedSlot(reads.revision,until,head);
+     });
    } finally {periodicReads.remove();}
  }
 
@@ -269,11 +264,6 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean checkedRead=!writing && (reads!=null || exchangeReads.get()!=null);
-   if(checkedRead && CodelistExchange.retryable(status)){
-     if(lane!=null)pacing.retryDelay(lane,response.headers());
-     CodelistExchange.status(status,response.headers().allValues("Retry-After"));
-   }
    // Reads can always be repeated: a restarting peer answers 502 or 504 through the Gateway.
    // Only a write without proven deduplication keeps the narrower set.
    boolean retry=(!writing || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
@@ -286,8 +276,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
    if(status!=expected){
-    if(checkedRead && CodelistExchange.refused(status))
-      throw new CodelistExchange.Refusal(status,"ING_ACTIVATION_GATEWAY_"+status);
+    if(ExchangeScope.active()){
+      var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_ACTIVATION_GATEWAY_"+status);
+      if(failure instanceof LotRuntime.Transient wait)pacing.exchangeWait(lane,response.headers(),wait);
+      throw failure;
+    }
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
     if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
@@ -295,7 +288,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     }
     throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,credentials);
    }
-   if((periodic || CANDIDATE.equals(scope)) && credentials!=null){
+   if(ExchangeScope.active() || (periodic || CANDIDATE.equals(scope)) && credentials!=null){
     try{PeriodicPreflight.parseObject(response.body());}
     catch(IllegalArgumentException malformed){
       throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);

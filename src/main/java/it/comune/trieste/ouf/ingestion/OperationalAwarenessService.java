@@ -110,7 +110,8 @@ public class OperationalAwarenessService {
         || publication!=null && !publication.equals(row.get("publication_id")) || row.get("publication_ref")==null)
       return Optional.of(List.of());
     try{
-      var p=PeriodicPreflight.parseWire(((String)row.get("proof")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      var p=PeriodicPreflight.parseWire(((String)row.get("proof")).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+          installation.exchangesEnabled());
       LotJson.require(p.hash().equals(installation.periodicProof(p.scope()).hash())
           && source.equals(LotJson.str(p.scope(),"sourceId"))
           && row.get("publication_ref").equals(LotJson.str(p.scope(),"bundleRef")));

@@ -27,10 +27,32 @@ final class CodelistRecoveryRepository {
   static boolean admits(long retained,long incoming,long limit){
     return incoming>0 && retained>=0 && retained<=limit-incoming;
   }
+  // V36 keyed a single field by H([lotRef,generation]). Keep the physical
+  // key, UUID, history and page FKs. Compare the full intent before aliasing it.
+  private record Stored(String key,JsonNode request){}
+  private Stored locate(String key,JsonNode request){
+    if(request.has("lotRef") && request.has("generation") && request.has("proposal")){
+      String previous=CodelistExchange.legacyKey(request);
+      var saved=db.query("""
+          select request from ouf_ingestion.codelist_work
+          where tenant=? and source_id=? and work_key=? and kind='FIRST_LOT'
+          """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),previous);
+      if(!saved.isEmpty()){
+        var original=saved.getFirst();
+        var normalized=CodelistExchange.upgrade(original);
+        if(key.equals(str(normalized,"operationId"))){
+          if(!normalized.equals(request))throw new CodelistExchange.Refusal(409);
+          return new Stored(previous,original);
+        }
+      }
+    }
+    return new Stored(key,request);
+  }
   boolean enqueue(String kind,String key,String dependency,JsonNode request){
     String tenant=str(request,"tenant"),source=str(request,"sourceId");
     return Boolean.TRUE.equals(tx.execute(status->{
       db.queryForList("select pg_advisory_xact_lock(hashtextextended(?,0))",h(arr().add(tenant).add(source).add(kind)));
+      if("FIRST_LOT".equals(kind) && !locate(key,request).key.equals(key))return true;
       var existing=db.query("""
           select request from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
           """,(r,n)->parse(r.getBytes(1)),tenant,source,key);
@@ -57,10 +79,11 @@ final class CodelistRecoveryRepository {
   private static JsonNode optional(byte[] bytes){return bytes==null?null:parse(bytes);}
   Optional<JsonNode> result(JsonNode request){
     String key=request.has("target")?CodelistRecoveryWorker.key(request):str(request,"operationId");
+    var stored=locate(key,request);
     var found=db.query("""
         select result from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
           and request=? and finished_at is not null and result is not null
-        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),key,canonical(request))
+        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),stored.key,canonical(stored.request))
         .stream().findFirst();
     if(found.isPresent() && found.get().has("refused"))throw new CodelistExchange.Refusal(found.get().path("refused").intValue());
     return found;
@@ -68,6 +91,7 @@ final class CodelistRecoveryRepository {
   // Reserve the repeatable release check before I/O. If the process disappears,
   // the normal worker resumes from the completed checkpoint after lease expiry.
   Optional<Claim> release(JsonNode mandate,JsonNode expected){
+    var stored=locate(str(mandate,"operationId"),mandate);
     return db.query("""
         update ouf_ingestion.codelist_work set finished_at=null,probe_operation='MANDATE',
           fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
@@ -77,7 +101,7 @@ final class CodelistRecoveryRepository {
         returning tenant,source_id,work_key,fence,request,checkpoint,prepared,spent,attempts
         """,(r,n)->new Claim(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),parse(r.getBytes(5)),
             optional(r.getBytes(6)),optional(r.getBytes(7)),r.getBoolean(8),r.getLong(9)),
-        str(mandate,"tenant"),str(mandate,"sourceId"),str(mandate,"operationId"),canonical(mandate),canonical(expected)).stream().findFirst();
+        str(mandate,"tenant"),str(mandate,"sourceId"),stored.key,canonical(stored.request),canonical(expected)).stream().findFirst();
   }
   void released(Claim claim){
     update(claim,"finished_at=clock_timestamp(),lease_until=null,reason=null,incident_open=false,started_at=null,attempts=0");
@@ -127,6 +151,35 @@ final class CodelistRecoveryRepository {
   }
   void finish(Claim c,JsonNode result){
     update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=null,incident_open=false",canonical(result));
+  }
+  // Rehydrate the V36 chain from immutable local pages, never by refetching a cursor.
+  JsonNode restorePages(Claim c,JsonNode mandate){
+    var prior=c.checkpoint;
+    if(prior==null || prior.has("pin"))return prior;
+    return tx.execute(status->{
+      var pages=db.query("""
+          select ordinal,digest,content from ouf_ingestion.codelist_first_page
+          where tenant=? and source_id=? and work_key=? order by ordinal for update
+          """,(r,n)->{
+            var page=parse(r.getBytes(3));
+            require(n+1==r.getLong(1) && h(page).equals(r.getString(2)));
+            return page;
+          },c.tenant,c.source,c.key);
+      require(!pages.isEmpty() && pages.size()==prior.required("pages").longValue());
+      JsonNode restored=null,chain=null;
+      for(var page:pages){
+        restored=CodelistPrepublicationReader.checkpoint(mandate,page,restored);
+        chain=JSON.valueToTree(h(arr().add(chain).add(h(page))));
+        if(page.hasNonNull("next"))db.update("""
+            update ouf_ingestion.codelist_first_page set successor_hash=?
+            where tenant=? and source_id=? and work_key=? and ordinal=?
+            """,h(page.required("next")),c.tenant,c.source,c.key,restored.required("pages").longValue());
+      }
+      require(chain.equals(prior.required("chain")) && restored.required("next").equals(prior.required("next")));
+      CodelistExchange.same(prior,restored.required("pin"),"snapshotId","snapshotAt");
+      update(c,"checkpoint=?",canonical(restored));
+      return restored;
+    });
   }
   void page(Claim c,JsonNode page,JsonNode checkpoint,boolean last){
     tx.executeWithoutResult(status->{

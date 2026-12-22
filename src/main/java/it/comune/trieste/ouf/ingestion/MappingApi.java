@@ -41,10 +41,12 @@ final class MappingApi {
     var bytes=request.getInputStream().readNBytes(PeriodicPreflight.MAX_BYTES+1);
     if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
     PeriodicPreflight proof;
-    try{proof=PeriodicPreflight.parseWire(bytes);}
+    try{
+      var body=PeriodicPreflight.parseObject(bytes);
+      proof=PeriodicPreflight.of(body,installation.exchange(body));
+    }
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
     boolean exchange=installation.exchange(proof.body());
-    if(!exchange && !PeriodicPreflight.basePrecision(proof.body()))return preflightError(400);
     if(exchange){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("preflight",proof.body());
@@ -52,7 +54,7 @@ final class MappingApi {
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
-    boolean accepted=PublicationGatewayClient.duringExchange(exchange,
+    boolean accepted=ExchangeScope.run(exchange,
         ()->profile==MappingServiceIdentity.Profile.CSV?installation.receiveCsv(proof):installation.receive(proof));
     if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
@@ -62,12 +64,12 @@ final class MappingApi {
   }
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
+    require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var candidate=body(request);
     if(installation.exchange(candidate.path("evidence"))){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.request("CHECK_I",candidate,Collections.list(request.getHeaders("Idempotency-Key")));
     }
-    require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var mapping=candidate.required("mapping");
     var grant=authorize(request,mapping.required("scope"),MappingAuthority.CHECK,
         Map.of("onboardingVersionId",str(mapping,"onboardingVersionId"),"bundleHash",str(mapping,"bundleHash")));
@@ -75,7 +77,7 @@ final class MappingApi {
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("check",candidate);
     }
-    var result=PublicationGatewayClient.duringExchange(installation.exchange(grant),
+    var result=ExchangeScope.run(installation.exchange(grant),
         ()->installation.compatibility(candidate,grant));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
@@ -103,7 +105,6 @@ final class MappingApi {
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback,boolean csv){
-    if(LotFailure.policyUnavailable(failure))return ResponseEntity.status(503).cacheControl(CacheControl.noStore());
     var database=DatabaseFailure.classify(failure);
     int status=switch(database){
       case TRANSIENT -> 503;

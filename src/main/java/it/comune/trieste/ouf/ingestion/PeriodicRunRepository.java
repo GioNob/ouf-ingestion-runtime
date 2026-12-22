@@ -13,6 +13,8 @@ import org.springframework.transaction.annotation.Transactional;
 /** V32 owns the immutable request. Only the DB transition consumes its command. */
 @Repository
 class PeriodicRunRepository {
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
+  private boolean codelists;
   private final JdbcClient db;
   PeriodicRunRepository(JdbcClient db){this.db=db;}
 
@@ -70,7 +72,7 @@ class PeriodicRunRepository {
         .param("pub",publication.publicationId()).query(Boolean.class).single();
   }
 
-  Slot read(UUID run){return read(db,run,false);}
+  Slot read(UUID run){return read(db,run,false,codelists);}
 
   static void requireReady(boolean verified,Boolean discoveryFresh,OffsetDateTime retry){
     if(verified){
@@ -84,7 +86,7 @@ class PeriodicRunRepository {
     throw new LotRuntime.Transient(remaining.isNegative()?Duration.ZERO:remaining);
   }
 
-  private static Slot read(JdbcClient db,UUID run,boolean lock){
+  private static Slot read(JdbcClient db,UUID run,boolean lock,boolean codelists){
     return db.sql("""
         select l.request_body,l.request_hash,l.command_hash,l.lot_id,l.scope_id,l.snapshot_generation,
           l.sequence_no,l.due_at,l.tenant_id,l.source_id,l.type_code,l.partition_key,r.publication_id,
@@ -147,7 +149,7 @@ class PeriodicRunRepository {
               && str(scope,"typeCode").equals(rs.getString(11)) && str(lot,"partitionKey").equals(rs.getString(12))
               && str(request,"publicationId").equals(rs.getString(13)) && str(request,"receiptId").equals(rs.getString(14))
               && str(scope,"bundleRef").equals(rs.getString(15)));
-          var proof=PeriodicPreflight.parseWire(rs.getString(20).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          var proof=PeriodicPreflight.parseWire(rs.getString(20).getBytes(java.nio.charset.StandardCharsets.UTF_8),codelists);
           require(proof.hash().equals(rs.getString(17)) && proof.scope().equals(scope));
           requireReady(rs.getBoolean("verified"),rs.getObject("discovery_fresh",Boolean.class),
               rs.getObject("retry_at",OffsetDateTime.class));
@@ -157,7 +159,7 @@ class PeriodicRunRepository {
   }
 
   static Slot fence(JdbcClient db,JsonNode grant,boolean lock){
-    var slot=read(db,id(grant.required("lot"),"ingestionRunId"),lock);
+    var slot=read(db,id(grant.required("lot"),"ingestionRunId"),lock,ExchangeScope.active());
     PeriodicAssent.bind(slot.preflight,slot.request,grant,Instant.now());
     return slot;
   }

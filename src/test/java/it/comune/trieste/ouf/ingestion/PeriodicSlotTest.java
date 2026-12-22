@@ -166,32 +166,86 @@ class PeriodicSlotTest {
     assertEquals(0,count(db,source));
     tx.executeWithoutResult(status -> schedules.reconcile(publication,p,verification,until));
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("36").load().migrate();
+    var jdbc=new org.springframework.jdbc.core.JdbcTemplate(ds);
+    var mandate=CodelistExchangeTest.fresh();
+    var uuid=UUID.randomUUID();
+    var legacy=mandate.deepCopy().put("operationId",uuid.toString());
+    String previous=h(arr().add(legacy.required("lotRef")).add(legacy.required("generation")));
+    jdbc.update("""
+        insert into ouf_ingestion.codelist_work(tenant,source_id,work_key,kind,operation_id,dependency,request,
+          started_at,attempts,cumulative,fence)
+        values(?,?,?,'FIRST_LOT',?,?,?,now(),1,1,7)
+        """,str(legacy,"tenant"),str(legacy,"sourceId"),previous,uuid,str(legacy,"epoch"),canonical(legacy));
+    var finalPage=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page");
+    ObjectNode oldPage=finalPage.deepCopy();
+    oldPage.put("next","c1").put("hasMore",true).put("snapshotComplete",false).putArray("items");
+    var legacyCheckpoint=obj().put("pages",1).put("next","c1").put("snapshotId",str(oldPage,"snapshotId"))
+        .put("snapshotAt",str(oldPage,"snapshotAt")).put("chain",h(arr().addNull().add(h(oldPage))));
+    jdbc.update("update ouf_ingestion.codelist_work set checkpoint=? where work_key=?",canonical(legacyCheckpoint),previous);
+    jdbc.update("""
+        insert into ouf_ingestion.codelist_first_page(tenant,source_id,work_key,ordinal,evidence_ref,expires_at,digest,content)
+        values(?,?,?,1,?,?::timestamptz,?,?)
+        """,str(legacy,"tenant"),str(legacy,"sourceId"),previous,str(legacy,"evidenceRef"),str(legacy,"expiresAt"),
+        h(oldPage),canonical(oldPage));
     db.sql("""
-        update ouf_ingestion.ing_schedule set periodic_block_code='ING_ACTIVATION_GATEWAY_507',
+        update ouf_ingestion.ing_schedule set periodic_block_code='ING_ACTIVATION_GATEWAY_401',
           periodic_attempts=7,periodic_retry_at=now()+interval '2 hours' where source_id=:s
         """).param("s",source).update();
-    db.sql("update ouf_ingestion.periodic_reservation set verification_block_code='ING_ACTIVATION_GATEWAY_422' where source_id=:s")
+    db.sql("update ouf_ingestion.periodic_reservation set verification_block_code='ING_ACTIVATION_GATEWAY_425' where source_id=:s")
         .param("s",source).update();
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").load().migrate();
     assertTrue(db.sql("""
         select periodic_block_code is null and periodic_attempts=7 and periodic_retry_at>now()+interval '119 minutes'
         from ouf_ingestion.ing_schedule where source_id=:s
         """).param("s",source).query(Boolean.class).single());
-    assertTrue(reservations.beginVerification(p).isEmpty());
-    db.sql("update ouf_ingestion.periodic_reservation set verification_block_code=null where source_id=:s")
-        .param("s",source).update();
+    assertTrue(db.sql("select verification_block_code is null from ouf_ingestion.periodic_reservation where source_id=:s")
+        .param("s",source).query(Boolean.class).single());
+    var owner=org.mockito.Mockito.mock(CodelistPrepublicationReader.Source.class);
+    org.mockito.Mockito.when(owner.probe("MANDATE",mandate,"c1",8)).thenReturn("ok");
+    org.mockito.Mockito.when(owner.authorized(mandate)).thenReturn(true);
+    org.mockito.Mockito.when(owner.authorizedSnapshot(mandate,"c1",8))
+        .thenReturn(finalPage);
+    var reader=new CodelistPrepublicationReader(new CodelistRecoveryRepository(jdbc,tx,1),owner);
+    assertTrue(reader.accept(mandate));
+    reader.tick();
+    var restartedReader=new CodelistPrepublicationReader(new CodelistRecoveryRepository(jdbc,tx,1),owner);
+    assertTrue(restartedReader.accept(mandate));
+    restartedReader.tick();
+    assertTrue(restartedReader.result(mandate).isPresent());
+    org.mockito.Mockito.verify(owner).authorizedSnapshot(mandate,"c1",8);
+    assertEquals(1,jdbc.queryForObject("select count(*) from ouf_ingestion.codelist_work where kind='FIRST_LOT'",Integer.class));
+    org.mockito.Mockito.verify(owner,org.mockito.Mockito.never()).authorizedSnapshot(
+        org.mockito.Mockito.any(),org.mockito.Mockito.isNull(),org.mockito.Mockito.anyLong());
+    assertEquals(h(oldPage.required("next")),jdbc.queryForObject(
+        "select successor_hash from ouf_ingestion.codelist_first_page where work_key=? and ordinal=1",String.class,previous));
+    assertEquals(2,jdbc.queryForObject("select count(*) from ouf_ingestion.codelist_first_page where work_key=?",Integer.class,previous));
+    assertEquals(uuid,jdbc.queryForObject("select operation_id from ouf_ingestion.codelist_work where work_key=?",UUID.class,previous));
+    tx.executeWithoutResult(status->{
+      db.sql("update ouf_ingestion.periodic_reservation set verification_attempts=127 where source_id=:s")
+          .param("s",source).update();
+      var last=reservations.beginVerification(p,false).orElseThrow();
+      schedules.failed(publication,p,last,new LotRuntime.Transient(null));
+      assertTrue(db.sql("""
+          select verification_attempts=128 and verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+          from ouf_ingestion.periodic_reservation where source_id=:s
+          """).param("s",source).query(Boolean.class).single());
+      db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=now() where source_id=:s")
+          .param("s",source).update();
+      assertTrue(reservations.beginVerification(p,false).isEmpty());
+      status.setRollbackOnly();
+    });
     db.sql("update ouf_ingestion.ing_schedule set periodic_attempts=0,periodic_retry_at=null where source_id=:s")
         .param("s",source).update();
     var runs = new RunStateRepository(db,JSON);
     runs.configurePeriodic(profile,true,true,true,true,true,true,true);
     var slots = new PeriodicSlotRepository(db,runs,JSON);
     var replica = new PeriodicSlotRepository(JdbcClient.create(ds),runs,JSON);
-    for(int code:List.of(408,429,500,507,599,403,422)){
+    for(int code:List.of(401,408,425,429,500,507,599,403,422)){
       tx.executeWithoutResult(status -> {
         String block="ING_ACTIVATION_GATEWAY_"+code;
         db.sql("update ouf_ingestion.ing_schedule set periodic_block_code=:block where source_id=:s")
             .param("block",block).param("s",source).update();
-        schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
+        schedules.reconcile(publication,p,reservations.beginVerification(p,true).orElseThrow(),until);
         assertEquals(code==403 || code==422?block:"",db.sql("""
             select coalesce(periodic_block_code,'') from ouf_ingestion.ing_schedule where source_id=:s
             """).param("s",source).query(String.class).single());
@@ -243,13 +297,26 @@ class PeriodicSlotTest {
           """).param("s",source).update();
       assertTrue(slots.claim("exhausted").isEmpty());
       schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
-      assertTrue(replica.claim("too-early").isEmpty());
+      assertEquals("ING_PERIODIC_SLOT_EXHAUSTED",db.sql("select periodic_block_code from ouf_ingestion.ing_schedule where source_id=:s")
+          .param("s",source).query(String.class).single());
+      ObjectNode extended=p.body().deepCopy();
+      extended.putArray("extensions").add(CodelistResolver.PROFILE);
+      var proof=PeriodicPreflight.of(extended);
+      db.sql("""
+          update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash
+          where source_id=:s
+          """).param("body",extended.toString()).param("hash",proof.hash()).param("s",source).update();
+      schedules.reconcile(publication,proof,reservations.beginVerification(proof,true).orElseThrow(),until);
+      var enabled=new PeriodicSlotRepository(db,runs,JSON);
+      org.springframework.test.util.ReflectionTestUtils.setField(enabled,"codelists",true);
+      assertTrue(enabled.claim("too-early").isEmpty());
       db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=now()-interval '1 minute' where source_id=:s")
           .param("s",source).update();
-      var resumed=replica.claim("restart").orElseThrow();
+      var resumed=enabled.claim("restart").orElseThrow();
+      assertTrue(resumed.exchange());
       assertEquals(129,resumed.number());
-      replica.renew(resumed,p);
-      replica.failed(resumed,new LotRuntime.Transient(Duration.ofHours(30)));
+      enabled.renew(resumed,proof);
+      enabled.failed(resumed,new LotRuntime.Transient(Duration.ofHours(30)));
       assertEquals(1,db.sql("""
           select count(*) from ouf_ingestion.periodic_retry_alert where source_id=:s and operation='SLOT'
           """).param("s",source).query(Integer.class).single());

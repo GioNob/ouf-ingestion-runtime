@@ -42,6 +42,14 @@ final class GatewayPacing {
 
   private static long interval(int perMinute) { return Math.ceilDiv(Duration.ofMinutes(1).toNanos(), perMinute); }
 
+  // A discarded Retry-After must not silently freeze the shared lane for a day.
+  void exchangeWait(Lane lane, HttpHeaders headers, LotRuntime.Transient wait) {
+    if (lane == null) return;
+    if (wait.after == null && headers.firstValue("Retry-After").isPresent())
+      headers = HttpHeaders.of(headers.map(), (name,value) -> !name.equalsIgnoreCase("Retry-After"));
+    retryDelay(lane, headers);
+  }
+
   Duration retryDelay(Lane lane, HttpHeaders headers) {
     Duration wait = RetryPolicy.serverWait(headers, Instant.now(), lane == null ? otherInterval : lane.interval, capNanos);
     if (lane != null) lane.postpone(System.nanoTime(), wait.toNanos());

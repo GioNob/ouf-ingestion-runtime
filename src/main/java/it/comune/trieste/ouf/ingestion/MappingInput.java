@@ -70,7 +70,7 @@ final class MappingInput {
     parameters.put("fields",fields);
     if(cursor!=null)parameters.put("cursor",cursor);
     var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
-    var page=LotSource.tree(result.body());
+    var page=snapshotBody(result.body());
     require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection"))
         && page.path("items").isArray() && page.path("items").size()<=profile.pageSize());
     if(!profile.version().equals(str(page,"schemaVersion")) || !profile.epoch().equals(str(page,"epoch"))
@@ -100,6 +100,16 @@ final class MappingInput {
     }
     require(records.size()==page.path("items").size());
     return new LotRuntime.Page(records,next,next==null,position);
+  }
+  static JsonNode snapshotBody(byte[] bytes){
+    try{
+      var body=LotSource.tree(bytes);
+      if(ExchangeScope.active() && (body==null || !body.isObject()))throw new LotRuntime.Transient(null);
+      return body;
+    }catch(IllegalArgumentException malformed){
+      if(ExchangeScope.active())throw new LotRuntime.Transient(null);
+      throw malformed;
+    }
   }
   static String nextSnapshot(JsonNode page){
     String next=page.required("next").isNull()?null:str(page,"next");

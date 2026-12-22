@@ -80,7 +80,7 @@ class CodelistPostgresTest {
     var first=PeriodicPreflight.of(p.put("expiresAt",until).put("attestationExpiresAt",until));
     var next=PeriodicPreflight.of(p.deepCopy().put("expiresAt",later).put("attestationExpiresAt",later));
     assertTrue(reservations.exchange(first,null,0));
-    reservations.checked(first);
+    reservations.checkedExchange(first);
     String name=PeriodicPreflight.name(first.scope());
     db.update("""
         update ouf_ingestion.periodic_reservation set observed_publication=?,verification_attempts=127
@@ -102,7 +102,7 @@ class CodelistPostgresTest {
         where preflight_name=?
         """,name);
     assertTrue(reservations.exchange(next,null,0));
-    reservations.checked(next);
+    reservations.checkedExchange(next);
     assertTrue(reservations.beginVerification(next,true).isEmpty());
     db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=now()-interval '1 minute' where preflight_name=?",name);
     var resumed=reservations.beginVerification(next,true).orElseThrow();
@@ -150,7 +150,9 @@ class CodelistPostgresTest {
     assertThrows(CodelistExchange.Refusal.class,()->restarted.result(mandate));
   }
 
-  @Test void preflightRenewalKeepsAckAndAttempts(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={401,408,425,429,507,599,403,422})
+  void preflightRenewalKeepsAckAndAttempts(int status){
     ObjectNode p=CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body").deepCopy();
     p.withObject("/scope").put("sourceId","renew-"+UUID.randomUUID());
     String until=Instant.now().plusSeconds(300).truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
@@ -162,8 +164,12 @@ class CodelistPostgresTest {
     String name=PeriodicPreflight.name(first.scope());
     db.update("""
         update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second',
-          verification_attempts=7,verification_block_code='ING_ACTIVATION_GATEWAY_507' where preflight_name=?
-        """,name);
+          verification_attempts=7,verification_block_code=? where preflight_name=?
+        ""","ING_ACTIVATION_GATEWAY_"+status,name);
+    if(status==403 || status==422){
+      assertFalse(reservations.exchange(next,null,0));
+      return;
+    }
     assertTrue(reservations.exchange(next,null,0));
     assertTrue(reservations.exchange(next,null,0));
     assertEquals(2,db.queryForObject("""

@@ -417,6 +417,22 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected && !((notice||conflictReport) && status==200)){
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
+      if(ExchangeScope.active()){
+        if(rawRoute && status==409 && rawChanging(false,response.body()))
+          throw new LotRuntime.Transient(CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
+        if(source && status==410 && sourceError(response) instanceof RuntimePorts.SourceFailure typed
+            && typed.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED)throw typed;
+        var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_EXECUTION_GATEWAY_"+status);
+        if(failure instanceof LotRuntime.Transient wait){
+          pacing.exchangeWait(lane,response.headers(),wait);
+          if(source && (status==429 || status==503)){
+            var declared=sourceError(response).retryAfter().orElse(null);
+            if(declared!=null && declared.getSeconds()<253402300799L-java.time.Instant.now().getEpochSecond()
+                && (wait.after==null || declared.compareTo(wait.after)>0))throw new LotRuntime.Transient(declared);
+          }
+        }
+        throw failure;
+      }
       if(source)throw sourceError(response);
       if(lake && status>=500 && duplicateNotUsable(response.body()))
         throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);

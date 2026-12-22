@@ -138,8 +138,9 @@ final class MappingDecisions {
     var selected=csv?csvReader:reader;
     // Exactly one call to each dependency. Keep Onboarding (notice and
     // credentials) on the caller. Only the caller touches durable state.
+    boolean exchange=ExchangeScope.active();
     var authorization=CompletableFuture.supplyAsync(
-        ()->Reply.fetch(selected,"AUTHORIZATION",scope),Thread::startVirtualThread);
+        ()->ExchangeScope.run(exchange,()->Reply.fetch(selected,"AUTHORIZATION",scope)),Thread::startVirtualThread);
     var onboarding=Reply.fetch(selected,"ONBOARDING",scope);
     var replies=Map.of("ONBOARDING",onboarding,"AUTHORIZATION",authorization.join());
     var answers=new LinkedHashMap<String,JsonNode>();
@@ -164,7 +165,7 @@ final class MappingDecisions {
         }else answers.put(owner,answer);
       }catch(RuntimeException failure){
         // Preserve sequential owner order. Only an explicit veto overrides it.
-        if(immediate==null)immediate=failure;
+        if(immediate==null || failure instanceof CodelistExchange.Refusal)immediate=failure;
         var after=LotFailure.of(failure).after();
         if(after!=null && (longest==null || after.compareTo(longest)>0))longest=after;
       }

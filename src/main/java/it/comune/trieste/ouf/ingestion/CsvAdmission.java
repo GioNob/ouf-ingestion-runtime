@@ -84,6 +84,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
         }
         case READ -> {
           require(State.FOUND.name().equals(str(s,"state")));
+          if(ExchangeScope.active())s.put("codelistV1",true);
           String binding=h(evidence);
           require(!s.has("binding") || binding.equals(str(s,"binding")));
           s.put("binding",binding);
