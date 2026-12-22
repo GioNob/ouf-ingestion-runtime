@@ -16,7 +16,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 /** Exercise the production clients. Only the socket, credentials and quota timer are replaced. */
 class OutboundFaultTest {
-  record Reply<T>(int statusCode,HttpHeaders headers,T body) implements HttpResponse<T> {
+  record Reply<T>(int statusCode,HttpHeaders headers,T body) implements HttpResponse<T>,HttpResponse.ResponseInfo {
     public HttpRequest request(){return null;}
     public URI uri(){return null;}
     public Optional<HttpResponse<T>> previousResponse(){return Optional.empty();}
@@ -29,7 +29,18 @@ class OutboundFaultTest {
     calls++;
     if(reply.statusCode()==0)return CompletableFuture.failedFuture(new ConnectException());
     if(reply.statusCode()==-1)throw new SecurityException("NO_POLICY_BUNDLE");
-    return CompletableFuture.completedFuture(reply);
+    var subscriber=handler.apply(reply);
+    subscriber.onSubscribe(new Flow.Subscription(){
+      public void request(long n){}
+      public void cancel(){}
+    });
+    if(reply.body()==null)subscriber.onError(new java.io.IOException("unreadable"));
+    else{
+      subscriber.onNext(List.of(java.nio.ByteBuffer.wrap(reply.body())));
+      subscriber.onComplete();
+    }
+    return subscriber.getBody().toCompletableFuture()
+        .thenApply(bytes->new Reply<>(reply.statusCode(),reply.headers(),bytes));
   }
   private final Map<String,Runnable> routes=new LinkedHashMap<>();
   @SuppressWarnings("unchecked")
@@ -42,7 +53,9 @@ class OutboundFaultTest {
       calls++;
       if(reply.statusCode()==0)throw new ConnectException();
       if(reply.statusCode()==-1)throw new SecurityException("NO_POLICY_BUNDLE");
-      return new Reply<>(reply.statusCode(),reply.headers(),new java.io.ByteArrayInputStream(reply.body()));
+      return new Reply<>(reply.statusCode(),reply.headers(),reply.body()==null?new java.io.InputStream(){
+        public int read()throws java.io.IOException{throw new java.io.IOException();}
+      }:new java.io.ByteArrayInputStream(reply.body()));
     }).when(http).send(any(),any());
     var fallback=new HttpGatewaySourceClient(http,URI.create("https://gateway"),JSON,
         Duration.ofSeconds(1),100,new GatewayPacing(k->null));
@@ -232,14 +245,20 @@ class OutboundFaultTest {
 
   @Test void matrix(@TempDir Path dir)throws Exception{
     register(dir);
+    byte[] oversized=new byte[65537];
     var statuses=new ArrayList<>(List.of(-1,0,500,502,503,504,507,599));
     for(int code=400;code<500;code++)statuses.add(code);
     for(var entry:routes.entrySet()){
       String route=entry.getKey();
       for(int status:statuses)for(String header:List.of("","invalid","999999999999999999","90001"))
-        for(String body:List.of("","{")){
+        for(String body:Set.of(404,409,410,413,422,503).contains(status)
+            ?List.of("","{","oversized","unreadable"):List.of("","{")){
           var headers=header.isEmpty()?GatewayPacing.NO_HEADERS:HttpHeaders.of(Map.of("Retry-After",List.of(header)),(k,v)->true);
-          reply=new Reply<>(status,headers,body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          reply=new Reply<>(status,headers,switch(body){
+            case "oversized" -> oversized;
+            case "unreadable" -> null;
+            default -> body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          });
           String label=route+" "+status+" "+header+" "+body;
           calls=0;
           var error=assertThrows(RuntimeException.class,()->ExchangeScope.run(!route.equals("verifySlot"),()->{

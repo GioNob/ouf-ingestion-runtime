@@ -249,8 +249,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(lotState!=null)builder.header(LotNotice.HEADER,lotState);
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var request=builder.build();
+   boolean exchange=ExchangeScope.active();
    var pending=LotCredentials.send(credentials,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):batch && info.statusCode()==413?new BoundedBody(8192)
+       ?new BoundedBody(maxResponseBytes):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
+       :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
    try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);

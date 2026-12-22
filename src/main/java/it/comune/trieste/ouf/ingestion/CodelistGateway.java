@@ -114,7 +114,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
     var exchange=http.<byte[]>sendAsync(req,info->info.statusCode()==200
         ?new ExecutionGatewayClient.BoundedBody(route.required("responseBytes").intValue())
-        :HttpResponse.BodySubscribers.replacing(new byte[0]));
+        :ExecutionGatewayClient.errorBody(0));
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
       status(result.statusCode(),result.headers().allValues("Retry-After"));

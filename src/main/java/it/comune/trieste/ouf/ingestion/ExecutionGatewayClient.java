@@ -369,11 +369,20 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimePorts.GatewayFailure classified){throw classified;}
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
+    boolean exchange=ExchangeScope.active();
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->info.statusCode()==expected || ((notice||conflictReport) && info.statusCode()==200) || (lake && info.statusCode()>=500)
-          ?new BoundedBody(limit):source || rawRoute && info.statusCode()==409 || outcomeRead && info.statusCode()==404
-          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0])));
+      pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->{
+        int status=info.statusCode();
+        if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
+        if(exchange){
+          boolean details=source && (status==410 || status==429 || status==503)
+              || rawRoute && status==409 || outcomeRead && status==404;
+          return errorBody(details?65536:0);
+        }
+        return lake && status>=500?new BoundedBody(limit):source || rawRoute && status==409 || outcomeRead && status==404
+          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
+      }));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     HttpResponse<byte[]> response;
     try{response=pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
@@ -522,11 +531,33 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   static String hash(byte[] content){try{return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));}catch(Exception e){throw new IllegalStateException("ING_HASH_FAILED",e);}}
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private static RuntimePorts.GatewayFailure failure(String code,AdapterSpi.ErrorClass type){return new RuntimePorts.GatewayFailure(code,type);}
+  // Error details may refine the status, but a failed read must never replace it.
+  static HttpResponse.BodySubscriber<byte[]> errorBody(int limit){
+    return new BoundedBody(limit,true);
+  }
   static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]>{
     private final int limit;private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();private Flow.Subscription subscription;
-    BoundedBody(int limit){this.limit=limit;}public CompletionStage<byte[]> getBody(){return result;}
+    private final boolean optional;
+    BoundedBody(int limit){this(limit,false);}
+    private BoundedBody(int limit,boolean optional){this.limit=limit;this.optional=optional;}
+    public CompletionStage<byte[]> getBody(){return result;}
     public void onSubscribe(Flow.Subscription s){subscription=s;s.request(1);}
-    public void onNext(List<ByteBuffer> buffers){for(var b:buffers){if((long)bytes.size()+b.remaining()>limit){subscription.cancel();result.completeExceptionally(new IOException("ING_RESPONSE_LIMIT"));return;}byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);}subscription.request(1);}
-    public void onError(Throwable e){result.completeExceptionally(e);}public void onComplete(){result.complete(bytes.toByteArray());}
+    public void onNext(List<ByteBuffer> buffers){
+      for(var b:buffers){
+        if((long)bytes.size()+b.remaining()>limit){
+          if(optional)result.complete(new byte[0]);
+          subscription.cancel();
+          if(!optional)result.completeExceptionally(new IOException("ING_RESPONSE_LIMIT"));
+          return;
+        }
+        byte[] chunk=new byte[b.remaining()];b.get(chunk);bytes.writeBytes(chunk);
+      }
+      subscription.request(1);
+    }
+    public void onError(Throwable e){
+      if(optional)result.complete(new byte[0]);
+      else result.completeExceptionally(e);
+    }
+    public void onComplete(){result.complete(bytes.toByteArray());}
   }
 }
