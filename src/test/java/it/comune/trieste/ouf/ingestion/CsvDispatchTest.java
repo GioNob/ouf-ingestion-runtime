@@ -953,6 +953,15 @@ class CsvDispatchTest {
     }
     JsonNode head(){return promoted==null?base:promoted;}
 
+    // Independent retries may deliver the items in any order: "3 receipt" asks for three items with that receipt.
+    private boolean received(String expected){
+      if(expected.startsWith("/"))return state().at(expected).isValueNode();
+      var parts=expected.split(" ");
+      int found=0;
+      for(var job:state().path("jobs").properties())
+        if(job.getKey().startsWith("item-") && job.getValue().at("/"+parts[1]).isValueNode())found++;
+      return found>=Integer.parseInt(parts[0]);
+    }
     synchronized ObjectNode decision(ObjectNode answer){
       String owner=str(answer,"producer");
       if(renewal!=null){
@@ -971,7 +980,7 @@ class CsvDispatchTest {
         if("INVALID".equals(renewal))answer.put("grantHash",h(arr().add("different")));
       }
       if(expectedReceipt!=null){
-        assertTrue(state().at(expectedReceipt).isValueNode(),"missing before decision "+expectedReceipt);
+        assertTrue(received(expectedReceipt),"missing before decision "+expectedReceipt+" "+state().path("jobs"));
         expectedReceipt=null;
       }
       if(unavailable)throw new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofSeconds(180));
@@ -1001,7 +1010,7 @@ class CsvDispatchTest {
         assertEquals(str(doc,"idempotencyKey"),key);
         ack=obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(canonical(doc))).put("typeCode",str(doc,"typeCode"))
             .put("contentHash",str(doc,"contentHash")).put("state","VERIFIED").put("durable",true);
-        expectedReceipt="/jobs/item-"+(effects.size()-1)+"/rawReceipt/objectRef";
+        expectedReceipt=effects.size()+" rawReceipt/objectRef";
       }else if(item){
         assertTrue(promoting);
         assertEquals(outcome.required("lot"),doc.required("lot"));
@@ -1011,8 +1020,7 @@ class CsvDispatchTest {
           promotions++;
         }
         ack.put("durable",true);
-        int index=waitForList?doc.at("/payload/lotOccurrence/ordinal").asInt():handoffs-1;
-        expectedReceipt="/jobs/item-"+index+"/receipt";
+        expectedReceipt=waitForList?"/jobs/item-"+doc.at("/payload/lotOccurrence/ordinal").asInt()+"/receipt":handoffs+" receipt";
       }else{
         assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
         assertEquals(0,handoffs);
