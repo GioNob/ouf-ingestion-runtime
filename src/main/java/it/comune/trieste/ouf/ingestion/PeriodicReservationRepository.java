@@ -39,10 +39,12 @@ class PeriodicReservationRepository {
         if(!old.sameMandate(proof) || !proof.expiresAt().isAfter(old.expiresAt()))return false;
         int changed=db.sql("""
             update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
-              expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1
+              expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1,
+              verification_block_code=null
             where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
               and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
-              and conflict_hash is null and verification_block_code is null and not observed_disabled
+              and conflict_hash is null and not observed_disabled
+              and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED')
               and coalesce(verification_until,'-infinity')<=clock_timestamp()
             """).param("name",name).param("old",old.hash()).param("hash",proof.hash())
             .param("body",proof.body().toString()).param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update();
@@ -325,22 +327,28 @@ class PeriodicReservationRepository {
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).update()==1);
   }
 
-  record Verification(long generation,int attempt) {}
+  record Verification(long generation,int attempt,boolean exchange) {}
 
   Optional<Verification> beginVerification(PeriodicPreflight preflight) {
+    return beginVerification(preflight,false);
+  }
+
+  Optional<Verification> beginVerification(PeriodicPreflight preflight,boolean exchange) {
     // The frozen P is the time ceiling, at most 24 h including an interrupted attempt.
     return db.sql("""
         update ouf_ingestion.periodic_reservation set verification_generation=verification_generation+1,
-          verification_attempts=verification_attempts+1,
+          verification_attempts=verification_attempts+1,verification_block_code=null,
           verification_until=least(expires_at,clock_timestamp()+interval '2 minutes')
         where preflight_name=:name and preflight_hash=:hash and checked_at is not null
           and observed_publication is not null and not observed_disabled
-          and conflict_hash is null and expires_at>clock_timestamp() and verification_block_code is null
-          and verification_attempts<:limit and coalesce(verification_until,'-infinity')<=clock_timestamp()
+          and conflict_hash is null and expires_at>clock_timestamp()
+          and (verification_block_code is null or (:exchange and verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'))
+          and (:exchange or verification_attempts<:limit) and coalesce(verification_until,'-infinity')<=clock_timestamp()
           and coalesce(verification_retry_at,'-infinity')<=clock_timestamp()
         returning verification_generation,verification_attempts
         """).param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
-        .param("limit",RetryPolicy.ATTEMPTS).query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2))).optional();
+        .param("exchange",exchange).param("limit",RetryPolicy.ATTEMPTS)
+        .query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2),exchange)).optional();
   }
 
   boolean reserved(String tenant, String source, String checksum) {

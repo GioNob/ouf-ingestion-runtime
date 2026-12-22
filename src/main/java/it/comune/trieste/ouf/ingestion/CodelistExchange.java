@@ -37,8 +37,15 @@ final class CodelistExchange {
     if(code==200)return;
     if(code==408 || code==429 || code>=500 && code<=599){
       Duration wait=null;
-      if(after.size()==1 && after.getFirst().matches("[1-9][0-9]{0,17}"))
-        wait=Duration.ofSeconds(Long.parseLong(after.getFirst()));
+      if(after.size()==1){
+        String header=after.getFirst().strip();
+        if(header.matches("[0-9]{1,18}"))wait=Duration.ofSeconds(Long.parseLong(header));
+        else try{
+          var date=java.time.ZonedDateTime.parse(header,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+          wait=Duration.between(java.time.Instant.now(),date.toInstant());
+        }catch(java.time.DateTimeException invalid){ /* Ordinary backoff. */ }
+        if(wait!=null && !wait.isPositive())wait=null;
+      }
       throw new LotRuntime.Transient(wait);
     }
     throw new Refusal(Set.of(400,401,403,404,409,410,413,415,422).contains(code)?code:422);

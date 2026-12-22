@@ -33,6 +33,8 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       if("CURRENT".equals(str(reply,"status"))){
         same(request,reply,"origin","target","originalRef");
         target(request,reply.required("published"));
+        // READ binds the descriptor to the same revision the resolver verifies against the index.
+        same(reply.required("descriptor"),reply.at("/published/rule/vocabulary"),"revisionId");
       }
     }
   }

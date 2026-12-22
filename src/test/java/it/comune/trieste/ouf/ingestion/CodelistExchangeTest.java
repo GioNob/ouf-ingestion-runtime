@@ -28,7 +28,7 @@ class CodelistExchangeTest {
       assertEquals(file.getValue().textValue(),digest(Files.readAllBytes(ROOT.resolve(file.getKey()))));
     assertEquals(str(read("routes.json"),"profileManifest"),
         digest(Files.readAllBytes(ROOT.resolveSibling("ouf.codelist.v1").resolve("manifest.json"))));
-    assertEquals("sha256:233fcd70ab5ff6c949e9ca887c20d1a1e3980169a541691f2f54dc2d746115a4",
+    assertEquals("sha256:ba978896482a2c03d95e5d71e7b6dc369fa671e106499ae298479be450e9243a",
         digest(Files.readAllBytes(ROOT.resolve("manifest.json"))));
   }
   @Test void nativeBundleReferenceInCompletion(){
@@ -41,6 +41,72 @@ class CodelistExchangeTest {
     ObjectNode reply=v.at("/response/body").deepCopy();
     reply.put("original","forbidden");
     assertThrows(RuntimeException.class,()->CodelistGateway.check(v.at("/request/body/request"),reply,1));
+  }
+
+  @Test void readRejectsDescriptorRevisionDrift(){
+    var command=fixture("READ").at("/request/body");
+    ObjectNode reply=fixture("READ").at("/response/body").deepCopy();
+    CodelistGateway.verify(command,reply);
+    reply.withObject("/descriptor").put("revisionId","00000000-0000-4000-8000-000000000003");
+    assertThrows(IllegalArgumentException.class,()->CodelistGateway.verify(command,reply));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"507,7200","501,invalid","500,180","599,90001"})
+  void candidateFailureDefersPreflightAndCheck(int status,String after)throws Exception{
+    var installation=mock(MappingInstallation.class);
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    var tenant=str(proof.scope(),"tenant");
+    var identity=spy(new MappingServiceIdentity(null,str(proof.body(),"onboardingClient"),"authorization",
+        str(proof.body(),"gatewayCertificateSha256"),tenant));
+    var api=new MappingApi(installation,identity);
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,"client"));
+    doReturn("synthetic").when(credentials).read(any(),any());
+    doNothing().when(credentials).verify(any());
+    var client=new PublicationGatewayClient(JSON,"https://gateway","unused",tenant,(request,handler)->{
+      assertTrue(request.uri().getPath().endsWith("/lot-candidates/resolve"));
+      java.net.http.HttpResponse<byte[]> reply=mock(java.net.http.HttpResponse.class);
+      when(reply.statusCode()).thenReturn(status);
+      when(reply.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of("Retry-After",List.of(after)),(k,v)->true));
+      return java.util.concurrent.CompletableFuture.completedFuture(reply);
+    });
+    when(installation.exchange(proof.body())).thenReturn(true);
+    when(installation.csvEnabled()).thenReturn(true);
+    doReturn(MappingServiceIdentity.Profile.CSV).when(identity).verifyPreflight(any(),eq(proof));
+    when(installation.receiveCsv(proof)).thenAnswer(i->CsvPublication.confirm(proof,client,credentials)>0);
+    var request=http("PREFLIGHT");
+    var failure=assertThrows(RuntimeException.class,()->api.preflight(request));
+    verify(credentials).verify(any());
+    var response=api.refused(failure,request);
+    assertEquals(503,response.getStatusCode().value());
+    assertEquals(after.equals("invalid")?"5":after,response.getHeaders().getFirst("Retry-After"));
+    var candidate=fixture("CHECK_I").at("/request/body");
+    when(installation.exchange(candidate.required("evidence"))).thenReturn(true);
+    doReturn(MappingServiceIdentity.Profile.CSV).when(identity).verify(any(),any(),eq(MappingAuthority.CHECK),any(),eq(false));
+    when(installation.csvScope(proof.scope())).thenReturn(true);
+    when(installation.preventive(proof.scope())).thenReturn(proof.body());
+    when(installation.compatibility(candidate,proof.body())).thenAnswer(i->{
+      CsvPublication.confirm(proof,client,credentials);
+      throw new AssertionError();
+    });
+    var check=http("CHECK_I");
+    var error=assertThrows(RuntimeException.class,()->api.compatibility(check));
+    var deferred=api.refused(error,check);
+    verify(credentials,times(2)).verify(any());
+    assertEquals(503,deferred.getStatusCode().value());
+    assertEquals(response.getHeaders(),deferred.getHeaders());
+  }
+
+  @Test void longWaitDoesNotWritePermanentBlock(){
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
+    var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(contains("verification_retry_at"))).thenReturn(update);
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    var schedules=new PeriodicScheduleRepository(db,JSON);
+    schedules.failed(mock(PublishedActivation.class),proof,new PeriodicReservationRepository.Verification(3,128,true),
+        RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",429,Duration.ofSeconds(90001),null));
+    verify(update).param("delay",90001L);
+    verify(update).param("block",null);
   }
 
   @Test void bothSidesOfEveryIngestionExchange(){

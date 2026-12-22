@@ -51,8 +51,8 @@ final class MappingApi {
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
-    boolean accepted=profile==MappingServiceIdentity.Profile.CSV
-        ?installation.receiveCsv(proof):installation.receive(proof);
+    boolean accepted=PublicationGatewayClient.duringExchange(installation.exchange(proof.body()),
+        ()->profile==MappingServiceIdentity.Profile.CSV?installation.receiveCsv(proof):installation.receive(proof));
     if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
   }
@@ -74,7 +74,9 @@ final class MappingApi {
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("check",candidate);
     }
-    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(installation.compatibility(candidate,grant));
+    var result=PublicationGatewayClient.duringExchange(installation.exchange(grant),
+        ()->installation.compatibility(candidate,grant));
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @PostMapping(value="/lot-distinct/resolve",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> distinct(HttpServletRequest request)throws IOException{
@@ -123,8 +125,8 @@ final class MappingApi {
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
       int status=failure instanceof CodelistExchange.Refusal r?r.status:failure instanceof SecurityException?403:422;
       var response=failureResponse(failure,status,false);
-      if(failure instanceof LotRuntime.Transient busy && busy.after!=null)
-        response.header("Retry-After",Long.toString(RetryPolicy.seconds(busy.after)));
+      if(failure instanceof LotRuntime.Transient busy)
+        response.header("Retry-After",Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after)));
       return response.build();
     }
     if(failure instanceof CsvLocalKey.Refusal refusal)

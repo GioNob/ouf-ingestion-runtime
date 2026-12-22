@@ -142,16 +142,20 @@ class PeriodicScheduleRepository {
     boolean transientFailure=failure instanceof LotRuntime.Transient || DatabaseFailure.transientDatabase(failure)
         || reason.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
     Duration retryAfter=failure instanceof LotRuntime.Transient t?t.after:reason.retryAfter();
-    long delay=transientFailure?Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(verification.attempt(),0,retryAfter)):0;
+    boolean exchange=verification.exchange();
+    if(exchange)transientFailure=!LotFailure.of(failure).definitive() && !(failure instanceof CodelistExchange.Refusal);
+    long delay=transientFailure?RetryPolicy.delay(verification.attempt(),0,retryAfter):0;
+    if(!exchange)delay=Math.min(RetryPolicy.SECONDS,delay);
     int affected=db.sql("""
         update ouf_ingestion.periodic_reservation set verification_until=null,
           verification_retry_at=case when :retry then clock_timestamp()+:delay*interval '1 second' end,
           verification_block_code=case
-            when :retry and verification_attempts<:limit and clock_timestamp()+:delay*interval '1 second'<expires_at then null
-            when :retry then 'ING_PERIODIC_VERIFICATION_EXHAUSTED' else :code end
+            when :retry and not :exchange and (verification_attempts>=:limit or clock_timestamp()+:delay*interval '1 second'>=expires_at)
+              then 'ING_PERIODIC_VERIFICATION_EXHAUSTED' else :block end
         where preflight_name=:name and verification_generation=:generation and verification_until>clock_timestamp()
         """).param("retry",transientFailure).param("delay",delay).param("limit",RetryPolicy.ATTEMPTS)
-        .param("code",reason.code()).param("name",PeriodicPreflight.name(proof.scope()))
+        .param("exchange",exchange).param("block",transientFailure?null:reason.code())
+        .param("name",PeriodicPreflight.name(proof.scope()))
         .param("generation",verification.generation()).update();
     if(affected==1)suspendSchedule(observation);
   }

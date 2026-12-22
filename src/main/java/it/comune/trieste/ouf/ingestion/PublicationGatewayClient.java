@@ -25,6 +25,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  // The existing verifier performs synchronous reads, including paged Semantic resolution.
  // Keep the fence local to this invocation, never to the shared client or the HTTP executor.
  private final ThreadLocal<PeriodicReads> periodicReads=new ThreadLocal<>();
+ // Only synchronous reads within an authorized exchange use its HTTP policy.
+ private static final ThreadLocal<Boolean> exchangeReads=new ThreadLocal<>();
+ static <T> T duringExchange(boolean enabled,java.util.function.Supplier<T> action){
+   if(!enabled || exchangeReads.get()!=null)return action.get();
+   exchangeReads.set(true);
+   try{return action.get();}finally{exchangeReads.remove();}
+ }
  private static final class PeriodicReads {
    final Runnable renew;
    long revision;
@@ -262,6 +269,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
+   if(!writing && exchangeReads.get()!=null && (status==408 || status==429 || status>=500 && status<=599)){
+     if(lane!=null)pacing.retryDelay(lane,response.headers());
+     CodelistExchange.status(status,response.headers().allValues("Retry-After"));
+   }
    // Reads can always be repeated: a restarting peer answers 502 or 504 through the Gateway.
    // Only a write without proven deduplication keeps the narrower set.
    boolean retry=(!writing || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);

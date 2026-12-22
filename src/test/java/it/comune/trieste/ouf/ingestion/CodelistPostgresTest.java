@@ -22,6 +22,47 @@ class CodelistPostgresTest {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
   @Autowired PeriodicReservationRepository reservations;
+  @Autowired PeriodicScheduleRepository schedules;
+
+  @Test void delayedVerificationSurvivesExpiryRenewalAndExhaustion(){
+    ObjectNode p=CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body").deepCopy();
+    p.withObject("/scope").put("sourceId","delay-"+UUID.randomUUID());
+    var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    String until=now.plusSeconds(300).toString(),later=now.plusSeconds(14400).toString();
+    var first=PeriodicPreflight.of(p.put("expiresAt",until).put("attestationExpiresAt",until));
+    var next=PeriodicPreflight.of(p.deepCopy().put("expiresAt",later).put("attestationExpiresAt",later));
+    assertTrue(reservations.exchange(first,null,0));
+    reservations.checked(first);
+    String name=PeriodicPreflight.name(first.scope());
+    db.update("""
+        update ouf_ingestion.periodic_reservation set observed_publication=?,verification_attempts=127
+        where preflight_name=?
+        """,UUID.randomUUID(),name);
+    var claim=reservations.beginVerification(first,true).orElseThrow();
+    var activation=mock(PublishedActivation.class);
+    when(activation.enabled()).thenReturn(true);
+    when(activation.tenantId()).thenReturn(str(first.scope(),"tenant"));
+    when(activation.sourceId()).thenReturn(str(first.scope(),"sourceId"));
+    schedules.failed(activation,first,claim,RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",429,
+        Duration.ofHours(2),null));
+    assertTrue(db.queryForObject("""
+        select verification_block_code is null and verification_retry_at>expires_at
+        from ouf_ingestion.periodic_reservation where preflight_name=?
+        """,Boolean.class,name));
+    db.update("""
+        update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second'
+        where preflight_name=?
+        """,name);
+    assertTrue(reservations.exchange(next,null,0));
+    reservations.checked(next);
+    assertTrue(reservations.beginVerification(next,true).isEmpty());
+    db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where preflight_name=?",name);
+    var resumed=reservations.beginVerification(next,true).orElseThrow();
+    assertEquals(129,resumed.attempt());
+    assertTrue(resumed.generation()>claim.generation());
+    schedules.failed(activation,next,resumed,new IllegalArgumentException("ING_CONTENT_DRIFT"));
+    assertTrue(reservations.beginVerification(next,true).isEmpty());
+  }
 
   @Test void firstLotAtomicSnapshotReleaseAndDrift(){
     var store=new CodelistRecoveryRepository(db,tx,2);
