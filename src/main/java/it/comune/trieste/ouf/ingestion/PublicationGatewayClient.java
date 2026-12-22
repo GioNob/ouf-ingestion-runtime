@@ -148,10 +148,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      limit=4096;
    }
    com.fasterxml.jackson.databind.JsonNode document=LotJson.JSON.valueToTree(exchange(path,null,200,limit,credentials,scope,false,lotState));
-   var reads=periodicReads.get();
-   if(reads!=null && path.startsWith("/api/internal/v1/onboarding/mapping-bundles/resolve?"))
-     reads.revision=LotFeed.position(document.at("/model/revision"));
    return document;
+ }
+ void verifiedRevision(com.fasterxml.jackson.databind.JsonNode mapping){
+   var reads=periodicReads.get();
+   if(reads!=null)reads.revision=LotFeed.position(mapping.at("/model/revision"));
  }
  PublishedActivation mappingPublication(com.fasterxml.jackson.databind.JsonNode document){
    if(periodicReads.get()!=null){

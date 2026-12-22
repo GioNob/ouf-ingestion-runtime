@@ -41,22 +41,23 @@ class MappingWorkerPacingTest {
     lot=state.required("lot");
   }
 
-  @Test void fourTicksPersistTwoRowsWithElevenFreshChecksEach()throws Exception{
+  @Test void anotherWorkerInheritsOneWriteAndMustRefreshForTheSecond()throws Exception{
     staged();
     var checks=(AtomicInteger)getField(csv,"checks");
     var counts=new ArrayList<Integer>();
-    doAnswer(call->{
-      checks.set(100);
-      return call.callRealMethod();
-    }).when(installation).authorize(lot,LotRuntime.WRITE);
+    checks.set(100);
     doAnswer(call->{
       var receipt=call.callRealMethod();
       counts.add(100-checks.get());
       return receipt;
     }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
 
-    new MappingWorker(installation,gateway,null,false,clock,4,30000).poll();
-    assertEquals(List.of(11,11),counts);
+    new MappingWorker(installation,gateway,null,false,clock,1,30000).poll();
+    assertEquals(List.of(0),counts);
+    new MappingWorker(installation,gateway,null,false,clock,3,30000).poll();
+    // The staged read left an unused pair. Each receipt then requires its own pair.
+    assertEquals(List.of(0,1),counts);
+    assertEquals(98,checks.get());
     var state=installation.journal.read(id);
     assertEquals(2,state.required("handoffs").size());
     assertFalse(state.at("/jobs").has("recheck"));
@@ -108,7 +109,7 @@ class MappingWorkerPacingTest {
     var paused=installation.journal.read(id);
     assertEquals(clock.instant().getEpochSecond()+180,paused.at("/jobs/prepare/due").asLong());
     assertEquals(1,paused.at("/jobs/prepare/attempts").asInt());
-    verify(journal,times(2)).update(eq(id),any()); // claim and pause, no empty claim
+    verify(journal,times(2)).transition(eq(id),any()); // claim and pause, no empty claim
     new MappingWorker(installation,gateway,null,false,Clock.offset(clock,Duration.ofSeconds(179)),16,30000).poll();
     assertEquals(paused,installation.journal.read(id));
     verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
@@ -140,7 +141,7 @@ class MappingWorkerPacingTest {
     doAnswer(call->{
       if(updates.incrementAndGet()==2)throw new LotRuntime.Transient(null);
       return call.callRealMethod();
-    }).when(store).update(anyString(),any());
+    }).when(store).transition(anyString(),any());
     worker.poll();
     assertEquals(1,store.read(ids.getFirst()).at("/jobs/verify/attempts").asInt());
     assertFalse(store.read(ids.getLast()).at("/jobs/verify").has("attempts"));

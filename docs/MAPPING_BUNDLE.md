@@ -37,8 +37,8 @@ I calcola l'esito alla chiusura e mantiene due consegne indipendenti. Il feed pa
 ## Ritmo del worker
 
 Ogni passaggio serve una volta l'ammissione CSV, il lavoro periodico e i comandi.
-Poi il worker alterna le partizioni, con una nuova presa durevole e tutte le
-verifiche per ogni operazione. Una partizione senza lavoro pronto o appena
+Poi il worker alterna le partizioni, con una nuova presa durevole per ogni
+operazione. Una partizione senza lavoro pronto o appena
 sospesa esce dalla rotazione fino al prossimo passaggio. Il cursore di rotazione
 resta in memoria. I token, le scadenze e i progressi restano nel journal.
 
@@ -49,6 +49,50 @@ partizioni prima di tornare agli altri compiti anche se il Gateway è lento.
 Il limite è cooperativo e usa il tempo monotono. Un giro già avviato mantiene
 i propri timeout e può terminare oltre il limite. `poll-ms` resta la pausa
 fra passaggi. Il worker non attende la scadenza di un job dentro il ciclo.
+
+### Frequenza delle verifiche
+
+Onboarding e Authorization confermano in parallelo l'impronta dello stesso
+mandato. Ogni attivazione, scrittura RAW, consegna a UDP e invio di esito
+richiede una coppia letta dopo l'effetto precedente. Un rifiuto esplicito
+di uno dei titolari prevale sempre. Per gli altri errori vale l'ordine
+sequenziale Onboarding, poi Authorization. Gli errori di lettura e formato
+precedono quelli rinviati dal controllo del rinnovo. Un 403 di Onboarding
+resta ritentabile anche se Authorization restituisce una sequenza nulla.
+Al rinnovo ogni risposta valida restringe il limite nel giornale prima del
+controllo di scadenza, anche se la seconda GET fallisce o nel frattempo
+scadono decisione e consenso. Due risposte successive senza limite non
+riaprono il consenso scaduto. Per procedere servono entrambi gli assensi.
+
+Le letture e i controlli dei singoli permessi usano la coppia ancora valida
+fino al prossimo effetto. Dopo una ricevuta CSV il job `recheck` legge la
+nuova coppia. Il consenso vale per un solo effetto entro la validità ricevuta,
+per lo stesso mandato e la testa del giornale osservata. Qualunque lavoratore
+dello stesso processo che condivide l'installazione può prelevarlo una sola
+volta. Il trasferimento lo rimuove dal giro cedente e il prelievo dalla
+cache è atomico. Un riavvio, una pausa per errore o un cambio della
+testa richiedono una nuova lettura. Restano i controlli locali su revoca,
+scadenza e titolarità della presa. Anche un invio con risposta 202 o senza
+risposta richiede nuove decisioni prima di riprovare.
+
+Il processo conserva in memoria fino a otto pubblicazioni con bundle e
+prove e fino a 32 proiezioni locali vincolate alle impronte. Le verifiche
+simultanee possono condividere la lettura di pubblicazione e mapping.
+Ogni verifica rilegge il documento delle prove. La chiave comprende la sua
+impronta completa, incluse tutte le attestazioni. Una modifica anche a
+scadenza invariata richiede una nuova verifica. L'impronta contrattuale
+del candidato resta invariata.
+La pubblicazione attiva e lo stato dei riferimenti Semantic si controllano
+a ogni verifica del piano. Le conferme del candidato restano quelle del
+preflight e di CHECK.
+
+Nel test CSV locale `CsvDispatchTest.callsPerRow` un lotto di N righe
+richiede 2N + 5 coppie di decisioni e N + 3 letture delle prove. Su 24 righe
+si misurano 53 coppie e 27 letture, su 240 righe 485 coppie e 243 letture.
+Una coppia comprende una GET per titolare. I conteggi riguardano il percorso
+senza interruzioni né ritentativi.
+
+### Frequenza dei tentativi
 
 `attempts` conta i tentativi della finestra corrente di ogni operazione. I guasti
 transitori e le sonde del feed senza progresso fanno crescere

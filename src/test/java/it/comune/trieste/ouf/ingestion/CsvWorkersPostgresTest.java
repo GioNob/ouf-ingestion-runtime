@@ -93,6 +93,11 @@ class CsvWorkersPostgresTest {
     var entered=new CountDownLatch(1);
     var resume=new CountDownLatch(1);
     class Owners extends MappingActivation.Gateway {
+      final Set<String> decisions=ConcurrentHashMap.newKeySet();
+      void effect(){
+        assertEquals(Set.of("ouf.onboarding.ingestion-decision.read","ouf.authorization.ingestion-decision.read"),decisions);
+        decisions.clear();
+      }
       @Override JsonNode candidate(JsonNode request,LotCredentials credentials){
         return approved(request);
       }
@@ -112,6 +117,7 @@ class CsvWorkersPostgresTest {
             runtime+str(scope,"sourceId")+"/active",READ,runtime+"resolve?bundleRef="+ref,READ);
         assertEquals(routes.get(path),capability);
         assertTrue(grant!=null);
+        if(capability.endsWith(".ingestion-decision.read"))decisions.add(capability);
         return super.mappingDocument(path,credentials,capability,lotState);
       }
       @Override JsonNode lotHead(JsonNode s,String key,LotCredentials credentials){
@@ -147,6 +153,7 @@ class CsvWorkersPostgresTest {
         return bytes;
       }
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] data,String key,LotCredentials creds,String cap){
+        owners.effect();
         assertEquals("datalake.write",cap);assertEquals("raw:"+object.substring(7),key);
         assertEquals(owners.saved.required("lot"),lot);
         if(vector==null)assertTrue(parse(data).has("sigla"));
@@ -158,6 +165,7 @@ class CsvWorkersPostgresTest {
             .put("typeCode",type).put("durable",true).put("state","VERIFIED");
       }
       @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials credentials,String hash){
+        owners.effect();
         if(HANDOFF.equals(route)){
           var labels=arr();
           labels.addObject().put("labelId","OPEN");
@@ -189,6 +197,7 @@ class CsvWorkersPostgresTest {
           dir.toString(),apiDirectory(dir),"unused","",tenant,"reader-i","reader-u",
           "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false){
         @Override void activated(CsvPublication csv){
+          owners.effect();
           super.activated(csv);
           if(lostActivation.compareAndSet(false,true))
             throw new org.springframework.dao.DataAccessResourceFailureException("lost",

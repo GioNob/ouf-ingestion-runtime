@@ -53,7 +53,7 @@ final class PeriodicPeers {
   JsonNode evidence, head, grant, receipt;
   int discoveries, receiptCalls;
   volatile boolean deny;
-  volatile Thread late;
+  final java.util.concurrent.atomic.AtomicBoolean delayNextAuthorization=new java.util.concurrent.atomic.AtomicBoolean();
   final CountDownLatch positive=new CountDownLatch(1), release=new CountDownLatch(1);
   final CountDownLatch requested=new CountDownLatch(1), requestRelease=new CountDownLatch(1);
 
@@ -256,7 +256,7 @@ final class PeriodicPeers {
       decision.set("scope",scope);
       decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"))
           .put("effectiveAt",str(template.at("/events/ONBOARDING/0"),"effectiveAt"));
-      if(auth && Thread.currentThread()==late){
+      if(auth && delayNextAuthorization.compareAndSet(true,false)){
         positive.countDown();
         try {assertTrue(release.await(15,TimeUnit.SECONDS));}
         catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}

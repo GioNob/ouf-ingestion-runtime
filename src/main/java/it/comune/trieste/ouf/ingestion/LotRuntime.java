@@ -30,6 +30,7 @@ final class LotRuntime {
   }
   /** Only authenticated installation adapters may implement this interface. No ambient defaults. */
   interface Owner {
+    default MappingDecisions.Round begin(String head){return null;}
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
     Page read(JsonNode lot,MappingPlan plan,String after,Dispatch dispatch);
@@ -233,13 +234,19 @@ final class LotRuntime {
   }
   private Tick tick(String id,JsonNode lot,CheckpointVerifier verify){
     if(!enabled)return Tick.IDLE;
-    var c=store.update(id,s->{
+    var transition=store.transition(id,s->{
       if(verify!=null)require(s.path("periodic").booleanValue() && lot.equals(s.path("lot")));
       var claim=claim(s);
       if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
       return claim;
     });
+    var c=transition.value();
     if(c==null)return Tick.IDLE;
+    try(var round=owner.begin(transition.before())){
+      return execute(id,c,verify,round);
+    }
+  }
+  private Tick execute(String id,Claim c,CheckpointVerifier verify,MappingDecisions.Round round){
     Commit result=null;
     RuntimeException error=null;
     boolean checkingJournal=true;
@@ -271,6 +278,10 @@ final class LotRuntime {
         };
       }else{
         result=perform(c);
+        // A 202 is also a dispatch. An exception or a lost commit never
+        // exports this round to another claim.
+        if(round!=null && (result instanceof Receipt || result instanceof Announcement || "checkpoint".equals(c.name)))
+          round.consumed();
         // A 202 used to exit directly from send. It adds neither a READ nor a receipt recheck.
         if(!(result instanceof Announcement) && !(result instanceof Receipt && state.has("csvGrantHash"))){
           if(now()>=c.tokenExpiry)throw new Transient(null);
@@ -284,7 +295,7 @@ final class LotRuntime {
     final var verdict=failure==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(failure)
         :LotFailure.of(failure,()->owner.closure(c.snapshot.required("lot")));
     final boolean invalidJournal=checkingJournal;
-    return store.update(id,s->{
+    var saved=store.transition(id,s->{
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
         // Record the acknowledged effect even if revoked in flight. A replaced
         // token cannot write, and this transition never advances the prefix.
@@ -331,6 +342,8 @@ final class LotRuntime {
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
     });
+    if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
+    return saved.value();
   }
   private static void hold(ObjectNode state,String reason,long at){
     if(state.has("hold"))return;

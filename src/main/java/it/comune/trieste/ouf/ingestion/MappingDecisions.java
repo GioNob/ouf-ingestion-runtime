@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 /** Live owner attestations. A local projection (including a command) is only a proposal. */
 final class MappingDecisions {
@@ -32,6 +33,30 @@ final class MappingDecisions {
   private final Reader reader,csvReader;
   private final Clock clock;
   private final LotJournal journal;
+  // One effect, for the same grant and committed head, within the received
+  // validity. Any worker sharing this installation may take it once by remove.
+  private record Positive(String hash,boolean renewal,Instant until){}
+  private final Map<String,Positive> pending=Collections.synchronizedMap(new LinkedHashMap<>(){
+    protected boolean removeEldestEntry(Map.Entry<String,Positive> entry){return size()>8;}
+  });
+  private final ThreadLocal<Round> current=new ThreadLocal<>();
+  final class Round implements AutoCloseable {
+    private Positive positive;
+    private Round(String head){
+      require(current.get()==null);
+      if(head!=null)positive=pending.remove(head);
+      current.set(this);
+    }
+    void consumed(){positive=null;}
+    void advance(String head){
+      if(positive!=null){
+        pending.put(head,positive);
+        positive=null;
+      }
+    }
+    @Override public void close(){current.remove();}
+  }
+  Round begin(String head){return new Round(head);}
 
   MappingDecisions(Reader reader,Clock clock,LotJournal journal){
     this(reader,reader,clock,journal);
@@ -75,43 +100,84 @@ final class MappingDecisions {
   // D-166: each live producer re-attests the entire immutable grant (including
   // installation, file and THS evidence), at the original decision version.
   Instant check(JsonNode grant,boolean renew){
-    var scope=grant.required("scope");
     String hash=h(grant);
-    boolean csv=grant.has("base") && grant.has("fileProof");
-    var selected=csv?csvReader:reader;
-    var answers=new LinkedHashMap<String,JsonNode>();
-    Instant end=Instant.MAX;
-    RuntimeException insufficient=null;
-    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
-      // A 401 or 403 concerns the caller, not the mandate: only an explicit answer refuses it.
-      var answer=selected.read(owner,scope);
+    var round=current.get();
+    if(round!=null){
+      var saved=round.positive;
+      if(saved!=null && saved.hash.equals(hash) && saved.renewal==renew && clock.instant().isBefore(saved.until))
+        return saved.until;
+      round.consumed();
+    }
+    var until=readPair(grant,hash,renew);
+    if(round!=null)round.positive=new Positive(hash,renew,until);
+    return until;
+  }
+
+  private record Reply(JsonNode answer,RuntimeException failure){
+    static Reply fetch(Reader reader,String owner,JsonNode scope){
+      try{return new Reply(reader.read(owner,scope),null);}
+      catch(RuntimeException failure){return new Reply(null,failure);}
+    }
+    JsonNode validated(String owner,JsonNode scope,boolean renew){
+      // Service 401/403 do not establish anything about the mandate.
+      if(failure!=null)throw failure;
       if(!(answer.isObject() && answer.size()==(renew && answer.has("consentExpiresAt")?10:9)
           && answer.has("grantHash") && answer.has("effectiveAt") && answer.has("expiresAt")
           && owner.equals(answer.path("producer").textValue())
           && "INGESTION_RUNTIME".equals(answer.path("recipient").textValue()) && scope.equals(answer.path("scope"))
           && answer.path("allowed").isBoolean()))
         throw new RuntimePorts.GatewayFailure("ING_DECISION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-      long seq=LotFeed.position(answer.required("sequence"));
-      long version=LotFeed.position(answer.required("version"));
-      require(seq>0 && version>0);
-      if(!answer.path("allowed").booleanValue()){
-        if(csv)throw new CsvDenial(h(answer));
-        journal.control(scope,s->{s.put("revoked",true).put("denial",h(answer));return null;});
-        throw invalid();
-      }
-      if(renew){
-        // Persist a tighter limit even if the other GET times out. Still collect
-        // an explicit veto when the first positive is insufficient.
-        try{
-          var until=reissued(grant,owner,answer);
-          if(until.isBefore(end))end=until;
-        }catch(LotRuntime.Transient | IllegalArgumentException failure){
-          if(insufficient==null || failure instanceof IllegalArgumentException)insufficient=failure;
-        }
-      }else answers.put(owner,answer);
+      require(LotFeed.position(answer.required("sequence"))>0 && LotFeed.position(answer.required("version"))>0);
+      return answer;
     }
+  }
+
+  private Instant readPair(JsonNode grant,String hash,boolean renew){
+    var scope=grant.required("scope");
+    boolean csv=grant.has("base") && grant.has("fileProof");
+    var selected=csv?csvReader:reader;
+    // Exactly one call to each dependency. Keep Onboarding (notice and
+    // credentials) on the caller. Only the caller touches durable state.
+    var authorization=CompletableFuture.supplyAsync(
+        ()->Reply.fetch(selected,"AUTHORIZATION",scope),Thread::startVirtualThread);
+    var onboarding=Reply.fetch(selected,"ONBOARDING",scope);
+    var replies=Map.of("ONBOARDING",onboarding,"AUTHORIZATION",authorization.join());
+    var answers=new LinkedHashMap<String,JsonNode>();
+    Instant end=Instant.MAX;
+    RuntimeException immediate=null,insufficient=null;
+    Duration longest=null;
+    String denial=null;
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      try{
+        var answer=replies.get(owner).validated(owner,scope,renew);
+        if(!answer.path("allowed").booleanValue()){
+          if(denial==null)denial=h(answer);
+        }else if(renew){
+          // Record a tighter consent even if the other GET failed.
+          try{
+            var until=reissued(grant,owner,answer);
+            if(until.isBefore(end))end=until;
+          }catch(LotRuntime.Transient | IllegalArgumentException failure){
+            // Sequential renewal deferred only these errors until both reads.
+            if(insufficient==null || failure instanceof IllegalArgumentException)insufficient=failure;
+          }
+        }else answers.put(owner,answer);
+      }catch(RuntimeException failure){
+        // Preserve sequential owner order. Only an explicit veto overrides it.
+        if(immediate==null)immediate=failure;
+        var after=LotFailure.of(failure).after();
+        if(after!=null && (longest==null || after.compareTo(longest)>0))longest=after;
+      }
+    }
+    if(denial!=null){
+      if(csv)throw new CsvDenial(denial);
+      String digest=denial;
+      journal.control(scope,s->{s.put("revoked",true).put("denial",digest);return null;});
+      throw invalid();
+    }
+    if(immediate!=null)throw waiting(immediate,longest);
+    if(insufficient!=null)throw insufficient;
     if(renew){
-      if(insufficient!=null)throw insufficient;
       if(!clock.instant().isBefore(end))throw new LotRuntime.Transient(null);
       return end;
     }
@@ -139,6 +205,16 @@ final class MappingDecisions {
     return Instant.parse(str(grant,"expiresAt"));
   }
 
+  // The first error decides the reason, the longest wait asked by either owner decides the time.
+  private static RuntimeException waiting(RuntimeException failure,Duration longest){
+    var first=LotFailure.of(failure);
+    if(first.definitive() || longest==null || first.after()!=null && first.after().compareTo(longest)>=0)return failure;
+    if(failure instanceof RuntimePorts.GatewayFailure)return new LotRuntime.Transient(longest,failure);
+    if(failure instanceof LotRuntime.Transient)
+      return new LotRuntime.Transient(longest,failure.getCause() instanceof RuntimeException cause?cause:null);
+    return failure;
+  }
+
   static final class ConsentExpired extends RuntimeException {}
   private Instant reissued(JsonNode grant,String owner,JsonNode answer){
     var events=grant.required("events").required(owner);
@@ -149,18 +225,18 @@ final class MappingDecisions {
     var at=Instant.parse(str(answer,"effectiveAt"));
     var end=Instant.parse(str(answer,"expiresAt"));
     if(!answer.has("consentExpiresAt") || at.isBefore(Instant.parse(str(grant,"expiresAt")))
-        || at.isAfter(clock.instant()) || end.isAfter(at.plusSeconds(86400)) || !clock.instant().isBefore(end))
+        || at.isAfter(clock.instant()) || !end.isAfter(at) || end.isAfter(at.plusSeconds(86400)))
       throw new LotRuntime.Transient(null);
     var value=answer.required("consentExpiresAt");
     require(value.isNull() || value.isTextual() && value.textValue().endsWith("Z"));
     var observed=value.isNull()?Instant.MAX:Instant.parse(value.textValue());
-    if(!clock.instant().isBefore(observed))throw new ConsentExpired();
+    // The peer GET can outlive both deadlines. Commit restrictions before
+    // rejecting a stale decision, even when a previous pin has expired.
     var bound=journal.control(grant.required("scope"),state->{
       require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
       var pin=(ObjectNode)state.required("lotGrants").required(h(grant.required("lot")));
       require(h(grant).equals(str(pin,"grant")));
       var saved=pin.has("consentExpiresAt")?Instant.parse(str(pin,"consentExpiresAt")):Instant.MAX;
-      if(!clock.instant().isBefore(saved))throw new ConsentExpired();
       // The owners can have different deadlines. Legacy pins have only the minimum.
       var limits=pin.withObject("/consentByOwner");
       // With an older aggregate pin, at least one of the two answers must
@@ -169,7 +245,10 @@ final class MappingDecisions {
         require("ONBOARDING".equals(owner));
         return saved;
       }
-      if(limits.hasNonNull(owner))require(!observed.isAfter(Instant.parse(str(limits,owner))));
+      if(limits.hasNonNull(owner) && observed.isAfter(Instant.parse(str(limits,owner)))){
+        if(!clock.instant().isBefore(saved))return saved;
+        throw invalid();
+      }
       limits.set(owner,value);
       if(!observed.isBefore(saved))return saved;
       pin.put("consentExpiresAt",observed.toString());
