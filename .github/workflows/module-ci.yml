@@ -80,6 +80,14 @@ jobs:
           repository: GioNob/ouf-source-onboarding
           ref: 0bf7a926e7a348a02f348e2444a020f135769a80
           path: .pairwise/authorization
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: Verify the owner transport and its vectors
+        working-directory: contracts/ouf.codelist-exchange.v1
+        run: |
+          echo '233fcd70ab5ff6c949e9ca887c20d1a1e3980169a541691f2f54dc2d746115a4  manifest.json' | sha256sum -c -
+          node verify.mjs
+          test "$(sha256sum ../ouf.codelist.v1/manifest.json | cut -d ' ' -f1)" = "$(node -p "require('./routes.json').profileManifest.slice(7)")"
       - name: Read the current Onboarding value transform contract
         uses: actions/checkout@v4
         with:
@@ -104,6 +112,10 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+      - name: Verify the codelist exchange against PostgreSQL
+        env:
+          OUF_LOT_RETURN_FIXTURE: synthetic
+        run: mvn -B -ntp -Dtest=CodelistPostgresTest test
       - name: Validate OpenAPI release contract
         run: |
           bash scripts/install-authorization-sdk.sh

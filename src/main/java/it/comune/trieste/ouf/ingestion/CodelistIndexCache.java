@@ -19,6 +19,9 @@ final class CodelistIndexCache {
   private final Map<Key,JsonNode> receipts=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Key,JsonNode> entry){return size()>64;}
   });
+  private final Map<Key,Boolean> verifiedEvidence=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
+    protected boolean removeEldestEntry(Map.Entry<Key,Boolean> entry){return size()>64;}
+  });
   @org.springframework.beans.factory.annotation.Autowired(required=false)
   private CodelistSemanticClient semantic;
   private final JdbcTemplate db;
@@ -31,6 +34,36 @@ final class CodelistIndexCache {
   CodelistIndexCache(JdbcTemplate db,@Value("${ouf.ingestion.codelist-v1-enabled:false}") boolean enabled){
     this.db=db;
     this.enabled=enabled;
+  }
+  void stage(JsonNode mapping){
+    require(enabled);
+    if(semantic!=null)semantic.stage(mapping);
+  }
+  void remember(JsonNode mapping){
+    var scope=mapping.required("scope");
+    for(var leaf:mapping.required("include")){
+      var pub=leaf.path("codelist");
+      if(!pub.has("rule"))continue;
+      require(db.update("""
+          insert into ouf_ingestion.codelist_target as t(tenant,source_id,bundle_ref,rule_hash,generation,publication)
+          values(?,?,?,?,?,?) on conflict(tenant,source_id,bundle_ref,rule_hash)
+          do update set generation=t.generation
+          where t.generation=excluded.generation and t.publication=excluded.publication
+          """,str(scope,"tenant"),str(scope,"sourceId"),str(scope,"bundleRef"),str(pub,"ruleHash"),
+          str(mapping,"generation"),canonical(pub))==1);
+    }
+  }
+  JsonNode target(JsonNode request){
+    var target=request.required("target");
+    var rows=db.query("""
+        select publication from ouf_ingestion.codelist_target
+        where tenant=? and source_id=? and bundle_ref=? and rule_hash=? and generation=?
+        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),
+        str(target,"bundleRef"),str(target,"ruleHash"),str(target,"generation"));
+    if(rows.isEmpty())throw new CodelistExchange.Refusal(409);
+    CodelistExchange.target(request,rows.getFirst());
+    verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),rows.getFirst(),target);
+    return rows.getFirst();
   }
   static boolean present(JsonNode leaves){
     return leaves.valueStream().anyMatch(l->l.at("/codelist/rule").isObject());
@@ -57,6 +90,17 @@ final class CodelistIndexCache {
   }
   void verifyReceipt(JsonNode scope,JsonNode codelist,JsonNode model,JsonNode bundle){
     var receipt=receipt(str(scope,"tenant"),str(scope,"sourceId"),codelist);
+    var validated=new Key(str(scope,"tenant"),str(scope,"sourceId"),h(arr().add(codelist.at("/verification/receiptHash")).add(model.at("/result/binding/profileHash"))));
+    if(enabled && !verifiedEvidence.containsKey(validated)){
+      var evidence=artifact(validated,str(receipt,"evidenceHash"));
+      CodelistExchange.validate("evidence",evidence);
+      CodelistExchange.same(receipt,evidence,"tenant","sourceId","practiceRef","analysisId","revision","field","basis",
+          "profileHash","pinVersion","catalogHash","generation","evidenceRef");
+      require(evidence.required("schemaHash").equals(model.at("/source/schemaHash")));
+      if("CSV".equals(model.at("/source/mode").textValue()))
+        require(evidence.required("inputHash").equals(model.at("/source/observed/fileHash")));
+      verifiedEvidence.put(validated,true);
+    }
     for(String k:List.of("analysisId","revision"))require(receipt.required(k).equals(model.required(k)));
     require(receipt.required("evidenceRef").equals(codelist.required("evidenceRef"))
         && receipt.required("generation").equals(bundle.required("generation"))
@@ -81,8 +125,7 @@ final class CodelistIndexCache {
           +counts.path("missing").asLong() && counts.path("ambiguous").longValue()<=counts.path("unmatched").longValue());
     }
     var vocabulary=rule.required("vocabulary");
-    var index=semantic==null ? artifact(key,str(vocabulary,"indexHash"))
-        : semantic.read(tenant,source,vocabulary);
+    var index=artifact(key,str(vocabulary,"indexHash"));
     var match=rule.required("match");
     var resolver=new CodelistResolver(published,pin,index,
         match.has("localMapHash")?artifact(key,str(match,"localMapHash")):null);

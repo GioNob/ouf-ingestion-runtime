@@ -11,12 +11,12 @@ import org.springframework.stereotype.Component;
 
 /** No execution gateway, delivery, activation or operational cursor capability. */
 @Component
-@ConditionalOnProperty(name="ouf.ingestion.codelist-first-lot-enabled",havingValue="true")
+@ConditionalOnProperty(name={"ouf.ingestion.codelist-v1-enabled","ouf.ingestion.codelist-first-lot-enabled"},havingValue="true")
 final class CodelistPrepublicationReader {
   interface Source {
     // False means explicit withdrawal. Indeterminate authorization throws.
     boolean authorized(JsonNode mandate);
-    Optional<String> verifiedChange(JsonNode mandate);
+    String probe(String operation,JsonNode mandate,String cursor,long fence);
     JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence);
   }
   private final Source source;
@@ -29,43 +29,100 @@ final class CodelistPrepublicationReader {
     this.db=db;
     this.source=source;
   }
+  boolean capacity(String tenant,String sourceId){return source!=null && db.capacity(tenant,sourceId,"FIRST_LOT");}
+  long epoch(){return db.epoch();}
   boolean accept(JsonNode mandate){
-    require("FIRST_API_LOT".equals(str(mandate,"basis")) && valid(mandate));
-    for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection","evidenceRef","generation","lotRef"))str(mandate,k);
-    String key=h(arr().add(str(mandate,"lotRef")).add(str(mandate,"generation")));
-    return db.enqueue("FIRST_LOT",key,str(mandate,"epoch"),mandate);
+    CodelistExchange.validate("firstLot",mandate);
+    CodelistExchange.context(mandate);
+    fresh(mandate);
+    return db.enqueue("FIRST_LOT",str(mandate,"operationId"),str(mandate,"epoch"),mandate);
   }
-  private boolean valid(JsonNode mandate){
+  private static void fresh(JsonNode mandate){
+    if(!Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt"))))throw new CodelistExchange.Refusal(410);
+  }
+  private void authorize(JsonNode mandate){
+    fresh(mandate);
     if(source==null)throw new LotRuntime.Transient(null);
-    return Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt"))) && source.authorized(mandate);
+    if(!source.authorized(mandate))throw new CodelistExchange.Refusal(403);
+    fresh(mandate);
+  }
+  Optional<JsonNode> result(JsonNode mandate){
+    var result=db.result(mandate);
+    if(result.isPresent()){
+      verify(mandate,result.get());
+      var release=db.release(mandate,result.get());
+      if(release.isEmpty())return Optional.empty();
+      var claim=release.get();
+      try{
+        authorize(mandate);
+        db.released(claim);
+      }catch(RuntimeException failure){
+        db.pause(claim,failure);
+        throw failure;
+      }
+    }
+    return result;
+  }
+  static void verify(JsonNode mandate,JsonNode result){
+    CodelistExchange.response("FIRST_LOT",200,result);
+    require(h(mandate).equals(str(result,"requestHash")));
+    var evidence=without(result.required("evidence"),"observations");
+    evidence.remove("inputHash");
+    require(CodelistExchange.context(mandate).equals(evidence));
+  }
+  static ObjectNode checkpoint(JsonNode mandate,JsonNode page,JsonNode prior){
+    CodelistExchange.same(mandate,page,"epoch","schemaVersion","fieldsSha256","collection");
+    Instant.parse(str(page,"snapshotAt"));
+    var pin=obj();
+    for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection","snapshotId","snapshotAt","inputHash"))
+      pin.set(k,page.required(k));
+    String next=MappingInput.nextSnapshot(page);
+    if(prior!=null)require(prior.required("pin").equals(pin) && !str(prior,"next").equals(next));
+    var checkpoint=obj().put("pages",prior==null?1:prior.required("pages").longValue()+1).put("next",next);
+    checkpoint.set("pin",pin);
+    var result=checkpoint.putObject("result").put("requestHash",h(mandate));
+    result.set("extensions",mandate.required("extensions"));
+    var evidence=CodelistExchange.context(mandate).put("inputHash",str(pin,"inputHash"));
+    var observations=evidence.putArray("observations");
+    if(prior!=null)prior.at("/result/evidence/observations").forEach(observations::add);
+    require(page.required("items").isArray() && page.path("items").size()<=512);
+    page.required("items").forEach(observations::add);
+    result.set("evidence",evidence);
+    require(canonical(result).length<=2097152);
+    if(next==null)verify(mandate,result);
+    return checkpoint;
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
   void tick(){db.claim("FIRST_LOT").ifPresent(this::read);}
   void read(CodelistRecoveryRepository.Claim claim){
     try{
       var mandate=claim.request();
-      require("FIRST_API_LOT".equals(str(mandate,"basis")) && claim.tenant().equals(str(mandate,"tenant"))
+      CodelistExchange.validate("firstLot",mandate);
+      CodelistExchange.context(mandate);
+      require(claim.key().equals(str(mandate,"operationId")) && claim.tenant().equals(str(mandate,"tenant"))
           && claim.source().equals(str(mandate,"sourceId")));
-      if(!valid(mandate)){db.finish(claim,obj().put("status","REVOKED"));return;}
-      if(claim.spent()){
-        var change=source.verifiedChange(mandate);
-        if(change.isPresent() && db.resume(claim,change.get()))return;
-      }
+      fresh(mandate);
       var prior=claim.checkpoint();
-      String cursor=prior==null?null:str(prior,"next");
-      var page=source.authorizedSnapshot(mandate,cursor,claim.fence());
-      if(!valid(mandate)){db.finish(claim,obj().put("status","REVOKED"));return;}
-      require("SNAPSHOT".equals(str(page,"mode")) && page.path("items").isArray());
-      for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection"))require(str(mandate,k).equals(str(page,k)));
-      String next=MappingInput.nextSnapshot(page);
-      require(next==null || !next.equals(cursor));
-      var checkpoint=obj().put("pages",prior==null?1:prior.required("pages").longValue()+1).put("next",next);
-      for(String k:List.of("snapshotId","snapshotAt")){
-        if(prior!=null)require(str(prior,k).equals(str(page,k)));
-        checkpoint.put(k,str(page,k));
+      String cursor=prior==null?null:prior.required("next").textValue();
+      if(claim.spent() || claim.attempts()>1){
+        String proof=source.probe(db.operation(claim),mandate,cursor,claim.fence());
+        require(proof!=null && !proof.isBlank());
+        if(claim.spent()){db.resume(claim,proof);return;}
       }
-      checkpoint.put("chain",h(arr().add(prior==null?null:prior.get("chain")).add(h(page))));
-      db.page(claim,page,checkpoint,next==null);
+      db.reading(claim,"MANDATE");
+      authorize(mandate);
+      if(prior!=null && prior.required("next").isNull()){
+        verify(mandate,prior.required("result"));
+        db.released(claim);
+        return;
+      }
+      db.reading(claim,"SNAPSHOT");
+      var page=source.authorizedSnapshot(mandate,cursor,claim.fence());
+      db.reading(claim,"MANDATE");
+      authorize(mandate);
+      var checkpoint=checkpoint(mandate,page,prior);
+      fresh(mandate);
+      db.page(claim,page,checkpoint,checkpoint.path("next").isNull());
     }catch(RuntimeException failure){db.pause(claim,failure);}
   }
 }

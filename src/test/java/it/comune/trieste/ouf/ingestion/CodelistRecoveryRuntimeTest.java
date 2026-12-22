@@ -12,49 +12,46 @@ import static org.mockito.ArgumentMatchers.*;
 import org.mockito.ArgumentCaptor;
 
 class CodelistRecoveryRuntimeTest {
-  @Test void V21_V23_V25_reconcileBeforeResend()throws Exception{
-    var v=CodelistResolverTest.vector(13);
-    var request=v.required("request");
+  @Test void V21_V23_V25_readThenCompleteLocally(){
+    var v=CodelistExchangeTest.fixture("RECHECK");
+    var request=v.at("/request/body");
     var owner=mock(CodelistRecoveryWorker.Owner.class);
     var db=mock(CodelistRecoveryRepository.class);
     var cache=mock(CodelistIndexCache.class);
     var worker=new CodelistRecoveryWorker(db,cache,owner);
     var first=claim(request,1,null);
-    when(owner.status(eq(request),anyLong())).thenReturn("CURRENT");
-    var input=v.at("/cases/0/input");
-    when(owner.authorizedRead(request,1)).thenReturn(new CodelistRecoveryWorker.Input(
-        v.required("published"),v.required("descriptor"),input.required("original"),str(input,"observedAt"),input));
-    when(cache.compile(anyString(),anyString(),any(),any())).thenReturn(CodelistResolverTest.resolver(v));
-    when(owner.apply(eq(request),any(),eq(1L))).thenThrow(new LotRuntime.Transient(null));
+    var data=CodelistExchangeTest.fixture("READ").at("/response/body");
+    when(owner.read(request,1)).thenReturn(data);
+    when(cache.target(request)).thenReturn(data.required("published"));
+    var index=CodelistSemanticClient.assemble(data.at("/published/rule/vocabulary"),
+        CodelistExchangeTest.fixture("MANIFEST_I").at("/response/body"),
+        (i,d)->CodelistExchangeTest.fixture("PAGE_I").at("/response/body/concepts"));
+    when(cache.compile(anyString(),anyString(),any(),any())).thenReturn(
+        new CodelistResolver(data.required("published"),data.required("descriptor"),index,null));
     worker.run(first);
     verify(cache).verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),
-        v.required("published"),request.required("target"));
+        data.required("published"),request.required("target"));
     var saved=ArgumentCaptor.forClass(JsonNode.class);
-    verify(db).prepare(eq(first),saved.capture());
-    var prepared=saved.getValue();
-    assertEquals(v.at("/completion/value"),prepared.required("value"));
-    var restarted=claim(request,2,prepared);
-    when(owner.status(request,2)).thenReturn("SUPERSEDED");
-    when(owner.reconcile(request,2)).thenReturn(Optional.of(prepared));
-    worker.run(restarted);
-    verify(db).finish(restarted,prepared);
-    verify(owner,times(1)).apply(any(),any(),anyLong());
+    verify(db).finish(eq(first),saved.capture());
+    assertEquals(v.at("/response/body/value"),saved.getValue().required("value"));
+    verify(owner).read(request,1);
+    verifyNoMoreInteractions(owner);
   }
   private static CodelistRecoveryRepository.Claim claim(JsonNode r,long fence,JsonNode prepared){
     return new CodelistRecoveryRepository.Claim(str(r,"tenant"),str(r,"sourceId"),CodelistRecoveryWorker.key(r),
         fence,r,null,prepared,false,1);
   }
   @Test void V26_V27_V28_noReadAfterRevocationOrSupersession()throws Exception{
-    var request=CodelistResolverTest.vector(14).required("request");
+    var request=CodelistExchangeTest.fixture("RECHECK").at("/request/body");
     var owner=mock(CodelistRecoveryWorker.Owner.class);
     var db=mock(CodelistRecoveryRepository.class);
     for(String state:List.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET")){
-      when(owner.status(request,1)).thenReturn(state);
-      new CodelistRecoveryWorker(db,null,owner).run(claim(request,1,null));
+      when(owner.read(request,1)).thenReturn(obj().put("status",state));
+      new CodelistRecoveryWorker(db,mock(CodelistIndexCache.class),owner).run(claim(request,1,null));
       verify(db).finish(any(),argThat(result->state.equals(result.path("result").textValue()) && !result.has("value")));
     }
-    verify(owner,never()).authorizedRead(any(),anyLong());
-    verify(owner,never()).apply(any(),any(),anyLong());
+    verify(owner,times(4)).read(request,1);
+    verifyNoMoreInteractions(owner);
   }
   @Test void V33_capacity()throws Exception{
     var c=CodelistResolverTest.vector(18).required("capacity");

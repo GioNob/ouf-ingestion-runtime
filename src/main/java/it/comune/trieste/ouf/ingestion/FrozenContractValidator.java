@@ -29,6 +29,13 @@ public final class FrozenContractValidator {
 
   private record SchemaDocument(JsonNode root,Path base,String resourceBase){}
 
+  void exchange(JsonNode schema,String name,JsonNode value){
+    validateNode(schema.required("$defs").required(name),value,"$",new SchemaDocument(schema,null,"/contracts/ouf.codelist-exchange.v1/"));
+  }
+  private static boolean codelist(SchemaDocument document){
+    return "/contracts/ouf.codelist.v1/".equals(document.resourceBase())
+        || "/contracts/ouf.codelist-exchange.v1/".equals(document.resourceBase());
+  }
   void validateDefinition(String resource,String name,JsonNode value){
     try(InputStream in=getClass().getResourceAsStream(resource)){
       if(in==null)throw new IOException();
@@ -54,7 +61,7 @@ public final class FrozenContractValidator {
   }
 
   private void validateNode(JsonNode schema,JsonNode value,String path,SchemaDocument document){
-    boolean profile="/contracts/ouf.codelist.v1/".equals(document.resourceBase());
+    boolean profile=codelist(document);
     boolean extended=profile || "/ondata2/".equals(document.resourceBase());
     if(extended && schema.isBoolean()){if(!schema.booleanValue())fail(path);return;}
     if(extended && schema.has("not")&&isValid(schema.get("not"),value,path,document))fail(path);
@@ -97,6 +104,8 @@ public final class FrozenContractValidator {
     if(value.isArray())validateArray(schema,value,path,document);
     apply(schema.get("allOf"),value,path,document);
     if(schema.has("if")&&isValid(schema.get("if"),value,path,document)&&schema.has("then"))validateNode(schema.get("then"),value,path,document);
+    if(schema.has("else") && profile && !isValid(schema.required("if"),value,path,document))
+      validateNode(schema.get("else"),value,path,document);
     if(schema.has("anyOf")){boolean valid=false;for(JsonNode option:schema.get("anyOf"))valid|=isValid(option,value,path,document);if(!valid)fail(path);}
   }
   private SchemaDocument referencedDocument(String reference,String path,SchemaDocument document){
@@ -116,7 +125,8 @@ public final class FrozenContractValidator {
   private void validateObject(JsonNode schema,JsonNode value,String path,SchemaDocument document){
     if(schema.has("minProperties")&&value.size()<schema.get("minProperties").intValue())fail(path);
     if(schema.has("required"))for(JsonNode required:schema.get("required"))if(!value.has(required.asText()))fail(path+"."+required.asText());
-    if("/contracts/ouf.codelist.v1/".equals(document.resourceBase())){
+    if(codelist(document)){
+      if(schema.has("maxProperties") && value.size()>schema.path("maxProperties").asInt())fail(path);
       schema.path("dependentRequired").fields().forEachRemaining(e->{
         if(value.has(e.getKey()))for(var key:e.getValue())if(!value.has(key.asText()))fail(path);
       });
@@ -136,10 +146,10 @@ public final class FrozenContractValidator {
     }
     JsonNode properties=schema.get("properties");
     if(properties!=null){Iterator<String> names=properties.fieldNames();while(names.hasNext()){String n=names.next();if(value.has(n))validateNode(properties.get(n),value.get(n),path+"."+n,document);}}
-    if(!"/contracts/ouf.codelist.v1/".equals(document.resourceBase())&&schema.path("additionalProperties").isBoolean()&&!schema.get("additionalProperties").booleanValue()&&properties!=null){Iterator<String> names=value.fieldNames();while(names.hasNext()){String n=names.next();if(!properties.has(n))fail(path);}}
+    if(!codelist(document)&&schema.path("additionalProperties").isBoolean()&&!schema.get("additionalProperties").booleanValue()&&properties!=null){Iterator<String> names=value.fieldNames();while(names.hasNext()){String n=names.next();if(!properties.has(n))fail(path);}}
   }
   private void validateArray(JsonNode schema,JsonNode value,String path,SchemaDocument document){
-    if("/contracts/ouf.codelist.v1/".equals(document.resourceBase())){
+    if(codelist(document)){
       if(schema.has("contains") && value.valueStream().noneMatch(n->isValid(schema.get("contains"),n,path,document)))fail(path);
       if(schema.has("maxItems") && value.size()>schema.get("maxItems").intValue())fail(path);
     }

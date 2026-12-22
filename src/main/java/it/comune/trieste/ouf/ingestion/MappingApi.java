@@ -43,6 +43,11 @@ final class MappingApi {
     PeriodicPreflight proof;
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
+    if(proof.body().has("extensions") && !installation.exchange(proof.body()))return preflightError(404);
+    if(installation.exchange(proof.body())){
+      request.setAttribute("codelistExchange",true);
+      CodelistExchange.validate("preflight",proof.body());
+    }
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
@@ -56,11 +61,19 @@ final class MappingApi {
   }
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
-    require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var candidate=body(request);
+    if(installation.exchange(candidate.path("evidence"))){
+      request.setAttribute("codelistExchange",true);
+      CodelistExchange.request("CHECK_I",candidate,Collections.list(request.getHeaders("Idempotency-Key")));
+    }
+    require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var mapping=candidate.required("mapping");
     var grant=authorize(request,mapping.required("scope"),MappingAuthority.CHECK,
         Map.of("onboardingVersionId",str(mapping,"onboardingVersionId"),"bundleHash",str(mapping,"bundleHash")));
+    if(installation.exchange(grant) && request.getAttribute("codelistExchange")==null){
+      request.setAttribute("codelistExchange",true);
+      CodelistExchange.validate("check",candidate);
+    }
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(installation.compatibility(candidate,grant));
   }
   @PostMapping(value="/lot-distinct/resolve",consumes="application/json",produces="application/json")
@@ -107,6 +120,13 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
+      int status=failure instanceof CodelistExchange.Refusal r?r.status:failure instanceof SecurityException?403:422;
+      var response=failureResponse(failure,status,false);
+      if(failure instanceof LotRuntime.Transient busy && busy.after!=null)
+        response.header("Retry-After",Long.toString(RetryPolicy.seconds(busy.after)));
+      return response.build();
+    }
     if(failure instanceof CsvLocalKey.Refusal refusal)
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",refusal.getMessage()));
     return failureResponse(failure,403,MappingServiceIdentity.csvRequest(request)).body(Map.of("code","VALUE_EVIDENCE_MISSING"));

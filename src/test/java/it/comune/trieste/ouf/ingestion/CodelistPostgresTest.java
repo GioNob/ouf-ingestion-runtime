@@ -7,6 +7,7 @@ import java.time.*;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
+import static org.mockito.Mockito.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -20,6 +21,98 @@ class CodelistPostgresTest {
   @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
+  @Autowired PeriodicReservationRepository reservations;
+
+  @Test void firstLotAtomicSnapshotReleaseAndDrift(){
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    var source=mock(CodelistPrepublicationReader.Source.class);
+    var reader=new CodelistPrepublicationReader(store,source);
+    var mandate=CodelistExchangeTest.fresh();
+    var page=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page");
+    when(source.authorized(mandate)).thenReturn(true);
+    when(source.authorizedSnapshot(eq(mandate),isNull(),anyLong())).thenReturn(page);
+    assertTrue(reader.accept(mandate));
+    assertTrue(reader.result(mandate).isEmpty());
+    reader.tick();
+    var restarted=new CodelistPrepublicationReader(new CodelistRecoveryRepository(db,tx,2),source);
+    assertTrue(restarted.accept(mandate));
+    assertEquals(CodelistExchangeTest.fixture("FIRST_LOT").at("/response/body/evidence"),
+        restarted.result(mandate).orElseThrow().required("evidence"));
+    verify(source,times(3)).authorized(mandate);
+    assertThrows(CodelistExchange.Refusal.class,()->reader.accept(mandate.deepCopy()
+        .put("expiresAt",Instant.now().plusSeconds(600).toString())));
+    var other=mandate.deepCopy().put("operationId",h(arr().add("other")));
+    String key=str(other,"operationId");
+    assertTrue(store.enqueue("FIRST_LOT",key,"test-1",other));
+    var claim=store.claim("FIRST_LOT").orElseThrow();
+    ObjectNode different=page.deepCopy();
+    different.put("inputHash",h(arr()));
+    var checkpoint=obj().put("pages",1);
+    checkpoint.putObject("pin").set("inputHash",different.required("inputHash"));
+    assertThrows(IllegalArgumentException.class,()->store.page(claim,different,checkpoint,false));
+    store.finish(claim,obj().put("refused",422));
+    when(source.authorized(mandate)).thenReturn(false);
+    assertThrows(CodelistExchange.Refusal.class,()->restarted.result(mandate));
+  }
+
+  @Test void preflightRenewalKeepsAckAndAttempts(){
+    ObjectNode p=CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body").deepCopy();
+    p.withObject("/scope").put("sourceId","renew-"+UUID.randomUUID());
+    String until=Instant.now().plusSeconds(300).truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
+    var first=PeriodicPreflight.of(p.put("expiresAt",until).put("attestationExpiresAt",until));
+    assertTrue(reservations.exchange(first,null,0));
+    String later=Instant.parse(until).plusSeconds(600).toString();
+    var next=PeriodicPreflight.of(p.deepCopy().put("expiresAt",later).put("attestationExpiresAt",later));
+    assertFalse(reservations.exchange(next,null,0));
+    String name=PeriodicPreflight.name(first.scope());
+    db.update("""
+        update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second',
+          verification_attempts=7 where preflight_name=?
+        """,name);
+    assertTrue(reservations.exchange(next,null,0));
+    assertTrue(reservations.exchange(next,null,0));
+    assertEquals(2,db.queryForObject("""
+        select count(*) from ouf_ingestion.codelist_emission where preflight_name=? and ack->>'preflightHash'=digest
+        """,Integer.class,name));
+    assertEquals(7,db.queryForObject("""
+        select verification_attempts from ouf_ingestion.periodic_reservation where preflight_name=?
+        """,Integer.class,name));
+  }
+
+  @Test void semanticReadSurvivesProcessLossAndInstallsLocally(){
+    var gateway=mock(CodelistGateway.class);
+    var mapping=CodelistExchangeTest.fixture("CHECK_I").at("/request/body/mapping");
+    String tenant=str(mapping.required("scope"),"tenant");
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    for(String name:List.of("ARTIFACT_I_receipt","ARTIFACT_I_evidence","MANIFEST_I","PAGE_I")){
+      var v=CodelistExchangeTest.fixture(name);
+      var call=when(gateway.post(eq(name),eq(v.at("/request/body"))));
+      if("PAGE_I".equals(name))call=call.thenThrow(new LotRuntime.Transient(Duration.ofHours(2)));
+      call.thenReturn(v.at("/response/body"));
+    }
+    assertThrows(LotRuntime.Transient.class,()->client.stage(mapping));
+    var restarted=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    assertThrows(LotRuntime.Transient.class,()->restarted.stage(mapping));
+    verify(gateway,times(1)).post(eq("PAGE_I"),any());
+    var key=h(arr().add(tenant).add("prisma-csv").add("PAGE_I").add(CodelistExchangeTest.fixture("PAGE_I").at("/request/body")));
+    assertEquals(1,db.update("""
+        update ouf_ingestion.codelist_read set due=clock_timestamp(),started_at=clock_timestamp()-interval '25 hours'
+          where read_key=? and due>clock_timestamp()+interval '1 hour'
+        """,key));
+    restarted.stage(mapping);
+    clearInvocations(gateway);
+    restarted.stage(mapping);
+    verifyNoInteractions(gateway);
+    var cache=new CodelistIndexCache(db,true);
+    var candidate=CodelistExchangeTest.fixture("CHECK_I").at("/request/body");
+    var archive=MappingAuthority.candidateArchive(candidate,CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body"));
+    var plan=new MappingPlan(mapping,archive,null,false,cache);
+    MappingInstallation.checkNative(candidate.required("publication"),plan);
+    cache.remember(mapping);
+    cache.target(CodelistExchangeTest.fixture("RECHECK").at("/request/body"));
+    var resolver=cache.compile(tenant,"prisma-csv",mapping.at("/include/1/codelist"),mapping.at("/valueMaps/0"));
+    assertNotNull(resolver);
+  }
 
   @Test void successfulPagesDoNotSpendIncidentBudget(){
     var store=new CodelistRecoveryRepository(db,tx,2);
@@ -36,11 +129,13 @@ class CodelistPostgresTest {
           and due < clock_timestamp()+interval '10 seconds'
         from ouf_ingestion.codelist_work where tenant=?
         """,Boolean.class,tenant));
+    db.update("update ouf_ingestion.codelist_work set due=clock_timestamp() where tenant=?",tenant);
+    store.finish(store.claim("FIRST_LOT").orElseThrow(),obj());
   }
 
   @Test void V23_V24_V25_V29_V30_sharedFenceAndRestart()throws Exception{
     var store=new CodelistRecoveryRepository(db,tx,2);
-    ObjectNode request=CodelistResolverTest.vector(13).required("request").deepCopy();
+    ObjectNode request=CodelistExchangeTest.fixture("RECHECK").at("/request/body").deepCopy();
     String tenant=UUID.randomUUID().toString();
     request.put("tenant",tenant);
     String key=CodelistRecoveryWorker.key(request);

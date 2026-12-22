@@ -115,7 +115,8 @@ final class MappingPlan {
         require(a.receiptRef.equals("ths:row-model:"+str(decision,"decisionId"))
             && without(modelRule,"evidenceRef").equals(without(published,"approval"))
             && model.required("evidence").valueStream().anyMatch(e->
-                has(leaf.path("evidenceRefs"),e.required("id")) && e.required("ref").equals(modelRule.required("evidenceRef"))));
+                has(leaf.path("evidenceRefs"),e.required("id")) && (e.required("ref").equals(modelRule.required("evidenceRef"))
+                    || e.required("ref").equals(source.at("/unitProfileRef/unitRef")))));
         cache.verifyReceipt(a.scope,modelRule,model,bundle);
         leaf.set("codelist",published);
       }

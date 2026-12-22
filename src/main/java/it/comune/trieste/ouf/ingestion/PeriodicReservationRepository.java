@@ -20,6 +20,44 @@ class PeriodicReservationRepository {
   PeriodicReservationRepository(JdbcClient db) { this.db = db; }
 
   @Transactional
+  public boolean exchange(PeriodicPreflight proof,String partition,long until){
+    CodelistExchange.validate("preflight",proof.body());
+    RunStateRepository.lockAdmission(db);
+    String name=PeriodicPreflight.name(proof.scope());
+    if(partition==null){
+      var current=db.sql("""
+          select preflight_json::text,preflight_hash
+          from ouf_ingestion.periodic_reservation
+          where preflight_name=:name and csv_partition is null and preflight_hash is not null for update
+          """).param("name",name).query((rs,n)->{
+            var old=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
+            require(old.hash().equals(rs.getString(2)));
+            return old;
+          }).optional();
+      if(current.isPresent() && !current.get().hash().equals(proof.hash())){
+        var old=current.get();
+        if(!old.sameMandate(proof) || !proof.expiresAt().isAfter(old.expiresAt()))return false;
+        int changed=db.sql("""
+            update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
+              expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1
+            where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
+              and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
+              and conflict_hash is null and verification_block_code is null and not observed_disabled
+              and coalesce(verification_until,'-infinity')<=clock_timestamp()
+            """).param("name",name).param("old",old.hash()).param("hash",proof.hash())
+            .param("body",proof.body().toString()).param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update();
+        if(changed!=1)return false;
+      }else if(!receive(proof))return false;
+    }else if(!receive(proof,partition,until))return false;
+    db.sql("""
+        insert into ouf_ingestion.codelist_emission(preflight_name,digest,body,ack)
+        values(:name,:hash,cast(:body as jsonb),jsonb_build_object('preflightHash',cast(:hash as text)))
+        on conflict do nothing
+        """).param("name",name).param("hash",proof.hash()).param("body",proof.body().toString()).update();
+    return true;
+  }
+
+  @Transactional
   public boolean receive(PeriodicPreflight preflight) {
     return receive(preflight,null,0);
   }
@@ -164,12 +202,20 @@ class PeriodicReservationRepository {
         .orElseThrow(() -> new LotRuntime.Transient(null));
   }
 
+  private void markEmission(PeriodicPreflight proof){
+    if(proof.body().has("extensions"))db.sql("""
+        update ouf_ingestion.codelist_emission set checked_at=coalesce(checked_at,clock_timestamp())
+        where preflight_name=:name and digest=:hash
+        """).param("name",PeriodicPreflight.name(proof.scope())).param("hash",proof.hash()).update();
+  }
+  @Transactional
   void checked(PeriodicPreflight preflight) {
     int updated = db.sql("""
         update ouf_ingestion.periodic_reservation set checked_at=coalesce(checked_at,clock_timestamp())
         where preflight_name=:name and preflight_hash=:hash and conflict_hash is null and expires_at>clock_timestamp()
         """).param("name", PeriodicPreflight.name(preflight.scope())).param("hash", preflight.hash()).update();
     require(updated == 1);
+    markEmission(preflight);
   }
 
   // Keep the discriminator even after expiry or conflict: never fall through to local legacy files.
@@ -229,6 +275,7 @@ class PeriodicReservationRepository {
         }).optional().orElseThrow(LotJson::invalid);
   }
 
+  @Transactional
   void checked(CsvPublication csv,long validUntil){
     require(db.sql("""
         update ouf_ingestion.periodic_reservation
@@ -241,6 +288,7 @@ class PeriodicReservationRepository {
           and (csv_binding is null or csv_binding=cast(:binding as jsonb))
         """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).param("until",validUntil).update()==1);
+    markEmission(csv.proof());
   }
 
   Optional<JsonNode> nextCsv(String tenant,String after){

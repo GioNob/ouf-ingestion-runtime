@@ -42,9 +42,9 @@ class CodelistExecutionTest {
     var db=mock(CodelistRecoveryRepository.class);
     var auth=mock(CodelistIngress.Identity.class);
     var http=mock(jakarta.servlet.http.HttpServletRequest.class);
-    var request=CodelistResolverTest.vector(13).required("request");
+    var request=CodelistExchangeTest.fixture("RECHECK").at("/request/body");
     var owner=mock(CodelistRecoveryWorker.Owner.class);
-    var worker=new CodelistRecoveryWorker(db,null,owner);
+    var worker=new CodelistRecoveryWorker(db,mock(CodelistIndexCache.class),owner);
     var api=new CodelistIngress.Recovery(auth,worker,db);
     doThrow(new SecurityException()).when(auth).verify(http,request,true);
     assertThrows(SecurityException.class,()->api.submit(http,request));
@@ -53,18 +53,16 @@ class CodelistExecutionTest {
     when(db.enqueue(anyString(),anyString(),anyString(),any())).thenReturn(true);
     assertEquals(202,api.submit(http,request).getStatusCode().value());
     verify(db).enqueue(eq("RECOVERY"),eq(CodelistRecoveryWorker.key(request)),anyString(),eq(request));
-    var receipt=CodelistResolverTest.vector(13).required("completion");
+    var receipt=CodelistExchangeTest.fixture("RECHECK").at("/response/body");
     when(db.result(request)).thenReturn(Optional.of(receipt));
     assertEquals(receipt,api.submit(http,request).getBody());
     var source=mock(CodelistPrepublicationReader.Source.class);
     var first=new CodelistIngress.First(auth,new CodelistPrepublicationReader(db,source));
-    var mandate=obj().put("basis","FIRST_API_LOT").put("expiresAt",Instant.now().plusSeconds(60).toString());
-    for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection","evidenceRef","generation","lotRef"))
-      mandate.put(k,k);
+    var mandate=CodelistExchangeTest.fresh();
     when(source.authorized(mandate)).thenReturn(true);
     assertEquals(202,first.submit(http,mandate).getStatusCode().value());
     verify(auth).verify(http,mandate,false);
-    verify(db).enqueue(eq("FIRST_LOT"),anyString(),eq("epoch"),eq(mandate));
+    verify(db).enqueue(eq("FIRST_LOT"),anyString(),eq("test-1"),eq(mandate));
   }
 
   @Test void gatewayRejectsDifferentGenerationAndProvenance()throws Exception{
@@ -80,22 +78,17 @@ class CodelistExecutionTest {
     var source=mock(CodelistPrepublicationReader.Source.class);
     var db=mock(CodelistRecoveryRepository.class);
     var reader=new CodelistPrepublicationReader(db,source);
-    ObjectNode mandate=CodelistResolverTest.vector(11).required("evidence").deepCopy();
-    mandate.put("expiresAt",Instant.now().plusSeconds(120).toString()).put("collection","synthetic")
-        .put("schemaVersion","1").put("fieldsSha256","synthetic");
+    ObjectNode mandate=CodelistExchangeTest.fresh();
     var claim=new CodelistRecoveryRepository.Claim(str(mandate,"tenant"),str(mandate,"sourceId"),
-        "key",1,mandate,null,null,false,1);
-    var page=obj().put("mode","SNAPSHOT").put("hasMore",false).put("snapshotComplete",true)
-        .putNull("next").put("snapshotId","one").put("snapshotAt",Instant.now().toString());
-    page.putArray("items");
-    for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection"))page.set(k,mandate.get(k));
+        str(mandate,"operationId"),1,mandate,null,null,false,1);
+    var page=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page");
     when(source.authorized(mandate)).thenReturn(true,true,false);
     when(source.authorizedSnapshot(mandate,null,1)).thenReturn(page);
     reader.read(claim);
     verify(db).page(eq(claim),eq(page),any(),eq(true));
     reader.read(claim);
     verify(source,times(1)).authorizedSnapshot(any(),any(),anyLong());
-    verify(db).finish(eq(claim),argThat(r->"REVOKED".equals(r.path("status").textValue())));
+    verify(db).pause(eq(claim),isA(CodelistExchange.Refusal.class));
   }
 
   @Test void V04_V10_V12_equivalentDeltaAndSnapshot()throws Exception{

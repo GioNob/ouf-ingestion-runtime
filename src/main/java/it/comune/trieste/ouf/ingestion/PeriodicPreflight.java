@@ -48,7 +48,9 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     String checksum = checksum(scope);
     LotFeed.position(body.required("withdrawalSequence"));
     var until = str(body, "expiresAt");
-    require(UTC.matcher(until).matches() && until.equals(str(body, "attestationExpiresAt")));
+    if(body.has("extensions"))require(until.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z"));
+    else require(UTC.matcher(until).matches());
+    require(until.equals(str(body, "attestationExpiresAt")));
     var expiry = LocalDateTime.parse(until.substring(0,until.length()-1)).toInstant(ZoneOffset.UTC);
     for (String field : List.of("reserved", "policyVerified", "historyVerified", "newPractice")) {
       require(body.path(field).isBoolean() && body.path(field).booleanValue());

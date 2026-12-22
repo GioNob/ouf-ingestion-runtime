@@ -1,0 +1,297 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.file.*;
+import java.util.*;
+import java.time.*;
+import static it.comune.trieste.ouf.ingestion.CodelistExchange.*;
+import org.junit.jupiter.api.Test;
+
+class CodelistExchangeTest {
+  static final Path ROOT=Path.of("contracts/ouf.codelist-exchange.v1");
+  static final JsonNode VECTORS=read("vectors.json");
+  static JsonNode fixture(String name){return VECTORS.required(name);}
+  static JsonNode read(String name){
+    try{return parse(Files.readAllBytes(ROOT.resolve(name)));}
+    catch(Exception e){throw new AssertionError(e);}
+  }
+  static ObjectNode fresh(){
+    ObjectNode mandate=fixture("FIRST_LOT").at("/request/body").deepCopy();
+    return mandate.put("expiresAt",java.time.Instant.now().plusSeconds(120).toString());
+  }
+  @Test void ownerManifest()throws Exception{
+    for(var file:read("manifest.json").required("files").properties())
+      assertEquals(file.getValue().textValue(),digest(Files.readAllBytes(ROOT.resolve(file.getKey()))));
+    assertEquals(str(read("routes.json"),"profileManifest"),
+        digest(Files.readAllBytes(ROOT.resolveSibling("ouf.codelist.v1").resolve("manifest.json"))));
+    assertEquals("sha256:233fcd70ab5ff6c949e9ca887c20d1a1e3980169a541691f2f54dc2d746115a4",
+        digest(Files.readAllBytes(ROOT.resolve("manifest.json"))));
+  }
+  @Test void nativeBundleReferenceInCompletion(){
+    var v=fixture("RECHECK");
+    var done=CodelistRecoveryWorker.completion(v.at("/request/body"),"RESOLVED",v.at("/response/body/value"));
+    assertEquals(v.at("/response/body/targetBundleRef"),done.required("targetBundleRef"));
+  }
+  @Test void readClosedForbidsOriginal(){
+    var v=fixture("READ_CLOSED");
+    ObjectNode reply=v.at("/response/body").deepCopy();
+    reply.put("original","forbidden");
+    assertThrows(RuntimeException.class,()->CodelistGateway.check(v.at("/request/body/request"),reply,1));
+  }
+
+  @Test void bothSidesOfEveryIngestionExchange(){
+    int tested=0;
+    for(var entry:ROUTES.properties()){
+      var r=entry.getValue();
+      if(!"I".equals(str(r,"from")) && !"I".equals(str(r,"to")))continue;
+      var name=entry.getKey();
+      var v=fixture(name);
+      assertDoesNotThrow(()->pair(name,v),name);
+      for(var mutation:v.required("reject")){
+        var bad=v.deepCopy();
+        String path=str(mutation,"path");
+        int slash=path.lastIndexOf('/');
+        ((ObjectNode)bad.at(path.substring(0,slash))).set(path.substring(slash+1),mutation.required("set"));
+        assertThrows(RuntimeException.class,()->pair(name,bad),name+" "+path);
+      }
+      tested++;
+    }
+    assertEquals(18,tested);
+  }
+  static void pair(String name,JsonNode v){
+    var r=ROUTES.required(name);
+    var q=v.required("request");
+    var s=v.required("response");
+    same(q,r,"scope","method","path");
+    var a=q.required("body");
+    var b=s.required("body");
+    var headers=s.required("headers");
+    require("no-store".equals(str(headers,"Cache-Control")));
+    if(name.equals("READY_FIRST_LOT")){
+      require(a.isNull() && b.isNull() && s.required("status").intValue()==204);
+      same(headers,q.required("headers"),"OUF-Ready-Scope","OUF-Ready-Cause");
+      require(str(headers,"OUF-Ready-Epoch").matches("[1-9][0-9]*")
+          && CodelistResolver.PROFILE.equals(str(headers,"OUF-Ready-Profile"))
+          && CodelistIngress.readyScope("t1","src1").equals(str(headers,"OUF-Ready-Scope")));
+      return;
+    }
+    var key=q.at("/headers/Idempotency-Key");
+    request(name,a,key.isMissingNode()?List.of():List.of(key.textValue()));
+    response(name,s.required("status").intValue(),b);
+    require("application/json".equals(str(headers,"Content-Type")));
+    var candidate=fixture("CHECK_I").at("/request/body");
+    var mapping=candidate.required("mapping");
+    var manifest=fixture("MANIFEST_I").at("/response/body");
+    var pin=mapping.at("/include/1/codelist/rule/vocabulary");
+    if(a.has("request")){
+      boolean probe=a.has("pin");
+      String operation=str(a,probe?"operation":"action");
+      var original=fixture(a.path("request").has("target")?"RECHECK":"FIRST_LOT").at("/request/body");
+      require(CodelistGateway.command(operation,original,a.path("fence").asLong(),null,probe).equals(a));
+      CodelistGateway.verify(a,b);
+      if(name.equals("SNAPSHOT")){
+        var page=CodelistPrepublicationReader.checkpoint(original,b.required("page"),null);
+        require(page.required("result").equals(fixture("FIRST_LOT").at("/response/body")));
+      }
+    }else switch(name){
+      case "FIRST_LOT" -> CodelistPrepublicationReader.verify(a,b);
+      case "RECHECK" -> {
+        recheck(a);
+        same(a.required("target"),mapping,"generation");
+        same(a.required("target"),mapping.required("scope"),"bundleRef");
+        target(a,mapping.at("/include/1/codelist"));
+        completion(a,b);
+      }
+      case "CHECK_I" -> {
+        require(h(a).equals(fixture("PREFLIGHT").at("/request/body/candidateHash").textValue()));
+        same(b,a.required("evidence"),"extensions","configurationHash","configRevision","bundleHash");
+      }
+      case "PREFLIGHT" -> require(PeriodicPreflight.of(a).hash().equals(str(b,"preflightHash")));
+      case "MANIFEST_I","PAGE_I" -> CodelistSemanticClient.assemble(pin,name.equals("MANIFEST_I")?b:manifest,
+          (ordinal,digest)->name.equals("PAGE_I")?b.required("concepts"):fixture("PAGE_I").at("/response/body/concepts"));
+      default -> CodelistSemanticClient.content(a,b);
+    }
+  }
+
+  @Test void candidateAndBothAttestations(@org.junit.jupiter.api.io.TempDir Path directory){
+    var grant=fixture("PREFLIGHT").at("/request/body");
+    var candidate=fixture("CHECK_I").at("/request/body");
+    var archive=MappingAuthority.candidateArchive(candidate,grant);
+    var cache=mock(CodelistIndexCache.class);
+    var plan=new MappingPlan(candidate.required("mapping"),archive,null,false,cache);
+    MappingInstallation.checkNative(candidate.required("publication"),plan);
+    var clock=Clock.fixed(Instant.parse("2026-03-02T09:00:00Z"),ZoneOffset.UTC);
+    var authority=new MappingAuthority(directory,new LotJournal(directory,20000000),clock,
+        str(grant.required("scope"),"tenant"),"i","u",mock(MappingDecisions.Reader.class));
+    var ack=authority.attest(candidate,grant,true);
+    assertEquals(fixture("CHECK_I").at("/response/body"),ack);
+    ObjectNode evidence=candidate.required("evidence").deepCopy();
+    evidence.putArray("attestations").add(ack).add(fixture("CHECK_U").at("/response/body").deepCopy());
+    authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant));
+    ((ObjectNode)evidence.at("/attestations/1")).remove("extensions");
+    assertThrows(RuntimeException.class,()->authority.verifyPeriodicAttestations(evidence,PeriodicPreflight.of(grant)));
+  }
+  @Test void selectorsAreIdenticalAcrossTheMixedPractice(){
+    for(String name:List.of("VERIFY","VERIFY_PAGE","VERIFY_FINAL")){
+      var base=fixture(name).at("/request/body");
+      var mixed=fixture(name+"_MIXED").at("/request/body");
+      var definition=str(ROUTES.required(name),"request");
+      validate(definition,base);
+      validate(definition,mixed);
+      for(String k:List.of("practiceRef","batchId","analysisId","expectedRevision")){
+        assertFalse(base.has(k));
+        assertEquals(fixture("PIN_CSV_MIXED").at("/request/query").required(k),mixed.required(k));
+        assertThrows(RuntimeException.class,()->validate(definition,without(mixed,k)));
+      }
+    }
+  }
+  @Test void waitsRespectRetryAfter(){
+    for(int code:List.of(408,429,500,502,503,504)){
+      var wait=assertThrows(LotRuntime.Transient.class,()->status(code,List.of("7200")));
+      assertEquals(Duration.ofHours(2),wait.after);
+    }
+    for(int code:List.of(400,403,409,410,422))
+      assertThrows(Refusal.class,()->status(code,List.of()));
+  }
+
+  static org.springframework.mock.web.MockHttpServletRequest http(String name){
+    var q=fixture(name).required("request");
+    var http=new org.springframework.mock.web.MockHttpServletRequest(str(q,"method"),str(q,"path"));
+    for(var entry:q.required("headers").properties())http.addHeader(entry.getKey(),entry.getValue().textValue());
+    http.setContent(q.required("body").isNull()?new byte[0]:canonical(q.required("body")));
+    return http;
+  }
+  @Test void firstLotAndRecheckPollWithIdenticalBody()throws Exception{
+    var identity=mock(CodelistIngress.Identity.class);
+    var reader=mock(CodelistPrepublicationReader.class);
+    var worker=mock(CodelistRecoveryWorker.class);
+    var db=mock(CodelistRecoveryRepository.class);
+    var first=new CodelistIngress.First(identity,reader);
+    var recovery=new CodelistIngress.Recovery(identity,worker,db);
+    for(String name:List.of("FIRST_LOT","RECHECK")){
+      var v=fixture(name);
+      var request=v.at("/request/body");
+      var answer=v.at("/response/body");
+      var bad=http(name);
+      bad.addHeader("Idempotency-Key","wrong");
+      boolean lot="FIRST_LOT".equals(name);
+      assertThrows(IllegalArgumentException.class,()->{if(lot)first.post(bad);else recovery.post(bad);});
+      verifyNoInteractions(reader,worker,db);
+      if(lot){
+        when(reader.accept(request)).thenReturn(true);
+        when(reader.result(request)).thenReturn(Optional.empty()).thenReturn(Optional.of(answer));
+      }else{
+        when(worker.accept(request)).thenReturn(true);
+        when(db.result(request)).thenReturn(Optional.empty()).thenReturn(Optional.of(answer));
+      }
+      var waiting=lot?first.post(http(name)):recovery.post(http(name));
+      assertEquals(202,waiting.getStatusCode().value());
+      assertNull(waiting.getBody());
+      assertEquals("15",waiting.getHeaders().getFirst("Retry-After"));
+      var complete=lot?first.post(http(name)):recovery.post(http(name));
+      assertEquals(200,complete.getStatusCode().value());
+      assertEquals(answer,complete.getBody());
+      assertEquals("no-store",complete.getHeaders().getFirst("Cache-Control"));
+      verify(identity,times(2)).verify(any(),eq(request),eq(!lot));
+      clearInvocations(reader,worker,db);
+    }
+    when(db.capacity(anyString(),anyString(),eq("RECOVERY"))).thenReturn(true);
+    assertEquals(fixture("PROBE_RECHECK").at("/response/body"),recovery.probe(http("PROBE_RECHECK")).getBody());
+    verify(worker,never()).accept(any());
+    verify(db,never()).enqueue(anyString(),anyString(),anyString(),any());
+  }
+  @Test void readyChecksCapacityAndEchoesCause()throws Exception{
+    var identity=mock(CodelistIngress.Identity.class);
+    var reader=mock(CodelistPrepublicationReader.class);
+    var first=new CodelistIngress.First(identity,reader);
+    when(identity.readySource(any(),anyString())).thenReturn("src1");
+    when(reader.capacity(any(),eq("src1"))).thenReturn(false,true);
+    when(reader.epoch()).thenReturn(1L,2L);
+    var head=http("READY_FIRST_LOT");
+    assertEquals(429,first.ready(head).getStatusCode().value());
+    var ready=first.ready(head);
+    assertEquals(204,ready.getStatusCode().value());
+    for(var entry:fixture("READY_FIRST_LOT").at("/response/headers").properties())
+      assertEquals(entry.getValue().textValue(),ready.getHeaders().getFirst(entry.getKey()));
+    var pressure=http("READY_FIRST_LOT");
+    pressure.removeHeader("OUF-Ready-Cause");
+    pressure.addHeader("OUF-Ready-Cause","SOURCE_RATE_LIMITED");
+    var second=first.ready(pressure);
+    assertEquals("2",second.getHeaders().getFirst("OUF-Ready-Epoch"));
+    assertEquals("SOURCE_RATE_LIMITED",second.getHeaders().getFirst("OUF-Ready-Cause"));
+    verify(reader,never()).accept(any());
+  }
+  @Test void exhaustedSnapshotProbesOnlyBoundCursor(){
+    var mandate=fresh();
+    var db=mock(CodelistRecoveryRepository.class);
+    var source=mock(CodelistPrepublicationReader.Source.class);
+    var reader=new CodelistPrepublicationReader(db,source);
+    var claim=new CodelistRecoveryRepository.Claim("t1","src1",str(mandate,"operationId"),129,mandate,
+        obj().put("next","c1"),null,true,129);
+    when(db.operation(claim)).thenReturn("SNAPSHOT");
+    when(source.probe("SNAPSHOT",mandate,"c1",129)).thenReturn("proof");
+    reader.read(claim);
+    verify(db).resume(claim,"proof");
+    verify(source,never()).authorized(any());
+    verify(source,never()).authorizedSnapshot(any(),any(),anyLong());
+  }
+  @Test void snapshotDriftBlocksEvenOnLastPage(){
+    var mandate=fresh();
+    ObjectNode page=fixture("SNAPSHOT").at("/response/body/page").deepCopy();
+    var first=CodelistPrepublicationReader.checkpoint(mandate,
+        page.deepCopy().put("next","c1").put("hasMore",true).put("snapshotComplete",false),null);
+    page.put("inputHash",h(arr()));
+    assertThrows(IllegalArgumentException.class,()->CodelistPrepublicationReader.checkpoint(mandate,page,first));
+  }
+
+  @Test void disabledMasterLeavesNoHandlersOrWorkers(){
+    new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+        .withPropertyValues("ouf.ingestion.iam.enabled=true","ouf.ingestion.codelist-first-lot-enabled=true",
+            "ouf.ingestion.codelist-recovery-enabled=true","ouf.ingestion.codelist-semantic-enabled=true")
+        .withUserConfiguration(CodelistIngress.Identity.class,CodelistIngress.First.class,CodelistIngress.Recovery.class,
+            CodelistPrepublicationReader.class,CodelistRecoveryWorker.class,CodelistSemanticClient.class,CodelistGateway.class)
+        .run(context->{
+          assertNull(context.getStartupFailure());
+          for(var type:List.of(CodelistIngress.Identity.class,CodelistIngress.First.class,CodelistIngress.Recovery.class,
+              CodelistPrepublicationReader.class,CodelistRecoveryWorker.class,CodelistSemanticClient.class,CodelistGateway.class))
+            assertTrue(context.getBeansOfType(type).isEmpty());
+        });
+  }
+  @Test void preflightControllerReturnsExactAck()throws Exception{
+    var installation=mock(MappingInstallation.class);
+    var identity=mock(MappingServiceIdentity.class);
+    var api=new MappingApi(installation,identity);
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    when(installation.exchange(proof.body())).thenReturn(true);
+    when(installation.csvEnabled()).thenReturn(true);
+    when(identity.verifyPreflight(any(),eq(proof))).thenReturn(MappingServiceIdentity.Profile.CSV);
+    when(installation.receiveCsv(proof)).thenReturn(true);
+    var response=api.preflight(http("PREFLIGHT"));
+    assertEquals(200,response.getStatusCode().value());
+    assertEquals("no-store",response.getHeaders().getFirst("Cache-Control"));
+    assertEquals(fixture("PREFLIGHT").at("/response/body"),response.getBody());
+  }
+  @Test void inverseCapabilitiesProduceTheOwnersCommands(){
+    for(String name:List.of("MANDATE","SNAPSHOT","READ","READ_CLOSED","PROBE_READ","PROBE_MANDATE","PROBE_SNAPSHOT")){
+      var v=fixture(name);
+      var command=v.at("/request/body");
+      var request=command.required("request");
+      var env=new org.springframework.mock.env.MockEnvironment()
+          .withProperty("ouf.ingestion.activation.tenant-id",str(request,"tenant"));
+      var client=spy(new CodelistGateway(env));
+      String route=name.equals("READ_CLOSED")?"READ":name;
+      doReturn(v.at("/response/body")).when(client).post(eq(route),eq(command));
+      switch(route){
+        case "MANDATE" -> assertTrue(client.authorized(request));
+        case "SNAPSHOT" -> assertEquals(v.at("/response/body/page"),client.authorizedSnapshot(request,null,1));
+        case "READ" -> assertEquals(v.at("/response/body"),client.read(request,1));
+        default -> assertEquals(h(v.at("/response/body")),client.probe(str(command,"operation"),request,null,1));
+      }
+      verify(client).post(route,command);
+    }
+  }
+}
