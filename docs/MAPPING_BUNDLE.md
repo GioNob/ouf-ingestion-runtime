@@ -55,26 +55,42 @@ fra passaggi. Il worker non attende la scadenza di un job dentro il ciclo.
 Onboarding e Authorization confermano in parallelo l'impronta dello stesso
 mandato. Ogni attivazione, scrittura RAW, consegna a UDP e invio di esito
 richiede una coppia letta dopo l'effetto precedente. Un rifiuto esplicito
-di uno dei titolari impedisce l'invio. Al rinnovo si registra il limite di
-consenso più stretto anche se l'altro titolare non risponde. Per procedere
-servono entrambi gli assensi.
+di uno dei titolari prevale sempre. Per gli altri errori vale l'ordine
+sequenziale Onboarding, poi Authorization. Gli errori di lettura e formato
+precedono quelli rinviati dal controllo del rinnovo. Un 403 di Onboarding
+resta ritentabile anche se Authorization restituisce una sequenza nulla.
+Al rinnovo ogni risposta valida restringe il limite nel giornale prima del
+controllo di scadenza, anche se la seconda GET fallisce o nel frattempo
+scadono decisione e consenso. Due risposte successive senza limite non
+riaprono il consenso scaduto. Per procedere servono entrambi gli assensi.
 
 Le letture e i controlli dei singoli permessi usano la coppia ancora valida
 fino al prossimo effetto. Dopo una ricevuta CSV il job `recheck` legge la
-nuova coppia. Può usarla la presa successiva sulla stessa testa del giornale
-e con lo stesso mandato. Un riavvio, una pausa per errore o un cambio della
+nuova coppia. Il consenso vale per un solo effetto entro la validità ricevuta,
+per lo stesso mandato e la testa del giornale osservata. Qualunque lavoratore
+dello stesso processo che condivide l'installazione può prelevarlo una sola
+volta. Il trasferimento lo rimuove dal giro cedente e il prelievo dalla
+cache è atomico. Un riavvio, una pausa per errore o un cambio della
 testa richiedono una nuova lettura. Restano i controlli locali su revoca,
 scadenza e titolarità della presa. Anche un invio con risposta 202 o senza
 risposta richiede nuove decisioni prima di riprovare.
 
 Il processo conserva in memoria fino a otto pubblicazioni con bundle e
 prove e fino a 32 proiezioni locali vincolate alle impronte. Le verifiche
-simultanee condividono la lettura dei documenti della stessa pubblicazione
-per lo stesso periodo di attestazione. Se un documento esce dalla cache o il
-processo riparte, il worker lo rilegge e ne controlla l'impronta.
+simultanee possono condividere la lettura di pubblicazione e mapping.
+Ogni verifica rilegge il documento delle prove. La chiave comprende la sua
+impronta completa, incluse tutte le attestazioni. Una modifica anche a
+scadenza invariata richiede una nuova verifica. L'impronta contrattuale
+del candidato resta invariata.
 La pubblicazione attiva e lo stato dei riferimenti Semantic si controllano
 a ogni verifica del piano. Le conferme del candidato restano quelle del
 preflight e di CHECK.
+
+Nel test CSV locale `CsvDispatchTest.callsPerRow` un lotto di N righe
+richiede 2N + 5 coppie di decisioni e N + 3 letture delle prove. Su 24 righe
+si misurano 53 coppie e 27 letture, su 240 righe 485 coppie e 243 letture.
+Una coppia comprende una GET per titolare. I conteggi riguardano il percorso
+senza interruzioni né ritentativi.
 
 ### Frequenza dei tentativi
 

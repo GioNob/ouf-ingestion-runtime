@@ -362,13 +362,17 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private static String identity(JsonNode grant,String publicationId){
-    // CHECK attestations are outside evidenceHash. A new attestation period
-    // needs its own receipts even when the approved candidate is unchanged.
     return h(arr().add(grant.required("scope")).add(publicationId).add(grant.required("candidateHash"))
         .add(grant.required("evidenceHash")).add(grant.required("bundleHash")).add(grant.required("attestationExpiresAt")));
   }
   private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications/";
-  private <T> T verifiedDocuments(String key,JsonNode scope,LotCredentials selected,Function<Documents,T> verify){
+  private <T> T verifiedDocuments(String identity,JsonNode scope,LotCredentials selected,Function<Documents,T> verify){
+    // evidenceHash excludes CHECK attestations. Read and bind the complete
+    // document on every verification, including changes within one period.
+    String ref=escape(str(scope,"bundleRef"));
+    JsonNode doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
+        selected,MappingAuthority.EVIDENCE).deepCopy();
+    String key=identity+":"+h(doc);
     // Discovery and execution can miss together. Fetch on the winning caller,
     // outside the map lock. Both paths check all pins and live state themselves.
     var pending=new CompletableFuture<Documents>();
@@ -386,7 +390,7 @@ class MappingInstallation implements MappingWorker.Installation {
       return verify.apply(inputs);
     }
     try{
-      var inputs=fetch(scope,selected);
+      var inputs=fetch(ref,selected,doc);
       pending.complete(inputs);
       return verify.apply(inputs);
     }catch(RuntimeException | Error failure){
@@ -395,14 +399,11 @@ class MappingInstallation implements MappingWorker.Installation {
       throw failure;
     }
   }
-  private Documents fetch(JsonNode scope,LotCredentials selected){
-    String ref=escape(str(scope,"bundleRef"));
-    var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
-        selected,MappingAuthority.EVIDENCE);
+  private Documents fetch(String ref,LotCredentials selected,JsonNode doc){
     var publication=runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected);
     var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
         selected,LotRuntime.READ);
-    return new Documents(doc.deepCopy(),publication.deepCopy(),mapping.deepCopy());
+    return new Documents(doc,publication.deepCopy(),mapping.deepCopy());
   }
   private MappingPlan resolve(JsonNode lot){
     PeriodicPreflight periodic;

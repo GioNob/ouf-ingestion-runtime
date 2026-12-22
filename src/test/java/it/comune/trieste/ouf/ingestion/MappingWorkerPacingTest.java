@@ -41,7 +41,7 @@ class MappingWorkerPacingTest {
     lot=state.required("lot");
   }
 
-  @Test void fourTicksPersistTwoRowsWithOneFreshPairBetweenWrites()throws Exception{
+  @Test void anotherWorkerInheritsOneWriteAndMustRefreshForTheSecond()throws Exception{
     staged();
     var checks=(AtomicInteger)getField(csv,"checks");
     var counts=new ArrayList<Integer>();
@@ -52,7 +52,9 @@ class MappingWorkerPacingTest {
       return receipt;
     }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
 
-    new MappingWorker(installation,gateway,null,false,clock,4,30000).poll();
+    new MappingWorker(installation,gateway,null,false,clock,1,30000).poll();
+    assertEquals(List.of(0),counts);
+    new MappingWorker(installation,gateway,null,false,clock,3,30000).poll();
     // The staged read left an unused pair. Each receipt then requires its own pair.
     assertEquals(List.of(0,1),counts);
     assertEquals(98,checks.get());

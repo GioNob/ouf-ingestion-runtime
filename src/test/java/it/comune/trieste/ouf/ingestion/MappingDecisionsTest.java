@@ -59,6 +59,64 @@ class MappingDecisionsTest {
     assertEquals(bound,restart.control(scope,s->s.at("/lotGrants/"+key+"/consentExpiresAt").asText()));
   }
 
+  @ParameterizedTest @ValueSource(strings={"ONBOARDING","AUTHORIZATION"})
+  void expiredReplyStillPinsConsentAcrossRestart(String tighter){
+    String key=h(grant.required("lot"));
+    journal.control(scope,s->s.put("grantHash",h(grant)).withObject("/lotGrants").putObject(key).put("grant",h(grant)));
+    String bound=start.plusSeconds(12).toString();
+    var clock=Clock.fixed(start.plusSeconds(15),ZoneOffset.UTC);
+    var decisions=new MappingDecisions((owner,s)->{
+      if(!owner.equals(tighter))throw new LotRuntime.Transient(null);
+      return MappingExchange.answer(owner,grant).put("effectiveAt",start.plusSeconds(10).toString())
+          .put("expiresAt",bound).put("consentExpiresAt",bound);
+    },clock,journal);
+    assertThrows(RuntimeException.class,()->decisions.check(grant,true));
+    var restart=new LotJournal(root,65536);
+    assertEquals(bound,restart.control(scope,s->s.at("/lotGrants/"+key+"/consentExpiresAt").asText()));
+    var retry=new MappingDecisions((owner,s)->MappingExchange.answer(owner,grant)
+        .put("effectiveAt",start.plusSeconds(15).toString()).put("expiresAt",start.plusSeconds(60).toString())
+        .putNull("consentExpiresAt"),clock,restart);
+    assertThrows(MappingDecisions.ConsentExpired.class,()->retry.check(grant,true));
+  }
+
+  @Test void firstServiceFailureBeatsMalformedSecondReply(){
+    var forbidden=new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
+    var decisions=new MappingDecisions((owner,s)->{
+      if(owner.equals("ONBOARDING"))throw forbidden;
+      return MappingExchange.answer(owner,grant).put("sequence",0);
+    },Clock.fixed(start,ZoneOffset.UTC),journal);
+    assertSame(forbidden,assertThrows(RuntimeException.class,()->decisions.check(grant)));
+  }
+
+  @Test void secondServiceFailureBeatsDeferredRenewalError(){
+    var forbidden=new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
+    var decisions=new MappingDecisions((owner,s)->{
+      if(owner.equals("AUTHORIZATION"))throw forbidden;
+      return MappingExchange.answer(owner,grant).put("grantHash","different");
+    },Clock.fixed(start.plusSeconds(11),ZoneOffset.UTC),journal);
+    assertSame(forbidden,assertThrows(RuntimeException.class,()->decisions.check(grant,true)));
+  }
+
+  @Test void oneRoundCannotExportTheSamePositiveTwice(){
+    var calls=new AtomicInteger();
+    var decisions=new MappingDecisions((owner,s)->{
+      calls.incrementAndGet();
+      return MappingExchange.answer(owner,grant);
+    },Clock.fixed(start,ZoneOffset.UTC),journal);
+    try(var producer=decisions.begin(null)){
+      decisions.check(grant);
+      producer.advance("b");
+      producer.advance("c");
+    }
+    for(String head:new String[]{"b","c"}){
+      try(var worker=decisions.begin(head)){
+        decisions.check(grant);
+        worker.consumed();
+      }
+    }
+    assertEquals(4,calls.get());
+  }
+
   @Test void expiresBetweenInternalStepsAndCannotSurviveAnotherClaim(){
     var calls=new AtomicInteger();
     var time=new AtomicReference<>(start);
