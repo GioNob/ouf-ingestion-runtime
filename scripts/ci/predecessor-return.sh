@@ -17,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 
 build() {
-  local role=$1 revision=$2 id label
+  local role=$1 revision=$2
   local archive="$scratch/$role.tar" source="$scratch/$role" package="$scratch/$role-package"
   mkdir -p "$source" "$package/build/target"
   git archive --format=tar --output="$archive" "$revision"
@@ -33,6 +33,9 @@ build() {
     --build-context "build=$package" \
     --build-context "application-package=$package/build/target" \
     --label "org.opencontainers.image.revision=$revision" - < "$archive"
+}
+verify() {
+  local role=$1 revision=$2 id label
   id=$(cat "$scratch/$role.id")
   label=$(docker image inspect "$id" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
   [[ "$label" == "$revision" ]] || { echo "$role image revision mismatch" >&2; return 1; }
@@ -40,6 +43,14 @@ build() {
   git ls-tree --name-only "$revision:src/main/resources/db/migration" | \
     grep -E '^V.+__.+\.sql$' | LC_ALL=C sort > "$scratch/$role.migrations"
 }
-build old "$previous"
+if [[ -n "${GH_TOKEN:-}" ]]; then
+  python3 scripts/ci/predecessor_asset.py recover "$previous" "$scratch"
+fi
+unset GH_TOKEN
+if [[ ! -f "$scratch/old.id" ]]; then
+  build old "$previous"
+fi
+verify old "$previous"
 build new "$candidate"
+verify new "$candidate"
 node scripts/ci/predecessor-scenario.mjs "$scratch" "$name"
