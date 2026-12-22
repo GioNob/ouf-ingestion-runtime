@@ -1,0 +1,206 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import java.io.IOException;
+import java.nio.file.*;
+import java.time.*;
+
+/** Read-only, atomically projected owner decisions. Local watermarks cannot grant authority. */
+final class MappingAuthority {
+  static final String CHECK="ouf.ingestion.mapping.check", DISTINCT="ouf.ingestion.lot-distinct.read";
+  static final String EVIDENCE="ouf.onboarding.mapping-evidence.read";
+  private final Path directory;
+  private final LotJournal journal;
+  private final Clock clock;
+  private final String tenant;
+  MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant){
+    require(directory.isAbsolute() && Files.isDirectory(directory) && !tenant.isBlank());
+    this.directory=directory;this.journal=journal;this.clock=clock;this.tenant=tenant;
+  }
+  private static JsonNode load(Path path){
+    try(var in=Files.newInputStream(path,LinkOption.NOFOLLOW_LINKS)){
+      var bytes=in.readNBytes(2097153);
+      require(bytes.length<=2097152);
+      return parse(bytes);
+    }catch(IOException unavailable){throw invalid();}
+  }
+  List<Path> commands() throws IOException{
+    try(var files=Files.list(directory)){
+      return files.filter(p->p.getFileName().toString().matches("[0-9a-f]{64}\\.activation")).sorted().toList();
+    }
+  }
+  JsonNode command(Path path){
+    var command=load(path);
+    require(path.getFileName().toString().equals(h(command.required("lot")).substring(7)+".activation"));
+    return command;
+  }
+  JsonNode current(JsonNode scope){
+    require(tenant.equals(str(scope,"tenant")));
+    var grant=load(directory.resolve(h(scope).substring(7)+".json"));
+    require(scope.equals(grant.required("scope")));
+    return journal.control(scope,state->{
+      var history=state.withObject("/events");
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+        var events=grant.required("events").required(owner);
+        require(events.isArray() && !events.isEmpty());
+        var saved=history.withArray(owner);
+        require(events.size()>=saved.size());
+        var ids=new HashSet<String>();
+        long version=0;
+        for(int i=0;i<events.size();i++){
+          var e=events.get(i);
+          require(ids.add(str(e,"eventId")) && scope.equals(e.required("scope"))
+              && tenant.equals(str(e,"tenant")) && str(scope,"sourceId").equals(str(e,"sourceId"))
+              && LotFeed.position(e.required("sequence"))==i+1
+              && LotFeed.position(e.required("version"))>version
+              && !Instant.parse(str(e,"effectiveAt")).isAfter(clock.instant())
+              && e.path("revoked").isBoolean());
+          version=e.path("version").longValue();
+          if(i<saved.size())require(h(e).equals(saved.get(i).textValue()));
+          else saved.add(h(e));
+          if(e.path("revoked").booleanValue())state.put("revoked",true);
+        }
+      }
+      return state.has("revoked")?null:grant;
+    });
+  }
+  JsonNode valid(JsonNode scope){
+    var g=current(scope);
+    require(g!=null && clock.instant().isBefore(Instant.parse(str(g,"expiresAt")))
+        && g.path("policyVerified").booleanValue() && g.path("historyVerified").booleanValue()
+        && g.path("newPractice").booleanValue() && g.path("reserved").booleanValue());
+    return g;
+  }
+  JsonNode run(JsonNode lot,String capability){
+    var g=valid(lot.required("scope"));
+    require(g.path("udpInstalled").booleanValue() && lot.equals(g.required("lot"))
+        && str(lot,"bundleHash").equals(str(g,"bundleHash"))
+        && has(g.required("capabilities"),TextNode.valueOf(capability)));
+    return g;
+  }
+  void installed(JsonNode lot,JsonNode g){
+    var installed=journal.control(lot.required("scope"),state->state.required("installed"));
+    String id=uuid(installed,"publicationId");
+    require(clock.instant().isBefore(Instant.parse(str(installed,"expiresAt")))
+        && (!g.has("publicationId") || id.equals(str(g,"publicationId")))
+        && installed.required("attestationRefs").equals(g.required("attestationRefs"))
+        && str(installed,"candidateHash").equals(str(g,"candidateHash")));
+  }
+  static void service(JsonNode scope,JsonNode grant,String tenant,String client,Set<String> scopes,
+                      String certificate,String expected){
+    if(!scope.equals(grant.path("scope")) || !tenant.equals(str(scope,"tenant"))
+        || !str(grant,"onboardingClient").equals(client) || !scopes.equals(Set.of(expected))
+        || !str(grant,"gatewayCertificateSha256").equals(certificate))throw new SecurityException();
+  }
+  private static void exactFields(JsonNode node,String... names){
+    require(node.isObject() && node.size()==names.length);
+    for(String name:names)require(node.hasNonNull(name));
+  }
+  private static String uuid(JsonNode node,String key){
+    String id=str(node,key);
+    require(UUID.fromString(id).toString().equals(id));
+    return id;
+  }
+  static MappingPlan.Archive candidateArchive(JsonNode candidate,JsonNode grant){
+    exactFields(candidate,"publication","mapping","evidence");
+    var doc=candidate.required("evidence");
+    require(!doc.has("attestations"));
+    return archive(doc,grant);
+  }
+  static MappingPlan.Archive archive(JsonNode doc,JsonNode grant){
+    require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
+    var original=without(doc,"attestations");
+    exactFields(original,"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
+        "generation","authorityPolicyRef","changeRepresentationProfile","sourceSchemaRef","model","manifest",
+        "receiptRef","thsApproval","nativeDecision");
+    require(JSON.valueToTree(MappingPlan.PROFILE).equals(doc.path("contracts"))
+        && grant.required("scope").equals(doc.required("scope"))
+        && str(grant,"bundleHash").equals(str(doc,"bundleHash"))
+        && str(grant,"generation").equals(str(doc,"generation"))
+        && str(grant,"evidenceHash").equals(h(original)));
+    var ths=doc.required("thsApproval");
+    var decision=doc.required("nativeDecision");
+    exactFields(decision,"decisionId","decision","challengeId","onboardingVersionId","configRevision","configurationHash");
+    String nativeId=uuid(decision,"decisionId");
+    uuid(decision,"challengeId");
+    require("APPROVE".equals(str(decision,"decision")));
+    for(String k:List.of("configurationHash","configRevision","onboardingVersionId"))
+      require(doc.required(k).equals(decision.required(k)));
+    String receipt=str(doc,"receiptRef");
+    String thsId=uuid(ths,"decisionId");
+    require("THS".equals(str(ths,"channel")) && receipt.equals("ths:row-model:"+thsId)
+        && receipt.equals(str(ths,"receiptRef")) && receipt.equals(doc.at("/model/result/approval/receiptRef").textValue()));
+    switch(str(doc.at("/model/source"),"mode")){
+      case "CSV" -> {
+        exactFields(ths,"channel","decisionId","configurationHash","receiptRef");
+        require(thsId.equals(nativeId) && str(ths,"configurationHash").equals(str(doc,"configurationHash")));
+      }
+      case "SCHEMA" -> {
+        // Onboarding approves the row model separately, before the native publication.
+        exactFields(ths,"channel","decisionId","version","configurationHash","receiptRef");
+        var version=ths.required("version");
+        require(version.canConvertToInt() && LotFeed.position(version)>0
+            && str(ths,"configurationHash").matches("sha256:[0-9a-f]{64}"));
+      }
+      default -> throw invalid();
+    }
+    return new MappingPlan.Archive(MappingPlan.PROFILE,doc.required("model"),doc.required("manifest"),
+        doc.required("scope"),str(doc,"bundleHash"),receipt,str(doc,"generation"),
+        str(doc,"onboardingVersionId"),LotFeed.position(doc.required("configRevision")),str(doc,"configurationHash"),
+        str(doc,"sourceSchemaRef"),str(doc,"authorityPolicyRef"),str(doc,"changeRepresentationProfile"));
+  }
+  JsonNode attest(JsonNode candidate,JsonNode grant){
+    String hash=h(candidate);
+    require(hash.equals(str(grant,"candidateHash")));
+    var doc=candidate.required("evidence");
+    var a=obj().put("consumer","INGESTION_RUNTIME").put("attestationRef","ingestion:"+hash.substring(7))
+        .put("compatible",true).put("expiresAt",str(grant,"attestationExpiresAt"));
+    require(clock.instant().isBefore(Instant.parse(str(a,"expiresAt"))));
+    for(String k:List.of("configurationHash","configRevision","bundleHash"))a.set(k,doc.required(k));
+    return journal.control(doc.required("scope"),s->{
+      require(!s.has("revoked") && (!s.has("attestation") || a.equals(s.path("attestation"))));
+      if(grant.has("publicationId")){
+        String id=uuid(grant,"publicationId");
+        require(!s.has("expectedPublicationId") || id.equals(str(s,"expectedPublicationId")));
+        require(!s.has("installed") || id.equals(str(s.required("installed"),"publicationId")));
+        s.put("expectedPublicationId",id);
+      }
+      s.set("attestation",a);
+      return a;
+    });
+  }
+  void verify(JsonNode doc,JsonNode grant,UUID publicationId){
+    require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
+    var list=doc.required("attestations");
+    require(list.isArray() && list.size()==2);
+    var consumers=new HashSet<String>();
+    Instant until=Instant.MAX;
+    for(var a:list){
+      require(a.size()==7 && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
+          && clock.instant().isBefore(Instant.parse(str(a,"expiresAt")))
+          && str(a,"attestationRef").equals(str(grant.required("attestationRefs"),str(a,"consumer"))));
+      var expiry=Instant.parse(str(a,"expiresAt"));
+      if(expiry.isBefore(until))until=expiry;
+      for(String k:List.of("configurationHash","configRevision","bundleHash"))require(doc.required(k).equals(a.required(k)));
+    }
+    require(consumers.equals(Set.of("INGESTION_RUNTIME","UDP")));
+    var record=obj().put("expiresAt",until.toString()).put("candidateHash",str(grant,"candidateHash"))
+        .put("publicationId",publicationId.toString());
+    record.set("attestationRefs",grant.required("attestationRefs"));
+    journal.control(doc.required("scope"),s->{
+      // The publication UUID is outside H(candidate). Bind it once under the
+      // same lock as the local attestation check, including across restarts.
+      var local=s.required("attestation");
+      require(!s.has("revoked") && has(list,local)
+          && (!s.has("expectedPublicationId") || publicationId.toString().equals(str(s,"expectedPublicationId")))
+          && str(local,"attestationRef").equals("ingestion:"+str(grant,"candidateHash").substring(7))
+          && !str(local,"attestationRef").equals(grant.at("/attestationRefs/UDP").textValue())
+          && (!s.has("installed") || record.equals(s.required("installed"))));
+      s.set("installed",record);
+      return null;
+    });
+  }
+}

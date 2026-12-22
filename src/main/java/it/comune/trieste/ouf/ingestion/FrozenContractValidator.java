@@ -29,6 +29,15 @@ public final class FrozenContractValidator {
 
   private record SchemaDocument(JsonNode root,Path base,String resourceBase){}
 
+  void validateDefinition(String resource,String name,JsonNode value){
+    try(InputStream in=getClass().getResourceAsStream(resource)){
+      if(in==null)throw new IOException();
+      JsonNode schema=json.readTree(in);
+      validateNode(schema.required("$defs").required(name),value,"$",
+          new SchemaDocument(schema,null,resource.substring(0,resource.lastIndexOf('/')+1)));
+    }catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
+  }
+
   public void validate(Path schemaPath,Object value){
     try{
       JsonNode schema=json.readTree(schemaPath.toFile());
@@ -45,6 +54,9 @@ public final class FrozenContractValidator {
   }
 
   private void validateNode(JsonNode schema,JsonNode value,String path,SchemaDocument document){
+    boolean extended="/ondata2/".equals(document.resourceBase());
+    if(extended && schema.isBoolean()){if(!schema.booleanValue())fail(path);return;}
+    if(extended && schema.has("not")&&isValid(schema.get("not"),value,path,document))fail(path);
     if(schema.has("$ref")){
       String reference=schema.get("$ref").asText();
       if(reference.startsWith("#/")){
@@ -59,7 +71,8 @@ public final class FrozenContractValidator {
     }
     if(schema.has("oneOf")){
       int valid=0;for(JsonNode option:schema.get("oneOf"))try{validateNode(option,value,path,document);valid++;}catch(ContractViolation ignored){}
-      if(valid!=1)fail(path);return;
+      if(valid!=1)fail(path);
+      if(!extended)return;
     }
     if(schema.has("type")&&!matchesType(schema.get("type"),value))fail(path);
     if(schema.has("const")&&!schema.get("const").equals(value))fail(path);
@@ -78,6 +91,7 @@ public final class FrozenContractValidator {
       }
     }
     if(value.isNumber()&&schema.has("minimum")&&value.decimalValue().compareTo(schema.get("minimum").decimalValue())<0)fail(path);
+    if(extended && value.isNumber()&&schema.has("maximum")&&value.decimalValue().compareTo(schema.get("maximum").decimalValue())>0)fail(path);
     if(value.isObject())validateObject(schema,value,path,document);
     if(value.isArray())validateArray(schema,value,path,document);
     apply(schema.get("allOf"),value,path,document);
@@ -106,6 +120,7 @@ public final class FrozenContractValidator {
     if(schema.path("additionalProperties").isBoolean()&&!schema.get("additionalProperties").booleanValue()&&properties!=null){Iterator<String> names=value.fieldNames();while(names.hasNext()){String n=names.next();if(!properties.has(n))fail(path);}}
   }
   private void validateArray(JsonNode schema,JsonNode value,String path,SchemaDocument document){
+    if("/ondata2/".equals(document.resourceBase())&&schema.has("maxItems")&&value.size()>schema.get("maxItems").intValue())fail(path);
     if(schema.has("minItems")&&value.size()<schema.get("minItems").intValue())fail(path);
     if(schema.path("uniqueItems").asBoolean(false)){Set<JsonNode> seen=new HashSet<>();for(JsonNode item:value)if(!seen.add(item))fail(path);}
     if(schema.has("items"))for(int i=0;i<value.size();i++)validateNode(schema.get("items"),value.get(i),path+'['+String.valueOf(i)+']',document);

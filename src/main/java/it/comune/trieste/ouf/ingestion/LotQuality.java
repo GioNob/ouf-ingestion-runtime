@@ -1,0 +1,143 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+
+/** Pure closure over durable, ordinal-indexed occurrences. No dependency on delivery or promotion. */
+final class LotQuality {
+  private LotQuality(){}
+  record Evidence(String trace,String measure,String duplicate,String original,String distinct){}
+  private static final class Metric {
+    final TreeMap<String,Integer> histogram=new TreeMap<>(),warnings=new TreeMap<>();
+    final TreeSet<String> residuals=new TreeSet<>();
+    final TreeSet<String> changed=new TreeSet<>();
+    final Set<String> unmatched=new HashSet<>();
+    int missing, observations, unmatchedRows, sentinels;
+    String reason,lineage,notice,noticeLineage;
+    final String description;
+    final Map<String,Set<String>> pairs=new HashMap<>();
+    Metric(JsonNode leaf){description=leaf.at("/codelist/descriptionField").textValue();}
+    void add(JsonNode cell,JsonNode row){
+      for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
+      if(!cell.has("comparison")){missing++;return;}
+      var value=cell.path("comparison");
+      var bucket=h(value);
+      histogram.merge(bucket,1,Integer::sum);
+      observations++;
+      if(cell.path("sentinel").asBoolean())sentinels++;
+      if(!cell.hasNonNull("value")){
+        unmatched.add(bucket);
+        unmatchedRows++;
+        if(description!=null)for(var dep:row.path("cells")){
+          if(description.equals(str(dep,"field")) && dep.path("index").equals(cell.path("index"))
+              && dep.path("original").isTextual() && dep.has("comparison"))
+            pairs.computeIfAbsent(bucket,k->new HashSet<>()).add(CellWhitespace.trim(str(dep,"original")));
+        }
+      }
+      if(cell.has("listNotice")){
+        notice=str(cell,"listNotice");
+        noticeLineage=cell.path("lineageId").textValue();
+        changed.add(value.asText());
+      }
+      if(cell.has("review")){
+        var order=List.of("UNRESOLVED_CODE","LIST_CHANGED","LIST_MISSING");
+        String next=str(cell,"review");
+        if(reason==null || order.indexOf(next)>order.indexOf(reason)){
+          reason=next;
+          lineage=cell.path("lineageId").textValue();
+        }
+        residuals.add(value.asText());
+      }
+    }
+    void render(String f,ObjectNode out,Evidence refs,ObjectNode evidence){
+      var measure=out.withArray("measures").addObject().put("field",f)
+          .put("observations",observations).put("missing",missing).put("distinct",histogram.size());
+      var dist=measure.putArray("distribution");
+      histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
+      int ambiguous=0,ambiguousRows=0;
+      for(var pair:pairs.entrySet())if(pair.getValue().size()>1){
+        ambiguous++;
+        ambiguousRows+=histogram.get(pair.getKey());
+      }
+      measure.putObject("coverage").put("matched",histogram.size()-unmatched.size())
+          .put("unmatched",unmatched.size()).put("ambiguous",ambiguous)
+          .put("matchedRows",observations-unmatchedRows).put("unmatchedRows",unmatchedRows).put("ambiguousRows",ambiguousRows);
+      warnings.forEach((code,count)->out.withArray("anomalies").addObject().put("field",f)
+          .put("code",code).put("count",count).put("evidenceRef",refs.trace));
+      var proof=evidence.putObject(f).put("sentinels",sentinels);
+      if(reason!=null && lineage!=null){
+        JsonNode values=JSON.valueToTree(residuals);
+        proof.set("distinct",values);
+        out.withArray("reviews").addObject().put("field",f).put("reason",reason)
+          .put("distinctRef",refs.distinct).put("distinctHash",h(values)).put("originalRef",refs.original)
+          .put("lineageId",lineage).put("action","THS_REVIEW");
+      }
+    }
+  }
+
+  static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence){
+    require(lot.required("scope").equals(bundle.required("scope"))
+        && lot.required("revision").equals(bundle.at("/model/revision"))
+        && lot.required("bundleHash").equals(bundle.required("bundleHash")));
+    var manifest=new TreeMap<String,JsonNode>();
+    for(var msg:handoffs){
+      var item=msg.required("item");
+      require(lot.equals(msg.required("lot")) && h(msg.required("payload")).equals(str(item,"payloadHash"))
+          && manifest.put(str(item,"handoffId"),item)==null);
+    }
+    var out=obj().put("contract",MappingPlan.PROFILE.get(2)).put("rows",rows.size())
+        .put("handoffCount",manifest.size()).put("handoffsHash",h(JSON.valueToTree(manifest.values())));
+    out.set("lot",lot);
+    for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
+    var fields=new LinkedHashMap<String,Metric>();
+    for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
+    var excluded=new TreeMap<String,Integer>();
+    var keys=new HashSet<String>();
+    var blocks=new TreeSet<String>();
+    int duplicates=0,represented=0;
+    boolean cardinality=true;
+    for(var row:rows){
+      if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);continue;}
+      represented++;
+      if(row.has("block"))blocks.add(str(row,"block"));
+      if(row.has("keyHash") && !keys.add(str(row,"keyHash")))duplicates++;
+      cardinality &= row.path("cardinality").asBoolean(true);
+      for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell,row);
+    }
+    out.put("represented",represented).put("duplicateRows",duplicates);
+    excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));
+    boolean coverage=blocks.isEmpty();
+    for(var entry:fields.entrySet()){
+      var m=entry.getValue();
+      if(m.reason==null && m.notice!=null){
+        m.reason=m.notice;
+        m.lineage=m.noticeLineage;
+        m.residuals.addAll(m.changed);
+      }
+      if(m.reason!=null && m.lineage==null){coverage=false;blocks.add("QUALITY_FAILED");continue;}
+      m.render(entry.getKey(),out,refs,evidence);
+    }
+    var rules=new TreeMap<String,String>();
+    for(var rule:bundle.path("obligations"))if("INGESTION".equals(str(rule,"owner"))){
+      boolean ok=switch(str(rule,"code")){
+        case "KEY_COMPLETENESS_UNIQUENESS" -> duplicates==0 && !blocks.contains("UNUSABLE_IDENTITY");
+        case "INSTANCE_CARDINALITY" -> cardinality;
+        case "VALUE_COVERAGE" -> coverage;
+        default -> false;
+      };
+      if(!ok)blocks.add("OBLIGATION_FAILED");
+      rules.put(h(rule),ok?"PASS":"FAIL");
+    }
+    if((duplicates>0 || !cardinality) && !rules.containsValue("FAIL"))blocks.add("QUALITY_FAILED");
+    rules.forEach((hash,status)->out.withArray("results").addObject().put("ruleHash",hash)
+        .put("status",status).put("evidenceRef",refs.measure));
+    blocks.forEach(code->out.withArray("blocks").addObject().put("code",code)
+        .put("evidenceRef",code.equals("OBLIGATION_FAILED") && out.path("duplicateRows").asInt()>0?refs.duplicate:refs.trace));
+    out.put("status",blocks.isEmpty()?"COMPLETE":"BLOCKED");
+    out.put("outcomeHash",h(out));
+    CONTRACTS.validate("/ondata2/ouf.lot-outcome.v1.schema.json",out);
+    return out;
+  }
+}

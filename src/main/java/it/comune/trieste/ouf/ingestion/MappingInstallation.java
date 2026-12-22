@@ -1,0 +1,187 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.time.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+@Component
+@ConditionalOnProperty(name="ouf.ingestion.mapping-bundle.enabled",havingValue="true")
+final class MappingInstallation implements MappingWorker.Installation {
+  private static final UUID UNPUBLISHED=new UUID(0,0);
+  private final PublicationGatewayClient publications;
+  private final ExecutionGatewayClient gateway;
+  final LotJournal journal;
+  final MappingAuthority authority;
+  final LotCredentials credentials;
+  private final boolean vertical;
+  private final String checksums;
+
+  MappingInstallation(PublicationGatewayClient publications,ExecutionGatewayClient gateway,
+      @Value("${ouf.ingestion.mapping-bundle.directory}") String directory,
+      @Value("${ouf.ingestion.mapping-bundle.max-partition-bytes:33554432}") long limit,
+      @Value("${ouf.ingestion.mapping-bundle.authority-directory}") String grants,
+      @Value("${ouf.ingestion.mapping-bundle.token-directory}") String tokens,
+      @Value("${ouf.ingestion.mapping-bundle.client-certificate-sha256}") String cert,
+      @Value("${ouf.ingestion.mapping-bundle.publication-checksums}") String checksums,
+      @Value("${ouf.ingestion.activation.tenant-id}") String tenant,
+      @Value("${ouf.ingestion.vertical.enabled:false}") boolean vertical){
+    this.publications=publications;this.gateway=gateway;this.vertical=vertical;this.checksums=checksums;
+    journal=new LotJournal(Path.of(directory),limit);
+    authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant);
+    credentials=new LotCredentials(Path.of(tokens),cert);
+  }
+
+  @Override public void authorize(JsonNode lot,String capability){
+    var grant=authority.run(lot,capability);
+    if(!LotRuntime.READ.equals(capability))authority.installed(lot,grant);
+  }
+  @Override public void verifyHumanGrant(JsonNode lot,String operation,LotRuntime.Renewal renewal){
+    var grant=authority.run(lot,LotRuntime.READ).required("recovery");
+    require("HUMAN".equals(str(grant,"actorType")) && grant.path("csrfVerified").booleanValue()
+        && grant.path("authorized").booleanValue() && operation.equals(str(grant,"operation"))
+        && JSON.valueToTree(renewal).equals(grant.required("renewal"))
+        && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
+  }
+  JsonNode compatibility(JsonNode candidate,JsonNode grant){
+    var archive=MappingAuthority.candidateArchive(candidate,grant);
+    var nativeDoc=candidate.required("publication");
+    require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
+    // Reuse the native checksum/profile validation only. This disabled view has no
+    // published identity and is never persisted, scheduled or included in H.
+    var view=obj().put("sourceStatus","DISABLED").put("publicationId",UNPUBLISHED.toString())
+        .put("publicationSequence",1).put("tenantId",str(archive.scope(),"tenant"))
+        .put("sourceId",str(archive.scope(),"sourceId")).put("onboardingVersionId",archive.onboardingVersionId())
+        .put("checksum",str(nativeDoc,"checksum"));
+    view.set("bundle",nativeDoc);
+    check(publications.mappingPublication(view),candidate.required("mapping"),archive);
+    require(authority.valid(archive.scope()).equals(grant));
+    return authority.attest(candidate,grant);
+  }
+  private JsonNode runtimeEnvelope(String path){
+    var document=get(path);
+    require(document.isObject());
+    var bundle=document.required("bundle");
+    // Onboarding can already have decoded the stored JSON in RuntimePublicationEnvelope.body.
+    if(bundle.isObject())return document;
+    bundle=parse(str(document,"bundle").getBytes(StandardCharsets.UTF_8));
+    require(bundle.isObject());
+    ObjectNode envelope=document.deepCopy();
+    envelope.set("bundle",bundle);
+    return envelope;
+  }
+  private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
+  private JsonNode get(String path){return publications.mappingDocument(path,credentials,LotRuntime.READ);}
+  private MappingPlan resolve(JsonNode lot){
+    var grant=authority.run(lot,MappingAuthority.EVIDENCE);
+    var scope=lot.required("scope");
+    String ref=escape(str(scope,"bundleRef"));
+    var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
+        credentials,MappingAuthority.EVIDENCE);
+    var archive=MappingAuthority.archive(doc,grant);
+    String base="/api/onboarding/v1/runtime/publications/";
+    var active=publications.mappingPublication(runtimeEnvelope(base+escape(str(scope,"sourceId"))+"/active"));
+    var publication=runtimeEnvelope(base+"resolve?bundleRef="+ref);
+    var published=publications.mappingPublication(publication);
+    require(active.enabled() && active.equals(published)
+        && published.publicationId().toString().equals(str(publication,"publicationId"))
+        && !UNPUBLISHED.equals(published.publicationId()));
+    var mapping=get("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref);
+    var candidate=obj();
+    candidate.set("publication",publication.required("bundle"));
+    candidate.set("mapping",mapping);
+    candidate.set("evidence",without(doc,"attestations"));
+    require(h(candidate).equals(str(grant,"candidateHash")));
+    var verified=check(published,mapping,archive);
+    authority.run(lot,str(grant,"sourceCapability"));
+    authority.run(lot,str(grant,"lakeCapability"));
+    require(grant.path("listChanges").isObject());
+    if(!verified.csv){
+      UUID.fromString(str(grant,"scopeId"));
+      require(LotFeed.position(grant.required("snapshotGeneration"))>0);
+    }
+    require(grant.equals(authority.run(lot,LotRuntime.READ)));
+    authority.verify(doc,grant,published.publicationId());
+    return verified;
+  }
+  private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive){
+    var bundle=PublishedExecutionMapper.map(activation.execution());
+    var plan=new MappingPlan(mapping,archive,bundle);
+    var scope=archive.scope();
+    var nativeBundle=activation.execution();
+    require((plan.csv || vertical) && plan.csv==activation.once()
+        && activation.tenantId().equals(str(scope,"tenant")) && nativeBundle.sourceId().equals(str(scope,"sourceId"))
+        && MappingReservation.reserved(checksums,nativeBundle.checksum())
+        && CanonicalRecordPipeline.bundleRef(nativeBundle).equals(str(scope,"bundleRef"))
+        && nativeBundle.bundleVersion().equals(str(scope,"bundleVersion")));
+    var published=JSON.<JsonNode>valueToTree(nativeBundle.configuration().get("publishedBundle"));
+    checkNative(published,plan);
+    if(plan.csv){
+      require(bundle.configuration().get("identityFields") instanceof List<?> keys && plan.fields.keySet().containsAll(keys)
+          && "INTERNAL_MANAGED_CSV".equals(bundle.acquisitionMode())
+          && str(plan.source.path("observed"),"fileHash").equals(bundle.configuration().get("expectedHash")));
+    }else{
+      var profile=VerticalSourceAdapter.profile(bundle);
+      require(VerticalSourceAdapter.MODE.equals(bundle.acquisitionMode()) && profile.snapshot()
+          && profile.version().equals(str(plan.source,"schemaVersion")));
+    }
+    publications.mappingPins(nativeBundle);
+    return plan;
+  }
+  static void checkNative(JsonNode b,MappingPlan plan){
+    var mapping=plan.bundle;
+    String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");
+    String policy=str(mapping,"authorityPolicyRef");
+    var execution=b.at("/extractionProfile/runtime/execution");
+    var object=b.at("/objectTypes/0");
+    var projection=b.at("/extractionProfile/projection");
+    var change=b.required("changeRepresentationProfile");
+    require(str(mapping,"onboardingVersionId").equals(str(b,"createdFromOnboardingVersion"))
+        && str(mapping,"configurationHash").equals(str(b,"configurationHash"))
+        && type.equals(b.at("/semanticMapping/sourceType/typeCode").textValue())
+        && type.equals(str(object,"typeCode")) && schema.equals(str(object,"schemaRef"))
+        && schema.equals(str(execution,"sourceSchemaRef")) && policy.equals(str(execution,"authorityPolicyRef"))
+        && policy.equals(b.at("/extractionProfile/runtime/udp/materialization/policyRef").textValue())
+        && (!b.has("authorityProfile") || policy.equals(str(b.required("authorityProfile"),"authorityPolicyRef")))
+        && "FULL_SNAPSHOT".equals(change.isTextual()?change.textValue():str(change,"mode"))
+        && projection.size()==1 && projection.required(type).equals(JSON.valueToTree(plan.fields.keySet())));
+    for(var rule:b.path("authorityProfile").path("rules")){
+      if(rule.has("authorityPolicyRef"))require(policy.equals(str(rule,"authorityPolicyRef")));
+      if(rule.has("schemaRef"))require(schema.equals(str(rule,"schemaRef")));
+    }
+    var labels=new HashSet<String>();
+    for(var rule:b.required("dataAccessPolicies")){
+      String label=str(rule,"label");
+      require(Set.of("OPEN","ANONYMOUS").contains(label));
+      labels.add(label);
+    }
+    for(var leaf:plan.fields.values())require(labels.contains(str(leaf,"dataAccessLabel")));
+  }
+  @Override public MappingPlan verify(JsonNode lot){return resolve(lot);}
+  @Override public LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor){
+    require(plan.execution!=null);
+    var grant=authority.run(lot,LotRuntime.READ);
+    authority.run(lot,str(grant,"sourceCapability"));
+    return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,credentials);
+  }
+  @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution){
+    require(row.required("ordinal").intValue()==ordinal);
+    return LotSource.metadata(lot,row,contribution,(type,object,bytes,key)->{
+      var grant=authority.run(lot,LotRuntime.WRITE);
+      String scope=str(grant,"lakeCapability");
+      authority.run(lot,scope);
+      return gateway.lotRaw(lot,type,object,bytes,key,credentials,scope);
+    });
+  }
+  @Override public LotQuality.Evidence evidence(JsonNode lot){
+    String base="ingestion:"+h(lot).substring(7)+":";
+    return new LotQuality.Evidence(base+"trace",base+"measure",base+"duplicate",base+"original",base+"distinct");
+  }
+}

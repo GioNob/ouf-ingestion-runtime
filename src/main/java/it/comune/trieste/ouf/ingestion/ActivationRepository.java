@@ -9,8 +9,11 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 public class ActivationRepository {
  private final JdbcClient db;private final ObjectMapper json;
+ @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
+ private String mappingChecksums="";
  public ActivationRepository(JdbcClient db,ObjectMapper json){this.db=db;this.json=json;}
  @Transactional public void reconcile(PublishedActivation a){
+  if(MappingReservation.reserved(mappingChecksums,a.execution().checksum()))return;
   String collection=a.verticalCollection();
   boolean enabled=a.enabled();
   if(collection!=null){
