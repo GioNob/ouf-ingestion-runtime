@@ -1,0 +1,11 @@
+# First application boot only. The protected migration step runs separately.
+# Use the exact C3 binding even when ConfigData maps the dashed option to ADDITIONALLOCATION.
+spring.config.import: "${SPRING_CONFIG_ADDITIONAL_LOCATION}"
+spring.flyway.enabled: false
+spring.sql.init.mode: never
+ouf.ingestion:
+  startup.schema-mode: VALIDATE_ONLY
+  iam.enabled: true
+  gateway-read.enabled: true
+  activation.enabled: false
+  execution.enabled: false
