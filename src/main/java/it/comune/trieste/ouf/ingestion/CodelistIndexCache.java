@@ -2,8 +2,8 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.time.*;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
+import java.util.function.Consumer;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -35,7 +35,8 @@ final class CodelistIndexCache {
   static boolean present(JsonNode leaves){
     return leaves.valueStream().anyMatch(l->l.at("/codelist/rule").isObject());
   }
-  private JsonNode artifact(Key scope,String hash){
+  private JsonNode artifact(Key scope,String hash,Operation operation,Consumer<Target> route){
+    route.accept(new Target(operation,obj().put("digest",hash)));
     var rows=db.query("select content from ouf_ingestion.codelist_artifact where tenant=? and source_id=? and digest=? and available",
         (rs,i)->rs.getBytes(1),scope.tenant,scope.source,hash);
     if(rows.isEmpty())throw new LotRuntime.Transient(null);
@@ -43,20 +44,44 @@ final class CodelistIndexCache {
     require(hash.equals(h(result)));
     return result;
   }
-  private JsonNode receipt(String tenant,String source,JsonNode publication){
+  private JsonNode receipt(String tenant,String source,JsonNode publication,Consumer<Target> route){
     var key=new Key(tenant,source,str(publication.required("verification"),"receiptHash"));
     var hit=receipts.get(key);
     if(hit!=null)return hit;
-    var receipt=artifact(key,key.hash());
+    var receipt=artifact(key,key.hash(),Operation.RECEIPT,route);
     CONTRACTS.validate(CodelistResolver.BASE+"codelist.receipt.v1.schema.json",receipt);
     receipts.put(key,receipt);
     return receipt;
   }
-  void verifyRecoveryGeneration(String tenant,String source,JsonNode publication,JsonNode target){
-    require(str(target,"generation").equals(str(receipt(tenant,source,publication),"generation")));
+  CodelistResolver compileRecovery(CodelistRecoveryRepository.Claim claim,JsonNode publication,
+                                    JsonNode pin,Consumer<Target> route){
+    var receipt=receipt(claim.tenant(),claim.source(),publication,route);
+    require(str(claim.request().required("target"),"generation").equals(str(receipt,"generation")));
+    return compile(claim.tenant(),claim.source(),publication,pin,route);
+  }
+  Optional<Target> probe(CodelistRecoveryRepository.Claim claim){
+    var target=claim.target();
+    require(claim.probing());
+    if(target.operation().dependency==Dependency.SEMANTIC){
+      require(str(claim.request().required("target"),"indexHash").equals(str(target.pin(),"indexHash")));
+      return semantic!=null && semantic.probe(claim.tenant(),target)?Optional.of(target):Optional.empty();
+    }
+    require(target.operation().dependency==Dependency.STAGING);
+    String digest=str(target.pin(),"digest");
+    // An absent cached page is a valid miss. Test write access with an empty insert.
+    if(target.operation()==Operation.PAGE_STORE)db.update("""
+        insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
+        select ?,?,?,decode('','hex'),true where false on conflict do nothing
+        """,claim.tenant(),claim.source(),digest);
+    boolean available=db.queryForObject("""
+        select coalesce((select available from ouf_ingestion.codelist_artifact
+          where tenant=? and source_id=? and digest=?),?)
+        """,Boolean.class,claim.tenant(),claim.source(),digest,
+        target.operation()==Operation.PAGE_LOOKUP || target.operation()==Operation.PAGE_STORE);
+    return available?Optional.of(target):Optional.empty();
   }
   void verifyReceipt(JsonNode scope,JsonNode codelist,JsonNode model,JsonNode bundle){
-    var receipt=receipt(str(scope,"tenant"),str(scope,"sourceId"),codelist);
+    var receipt=receipt(str(scope,"tenant"),str(scope,"sourceId"),codelist,t->{});
     for(String k:List.of("analysisId","revision"))require(receipt.required(k).equals(model.required(k)));
     require(receipt.required("evidenceRef").equals(codelist.required("evidenceRef"))
         && receipt.required("generation").equals(bundle.required("generation"))
@@ -65,11 +90,14 @@ final class CodelistIndexCache {
         && ("CSV".equals(model.at("/source/mode").textValue())?"CSV_FILE":"FIRST_API_LOT").equals(str(receipt,"basis")));
   }
   CodelistResolver compile(String tenant,String source,JsonNode published,JsonNode pin){
+    return compile(tenant,source,published,pin,t->{});
+  }
+  private CodelistResolver compile(String tenant,String source,JsonNode published,JsonNode pin,Consumer<Target> route){
     var key=new Key(tenant,source,h(arr().add(published).add(pin)));
     var hit=compiled.get(key);
     if(hit!=null)return hit;
     var rule=published.required("rule");
-    var receipt=receipt(tenant,source,published);
+    var receipt=receipt(tenant,source,published,route);
     require(tenant.equals(str(receipt,"tenant")) && source.equals(str(receipt,"sourceId"))
         && str(receipt,"field").equals(str(rule,"field")) && str(receipt,"ruleHash").equals(str(published,"ruleHash"))
         && str(receipt,"assessmentRef").equals(published.at("/verification/assessmentRef").textValue())
@@ -81,11 +109,11 @@ final class CodelistIndexCache {
           +counts.path("missing").asLong() && counts.path("ambiguous").longValue()<=counts.path("unmatched").longValue());
     }
     var vocabulary=rule.required("vocabulary");
-    var index=semantic==null ? artifact(key,str(vocabulary,"indexHash"))
-        : semantic.read(tenant,source,vocabulary);
+    var index=semantic==null ? artifact(key,str(vocabulary,"indexHash"),Operation.INDEX,route)
+        : semantic.read(tenant,source,vocabulary,route);
     var match=rule.required("match");
     var resolver=new CodelistResolver(published,pin,index,
-        match.has("localMapHash")?artifact(key,str(match,"localMapHash")):null);
+        match.has("localMapHash")?artifact(key,str(match,"localMapHash"),Operation.LOCAL_MAP,route):null);
     compiled.put(key,resolver);
     return resolver;
   }

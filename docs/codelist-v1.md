@@ -25,12 +25,14 @@ Con IAM attivo, abilitare separatamente `ouf.ingestion.codelist-first-lot-enable
 
 Configurare per ogni prefisso `ouf.ingestion.codelist-first-lot` e `ouf.ingestion.codelist-recovery` i suffissi `-client` (produttore), `-url` (rotta HTTPS completa del Gateway) e `-token-file` (credenziale dedicata in uscita). Il certificato client usa il contesto TLS della JVM. 429 indica pressione, 202 acquisizione durevole. UDP ripete la stessa richiesta con lo stesso operationId fino al 200 con RECHECK_COMPLETED.
 
-Il raccordo Gateway proposto richiede POST con action, request integrale e fence. La risposta 200 deve attestare authorized=true per la chiamata, requestHash=H(request), generation e fence identici. Il proprietario verifica mandato, provenienza e generazione sulla propria autorità. Fence zero vale solo per MANDATE e CHANGE.
+Il raccordo Gateway proposto richiede POST con action, request integrale e fence. La risposta 200 deve attestare authorized=true per la chiamata, requestHash=H(request), generation e fence identici. Il proprietario verifica mandato, provenienza e generazione sulla propria autorità. Fence zero vale solo per MANDATE.
 
 - MANDATE restituisce status CURRENT o REVOKED. SNAPSHOT verifica nuovamente il mandato, riceve e ripete cursor (inizialmente null), restituisce status CURRENT e page ripetibile. Il checkpoint è atomico con la pagina. Restano da integrare trasferimento riservato a Semantic e conservazione alla scadenza.
 - STATUS restituisce CURRENT o esito terminale v1. READ richiede CURRENT e restituisce status, originalRef, origin, target, published, descriptor, original, observedAt e context.
 - RECONCILE consulta il registro degli effetti anche dopo superamento, senza rileggere il dato sorgente. Restituisce status APPLIED con receipt o ABSENT provato. APPLY riceve completion e restituisce receipt. UDP deve verificare atomicamente autorità, revisione, versione, generazione e fence e deduplicare per idempotencyKey.
-- CHANGE può attestare un cambiamento verificato tramite changeRef stabile.
+- PROBE chiede allo stesso proprietario una prova senza effetti dell'operazione indicata. Il corpo aggiunge `dependency` (UDP o SOURCE), `operation` (STATUS, READ, RECONCILE, APPLY, MANDATE o SNAPSHOT) e `pin` (oggetto vuoto oppure il cursor di SNAPSHOT, anche nullo). Il proprietario deve esercitare la rotta specifica in sola verifica, senza restituire dati o applicare effetti. Deve ripetere i tre campi, attestare lo stato corrente e restituire il booleano `healthy`. Un controllo generico del servizio o un changeRef non bastano. Qualificare questa operazione con entrambi i proprietari prima dell'abilitazione.
+
+Una revoca esplicita nella risposta verificata chiude il mandato. Se esiste già un completamento preparato, anche per gli altri esiti terminali UDP deve riconciliare il suo registro, con `effect=ABSENT` oppure `effect=APPLIED` e la ricevuta. Nel dubbio resta aperto l'incidente.
 
 Le rotte in uscita e le concessioni IAM devono essere qualificate con i proprietari prima dell’attivazione. Il contratto congelato definisce i messaggi di recupero, senza definire queste operazioni di trasporto.
 
@@ -38,7 +40,27 @@ Nessun canale chatbot aggiunto. Limitare accesso a tabelle, backup, giornale, da
 
 ## Ripresa e qualificazione
 
-Il giornale v2 dei lotti resta a volume singolo. Per riconciliare una consegna incerta il lettore interroga UDP per handoffId. Qualificare anche la lettura per UUID CSV con le credenziali dedicate. Solo un'assenza esplicita autorizza un nuovo invio. La coda PostgreSQL separa mandato e recupero e conserva tentativi cumulativi e sessioni. Dopo 128 tentativi o 24 ore continua a 900 secondi salvo Retry-After. verifiedChange deve attestare una variazione reale con identificatore stabile. Il rinnovo HUMAN già presente nei lotti non è esposto per le due nuove code. La vista codelist_pressure è una sorgente di conteggi. Restano da collegare gli incidenti al produttore operativo, qualificare le soglie per dipendenza, il recupero progressivo e la conservazione dei dati. Non sono stati inviati avvisi reali.
+Il giornale v2 dei lotti resta a volume singolo. Per riconciliare una consegna incerta il lettore interroga UDP per handoffId. Qualificare anche la lettura per UUID CSV con le credenziali dedicate. Solo un'assenza esplicita autorizza un nuovo invio.
+
+### D-174 per RECOVERY e FIRST_LOT
+
+La stessa macchina `CodelistRecovery` governa un'occorrenza o la pagina corrente di un primo lotto. La chiave persistente comprende tenant, fonte e work_key. I tempi sono quelli di PostgreSQL.
+
+| Stato | Evento | Transizione |
+|---|---|---|
+| READY | Prima acquisizione o ripresa | RUNNING con un tentativo prenotato |
+| RUNNING | Errore o lease perso | WAITING con backoff oppure nuova acquisizione dopo scadenza del lease. Al limite passa a EXHAUSTED |
+| WAITING | Scadenza | RUNNING entro i limiti, EXHAUSTED se sono trascorse 24 ore |
+| EXHAUSTED | Scaduti almeno un'ora e l'eventuale Retry-After | PROBING con nuova fence, contatore separato e prossima ora già prenotata |
+| PROBING | Esito negativo, incoerente o assente | EXHAUSTED. Dopo un crash resta PROBING fino alla prossima prenotazione consentita |
+| PROBING | Esito positivo sulla stessa causa | Storico e nuova sessione READY nella stessa transazione. L'incidente resta aperto |
+| RUNNING | Pagina acquisita | READY per la prossima pagina, DONE per l'ultima |
+| RUNNING o PROBING | Esito definitivo provato o fine del mandato | DONE con risultato, senza altro replay |
+| DONE | Riconsegna identica | Restituzione del risultato già registrato |
+
+Il limite è 128 prenotazioni o 24 ore comprese le esecuzioni. Una prenotazione perduta consuma budget. Prima di ogni chiamata il worker registra la dipendenza, l'operazione e i riferimenti protetti. Semantic riceve una sola lettura dell'indice fissato, con ordinale −1 per il manifesto o con l'ordinale della pagina guasta e verifica locale del digest. Gli artefatti locali sono verificati per tenant, fonte e digest. Nessuna sonda compila un indice o invia un effetto. La ripresa usa la stessa richiesta e conserva il checkpoint e l'eventuale completamento preparato. In quel caso si riconcilia con UDP prima di ogni reinvio.
+
+La riga corrente conserva cumulativo e totale sonde. Lo storico salva i valori alla chiusura della finestra. Il progresso chiude l'incidente. La vista `codelist_pressure` espone l'impatto aggregato. Restano da qualificare il collegamento al produttore operativo, le soglie per dipendenza, lo smaltimento del backlog e la conservazione. Il rinnovo HUMAN dei lotti non è esposto per le due code. Nessun avviso reale inviato.
 
 Per riprodurre i fallimenti del secondo giro usare il checkout Source Onboarding della revisione CI 0bf7a926e7a348a02f348e2444a020f135769a80. In un container montarlo in sola lettura e passare la variabile con il percorso interno. Il test pairwise controlla un file esterno anche quando lo SDK è già installato.
 

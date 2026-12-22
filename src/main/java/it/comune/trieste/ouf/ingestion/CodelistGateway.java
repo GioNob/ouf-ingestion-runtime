@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.http.HttpClient;
@@ -34,10 +35,37 @@ abstract class CodelistGateway {
     check(request,reply,fence);
     return reply;
   }
-  public Optional<String> verifiedChange(JsonNode request){
-    var reply=call("CHANGE",request,0,obj());
-    if(!reply.hasNonNull("changeRef"))return Optional.empty();
-    return Optional.of(h(arr().add(str(reply,"changeRef"))));
+  // Never send an APPLY, completion, original or snapshot page as a health check.
+  public Optional<Target> probe(CodelistRecoveryRepository.Claim claim){
+    var target=claim.target();
+    var operation=target.operation();
+    require(claim.probing() && operation.dependency==(this instanceof First?Dependency.SOURCE:Dependency.UDP));
+    var body=obj().put("dependency",operation.dependency.name()).put("operation",operation.name());
+    body.set("pin",target.pin());
+    var reply=call("PROBE",claim.request(),claim.fence(),body);
+    return evidence(target,reply);
+  }
+  static final class Closed extends RuntimeException {
+    final String status;
+    final boolean absent;
+    final JsonNode receipt;
+    Closed(String status,JsonNode reply){
+      this.status=status;
+      this.absent="ABSENT".equals(reply.path("effect").textValue()) && !reply.has("receipt");
+      this.receipt="APPLIED".equals(reply.path("effect").textValue())?reply.get("receipt"):null;
+    }
+  }
+  static Optional<Target> evidence(Target target,JsonNode reply){
+    var operation=target.operation();
+    if(!operation.dependency.name().equals(reply.path("dependency").textValue())
+        || !operation.name().equals(reply.path("operation").textValue())
+        || !target.pin().equals(reply.get("pin")))return Optional.empty();
+    String status=reply.path("status").asText("");
+    if("REVOKED".equals(status) || operation.dependency==Dependency.UDP
+        && java.util.Set.of("SUPERSEDED","DELETED","STALE_TARGET").contains(status))throw new Closed(status,reply);
+    if(!"CURRENT".equals(status)
+        || !reply.path("healthy").isBoolean() || !reply.path("healthy").booleanValue())return Optional.empty();
+    return Optional.of(target);
   }
 
   @Component

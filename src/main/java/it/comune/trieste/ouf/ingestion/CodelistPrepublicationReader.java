@@ -2,7 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
 import java.time.*;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -16,7 +16,7 @@ final class CodelistPrepublicationReader {
   interface Source {
     // False means explicit withdrawal. Indeterminate authorization throws.
     boolean authorized(JsonNode mandate);
-    Optional<String> verifiedChange(JsonNode mandate);
+    Optional<Target> probe(CodelistRecoveryRepository.Claim claim);
     JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence);
   }
   private final Source source;
@@ -46,15 +46,24 @@ final class CodelistPrepublicationReader {
       var mandate=claim.request();
       require("FIRST_API_LOT".equals(str(mandate,"basis")) && claim.tenant().equals(str(mandate,"tenant"))
           && claim.source().equals(str(mandate,"sourceId")));
-      if(!valid(mandate)){db.finish(claim,obj().put("status","REVOKED"));return;}
-      if(claim.spent()){
-        var change=source.verifiedChange(mandate);
-        if(change.isPresent() && db.resume(claim,change.get()))return;
+      if(claim.probing()){
+        if(!Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt")))){
+          db.finish(claim,obj().put("status","REVOKED"));
+          return;
+        }
+        CodelistRecovery.probe(db,claim,()->source.probe(claim));
+        return;
       }
+      db.route(claim,Target.of(Operation.MANDATE));
+      if(!valid(mandate)){db.finish(claim,obj().put("status","REVOKED"));return;}
       var prior=claim.checkpoint();
       String cursor=prior==null?null:str(prior,"next");
+      var snapshot=new Target(Operation.SNAPSHOT,obj().put("cursor",cursor));
+      db.route(claim,snapshot);
       var page=source.authorizedSnapshot(mandate,cursor,claim.fence());
+      db.route(claim,Target.of(Operation.MANDATE));
       if(!valid(mandate)){db.finish(claim,obj().put("status","REVOKED"));return;}
+      db.route(claim,snapshot);
       require("SNAPSHOT".equals(str(page,"mode")) && page.path("items").isArray());
       for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection"))require(str(mandate,k).equals(str(page,k)));
       String next=MappingInput.nextSnapshot(page);

@@ -2,7 +2,8 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
+import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -21,7 +22,9 @@ final class CodelistRecoveryRepository {
     this.limit=limit;
   }
   record Claim(String tenant,String source,String key,long fence,JsonNode request,JsonNode checkpoint,
-               JsonNode prepared,boolean spent,long attempts){
+               JsonNode prepared,CodelistRecovery window,Target target){
+    boolean probing(){return window.state()==State.PROBING;}
+    long attempts(){return window.attempts();}
     @Override public String toString(){return "Codelist claim "+fence;}
   }
   static boolean admits(long retained,long incoming,long limit){
@@ -66,52 +69,98 @@ final class CodelistRecoveryRepository {
         """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),
         CodelistRecoveryWorker.key(request),UUID.fromString(str(request,"operationId"))).stream().findFirst();
   }
+  private static Instant instant(Timestamp value){return value==null?null:value.toInstant();}
+  private Instant now(){return db.queryForObject("select clock_timestamp()",Timestamp.class).toInstant();}
+
   Optional<Claim> claim(String kind){
-    return db.query("""
-        with candidate as (
-          select tenant,source_id,work_key from ouf_ingestion.codelist_work
-          where kind=? and finished_at is null and due<=clock_timestamp()
-            and (lease_until is null or lease_until<=clock_timestamp())
+    return tx.execute(status->{
+      var candidates=db.query("""
+          select tenant,source_id,work_key,fence,request,checkpoint,prepared,state,attempts,started_at,due,
+            failed_dependency,failed_operation,probe_pin
+          from ouf_ingestion.codelist_work
+          where kind=? and finished_at is null and (lease_until is null or lease_until<=clock_timestamp())
+            and (due<=clock_timestamp() or (state in ('WAITING','RUNNING')
+              and started_at<=clock_timestamp()-interval '24 hours'))
           order by due,tenant,source_id,work_key limit 1 for update skip locked
-        )
-        update ouf_ingestion.codelist_work w set fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
-          started_at=coalesce(started_at,clock_timestamp()),attempts=attempts+1,cumulative=cumulative+1,
-          spent=spent or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false)
-        from candidate c where (w.tenant,w.source_id,w.work_key)=(c.tenant,c.source_id,c.work_key)
-        returning w.tenant,w.source_id,w.work_key,w.fence,w.request,w.checkpoint,w.prepared,w.spent,w.attempts
-        """,(r,n)->new Claim(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),parse(r.getBytes(5)),
-            optional(r.getBytes(6)),optional(r.getBytes(7)),r.getBoolean(8),r.getLong(9)),kind).stream().findFirst();
+          """,(r,n)->{
+            var window=new CodelistRecovery(State.valueOf(r.getString(8)),r.getLong(9),
+                instant(r.getTimestamp(10)),instant(r.getTimestamp(11)));
+            Target target=null;
+            if(r.getString(13)!=null){
+              var operation=Operation.valueOf(r.getString(13));
+              require(operation.dependency.name().equals(r.getString(12)));
+              target=new Target(operation,parse(r.getBytes(14)));
+            }
+            return new Claim(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),parse(r.getBytes(5)),
+                optional(r.getBytes(6)),optional(r.getBytes(7)),window,target);
+          },kind);
+      if(candidates.isEmpty())return Optional.empty();
+      var c=candidates.getFirst();
+      var next=c.window.reserve(now());
+      if(next==c.window)return Optional.empty();
+      boolean attempt=next.state()==State.RUNNING,probe=next.state()==State.PROBING;
+      // Keep the last proven cause until the worker actually starts its next route.
+      var target=c.target;
+      if(target==null)target=Target.of("FIRST_LOT".equals(kind)?Operation.MANDATE:
+          c.prepared==null?Operation.STATUS:Operation.RECONCILE);
+      int changed=db.update("""
+          update ouf_ingestion.codelist_work set state=?,fence=fence+1,
+            lease_until=case when ? then clock_timestamp()+interval '90 seconds' end,
+            started_at=?,due=?,attempts=?,cumulative=cumulative+?,probes=probes+?,
+            incident_open=incident_open or ?,failed_dependency=?,failed_operation=?,probe_pin=?
+          where tenant=? and source_id=? and work_key=? and fence=?
+          """,next.state().name(),attempt||probe,Timestamp.from(next.started()),Timestamp.from(next.due()),
+          next.attempts(),attempt?1:0,probe?1:0,!attempt,target.operation().dependency.name(),
+          target.operation().name(),canonical(target.pin()),c.tenant,c.source,c.key,c.fence);
+      if(changed!=1)throw new IllegalStateException("ING_CODELIST_FENCE_LOST");
+      if(!attempt && !probe)return Optional.empty();
+      return Optional.of(new Claim(c.tenant,c.source,c.key,c.fence+1,c.request,c.checkpoint,c.prepared,next,target));
+    });
   }
   private static final String LIVE="""
-       where tenant=? and source_id=? and work_key=? and fence=? and lease_until>clock_timestamp() and finished_at is null
+       where tenant=? and source_id=? and work_key=? and fence=? and lease_until>clock_timestamp() and state=?
       """;
   private void update(Claim c,String sql,Object... values){
     var args=new ArrayList<>(Arrays.asList(values));
-    Collections.addAll(args,c.tenant,c.source,c.key,c.fence);
+    Collections.addAll(args,c.tenant,c.source,c.key,c.fence,c.window.state().name());
     if(db.update("update ouf_ingestion.codelist_work set "+sql+" "+LIVE,args.toArray())!=1)
       throw new IllegalStateException("ING_CODELIST_FENCE_LOST");
   }
+  // Persist the exact in-flight route before I/O, including the last allowed attempt.
+  void route(Claim c,Target target){
+    require(!c.probing());
+    if(db.update("update ouf_ingestion.codelist_work set failed_dependency=?,failed_operation=?,probe_pin=? "
+        +LIVE+" and started_at+interval '24 hours'>clock_timestamp()",
+        target.operation().dependency.name(),target.operation().name(),canonical(target.pin()),
+        c.tenant,c.source,c.key,c.fence,State.RUNNING.name())!=1)throw new LotRuntime.Transient(null);
+  }
   void prepare(Claim c,JsonNode completion){
+    require(!c.probing());
     update(c,"prepared=?",canonical(completion));
   }
   void finish(Claim c,JsonNode result){
-    update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=null",canonical(result));
+    update(c,"state='DONE',finished_at=clock_timestamp(),lease_until=null,result=?,reason=null,incident_open=false",
+        canonical(result));
+  }
+  private void archive(Claim c,String outcome){
+    int saved=db.update("""
+        insert into ouf_ingestion.codelist_history(tenant,source_id,work_key,session_no,started_at,attempts,
+          cumulative,probes,outcome,failed_dependency,failed_operation,probe_pin,reason)
+        select tenant,source_id,work_key,session_no,started_at,attempts,cumulative,probes,?,
+          failed_dependency,failed_operation,probe_pin,reason from ouf_ingestion.codelist_work
+        """+LIVE,outcome,c.tenant,c.source,c.key,c.fence,c.window.state().name());
+    if(saved!=1)throw new IllegalStateException("ING_CODELIST_FENCE_LOST");
   }
   void page(Claim c,JsonNode page,JsonNode checkpoint,boolean last){
+    require(!c.probing());
     tx.executeWithoutResult(status->{
-      if(c.attempts>1 || c.spent){
-        db.update("""
-            insert into ouf_ingestion.codelist_history(tenant,source_id,work_key,session_no,started_at,attempts,cumulative,change_ref)
-            select tenant,source_id,work_key,session_no,started_at,attempts-1,cumulative-1,?
-            from ouf_ingestion.codelist_work
-            """+LIVE,"page:"+checkpoint.required("pages").longValue(),c.tenant,c.source,c.key,c.fence);
-      }
+      if(c.attempts()>1)archive(c,"PAGE");
       update(c,"""
           checkpoint=?,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,
-          session_no=session_no+case when attempts>1 or spent then 1 else 0 end,
-          attempts=0,started_at=null,spent=false,retry_after=null,finished_at=case when ? then clock_timestamp() end
-          """,
-          canonical(checkpoint),last);
+          session_no=session_no+case when attempts>1 then 1 else 0 end,
+          attempts=0,started_at=null,retry_after=null,failed_dependency=null,failed_operation=null,probe_pin=null,
+          state=?,finished_at=case when ? then clock_timestamp() end
+          """,canonical(checkpoint),last?"DONE":"READY",last);
       db.update("""
           insert into ouf_ingestion.codelist_first_page(tenant,source_id,work_key,ordinal,evidence_ref,expires_at,digest,content)
           values(?,?,?,?,?,?::timestamptz,?,?)
@@ -121,27 +170,23 @@ final class CodelistRecoveryRepository {
   }
   void pause(Claim c,RuntimeException failure){
     var reason=LotFailure.of(failure);
-    long after=reason.after()==null?0:RetryPolicy.seconds(reason.after());
-    long delay=LotRetry.delay((int)Math.min(5,c.attempts),null);
+    var at=now();
+    var after=at.plusSeconds(RetryPolicy.afterProgress(reason.after()));
+    var next=c.window.failed(at,after);
     update(c,"""
-        lease_until=null,reason=?,incident_open=incident_open or spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
-        spent=spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
-        retry_after=clock_timestamp()+?*interval '1 second',
-        due=clock_timestamp()+greatest(?,case when spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
-          then 900 else ? end)*interval '1 second'
-        """,reason.reason().name(),after,after,delay);
+        lease_until=null,reason=case when state='PROBING' then reason else ? end,
+        incident_open=incident_open or ?,state=?,retry_after=?,due=?
+        """,reason.reason().name(),next.state()==State.EXHAUSTED,next.state().name(),
+        Timestamp.from(after),Timestamp.from(next.due()));
   }
-  // The owner supplies a new, stable condition identity only after a healthy probe or a governed change.
-  boolean resume(Claim c,String change){
-    return Boolean.TRUE.equals(tx.execute(status->{
-      int inserted=db.update("""
-          insert into ouf_ingestion.codelist_history(tenant,source_id,work_key,session_no,started_at,attempts,cumulative,change_ref)
-          select tenant,source_id,work_key,session_no,started_at,attempts,cumulative,?
-          from ouf_ingestion.codelist_work
-          """+LIVE+" and spent on conflict do nothing",change,c.tenant,c.source,c.key,c.fence);
-      if(inserted==0)return false;
-      update(c,"session_no=session_no+1,attempts=0,started_at=null,spent=false,lease_until=null,due=greatest(clock_timestamp(),retry_after)");
-      return true;
-    }));
+  void resume(Claim c,Target evidence){
+    tx.executeWithoutResult(status->{
+      var fresh=c.window.renewed(now(),c.target,evidence);
+      archive(c,"PROBE_OK");
+      update(c,"""
+          session_no=session_no+1,attempts=?,started_at=null,state=?,lease_until=null,
+          due=greatest(?,retry_after)
+          """,fresh.attempts(),fresh.state().name(),Timestamp.from(fresh.due()));
+    });
   }
 }

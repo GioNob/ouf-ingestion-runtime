@@ -38,6 +38,7 @@ public class RunCoordinator {
     state.recordSuccess(c.sourceId());LOG.atInfo().addKeyValue("event","INGESTION_RUN_STARTED").addKeyValue("runId",run).addKeyValue("sourceId",c.sourceId()).log("Ingestion run passed preflight");return Optional.of(run);
   }
   static Failure classify(RuntimeException failure){
+    if(failure instanceof LotRuntime.Transient wait)return new Failure("ING_LOT_TRANSIENT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,wait.after);
     if(failure instanceof ValuePins.BindingFailure pin)return new Failure(pin.getMessage(),AdapterSpi.ErrorClass.CONFIGURATION,null,pin);
     if(failure instanceof AdapterSpi.AdapterException a)return new Failure(a.code(),a.errorClass(),a.retryAfter().orElse(null));
     if(failure instanceof RuntimePorts.GatewayFailure g)return new Failure(g.safeCode(),g.errorClass(),g.retryAfter().orElse(null));

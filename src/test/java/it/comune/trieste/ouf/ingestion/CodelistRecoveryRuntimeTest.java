@@ -24,11 +24,10 @@ class CodelistRecoveryRuntimeTest {
     var input=v.at("/cases/0/input");
     when(owner.authorizedRead(request,1)).thenReturn(new CodelistRecoveryWorker.Input(
         v.required("published"),v.required("descriptor"),input.required("original"),str(input,"observedAt"),input));
-    when(cache.compile(anyString(),anyString(),any(),any())).thenReturn(CodelistResolverTest.resolver(v));
+    when(cache.compileRecovery(any(),any(),any(),any())).thenReturn(CodelistResolverTest.resolver(v));
     when(owner.apply(eq(request),any(),eq(1L))).thenThrow(new LotRuntime.Transient(null));
     worker.run(first);
-    verify(cache).verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),
-        v.required("published"),request.required("target"));
+    verify(cache).compileRecovery(eq(first),eq(v.required("published")),eq(v.required("descriptor")),any());
     var saved=ArgumentCaptor.forClass(JsonNode.class);
     verify(db).prepare(eq(first),saved.capture());
     var prepared=saved.getValue();
@@ -42,7 +41,7 @@ class CodelistRecoveryRuntimeTest {
   }
   private static CodelistRecoveryRepository.Claim claim(JsonNode r,long fence,JsonNode prepared){
     return new CodelistRecoveryRepository.Claim(str(r,"tenant"),str(r,"sourceId"),CodelistRecoveryWorker.key(r),
-        fence,r,null,prepared,false,1);
+        fence,r,null,prepared,CodelistRecovery.ready(Instant.EPOCH).reserve(Instant.EPOCH),null);
   }
   @Test void V26_V27_V28_noReadAfterRevocationOrSupersession()throws Exception{
     var request=CodelistResolverTest.vector(14).required("request");

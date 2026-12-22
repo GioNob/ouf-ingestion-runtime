@@ -84,7 +84,7 @@ class CodelistExecutionTest {
     mandate.put("expiresAt",Instant.now().plusSeconds(120).toString()).put("collection","synthetic")
         .put("schemaVersion","1").put("fieldsSha256","synthetic");
     var claim=new CodelistRecoveryRepository.Claim(str(mandate,"tenant"),str(mandate,"sourceId"),
-        "key",1,mandate,null,null,false,1);
+        "key",1,mandate,null,null,CodelistRecovery.ready(Instant.EPOCH).reserve(Instant.EPOCH),null);
     var page=obj().put("mode","SNAPSHOT").put("hasMore",false).put("snapshotComplete",true)
         .putNull("next").put("snapshotId","one").put("snapshotAt",Instant.now().toString());
     page.putArray("items");

@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.net.URI;
 import java.net.http.*;
@@ -9,6 +10,7 @@ import java.time.*;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -33,19 +35,42 @@ final class CodelistSemanticClient {
     this.token=token;
   }
 
-  JsonNode read(String scope,String source,JsonNode pin){
+  private JsonNode request(String scope,JsonNode pin,int ordinal){
+    require(!tenant.isBlank() && tenant.equals(scope)
+        && !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+    var request=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash")).put("ordinal",ordinal);
+    request.putArray("extensions").add(CodelistResolver.PROFILE);
+    return request;
+  }
+
+  // Exactly one pinned request, bypassing cache and assembly. No staging writes.
+  boolean probe(String scope,Target target){
+    var pin=target.pin();
+    int ordinal=pin.required("ordinal").intValue();
+    if(target.operation()==Operation.MANIFEST && ordinal==-1){
+      checkManifest(pin,post(request(scope,pin,-1)));
+      return true;
+    }
+    require(target.operation()==Operation.PAGE && ordinal>=0 && ordinal<4096);
+    var items=post(request(scope,pin,ordinal)).required("concepts");
+    return items.isArray() && !items.isEmpty() && items.size()<=256 && str(pin,"digest").equals(h(items));
+  }
+
+  JsonNode read(String scope,String source,JsonNode pin,Consumer<Target> route){
     try{
-      require(!tenant.isBlank() && tenant.equals(scope)
-          && !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
-      var request=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"));
-      request.putArray("extensions").add(CodelistResolver.PROFILE);
-      var manifest=post(request.put("ordinal",-1));
+      var resource=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"));
+      route.accept(new Target(Operation.MANIFEST,resource.deepCopy().put("ordinal",-1)));
+      var manifest=post(request(scope,pin,-1));
       return assemble(pin,manifest,(ordinal,digest)->{
+        var page=new Target(Operation.PAGE_LOOKUP,obj().put("digest",digest));
+        route.accept(page);
         var rows=db.query("select content,available from ouf_ingestion.codelist_artifact where tenant=? and source_id=? and digest=?",
             (rs,i)->{require(rs.getBoolean(2));return parse(rs.getBytes(1));},scope,source,digest);
         if(!rows.isEmpty())return rows.getFirst();
-        var items=post(request.put("ordinal",ordinal.intValue())).required("concepts");
+        route.accept(new Target(Operation.PAGE,resource.deepCopy().put("ordinal",ordinal.intValue()).put("digest",digest)));
+        var items=post(request(scope,pin,ordinal)).required("concepts");
         require(items.isArray() && items.size()<=256 && digest.equals(h(items)));
+        route.accept(new Target(Operation.PAGE_STORE,page.pin()));
         int inserted=db.update("""
             insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
             values(?,?,?,?,true) on conflict do nothing
@@ -57,19 +82,31 @@ final class CodelistSemanticClient {
     catch(RuntimeException unavailable){throw new LotRuntime.Transient(null);}
   }
 
-  static JsonNode assemble(JsonNode pin,JsonNode manifest,BiFunction<Integer,String,JsonNode> fetch){
+  private static void checkManifest(JsonNode pin,JsonNode manifest){
     require(str(pin,"indexHash").equals(str(manifest,"indexHash"))
         && str(pin,"indexRef").equals(str(manifest,"indexRef"))
         && "IRI_UTF16".equals(str(manifest,"order")) && manifest.path("complete").asBoolean());
     var pages=manifest.required("pages");
     require(pages.isArray() && pages.size()<=4096);
+    long count=0;
+    for(int i=0;i<pages.size();i++){
+      var page=pages.get(i);
+      int size=page.path("count").asInt(-1);
+      require(page.path("ordinal").asInt(-1)==i && size>0 && size<=256
+          && str(page,"hash").matches("sha256:[0-9a-f]{64}"));
+      count+=size;
+    }
+    require(count==manifest.path("conceptCount").asLong(-1));
+  }
+  static JsonNode assemble(JsonNode pin,JsonNode manifest,BiFunction<Integer,String,JsonNode> fetch){
+    checkManifest(pin,manifest);
+    var pages=manifest.required("pages");
     var index=without(manifest,"pages");
     index.remove(List.of("indexHash","order"));
     var concepts=index.putArray("concepts");
     long bytes=0;
     for(int i=0;i<pages.size();i++){
       var page=pages.get(i);
-      require(page.path("ordinal").asInt(-1)==i);
       String digest=str(page,"hash");
       var items=fetch.apply(i,digest);
       require(items.isArray() && items.size()>0 && items.size()<=256
@@ -85,7 +122,7 @@ final class CodelistSemanticClient {
     return index;
   }
 
-  private JsonNode post(JsonNode body){
+  JsonNode post(JsonNode body){
     return post(http,url,token,body);
   }
   static JsonNode post(HttpClient http,String url,String token,JsonNode body){

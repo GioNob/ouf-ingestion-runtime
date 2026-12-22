@@ -2,7 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
 import java.time.*;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -21,7 +21,7 @@ final class CodelistRecoveryWorker {
    * UDP must fence and compare the version, revision, target and authority atomically on apply. */
   interface Owner {
     String status(JsonNode request,long fence);
-    Optional<String> verifiedChange(JsonNode request);
+    Optional<Target> probe(CodelistRecoveryRepository.Claim claim);
     Optional<JsonNode> reconcile(JsonNode request,long fence);
     Input authorizedRead(JsonNode request,long fence);
     JsonNode apply(JsonNode request,JsonNode completion,long fence);
@@ -53,28 +53,35 @@ final class CodelistRecoveryWorker {
   void run(CodelistRecoveryRepository.Claim claim){
     try{
       var request=claim.request();
-      if(owner==null)throw new LotRuntime.Transient(null);
       CONTRACTS.validate(SCHEMA,request);
       require(key(request).equals(claim.key()) && claim.key().equals(str(request,"idempotencyKey"))
           && claim.tenant().equals(str(request,"tenant")) && claim.source().equals(str(request,"sourceId")));
+      if(claim.probing()){
+        CodelistRecovery.probe(db,claim,()->switch(claim.target().operation().dependency){
+          case UDP -> owner.probe(claim);
+          case SEMANTIC,STAGING -> indexes.probe(claim);
+          default -> Optional.empty();
+        });
+        return;
+      }
+      if(owner==null)throw new LotRuntime.Transient(null);
       var prepared=claim.prepared();
       if(prepared!=null){
+        db.route(claim,Target.of(Operation.RECONCILE));
         var receipt=owner.reconcile(request,claim.fence());
         if(receipt.isPresent()){
-          confirm(claim,prepared,receipt.get());
+          db.finish(claim,confirmed(prepared,receipt.get()));
           return;
         }
       }
+      db.route(claim,Target.of(Operation.STATUS));
       String status=owner.status(request,claim.fence());
       if(!"CURRENT".equals(status)){
         db.finish(claim,completion(request,status,null));
         return;
       }
-      if(claim.spent()){
-        var change=owner.verifiedChange(request);
-        if(change.isPresent() && db.resume(claim,change.get()))return;
-      }
       if(prepared==null){
+        db.route(claim,Target.of(Operation.READ));
         Input data=owner.authorizedRead(request,claim.fence());
         var target=request.required("target");
         var publication=data.published();
@@ -84,25 +91,26 @@ final class CodelistRecoveryWorker {
         require(target.required("ruleHash").equals(publication.required("ruleHash"))
             && target.required("indexHash").equals(rule.at("/vocabulary/indexHash"))
             && target.required("approvalRef").equals(publication.at("/approval/receiptRef")));
-        indexes.verifyRecoveryGeneration(claim.tenant(),claim.source(),publication,target);
-        var resolver=indexes.compile(claim.tenant(),claim.source(),publication,data.descriptor());
+        var resolver=indexes.compileRecovery(claim,publication,data.descriptor(),route->db.route(claim,route));
         var proof=resolver.resolve(data.original(),data.observedAt(),data.context()::path);
         if("OBSERVED_AT".equals(rule.at("/validity/clock").textValue()) && request.hasNonNull("referenceDate"))
           require(request.required("referenceDate").equals(proof.required("referenceDate")));
         prepared=completion(request,proof.has("iri")?"RESOLVED":"STILL_UNRESOLVED",proof);
         db.prepare(claim,prepared);
       }
+      db.route(claim,Target.of(Operation.STATUS));
       status=owner.status(request,claim.fence());
       if(!"CURRENT".equals(status)){db.finish(claim,completion(request,status,null));return;}
-      confirm(claim,prepared,owner.apply(request,prepared,claim.fence()));
+      db.route(claim,Target.of(Operation.APPLY));
+      db.finish(claim,confirmed(prepared,owner.apply(request,prepared,claim.fence())));
     }catch(RuntimeException failure){db.pause(claim,failure);}
   }
-  private void confirm(CodelistRecoveryRepository.Claim claim,JsonNode prepared,JsonNode receipt){
+  static JsonNode confirmed(JsonNode prepared,JsonNode receipt){
     CONTRACTS.validate(SCHEMA,receipt);
     for(String k:List.of("eventType","operationId","idempotencyKey","tenant","sourceId","occurrenceId",
         "expectedOccurrenceVersion","expectedSourceRevision","targetBundleRef"))require(prepared.required(k).equals(receipt.required(k)));
     if(receipt.has("value"))require(receipt.equals(prepared));
-    db.finish(claim,receipt);
+    return receipt;
   }
   static JsonNode completion(JsonNode request,String status,JsonNode proof){
     var out=obj().put("eventType","RECHECK_COMPLETED").put("eventId",UUID.randomUUID().toString())
