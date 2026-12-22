@@ -145,6 +145,7 @@ final class MappingDecisions {
     var answers=new LinkedHashMap<String,JsonNode>();
     Instant end=Instant.MAX;
     RuntimeException immediate=null,insufficient=null;
+    Duration longest=null;
     String denial=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       try{
@@ -164,6 +165,8 @@ final class MappingDecisions {
       }catch(RuntimeException failure){
         // Preserve sequential owner order. Only an explicit veto overrides it.
         if(immediate==null)immediate=failure;
+        var after=LotFailure.of(failure).after();
+        if(after!=null && (longest==null || after.compareTo(longest)>0))longest=after;
       }
     }
     if(denial!=null){
@@ -172,7 +175,7 @@ final class MappingDecisions {
       journal.control(scope,s->{s.put("revoked",true).put("denial",digest);return null;});
       throw invalid();
     }
-    if(immediate!=null)throw immediate;
+    if(immediate!=null)throw waiting(immediate,longest);
     if(insufficient!=null)throw insufficient;
     if(renew){
       if(!clock.instant().isBefore(end))throw new LotRuntime.Transient(null);
@@ -200,6 +203,16 @@ final class MappingDecisions {
         && !now.isBefore(Instant.parse(str(answer,"effectiveAt"))));
     require(journal.control(scope,s->!s.has("revoked")));
     return Instant.parse(str(grant,"expiresAt"));
+  }
+
+  // The first error decides the reason, the longest wait asked by either owner decides the time.
+  private static RuntimeException waiting(RuntimeException failure,Duration longest){
+    var first=LotFailure.of(failure);
+    if(first.definitive() || longest==null || first.after()!=null && first.after().compareTo(longest)>=0)return failure;
+    if(failure instanceof RuntimePorts.GatewayFailure)return new LotRuntime.Transient(longest,failure);
+    if(failure instanceof LotRuntime.Transient)
+      return new LotRuntime.Transient(longest,failure.getCause() instanceof RuntimeException cause?cause:null);
+    return failure;
   }
 
   static final class ConsentExpired extends RuntimeException {}

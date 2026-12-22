@@ -45,6 +45,17 @@ class MappingDecisionsTest {
   }
 
   @ParameterizedTest @ValueSource(strings={"ONBOARDING","AUTHORIZATION"})
+  void longestWaitOfEitherOwnerIsKept(String limited){
+    var decisions=new MappingDecisions((owner,s)->{
+      throw owner.equals(limited)?RuntimePorts.GatewayFailure.http("ING_DECISION_",429,java.time.Duration.ofSeconds(180),null)
+          :RuntimePorts.GatewayFailure.http("ING_DECISION_",403,null,null);
+    },Clock.fixed(start,ZoneOffset.UTC),journal);
+    var verdict=LotFailure.of(assertThrows(RuntimeException.class,()->decisions.check(grant)));
+    assertEquals(java.time.Duration.ofSeconds(180),verdict.after());
+    assertEquals("ONBOARDING".equals(limited)?LotFailure.Reason.SERVICE:LotFailure.Reason.ACCESS,verdict.reason());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"ONBOARDING","AUTHORIZATION"})
   void tighterConsentSurvivesFailureOfEitherPeer(String tighter){
     String key=h(grant.required("lot"));
     journal.control(scope,s->s.put("grantHash",h(grant)).withObject("/lotGrants").putObject(key).put("grant",h(grant)));
