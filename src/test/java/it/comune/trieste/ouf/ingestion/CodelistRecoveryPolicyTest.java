@@ -70,6 +70,10 @@ class CodelistRecoveryPolicyTest {
   private final CodelistRecoveryWorker.Owner owner=mock(CodelistRecoveryWorker.Owner.class);
   private final CodelistIndexCache indexes=mock(CodelistIndexCache.class);
 
+  @org.junit.jupiter.api.BeforeEach void permit(){
+    when(db.dispatch(any())).thenReturn(true);
+  }
+
   @Test void unavailableIndexRetainsServerWait(){
     var wait=Duration.ofHours(2);
     var cause=RunCoordinator.classify(new LotRuntime.Transient(wait));
@@ -100,6 +104,7 @@ class CodelistRecoveryPolicyTest {
     var r=CodelistResolverTest.vector(13).required("request");
     var spent=new CodelistRecoveryRepository.Claim(str(r,"tenant"),str(r,"sourceId"),
         CodelistRecoveryWorker.key(r),128,r,null,null,probing(),Target.of(Operation.MANIFEST));
+    when(owner.status(r,128)).thenReturn("CURRENT");
     when(indexes.probe(spent)).thenReturn(Optional.of(Target.of(Operation.STATUS)),
         Optional.of(Target.of(Operation.PAGE)),Optional.of(spent.target()));
     new CodelistRecoveryWorker(db,indexes,owner).run(spent);
@@ -108,7 +113,8 @@ class CodelistRecoveryPolicyTest {
     verify(db,times(2)).pause(eq(spent),any());
     new CodelistRecoveryWorker(db,indexes,owner).run(spent);
     verify(db).resume(spent,spent.target());
-    verifyNoInteractions(owner);
+    verify(owner).status(r,128);
+    verifyNoMoreInteractions(owner);
   }
 
   @Test void negativeProbeDoesNotReadPageAndPositiveReopensWithoutReading()throws Exception{
@@ -162,14 +168,15 @@ class CodelistRecoveryPolicyTest {
     var db=mock(org.springframework.jdbc.core.JdbcTemplate.class);
     var client=spy(new CodelistSemanticClient(db,"tenant","",""));
     var resource=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"))
-        .put("ordinal",7).put("digest",h(items));
+        .put("ordinal",7).put("count",items.size()).put("digest",h(items));
     var target=new Target(Operation.PAGE,resource);
-    doReturn(obj().set("concepts",items),obj().set("concepts",arr().add(obj()))).when(client).post(any());
-    assertTrue(client.probe("tenant",target));
-    assertFalse(client.probe("tenant",target));
+    var claim=new CodelistRecoveryRepository.Claim("tenant","s","k",2,v.required("request"),null,null,probing(),target);
+    doReturn(obj().set("concepts",items),obj().set("concepts",arr().add(obj()))).when(client).post(any(),eq(claim));
+    assertTrue(client.probe(claim));
+    assertThrows(IllegalArgumentException.class,()->client.probe(claim));
     verify(client,times(2)).post(argThat(p->p.path("ordinal").asInt()==7
-        && p.required("indexRef").equals(pin.required("indexRef")) && p.required("indexHash").equals(pin.required("indexHash"))));
-    verify(client,times(2)).post(any());
+        && p.required("indexRef").equals(pin.required("indexRef")) && p.required("indexHash").equals(pin.required("indexHash"))),eq(claim));
+    verify(client,times(2)).post(any(),eq(claim));
     verifyNoInteractions(db);
   }
 

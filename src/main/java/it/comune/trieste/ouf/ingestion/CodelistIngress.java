@@ -77,8 +77,11 @@ final class CodelistIngress {
     ResponseEntity<JsonNode> submit(HttpServletRequest http,@RequestBody JsonNode request){
       identity.verify(http,request,true);
       if(!worker.accept(request))return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
-      return db.result(request).map(result->ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result))
-          .orElseGet(()->ResponseEntity.accepted().build());
+      var result=db.result(request);
+      if(result.isEmpty())return ResponseEntity.accepted().build();
+      var receipt=result.get().receipt();
+      if(receipt==null)return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).build();
+      return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(receipt);
     }
   }
 }

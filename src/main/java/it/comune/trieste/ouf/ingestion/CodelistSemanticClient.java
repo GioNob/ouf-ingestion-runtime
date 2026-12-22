@@ -7,7 +7,7 @@ import java.net.URI;
 import java.net.http.*;
 import java.nio.file.Path;
 import java.time.*;
-import java.util.List;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -36,50 +36,128 @@ final class CodelistSemanticClient {
   }
 
   private JsonNode request(String scope,JsonNode pin,int ordinal){
-    require(!tenant.isBlank() && tenant.equals(scope)
-        && !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+    if(tenant.isBlank() || !tenant.equals(scope)
+        || org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+      throw new LotRuntime.Transient(null);
     var request=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash")).put("ordinal",ordinal);
     request.putArray("extensions").add(CodelistResolver.PROFILE);
     return request;
   }
 
   // Exactly one pinned request, bypassing cache and assembly. No staging writes.
-  boolean probe(String scope,Target target){
+  boolean probe(CodelistRecoveryRepository.Claim claim){
+    var scope=claim.tenant();
+    var target=claim.target();
     var pin=target.pin();
     int ordinal=pin.required("ordinal").intValue();
     if(target.operation()==Operation.MANIFEST && ordinal==-1){
-      checkManifest(pin,post(request(scope,pin,-1)));
+      checkManifest(pin,post(request(scope,pin,-1),claim));
       return true;
     }
     require(target.operation()==Operation.PAGE && ordinal>=0 && ordinal<4096);
-    var items=post(request(scope,pin,ordinal)).required("concepts");
-    return items.isArray() && !items.isEmpty() && items.size()<=256 && str(pin,"digest").equals(h(items));
+    var items=post(request(scope,pin,ordinal),claim).required("concepts");
+    verifyPage(items,pin);
+    return true;
+  }
+
+  interface Progress extends Consumer<Target> {
+    JsonNode saved();
+    void save(JsonNode manifest,int next,long bytes);
+    void storing(Target target,JsonNode items);
+  }
+
+  static void verifyPage(JsonNode items,JsonNode pin){
+    require(items.isArray() && !items.isEmpty() && items.size()<=256
+        && items.size()==pin.required("count").intValue() && str(pin,"digest").equals(h(items)));
+  }
+
+  static JsonNode lookup(JdbcTemplate db,String scope,String source,JsonNode pin){
+    var rows=db.query("""
+        select content,available from ouf_ingestion.codelist_artifact
+        where tenant=? and source_id=? and digest=?
+        """,(rs,i)->{
+          if(!rs.getBoolean(2))throw new LotRuntime.Transient(null);
+          return parse(rs.getBytes(1));
+        },scope,source,str(pin,"digest"));
+    if(rows.isEmpty())return null;
+    verifyPage(rows.getFirst(),pin);
+    return rows.getFirst();
+  }
+
+  static void store(JdbcTemplate db,String scope,String source,JsonNode pin,JsonNode items){
+    verifyPage(items,pin);
+    int inserted=db.update("""
+        insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
+        values(?,?,?,?,true) on conflict do nothing
+        """,scope,source,str(pin,"digest"),canonical(items));
+    if(inserted==0 && lookup(db,scope,source,pin)==null)throw new LotRuntime.Transient(null);
+  }
+
+  // Rehydrate verified pages in bounded sets, only after advancing the durable frontier.
+  static Map<String,JsonNode> batch(JdbcTemplate db,String scope,String source,JsonNode pages){
+    var rows=db.query("""
+        select digest,content from ouf_ingestion.codelist_artifact
+        where tenant=? and source_id=? and available and digest in
+          (select p->>'hash' from jsonb_array_elements(?::jsonb) p)
+        """,(rs,i)->Map.entry(rs.getString(1),parse(rs.getBytes(2))),scope,source,pages.toString());
+    var result=new HashMap<String,JsonNode>();
+    rows.forEach(row->result.put(row.getKey(),row.getValue()));
+    for(var page:pages){
+      String digest=str(page,"hash");
+      var items=result.get(digest);
+      if(items==null)throw new LotRuntime.Transient(null);
+      verifyPage(items,obj().put("digest",digest).put("count",page.required("count").intValue()));
+    }
+    return result;
   }
 
   JsonNode read(String scope,String source,JsonNode pin,Consumer<Target> route){
-    try{
-      var resource=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"));
+    Progress progress=route instanceof Progress p?p:null;
+    var saved=progress==null?null:progress.saved();
+    var resource=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"));
+    JsonNode manifest;
+    if(saved==null){
       route.accept(new Target(Operation.MANIFEST,resource.deepCopy().put("ordinal",-1)));
-      var manifest=post(request(scope,pin,-1));
-      return assemble(pin,manifest,(ordinal,digest)->{
-        var page=new Target(Operation.PAGE_LOOKUP,obj().put("digest",digest));
-        route.accept(page);
-        var rows=db.query("select content,available from ouf_ingestion.codelist_artifact where tenant=? and source_id=? and digest=?",
-            (rs,i)->{require(rs.getBoolean(2));return parse(rs.getBytes(1));},scope,source,digest);
-        if(!rows.isEmpty())return rows.getFirst();
-        route.accept(new Target(Operation.PAGE,resource.deepCopy().put("ordinal",ordinal.intValue()).put("digest",digest)));
-        var items=post(request(scope,pin,ordinal)).required("concepts");
-        require(items.isArray() && items.size()<=256 && digest.equals(h(items)));
-        route.accept(new Target(Operation.PAGE_STORE,page.pin()));
-        int inserted=db.update("""
-            insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
-            values(?,?,?,?,true) on conflict do nothing
-            """,scope,source,digest,canonical(items));
-        require(inserted==1);
-        return items;
-      });
-    }catch(LotRuntime.Transient retry){throw retry;}
-    catch(RuntimeException unavailable){throw new LotRuntime.Transient(null);}
+      manifest=post(request(scope,pin,-1));
+      checkManifest(pin,manifest);
+      if(progress!=null)progress.save(manifest,0,0);
+    }else{
+      manifest=saved.required("manifest");
+      checkManifest(pin,manifest);
+    }
+    var pages=manifest.required("pages");
+    int next=saved==null?0:saved.required("next").intValue();
+    long bytes=saved==null?0:saved.required("bytes").longValue();
+    require(next>=0 && next<=pages.size());
+    var verified=new JsonNode[pages.size()];
+    for(int i=next;i<pages.size();i++){
+      var page=pages.get(i);
+      var expected=obj().put("digest",str(page,"hash")).put("count",page.required("count").intValue());
+      route.accept(new Target(Operation.PAGE_LOOKUP,expected));
+      var items=lookup(db,scope,source,expected);
+      if(items==null){
+        route.accept(new Target(Operation.PAGE,resource.deepCopy().put("ordinal",i).setAll(expected)));
+        items=post(request(scope,pin,i)).required("concepts");
+        verifyPage(items,expected);
+        var target=new Target(Operation.PAGE_STORE,expected);
+        if(progress!=null)progress.storing(target,items);
+        else route.accept(target);
+        store(db,scope,source,expected,items);
+      }
+      bytes+=canonical(items).length;
+      require(bytes<=64L*1024*1024);
+      verified[i]=items;
+      if(progress!=null)progress.save(manifest,i+1,bytes);
+    }
+    for(int start=0;start<next;start+=32){
+      var group=arr();
+      int end=Math.min(next,start+32);
+      for(int i=start;i<end;i++)group.add(pages.get(i));
+      route.accept(new Target(Operation.PAGE_LOOKUP,obj().set("pages",group)));
+      var values=batch(db,scope,source,group);
+      for(int i=start;i<end;i++)verified[i]=values.get(str(pages.get(i),"hash"));
+    }
+    return assemble(pin,manifest,(i,digest)->verified[i]);
   }
 
   private static void checkManifest(JsonNode pin,JsonNode manifest){
@@ -123,23 +201,30 @@ final class CodelistSemanticClient {
   }
 
   JsonNode post(JsonNode body){
-    return post(http,url,token,body);
+    return post(body,null);
   }
-  static JsonNode post(HttpClient http,String url,String token,JsonNode body){
-    var uri=URI.create(url);
-    require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
-        && uri.getQuery()==null && uri.getFragment()==null && !token.isBlank());
-    var request=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
-        .header("Content-Type","application/json")
-        .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
-        .POST(HttpRequest.BodyPublishers.ofByteArray(canonical(body))).build();
+  JsonNode post(JsonNode body,CodelistRecoveryRepository.Claim probe){
+    return post(db,http,url,token,body,probe);
+  }
+  static JsonNode post(JdbcTemplate db,HttpClient http,String url,String token,JsonNode body,CodelistRecoveryRepository.Claim probe){
+    HttpRequest request;
+    try{
+      var uri=URI.create(url);
+      require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
+          && uri.getQuery()==null && uri.getFragment()==null && !token.isBlank());
+      request=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
+          .header("Content-Type","application/json")
+          .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
+          .POST(HttpRequest.BodyPublishers.ofByteArray(canonical(body))).build();
+    }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
+    CodelistRecoveryRepository.beforeSend(db,probe);
     var exchange=http.<byte[]>sendAsync(request,info->info.statusCode()==200
         ?new ExecutionGatewayClient.BoundedBody(4*1024*1024)
         :HttpResponse.BodySubscribers.replacing(new byte[0]));
     try{
       var response=exchange.get(10,TimeUnit.SECONDS);
       if(response.statusCode()!=200)throw new LotRuntime.Transient(
-          RetryPolicy.serverWait(response.headers(),Instant.now(),1,Long.MAX_VALUE/2));
+          RetryPolicy.serverWait(response.headers(),CodelistRecoveryRepository.now(db),1,Long.MAX_VALUE/2));
       return parse(response.body());
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();

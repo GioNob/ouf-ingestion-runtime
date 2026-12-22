@@ -21,6 +21,8 @@ final class CodelistIndexCache {
   });
   @org.springframework.beans.factory.annotation.Autowired(required=false)
   private CodelistSemanticClient semantic;
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.springframework.transaction.support.TransactionTemplate tx;
   private final JdbcTemplate db;
   final boolean enabled;
   @Value("${ouf.ingestion.activation.tenant-id:}") String tenant;
@@ -64,21 +66,31 @@ final class CodelistIndexCache {
     require(claim.probing());
     if(target.operation().dependency==Dependency.SEMANTIC){
       require(str(claim.request().required("target"),"indexHash").equals(str(target.pin(),"indexHash")));
-      return semantic!=null && semantic.probe(claim.tenant(),target)?Optional.of(target):Optional.empty();
+      return semantic!=null && semantic.probe(claim)?Optional.of(target):Optional.empty();
     }
     require(target.operation().dependency==Dependency.STAGING);
-    String digest=str(target.pin(),"digest");
-    // An absent cached page is a valid miss. Test write access with an empty insert.
-    if(target.operation()==Operation.PAGE_STORE)db.update("""
-        insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
-        select ?,?,?,decode('','hex'),true where false on conflict do nothing
-        """,claim.tenant(),claim.source(),digest);
-    boolean available=db.queryForObject("""
-        select coalesce((select available from ouf_ingestion.codelist_artifact
-          where tenant=? and source_id=? and digest=?),?)
-        """,Boolean.class,claim.tenant(),claim.source(),digest,
-        target.operation()==Operation.PAGE_LOOKUP || target.operation()==Operation.PAGE_STORE);
-    return available?Optional.of(target):Optional.empty();
+    var pin=target.pin();
+    switch(target.operation()){
+      case PAGE_LOOKUP -> {
+        if(pin.has("pages"))CodelistSemanticClient.batch(db,claim.tenant(),claim.source(),pin.required("pages"));
+        else CodelistSemanticClient.lookup(db,claim.tenant(),claim.source(),pin);
+      }
+      case PAGE_STORE -> tx.executeWithoutResult(status->{
+        status.setRollbackOnly();
+        CodelistSemanticClient.store(db,claim.tenant(),claim.source(),pin,claim.checkpoint().required("pending"));
+      });
+      case RECEIPT, INDEX, LOCAL_MAP -> {
+        String digest=str(pin,"digest");
+        var value=artifact(new Key(claim.tenant(),claim.source(),digest),digest,target.operation(),t->{});
+        if(target.operation()==Operation.RECEIPT){
+          CONTRACTS.validate(CodelistResolver.BASE+"codelist.receipt.v1.schema.json",value);
+          require(claim.tenant().equals(str(value,"tenant")) && claim.source().equals(str(value,"sourceId"))
+              && str(claim.request().required("target"),"generation").equals(str(value,"generation")));
+        }
+      }
+      default -> throw invalid();
+    }
+    return Optional.of(target);
   }
   void verifyReceipt(JsonNode scope,JsonNode codelist,JsonNode model,JsonNode bundle){
     var receipt=receipt(str(scope,"tenant"),str(scope,"sourceId"),codelist,t->{});

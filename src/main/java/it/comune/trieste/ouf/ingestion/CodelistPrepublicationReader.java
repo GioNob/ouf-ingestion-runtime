@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
-import java.time.*;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -37,7 +36,7 @@ final class CodelistPrepublicationReader {
   }
   private boolean valid(JsonNode mandate){
     if(source==null)throw new LotRuntime.Transient(null);
-    return Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt"))) && source.authorized(mandate);
+    return !db.expired(mandate) && source.authorized(mandate) && !db.expired(mandate);
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
   void tick(){db.claim("FIRST_LOT").ifPresent(this::read);}
@@ -47,7 +46,7 @@ final class CodelistPrepublicationReader {
       require("FIRST_API_LOT".equals(str(mandate,"basis")) && claim.tenant().equals(str(mandate,"tenant"))
           && claim.source().equals(str(mandate,"sourceId")));
       if(claim.probing()){
-        if(!Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt")))){
+        if(db.expired(mandate)){
           db.finish(claim,obj().put("status","REVOKED"));
           return;
         }
@@ -75,6 +74,8 @@ final class CodelistPrepublicationReader {
       }
       checkpoint.put("chain",h(arr().add(prior==null?null:prior.get("chain")).add(h(page))));
       db.page(claim,page,checkpoint,next==null);
+    }catch(CodelistGateway.Closed closed){
+      db.finish(claim,obj().put("status",closed.status));
     }catch(RuntimeException failure){db.pause(claim,failure);}
   }
 }

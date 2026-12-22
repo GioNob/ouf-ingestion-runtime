@@ -12,6 +12,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 abstract class CodelistGateway {
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.springframework.jdbc.core.JdbcTemplate db;
   private final String url,token;
   private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
       .followRedirects(HttpClient.Redirect.NEVER).build();
@@ -29,11 +31,26 @@ abstract class CodelistGateway {
   }
 
   final JsonNode call(String action,JsonNode request,long fence,ObjectNode body){
-    require(str(request,"tenant").equals(tenant));
+    return call(action,request,fence,body,null);
+  }
+  private JsonNode call(String action,JsonNode request,long fence,ObjectNode body,CodelistRecoveryRepository.Claim probe){
+    if(!str(request,"tenant").equals(tenant))throw new LotRuntime.Transient(null);
     body.put("action",action).put("fence",fence).set("request",request);
-    var reply=CodelistSemanticClient.post(http,url,token,body);
-    check(request,reply,fence);
+    var reply=CodelistSemanticClient.post(db,http,url,token,body,probe);
+    try{check(request,reply,fence);}
+    catch(IllegalArgumentException unverified){throw new LotRuntime.Transient(null);}
+    if(!"PROBE".equals(action) && !"APPLY".equals(action) && !"RECONCILE".equals(action)){
+      var status=reply.path("status").asText("");
+      if(!"CURRENT".equals(status) && !("STATUS".equals(action) && terminal(status))
+          && !("MANDATE".equals(action) && "REVOKED".equals(status))){
+        if(terminal(status))throw new Closed(status,reply);
+        throw new LotRuntime.Transient(null);
+      }
+    }
     return reply;
+  }
+  static boolean terminal(String status){
+    return "REVOKED".equals(status) || "SUPERSEDED".equals(status) || "DELETED".equals(status) || "STALE_TARGET".equals(status);
   }
   // Never send an APPLY, completion, original or snapshot page as a health check.
   public Optional<Target> probe(CodelistRecoveryRepository.Claim claim){
@@ -42,7 +59,7 @@ abstract class CodelistGateway {
     require(claim.probing() && operation.dependency==(this instanceof First?Dependency.SOURCE:Dependency.UDP));
     var body=obj().put("dependency",operation.dependency.name()).put("operation",operation.name());
     body.set("pin",target.pin());
-    var reply=call("PROBE",claim.request(),claim.fence(),body);
+    var reply=call("PROBE",claim.request(),claim.fence(),body,claim);
     return evidence(target,reply);
   }
   static final class Closed extends RuntimeException {

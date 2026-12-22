@@ -59,7 +59,15 @@ final class CodelistRecoveryWorker {
       if(claim.probing()){
         CodelistRecovery.probe(db,claim,()->switch(claim.target().operation().dependency){
           case UDP -> owner.probe(claim);
-          case SEMANTIC,STAGING -> indexes.probe(claim);
+          case SEMANTIC,STAGING -> {
+            var proof=indexes.probe(claim);
+            if(proof.filter(claim.target()::equals).isEmpty())yield Optional.empty();
+            db.checkProbe(claim);
+            String status=owner.status(request,claim.fence());
+            if(CodelistGateway.terminal(status))
+              throw new CodelistGateway.Closed(status,obj());
+            yield "CURRENT".equals(status)?proof:Optional.empty();
+          }
           default -> Optional.empty();
         });
         return;
@@ -77,6 +85,7 @@ final class CodelistRecoveryWorker {
       db.route(claim,Target.of(Operation.STATUS));
       String status=owner.status(request,claim.fence());
       if(!"CURRENT".equals(status)){
+        if(!CodelistGateway.terminal(status))throw new LotRuntime.Transient(null);
         db.finish(claim,completion(request,status,null));
         return;
       }
@@ -91,7 +100,7 @@ final class CodelistRecoveryWorker {
         require(target.required("ruleHash").equals(publication.required("ruleHash"))
             && target.required("indexHash").equals(rule.at("/vocabulary/indexHash"))
             && target.required("approvalRef").equals(publication.at("/approval/receiptRef")));
-        var resolver=indexes.compileRecovery(claim,publication,data.descriptor(),route->db.route(claim,route));
+        var resolver=indexes.compileRecovery(claim,publication,data.descriptor(),db.progress(claim));
         var proof=resolver.resolve(data.original(),data.observedAt(),data.context()::path);
         if("OBSERVED_AT".equals(rule.at("/validity/clock").textValue()) && request.hasNonNull("referenceDate"))
           require(request.required("referenceDate").equals(proof.required("referenceDate")));
@@ -100,9 +109,12 @@ final class CodelistRecoveryWorker {
       }
       db.route(claim,Target.of(Operation.STATUS));
       status=owner.status(request,claim.fence());
+      if(!"CURRENT".equals(status) && !CodelistGateway.terminal(status))throw new LotRuntime.Transient(null);
       if(!"CURRENT".equals(status)){db.finish(claim,completion(request,status,null));return;}
       db.route(claim,Target.of(Operation.APPLY));
       db.finish(claim,confirmed(prepared,owner.apply(request,prepared,claim.fence())));
+    }catch(CodelistGateway.Closed closed){
+      db.finish(claim,completion(claim.request(),closed.status,null));
     }catch(RuntimeException failure){db.pause(claim,failure);}
   }
   static JsonNode confirmed(JsonNode prepared,JsonNode receipt){

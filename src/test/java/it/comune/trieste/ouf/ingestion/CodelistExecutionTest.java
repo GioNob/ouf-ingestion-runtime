@@ -54,7 +54,9 @@ class CodelistExecutionTest {
     assertEquals(202,api.submit(http,request).getStatusCode().value());
     verify(db).enqueue(eq("RECOVERY"),eq(CodelistRecoveryWorker.key(request)),anyString(),eq(request));
     var receipt=CodelistResolverTest.vector(13).required("completion");
-    when(db.result(request)).thenReturn(Optional.of(receipt));
+    when(db.result(request)).thenReturn(Optional.of(new CodelistRecoveryRepository.Outcome(null)),
+        Optional.of(new CodelistRecoveryRepository.Outcome(receipt)));
+    assertEquals(422,api.submit(http,request).getStatusCode().value());
     assertEquals(receipt,api.submit(http,request).getBody());
     var source=mock(CodelistPrepublicationReader.Source.class);
     var first=new CodelistIngress.First(auth,new CodelistPrepublicationReader(db,source));

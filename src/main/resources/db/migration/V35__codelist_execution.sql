@@ -16,7 +16,9 @@ create table ouf_ingestion.codelist_work (
   state text not null default 'READY' check (state in ('READY','RUNNING','WAITING','EXHAUSTED','PROBING','DONE')),
   incident_open boolean not null default false, retry_after timestamptz, reason text,
   failed_dependency text, failed_operation text, probe_pin bytea, probes bigint not null default 0,
-  checkpoint bytea, prepared bytea, result bytea, finished_at timestamptz,
+  checkpoint bytea, index_next integer not null default 0 check (index_next between 0 and 4096),
+  index_bytes bigint not null default 0, pending_page bytea,
+  mandate_until timestamptz, prepared bytea, result bytea, finished_at timestamptz,
   check (attempts between 0 and 128 and cumulative>=attempts and probes>=0),
   check ((state in ('RUNNING','PROBING'))=(lease_until is not null)),
   check ((state='DONE')=(finished_at is not null)),
@@ -25,6 +27,13 @@ create table ouf_ingestion.codelist_work (
   primary key (tenant,source_id,work_key), unique(tenant,source_id,operation_id)
 );
 create index codelist_due on ouf_ingestion.codelist_work(kind,due,work_key) where finished_at is null;
+-- Shared across occurrences, work kinds, sessions and replicas. Only the reserved fence may dispatch.
+create table ouf_ingestion.codelist_probe (
+  tenant text not null, source_id text not null, dependency text not null, operation text not null,
+  work_key text not null, fence bigint not null, dispatched boolean not null,
+  http_sent boolean not null default false, next_at timestamptz not null,
+  primary key (tenant,source_id,dependency,operation)
+);
 create table ouf_ingestion.codelist_history (
   tenant text not null, source_id text not null, work_key text not null, session_no bigint not null,
   started_at timestamptz not null, ended_at timestamptz not null default clock_timestamp(),

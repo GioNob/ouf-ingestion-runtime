@@ -61,6 +61,11 @@ record CodelistRecovery(State state,long attempts,Instant started,Instant due) {
   static void probe(CodelistRecoveryRepository db,CodelistRecoveryRepository.Claim claim,
                     Supplier<Optional<Target>> check){
     require(claim.probing());
+    if(!db.dispatch(claim)){
+      if(claim.target().operation().dependency==Dependency.SOURCE && db.expired(claim.request()))
+        db.finish(claim,obj().put("status","REVOKED"));
+      return;
+    }
     Optional<Target> evidence;
     try{evidence=check.get();}
     catch(CodelistGateway.Closed closed){
@@ -71,6 +76,10 @@ record CodelistRecovery(State state,long attempts,Instant started,Instant due) {
       }else if(closed.receipt!=null){
         db.finish(claim,CodelistRecoveryWorker.confirmed(claim.prepared(),closed.receipt));
       }else db.pause(claim,new LotRuntime.Transient(null)); // Ambiguous effect still needs reconciliation.
+      return;
+    }
+    if(claim.target().operation().dependency==Dependency.SOURCE && db.expired(claim.request())){
+      db.finish(claim,obj().put("status","REVOKED"));
       return;
     }
     if(evidence.isPresent() && evidence.get().equals(claim.target()))db.resume(claim,evidence.get());
