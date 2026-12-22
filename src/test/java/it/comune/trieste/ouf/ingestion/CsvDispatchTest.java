@@ -43,12 +43,16 @@ class CsvDispatchTest {
   private boolean bodyFailure;
   private CompletableFuture<HttpResponse<byte[]>> pendingGrant;
   private Runnable beforeGrant=()->{};
+  private Runnable beforeActive=()->{};
   private boolean delivering;
   private byte[] original;
   private SSLSession session;
   private Lifecycle lifecycle;
   private String staging="object://test/file";
-  private int downloads,decisions;
+  private int downloads;
+  private final AtomicInteger decisions=new AtomicInteger();
+  private final Map<String,Integer> calls=new ConcurrentHashMap<>();
+  private final Set<String> fresh=ConcurrentHashMap.newKeySet();
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
@@ -70,8 +74,10 @@ class CsvDispatchTest {
 
   @BeforeEach void setup()throws Exception{setupCandidate(null);}
 
-  private void setupCandidate(ObjectNode classified)throws Exception{
-    byte[] bytes=vector==null?CsvWorkersPostgresTest.csvBytes():
+  private void setupCandidate(ObjectNode classified)throws Exception{setupCandidate(classified,null);}
+
+  private void setupCandidate(ObjectNode classified,byte[] generated)throws Exception{
+    byte[] bytes=generated!=null?generated:vector==null?CsvWorkersPostgresTest.csvBytes():
         str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     var c=classified!=null?classified:vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):
         CsvLocalKeyTest.candidate(vector.required("revision2"));
@@ -98,7 +104,8 @@ class CsvDispatchTest {
       @Override JsonNode mappingDocument(String path,LotCredentials credentials,String capability,String lotState){
         assertEquals(dir.resolve("csv"),credentials.directory());
         if(capability.endsWith(".ingestion-decision.read")){
-          decisions++;
+          decisions.incrementAndGet();
+          fresh.add(capability);
           if(capability.startsWith("ouf.onboarding"))notices.add(lotState==null?"":str(parse(lotState.getBytes()),"state")
               +parse(lotState.getBytes()).path("reason").asText());
           if(capability.equals(denied)){
@@ -106,6 +113,8 @@ class CsvDispatchTest {
             throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
           }
         }
+        calls.merge(path.split("[?]")[0],1,Integer::sum);
+        if(path.endsWith("/active"))beforeActive.run();
         var result=super.mappingDocument(path,credentials,capability,lotState);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
           return lifecycle.decision((ObjectNode)result);
@@ -195,7 +204,7 @@ class CsvDispatchTest {
   }
 
   private MappingInstallation replica(){
-    var i=new MappingInstallation(owners,execution,dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
+    var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
     i.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,"owner","other",cert,tenant),
@@ -501,7 +510,7 @@ class CsvDispatchTest {
 
     // Replacing a complete grant or just its publication must fail before
     // either owner is asked for an assent, even with both valid archives.
-    int before=decisions;
+    int before=decisions.get();
     var file=dir.resolve(h(scope).substring(7)+".json");
     ObjectNode changed=owners.grant.deepCopy();
     changed.set("publicationId",other.owners.grant.required("publicationId"));
@@ -509,7 +518,7 @@ class CsvDispatchTest {
       LotJournal.publish(file,canonical(invalid));
       assertThrows(IllegalArgumentException.class,()->installation.authority.run(a,LotRuntime.READ));
     }
-    assertEquals(before,decisions);
+    assertEquals(before,decisions.get());
   }
 
   private void swap(JsonNode lot,MappingPlan own,MappingPlan other){
@@ -517,10 +526,10 @@ class CsvDispatchTest {
     var changed=new ExecutionBundle(b.bundleId(),b.bundleVersion(),b.checksum(),b.sourceId(),
         b.acquisitionMode(),other.execution.bindingRef(),b.configuration());
     var mixed=new MappingPlan(own.bundle,MappingAuthority.archive(owners.evidence,owners.grant),changed);
-    int before=heads+decisions+downloads;
+    int before=heads+decisions.get()+downloads;
     for(var plan:List.of(mixed,other))
       assertThrows(IllegalArgumentException.class,()->installation.page(lot,plan,null,Runnable::run));
-    assertEquals(before,heads+decisions+downloads);
+    assertEquals(before,heads+decisions.get()+downloads);
     verifyNoInteractions(http);
   }
 
@@ -944,7 +953,7 @@ class CsvDispatchTest {
     }
     JsonNode head(){return promoted==null?base:promoted;}
 
-    ObjectNode decision(ObjectNode answer){
+    synchronized ObjectNode decision(ObjectNode answer){
       String owner=str(answer,"producer");
       if(renewal!=null){
         answer.put("effectiveAt",now.plusSeconds(90000).toString())
@@ -975,6 +984,8 @@ class CsvDispatchTest {
 
     @SuppressWarnings("unchecked")
     CompletableFuture<HttpResponse<byte[]>> receive(HttpRequest request){
+      assertEquals(2,fresh.size());
+      fresh.clear();
       String route=request.uri().getPath();
       String key=request.headers().firstValue("Idempotency-Key").orElseThrow();
       var doc=parse(requestBody(request));
@@ -1034,6 +1045,96 @@ class CsvDispatchTest {
       }
       return CompletableFuture.completedFuture(response);
     }
+  }
+
+  @ParameterizedTest @ValueSource(ints={24,240})
+  void callsPerRow(int rows,@TempDir Path root)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=root;
+    var input=new StringBuilder("sigla;lista;voce\n");
+    var hashes=arr();
+    var groups=arr();
+    for(int i=0;i<rows;i++){
+      String id="M"+i,list=i%2==0?"A":"B";
+      input.append(id).append(';').append(list).append(";X\n");
+      hashes.add(h(obj().put("sigla",id).put("lista",list).put("voce","X")));
+      groups.add("all");
+    }
+    byte[] bytes=input.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var c=CsvWorkersPostgresTest.candidate(bytes);
+    var model=c.withObject("/evidence/model");
+    var observed=model.withObject("/source/observed").put("fileHash",digest(bytes)).put("rowCount",rows);
+    observed.withObject("/columns/sigla").put("distinctCount",rows);
+    model.withObject("/result/binding").put("profileHash",h(model.required("source")));
+    var runtime=c.withObject("/publication/extractionProfile/runtime").put("contentHash",digest(bytes));
+    runtime.withObject("/execution").put("maxRows",rows+1);
+    for(var node:c.findParents("propertyIri"))
+      if("urn:ns:dcterms:identifier".equals(node.path("propertyIri").asText()))
+        ((ObjectNode)node).put("propertyIri","http://purl.org/dc/terms/identifier");
+    var asset=c.withObject("/asset").put("fileHash",digest(bytes));
+    asset.set("rowHashes",hashes);
+    asset.set("rowGroups",groups);
+    CsvColumnAccessTest.bind(c);
+    csv.setupCandidate(c,bytes);
+    csv.lifecycle=csv.new Lifecycle();
+    var worker=new MappingWorker(csv.installation,csv.execution,null,false,Clock.fixed(csv.now,ZoneOffset.UTC),16,30000);
+    for(int i=0;i<rows;i++){
+      worker.poll();
+      if(csv.lifecycle.state().has("finished"))break;
+    }
+    var state=csv.lifecycle.state();
+    assertEquals(rows,state.path("prefix").asInt(),state.path("jobs")::toString);
+    assertTrue(state.has("finished"));
+    assertEquals(2*rows+2,csv.lifecycle.effects.size());
+    System.out.println("rows="+rows+" calls="+csv.calls);
+    // Two activations, the initial verification, two outcomes. Each row
+    // adds exactly a RAW and a handoff, including their receipt rechecks.
+    assertEquals(6,csv.calls.size());
+    csv.calls.forEach((path,count)->{
+      if(path.endsWith("ingestion-decision"))assertEquals(2*rows+5,count,path);
+      else if(path.endsWith("/active"))assertEquals(rows+3,count);
+      else assertEquals(1,count,path);
+    });
+  }
+
+  @Test void restartBetweenRowsRevalidatesThePublicationAndDetectsDrift(){
+    lifecycle=new Lifecycle();
+    var first=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000);
+    first.poll(); // Verify, read, first RAW and recheck.
+    assertEquals(1,lifecycle.effects.size());
+    assertFalse(lifecycle.state().path("jobs").has("recheck"));
+    var freshCalls=decisions.get();
+    owners.mapping.put("configurationHash",h(obj()));
+    worker(1).poll();
+    assertTrue(decisions.get()>=freshCalls+2);
+    assertEquals(1,lifecycle.effects.size());
+    assertEquals("INVALID",lifecycle.state().at("/jobs/prepare/reason").asText());
+    assertEquals(2,calls.get("/api/internal/v1/onboarding/mapping-bundles/resolve"));
+  }
+
+  @Test void concurrentColdChecksShareOnlyImmutableInputs()throws Exception{
+    worker(0).poll();
+    var lot=owners.grant.required("lot");
+    var cold=replica();
+    calls.clear();
+    var first=new AtomicBoolean(true);
+    beforeActive=()->{
+      if(!first.getAndSet(false))return;
+      lastCheck.countDown();
+      try{assertTrue(resume.await(30,TimeUnit.SECONDS));}
+      catch(InterruptedException e){throw new AssertionError(e);}
+    };
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var pending=pool.submit(()->cold.verify(lot));
+      MappingPlan second;
+      try{
+        assertTrue(lastCheck.await(30,TimeUnit.SECONDS));
+        second=cold.verify(lot);
+      }finally{resume.countDown();}
+      assertEquals(second.bundle,pending.get().bundle);
+    }
+    assertEquals(6,calls.size());
+    calls.forEach((path,count)->assertEquals(path.endsWith("/resolve")?1:2,count,path));
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
@@ -1620,15 +1721,17 @@ class CsvDispatchTest {
     var lot=command().at("/request/lot");
     var id=LotJournal.partition(lot);
     assertEquals("STAGED",installation.journal.read(id).at("/jobs/read/receipt").textValue());
-    // prepare: write authorization, eight reads in verify, then WRITE and lake capability.
     if(delivering){
       for(int i=0;i<14 && !installation.journal.read(id).at("/jobs/onboarding").has("receipt");i++)first.poll();
       assertTrue(installation.journal.read(id).at("/jobs/onboarding").has("receipt"));
       first.poll(); // Recheck the grant after persisting the Onboarding receipt.
     }
-    checks.set(delivering?2:11);
+    // A replacement worker has no unused pair from staging or recheck.
+    var replacement=new MappingWorker(replica(),execution,null,false,
+        (Clock)ReflectionTestUtils.getField(first,"clock"));
+    checks.set(1);
     try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
-      var pending=pool.submit(first::poll);
+      var pending=pool.submit(replacement::poll);
       try{
         assertTrue(lastCheck.await(30,TimeUnit.SECONDS));
         assertEquals(0,sends.get());

@@ -51,7 +51,7 @@ final class LotLog {
     return State.MISSING_HEAD;
   }
 
-  <T> T change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
+  <T> LotJournal.Change<T> change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
     Path log=target.resolveSibling(target.getFileName()+".log");
     Cursor c=cache.remove(target);
     State state=inspect(target,log);
@@ -80,12 +80,13 @@ final class LotLog {
         }
       }
     }
+    String before=c.hash;
     var delta=new LotDelta(c.state);
     T result=detach(action.apply(delta.root()));
     var changes=delta.changes();
     if(!changes.isEmpty())append(target,log,id,c,changes);
     if(c.number>0)cache.put(target,c);
-    return result;
+    return new LotJournal.Change<>(before,c.hash,result);
   }
 
   @SuppressWarnings("unchecked")

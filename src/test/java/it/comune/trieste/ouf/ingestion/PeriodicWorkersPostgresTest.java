@@ -509,7 +509,7 @@ class PeriodicWorkersPostgresTest {
     assertEquals(peers.grant,a.installation.authority.run(lot,LotRuntime.READ));
     try(var pool=Executors.newSingleThreadExecutor()){
       var late=pool.submit(()->{
-        peers.late=Thread.currentThread();
+        peers.delayNextAuthorization.set(true);
         assertThrows(IllegalArgumentException.class,()->a.installation.authority.run(lot,LotRuntime.READ));
       });
       try {

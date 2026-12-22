@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
 import java.io.IOException;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.time.*;
 
 /** Read-only, atomically projected owner decisions. Local watermarks cannot grant authority. */
@@ -20,6 +22,7 @@ final class MappingAuthority {
   private final String tenant;
   private final MappingDecisions decisions;
   final MappingWithdrawals withdrawals;
+  MappingDecisions.Round begin(String head){return decisions.begin(head);}
   MappingAuthority(Path directory,LotJournal journal,Clock clock,String tenant,String ingestionReader,String udpReader,MappingDecisions.Reader reader){
     this(directory,journal,clock,tenant,ingestionReader,udpReader,reader,reader);
   }
@@ -39,13 +42,40 @@ final class MappingAuthority {
     // A projection not yet mounted or not readable says nothing about its content.
     catch(IOException unavailable){throw new LotRuntime.Transient(null);}
   }
+  // Owner projections are atomically replaced. The durable pin selects the
+  // content, the file stamp only invalidates a hit on removal or replacement.
+  private record Stamp(Object key,FileTime created,FileTime modified,long size){
+    static Stamp read(Path path){
+      try{
+        var a=Files.readAttributes(path,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+        if(!a.isRegularFile())throw new LotRuntime.Transient(null);
+        return new Stamp(a.fileKey(),a.creationTime(),a.lastModifiedTime(),a.size());
+      }catch(IOException unavailable){throw new LotRuntime.Transient(null);}
+    }
+  }
+  private record Projection(Stamp stamp,String hash,JsonNode document){}
+  private final Map<Path,Projection> projections=Collections.synchronizedMap(new LinkedHashMap<>(32,.75f,true){
+    protected boolean removeEldestEntry(Map.Entry<Path,Projection> entry){return size()>32;}
+  });
+  private JsonNode pinnedFile(Path path,String expected){
+    var stamp=Stamp.read(path);
+    var hit=projections.get(path);
+    if(hit!=null && expected.equals(hit.hash) && stamp.equals(hit.stamp))return hit.document.deepCopy();
+    var document=load(path);
+    if(!stamp.equals(Stamp.read(path)))throw new LotRuntime.Transient(null);
+    require(expected.equals(h(document)));
+    projections.put(path,new Projection(stamp,expected,document.deepCopy()));
+    return document;
+  }
   List<Path> commands() throws IOException{
     try(var files=Files.list(directory)){
       return files.filter(p->p.getFileName().toString().matches("[0-9a-f]{64}\\.activation")).sorted().toList();
     }
   }
   JsonNode command(Path path){
-    var command=load(path);
+    return command(path,load(path));
+  }
+  private static JsonNode command(Path path,JsonNode command){
     require(path.getFileName().toString().equals(h(command.required("lot")).substring(7)+".activation"));
     if(command.has("renewal"))exactFields(command,"lot","operation","renewal");
     else exactFields(command,"lot");
@@ -107,8 +137,7 @@ final class MappingAuthority {
       require(h(request).equals(str(pin,"request")) && h(lot).equals(str(state,"activeLot")));
       var archive=directory.resolve(h(lot).substring(7)+".grant");
       if(Files.notExists(archive))return Optional.empty();
-      var grant=load(archive);
-      require(h(grant).equals(str(pin,"grant")));
+      var grant=pinnedFile(archive,str(pin,"grant"));
       var pair=obj();
       pair.set("grant",grant);
       pair.putObject("command").set("lot",lot);
@@ -183,17 +212,18 @@ final class MappingAuthority {
         try{
           if(grant.has("fileProof")){
             var file=directory.resolve(PeriodicPreflight.name(scope));
-            require(preflight.hash().equals(str(state,"csvPreflight")) && h(load(file)).equals(preflight.hash()));
+            require(preflight.hash().equals(str(state,"csvPreflight")));
+            pinnedFile(file,preflight.hash());
           }
           if(Files.notExists(archive))LotJournal.publish(archive,canonical(grant));
-          require(h(load(archive)).equals(h(grant)));
+          pinnedFile(archive,h(grant));
           if(!Files.notExists(target)){
             String existing=h(load(target));
             require(existing.equals(h(grant)) || existing.equals(state.path("priorGrant").textValue()));
           }
           if(!Files.notExists(activation))require(h(load(activation)).equals(str(request,"commandHash")));
           LotJournal.publish(target,canonical(grant));
-          require(h(load(target)).equals(h(grant)));
+          pinnedFile(target,h(grant));
           if(Files.notExists(activation))LotJournal.publish(activation,canonical(pair.required("command")));
           require(h(command(activation)).equals(str(request,"commandHash")));
         }catch(IOException unavailable){throw new IllegalStateException("ING_PERIODIC_PROJECTION_UNAVAILABLE");}
@@ -210,19 +240,24 @@ final class MappingAuthority {
   JsonNode current(JsonNode scope){return current(scope,null);}
   private JsonNode current(JsonNode scope,JsonNode expectedLot){
     require(tenant.equals(str(scope,"tenant")));
-    var grant=load(directory.resolve(h(scope).substring(7)+".json"));
+    var path=directory.resolve(h(scope).substring(7)+".json");
+    var pin=expectedLot==null?null:journal.control(scope,s->
+        h(expectedLot).equals(s.path("activeLot").textValue())?str(s,"grantHash"):null);
+    var grant=pin==null?load(path):pinnedFile(path,pin);
     if(grant.has("dueAt") || grant.has("base")){
       if(grant.has("fileProof")){
-        var digest=h(load(directory.resolve(PeriodicPreflight.name(scope))));
         var lot=grant.required("lot");
         require(scope.equals(grant.required("scope")) && (expectedLot==null || expectedLot.equals(lot))
-            && journal.control(scope,s->digest.equals(str(s,"csvPreflight")) && h(lot).equals(str(s,"activeLot"))
-                && h(grant).equals(str(s,"grantHash"))
-                && grant.required("publicationId").equals(s.required("expectedPublicationId"))));
+            && journal.control(scope,s->{
+              pinnedFile(directory.resolve(PeriodicPreflight.name(scope)),str(s,"csvPreflight"));
+              return h(lot).equals(str(s,"activeLot")) && h(grant).equals(str(s,"grantHash"))
+                  && grant.required("publicationId").equals(s.required("expectedPublicationId"));
+            }));
       }
       String stem=h(grant.required("lot")).substring(7);
-      require(h(load(directory.resolve(stem+".grant"))).equals(h(grant))
-          && h(command(directory.resolve(stem+".activation"))).equals(str(grant,"commandHash")));
+      pinnedFile(directory.resolve(stem+".grant"),h(grant));
+      var activation=directory.resolve(stem+".activation");
+      command(activation,pinnedFile(activation,str(grant,"commandHash")));
     }
     return verified(scope,grant,null);
   }
@@ -340,9 +375,12 @@ final class MappingAuthority {
         && !uuid(g,"publicationId").equals(new UUID(0,0).toString())
         && str(g.required("attestationRefs"),"INGESTION_RUNTIME").equals("ingestion:"+str(g,"candidateHash").substring(7))
         && !str(g.required("attestationRefs"),"UDP").equals(str(g.required("attestationRefs"),"INGESTION_RUNTIME"))
-        && str(lot,"bundleHash").equals(str(g,"bundleHash"))
-        && has(g.required("capabilities"),TextNode.valueOf(capability)));
+        && str(lot,"bundleHash").equals(str(g,"bundleHash")));
+    capability(g,capability);
     return g;
+  }
+  static void capability(JsonNode grant,String capability){
+    require(has(grant.required("capabilities"),TextNode.valueOf(capability)));
   }
   // Only a live dual decision creates this proof. The deadline is deliberately
   // outside JSON: neither disk nor a replay can mint one or change effect keys.

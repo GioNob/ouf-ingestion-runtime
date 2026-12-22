@@ -183,8 +183,8 @@ final class MappingWorker implements LotRuntime.Owner {
       repeat(scope);
       return;
     }
-    try{
-      call(()->{admit(scope,admission);return null;});
+    try(var round=installation.authority.begin(null)){
+      call(()->{admit(scope,admission,round);return null;});
     }catch(RuntimeException failure){
       admission.failed(failure,()->installation.authority.admissionClosure(scope,clock.instant()));
       throw failure;
@@ -203,7 +203,7 @@ final class MappingWorker implements LotRuntime.Owner {
     }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
   }
 
-  private void admit(JsonNode scope,CsvAdmission fence){
+  private void admit(JsonNode scope,CsvAdmission fence,MappingDecisions.Round round){
     var csv=installation.csv(scope);
     fence.apply(Event.READ,arr().add(csv.proof().hash()).add(csv.partition()).add(csv.binding()));
     var authority=installation.authority;
@@ -268,6 +268,7 @@ final class MappingWorker implements LotRuntime.Owner {
       require(csv.equals(installation.csv(scope)));
       authority.commit(grant,()->runtime.activateCsv(csv,grant,check));
     });
+    round.consumed();
     completeCsv(csv,request,fence);
   }
 
@@ -284,6 +285,12 @@ final class MappingWorker implements LotRuntime.Owner {
     fence.commit(check->advanceCsv(request,Stage.ACTIVE,check));
     fence.apply(Event.ACTIVE,request);
     // Same conditional update on replay. COALESCE preserves the original activation.
+    var lot=request.required("lot");
+    var grant=installation.authority.run(lot,LotRuntime.READ);
+    installation.authority.installed(lot,grant);
+    // Revalidate the claim after the GETs. SQL may block or lose its reply:
+    // never hold the admission or withdrawal locks across the update.
+    fence.commit(check->installation.authority.commit(grant,check));
     installation.activated(csv);
     fence.apply(Event.CONFIRMED);
     fence.apply(Event.COMPLETE);
@@ -330,9 +337,13 @@ final class MappingWorker implements LotRuntime.Owner {
       if(!activated){
         var slot=readSlot(request);
         require(!slot.complete());
-        var grant=installation.install(slot);
+        JsonNode grant;
+        try(var round=installation.authority.begin(null)){
+          grant=installation.install(slot);
+        }
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
         fence.commit(check->installation.start(slot,grant,check));
+        require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
         // SQL may have returned after expiry. Fence publication separately, including the journal write.
         fence.commit(check->installation.authority.commit(grant,()->runtime.activatePeriodic(grant,check)));
         return;
@@ -373,8 +384,10 @@ final class MappingWorker implements LotRuntime.Owner {
     var key=arr().add("admission").add(lot.required("scope")).add(lot.required("sequenceNo"));
     if(request.has("renewal"))key.add(request.required("operation")).add(request.at("/renewal/expectedSession"));
     attempt(key,request,fence->{
-      installation.authority.confirmCommand(request);
-      action.run();
+      try(var round=installation.authority.begin(null)){
+        installation.authority.confirmCommand(request);
+        action.run();
+      }
     });
   }
 
@@ -438,6 +451,7 @@ final class MappingWorker implements LotRuntime.Owner {
       throw f;
     }
   }
+  @Override public MappingDecisions.Round begin(String head){return installation.authority.begin(head);}
   @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
     var lot=state.required("lot");
     require(installation.periodicScope(lot.required("scope"))==(assigned!=null));

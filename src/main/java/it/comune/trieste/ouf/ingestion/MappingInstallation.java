@@ -4,6 +4,8 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Function;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -18,6 +20,11 @@ import org.springframework.stereotype.Component;
 class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
+  // Share the fetch, never the caller's validation or its mutable MappingPlan.
+  private record Documents(JsonNode evidence,JsonNode publication,JsonNode mapping){}
+  private final Map<String,CompletableFuture<Documents>> documents=Collections.synchronizedMap(new LinkedHashMap<>(8,.75f,true){
+    protected boolean removeEldestEntry(Map.Entry<String,CompletableFuture<Documents>> entry){return size()>8;}
+  });
   private final ExecutionGatewayClient gateway;
   final LotJournal journal;
   final MappingAuthority authority;
@@ -354,22 +361,58 @@ class MappingInstallation implements MappingWorker.Installation {
     return envelope;
   }
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
-  private JsonNode get(String path){return publications.mappingDocument(path,credentials,LotRuntime.READ);}
-  private void beforeRead(JsonNode lot,JsonNode grant){
-    if(grant.has("base") && grant.has("fileProof")){
-      requireCsvGrant(csv(lot.required("scope")),grant);
-      require(grant.equals(authority.run(lot,LotRuntime.READ)));
+  private static String identity(JsonNode grant,String publicationId){
+    // CHECK attestations are outside evidenceHash. A new attestation period
+    // needs its own receipts even when the approved candidate is unchanged.
+    return h(arr().add(grant.required("scope")).add(publicationId).add(grant.required("candidateHash"))
+        .add(grant.required("evidenceHash")).add(grant.required("bundleHash")).add(grant.required("attestationExpiresAt")));
+  }
+  private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications/";
+  private <T> T verifiedDocuments(String key,JsonNode scope,LotCredentials selected,Function<Documents,T> verify){
+    // Discovery and execution can miss together. Fetch on the winning caller,
+    // outside the map lock. Both paths check all pins and live state themselves.
+    var pending=new CompletableFuture<Documents>();
+    var known=documents.putIfAbsent(key,pending);
+    if(known!=null){
+      Documents inputs;
+      try{inputs=known.get();}
+      catch(InterruptedException stopped){
+        Thread.currentThread().interrupt();
+        throw new LotRuntime.Transient(null);
+      }catch(ExecutionException failed){
+        if(failed.getCause() instanceof RuntimeException error)throw error;
+        throw new LotRuntime.Transient(null);
+      }
+      return verify.apply(inputs);
+    }
+    try{
+      var inputs=fetch(scope,selected);
+      pending.complete(inputs);
+      return verify.apply(inputs);
+    }catch(RuntimeException | Error failure){
+      documents.remove(key,pending);
+      pending.completeExceptionally(failure);
+      throw failure;
     }
   }
+  private Documents fetch(JsonNode scope,LotCredentials selected){
+    String ref=escape(str(scope,"bundleRef"));
+    var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
+        selected,MappingAuthority.EVIDENCE);
+    var publication=runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected);
+    var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
+        selected,LotRuntime.READ);
+    return new Documents(doc.deepCopy(),publication.deepCopy(),mapping.deepCopy());
+  }
   private MappingPlan resolve(JsonNode lot){
-    PeriodicPreflight periodic=null;
+    PeriodicPreflight periodic;
     if(periodicScope(lot.required("scope"))){
       require(periodicEnabled && periodicProfile.assigned(lot.required("scope")));
       var current=slot(PeriodicAssent.id(lot,"ingestionRunId"));
       require(lot.equals(current.lot()));
       periodic=current.preflight();
       checkPeriodicAuthority(periodic);
-    }
+    }else periodic=null;
     var grant=authority.run(lot,MappingAuthority.EVIDENCE);
     require(grant.has("dueAt")==(periodic!=null));
     var scope=lot.required("scope");
@@ -379,22 +422,21 @@ class MappingInstallation implements MappingWorker.Installation {
       if(dynamic)requireCsvGrant(csv(scope),grant);
     }
     var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
-    String ref=escape(str(scope,"bundleRef"));
-    var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
-        selected,MappingAuthority.EVIDENCE);
+    MappingAuthority.capability(grant,LotRuntime.READ);
+    String key=identity(grant,str(grant,"publicationId"));
+    return verifiedDocuments(key,scope,selected,inputs->resolve(lot,grant,periodic,selected,inputs));
+  }
+  private MappingPlan resolve(JsonNode lot,JsonNode grant,PeriodicPreflight periodic,LotCredentials selected,Documents inputs){
+    var scope=lot.required("scope");
+    var doc=inputs.evidence;
     var archive=MappingAuthority.archive(doc,grant);
-    String base="/api/onboarding/v1/runtime/publications/";
-    beforeRead(lot,grant);
-    var active=publications.mappingPublication(runtimeEnvelope(base+escape(str(scope,"sourceId"))+"/active",selected));
-    beforeRead(lot,grant);
-    var publication=runtimeEnvelope(base+"resolve?bundleRef="+ref,selected);
+    var active=publications.mappingPublication(runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected));
+    var publication=inputs.publication;
     var published=publications.mappingPublication(publication);
     require(active.enabled() && active.equals(published)
         && published.publicationId().toString().equals(str(publication,"publicationId"))
         && !UNPUBLISHED.equals(published.publicationId()));
-    beforeRead(lot,grant);
-    var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
-        selected,LotRuntime.READ);
+    var mapping=inputs.mapping;
     var candidate=obj();
     candidate.set("publication",publication.required("bundle"));
     candidate.set("mapping",mapping);
@@ -409,11 +451,10 @@ class MappingInstallation implements MappingWorker.Installation {
           && fetchScope.equals(str(grant,"sourceCapability")) && "ENABLED".equals(str(publication,"sourceStatus")));
       require(!Instant.parse(str(grant,"expiresAt")).isAfter(authority.verifyPeriodicAttestations(doc,periodic)));
     }
-    beforeRead(lot,grant);
     var verified=check(published,mapping,archive,periodic);
     if(periodic!=null)grant.required("listChanges").fieldNames().forEachRemaining(k->require(verified.fields.containsKey(k)));
-    require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
-    require(grant.equals(authority.run(lot,str(grant,"lakeCapability"))));
+    MappingAuthority.capability(grant,str(grant,"sourceCapability"));
+    MappingAuthority.capability(grant,str(grant,"lakeCapability"));
     require(grant.path("listChanges").isObject());
     if(verified.csv){
       fileProof(verified,grant);
@@ -430,7 +471,7 @@ class MappingInstallation implements MappingWorker.Installation {
             && str(grant.required("base"),"visibleHash").equals(str(lot,"baseVisibleHash")));
       }
     }
-    require(grant.equals(authority.run(lot,LotRuntime.READ)));
+    if(grant.has("base") && grant.has("fileProof"))requireCsvGrant(csv(scope),grant);
     authority.verify(doc,grant,published.publicationId());
     return verified;
   }
@@ -445,17 +486,19 @@ class MappingInstallation implements MappingWorker.Installation {
     require(verifyDiscovery(discovery) && periodicProfile.matches(discovery,proof.scope()));
     checkPeriodicAuthority(proof);
     var scope=proof.scope();
-    String ref=escape(str(scope,"bundleRef"));
-    String base="/api/onboarding/v1/runtime/publications/";
-    var active=runtimeEnvelope(base+escape(discovery.sourceId())+"/active");
-    var historical=runtimeEnvelope(base+"resolve?bundleRef="+ref);
+    String key=identity(proof.body(),discovery.publicationId().toString());
+    var active=runtimeEnvelope(PUBLICATIONS+escape(discovery.sourceId())+"/active");
+    return verifiedDocuments(key,scope,credentials,inputs->verifyPeriodic(discovery,proof,active,inputs));
+  }
+  private Instant verifyPeriodic(PublishedActivation discovery,PeriodicPreflight proof,JsonNode active,Documents inputs){
+    var scope=proof.scope();
+    var historical=inputs.publication;
     require("ENABLED".equals(str(active,"sourceStatus")) && discovery.timeZeroReceipt()!=null
         && discovery.equals(publications.mappingPublication(active))
         && discovery.equals(publications.mappingPublication(historical)));
-    var doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
-        credentials,MappingAuthority.EVIDENCE);
+    var doc=inputs.evidence;
     var archive=MappingAuthority.archive(doc,proof.body());
-    var mapping=get("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref);
+    var mapping=inputs.mapping;
     var candidate=obj();
     candidate.set("publication",historical.required("bundle"));
     candidate.set("mapping",mapping);
@@ -465,6 +508,7 @@ class MappingInstallation implements MappingWorker.Installation {
     authority.withdrawals.binding(scope,doc);
     var validity=authority.verifyPeriodicAttestations(doc,proof);
     checkPeriodicAuthority(proof);
+    publications.verifiedRevision(mapping);
     return validity;
   }
 
@@ -580,7 +624,7 @@ class MappingInstallation implements MappingWorker.Installation {
     // Only the read phase expects the predecessor. Checkpoint reconciliation expects the promoted lot.
     if(grant.has("dueAt"))require(h(head(lot)).equals(h(grant.required("base"))));
     else if(grant.has("base"))require(grant.required("base").equals(csvHead(csv(lot.required("scope")))));
-    require(grant.equals(authority.run(lot,str(grant,"sourceCapability"))));
+    MappingAuthority.capability(grant,str(grant,"sourceCapability"));
     if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,executionCredentials(grant,dispatch));
   }
@@ -596,7 +640,7 @@ class MappingInstallation implements MappingWorker.Installation {
             && ordinal==Math.addExact(LotFeed.position(pos.required("firstOrdinal")),LotFeed.position(row.required("offset"))));
       }
       String scope=str(grant,"lakeCapability");
-      require(grant.equals(authority.run(lot,scope)));
+      MappingAuthority.capability(grant,scope);
       if(grant.has("dueAt"))periodicGrant(lot,grant,false);
       return gateway.lotRaw(lot,type,object,bytes,key,executionCredentials(grant,dispatch),scope);
     });

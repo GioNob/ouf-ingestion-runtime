@@ -39,7 +39,7 @@ final class LotJournal {
   }
   ObjectNode read(String id){
     require(id.matches("[0-9a-f]{64}"));
-    return change(id,false,state->state);
+    return change(id,false,state->state).value();
   }
   ObjectNode evidence(JsonNode lot){
     var current=read(partition(lot));
@@ -62,10 +62,15 @@ final class LotJournal {
     }catch(IOException e){throw unavailable();}
   }
   <T> T update(String id,Function<ObjectNode,T> action){
+    return transition(id,action).value();
+  }
+  // Both digests are observed under the same partition lock, including on replay.
+  record Change<T>(String before,String after,T value){}
+  <T> Change<T> transition(String id,Function<ObjectNode,T> action){
     return change(id,false,action);
   }
   <T> T control(JsonNode scope,Function<ObjectNode,T> action){
-    return change(h(scope).substring(7),true,action);
+    return change(h(scope).substring(7),true,action).value();
   }
   // The deduplication index and the veto are one atomic replacement. A crash before the rename leaves
   // a write that nobody was told about. Complete, it is the next state: finish it, the sender repeats
@@ -79,7 +84,7 @@ final class LotJournal {
         s.put("indexed",true);
       }
       return action.apply(s);
-    });
+    }).value();
   }
   private void recover(String id,ObjectNode committed){
     var target=directory.resolve(id+".control");
@@ -125,7 +130,7 @@ final class LotJournal {
       }
     }catch(IOException failure){throw unavailable();}
   }
-  private <T> T change(String id,boolean control,Function<ObjectNode,T> action){
+  private <T> Change<T> change(String id,boolean control,Function<ObjectNode,T> action){
     require(id.matches("[0-9a-f]{64}"));
     var target=directory.resolve(id+(control?".control":".lot"));
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
@@ -137,7 +142,7 @@ final class LotJournal {
       String before=h(state);
       T result=action.apply(state);
       if(!before.equals(h(state)))write(target,state);
-      return result;
+      return new Change<>(null,null,result);
     }catch(OverlappingFileLockException busy){throw new LotRuntime.Transient(null);}
     catch(IOException e){throw unavailable();}
   }
