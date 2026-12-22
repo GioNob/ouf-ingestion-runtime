@@ -138,9 +138,12 @@ final class CsvLocalKey {
   // Replay the deterministic part of acquisition and preparation. Only the original
   // row, the page position and the durable receipts are inputs from the journal.
   static void verifyJournal(JsonNode state,JsonNode binding,JsonNode grant,JsonNode candidate){
+    verifyJournal(state,binding,grant,candidate,null);
+  }
+  static void verifyJournal(JsonNode state,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache){
     var lot=state.required("lot");
     var bundle=state.required("bundle");
-    var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true);
+    var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true,cache);
     MappingInstallation.checkNative(candidate.required("publication"),plan);
     var changes=MappingInput.listChanges(grant);
     var asset=candidate.required("asset");

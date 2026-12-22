@@ -160,7 +160,9 @@ final class MappingWorker implements LotRuntime.Owner {
             throw unsaved;
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
-          else if(state.has("csvGrantHash") && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state")))
+          // A definitive failure yields. Send its due notice after the partition lock is released.
+          if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
+              result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
             repeat(state.at("/lot/scope"));
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
         }
@@ -447,7 +449,7 @@ final class MappingWorker implements LotRuntime.Owner {
         var request=journal.control(CsvPublication.commandKey(scope),s->s.required("request"));
         require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());
         var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
-        var grant=csv.validate(request,pair,clock.instant());
+        var grant=installation.authority.resume(csv,request,pair,clock.instant());
         require(h(grant).equals(str(state,"csvGrantHash")));
         installation.authority.installed(lot,grant);
         boolean local=csv.binding().has("localKeyLabels");
@@ -460,7 +462,7 @@ final class MappingWorker implements LotRuntime.Owner {
         if(state.has("bundle")){
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
           if(local)CsvLocalKey.verifyJournal(state,csv.binding(),grant,
-              installation.authority.checkedLocalCsv(grant,state.required("bundle")));
+              installation.authority.checkedLocalCsv(grant,state.required("bundle")),installation.codelists);
         }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }
@@ -581,6 +583,12 @@ final class MappingWorker implements LotRuntime.Owner {
     leases.remove(key);
   }
   @Override public JsonNode conclusions(JsonNode lot,String id){
+    if(!id.startsWith("api:")){
+      var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+      installation.authority.installed(lot,grant);
+      var credentials=installation.executionCredentials(grant,submit->submit.run());
+      return call(()->gateway.lotConclusions(id,credentials));
+    }
     return call(()->gateway.lotConclusions(id,installation.credentials));
   }
 }

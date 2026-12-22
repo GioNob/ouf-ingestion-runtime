@@ -78,9 +78,7 @@ final class MappingInput {
         || result.schemaVersion()!=null && !result.schemaVersion().equals(profile.version())
         || result.epoch()!=null && !result.epoch().equals(profile.epoch()))
       return new LotRuntime.Page(List.of(new LotRuntime.Input(new byte[0],"",false,Map.of())),null,true,position);
-    String next=page.required("next").isNull()?null:str(page,"next");
-    require(page.path("hasMore").isBoolean() && page.path("hasMore").booleanValue()==(next!=null)
-        && page.path("snapshotComplete").isBoolean() && page.path("snapshotComplete").booleanValue()==(next==null));
+    String next=nextSnapshot(page);
     var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
         .put("revisionFromTime",profile.revisionFromTime());
     snapshot.set("generation",grant.required("snapshotGeneration"));
@@ -102,5 +100,11 @@ final class MappingInput {
     }
     require(records.size()==page.path("items").size());
     return new LotRuntime.Page(records,next,next==null,position);
+  }
+  static String nextSnapshot(JsonNode page){
+    String next=page.required("next").isNull()?null:str(page,"next");
+    require(page.path("hasMore").isBoolean() && page.path("hasMore").booleanValue()==(next!=null)
+        && page.path("snapshotComplete").isBoolean() && page.path("snapshotComplete").booleanValue()==(next==null));
+    return next;
   }
 }

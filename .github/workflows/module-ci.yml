@@ -104,6 +104,10 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+      - name: Codelist recovery and main cursor compatibility on PostgreSQL
+        env:
+          OUF_LOT_RETURN_FIXTURE: synthetic
+        run: mvn -B -ntp -Dtest=CodelistPostgresTest test
       - name: Validate OpenAPI release contract
         run: |
           bash scripts/install-authorization-sdk.sh

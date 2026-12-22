@@ -19,6 +19,40 @@ class CsvIngressPostgresTest {
 
   @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
 
+  @Test void technicalCheckIsFencedAndKeepsActivatedBinding()throws Exception{
+    var candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());
+    var now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
+    var body=without(MappingExchange.grant(candidate,now.plusSeconds(3600).toString()),"events")
+        .put("gatewayCertificateSha256",h(candidate));
+    var scope=body.withObject("/scope").put("sourceId","csv-"+UUID.randomUUID());
+    var first=PeriodicPreflight.of(body);
+    var binding=obj().put("stagingHash",h(scope));
+    var active=new CsvPublication(first,"part-0",binding);
+    long until=System.currentTimeMillis()+25000;
+    assertTrue(reservations.receive(first,"part-0",until));
+    reservations.checked(active,until);
+    reservations.activated(active);
+    db.sql("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp() where preflight_name=:name")
+        .param("name",PeriodicPreflight.name(scope)).update();
+    assertFalse(reservations.confirmed(scope));
+    String expiry=now.plusSeconds(7200).toString();
+    var renewed=body.deepCopy().put("expiresAt",expiry).put("attestationExpiresAt",expiry);
+    var next=PeriodicPreflight.of(renewed);
+    assertTrue(reservations.receive(next,"part-0",until));
+    assertTrue(reservations.confirmed(scope));
+    assertFalse(reservations.receive(first,"part-0",until));
+    assertEquals(next,reservations.read(scope,false));
+    assertThrows(LotRuntime.Transient.class,()->reservations.read(scope,true));
+    assertThrows(IllegalArgumentException.class,()->reservations.checked(active,until));
+    reservations.checked(new CsvPublication(next,"part-0",binding),until);
+    assertTrue(reservations.receive(next,"part-0",until));
+    assertEquals(next,reservations.read(scope,true));
+    assertEquals(active,reservations.csv(scope,"part-0"));
+    var altered=PeriodicPreflight.of(renewed.deepCopy().put("candidateHash",h(binding)));
+    assertFalse(reservations.receive(altered,"part-0",until));
+    assertFalse(reservations.confirmed(scope));
+  }
+
   @Test void previousReservationRequiresReconfirmationAndVetoSurvivesExpiry(@TempDir Path dir)throws Exception{
     var peers=new PeriodicPeers(dir);
     var candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());

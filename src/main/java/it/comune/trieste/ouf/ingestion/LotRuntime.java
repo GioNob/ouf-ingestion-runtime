@@ -109,7 +109,8 @@ final class LotRuntime {
       if(csv!=null)s.put("csvGrantHash",h(grant));
       if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
           .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
-      s.putObject("jobs").putObject("verify");
+      var verify=s.putObject("jobs").putObject("verify");
+      if(grant!=null && grant.has("extensions"))verify.put("codelistV1",true);
       s.putArray("rows");
       s.putArray("handoffs");
       s.put("prefix",0).put("after",0);
@@ -122,6 +123,10 @@ final class LotRuntime {
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
       s.remove("denial");
+      if(s.has("csvGrantHash") && !s.path("finished").asBoolean()){
+        hold(s,"REVOKED",now());
+        owner.report(s);
+      }
       return null;
     });
   }
@@ -164,7 +169,7 @@ final class LotRuntime {
   private Claim claim(ObjectNode s){
     if(s.isEmpty() || s.path("finished").asBoolean())return null;
     reopen(s);
-    if(s.has("revoked") || s.has("reconciliationRequired"))return null;
+    if(s.has("revoked") || s.has("hold") || s.has("reconciliationRequired"))return null;
     // Check the actual lot under its partition lock, even if polling observed its predecessor.
     if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
@@ -185,6 +190,7 @@ final class LotRuntime {
       var job=(ObjectNode)jobs.get(name);
       if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
       String token=UUID.randomUUID().toString();
+      if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
       if(LotRetry.claim(job,token,now,LEASE))
         LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
             .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
@@ -306,6 +312,12 @@ final class LotRuntime {
       boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
       if(paused){
         pause(c,job,failure,verdict,at);
+        // A rejected execution handoff closes only its row. Journal and authority failures still fence the lot.
+        var cause=failure instanceof Transient ? failure.getCause() : failure;
+        boolean rejectedRow=!invalidJournal && c.name.startsWith("item-") && verdict.reason()==LotFailure.Reason.INVALID
+            && cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_");
+        if(s.has("csvGrantHash") && verdict.definitive() && !rejectedRow)
+          hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
@@ -319,6 +331,13 @@ final class LotRuntime {
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
     });
+  }
+  private static void hold(ObjectNode state,String reason,long at){
+    if(state.has("hold"))return;
+    state.putObject("hold").put("state","HELD").put("reason",reason).put("since",at)
+        .put("alert","Richiesta nuova conferma in THS");
+    LOG.atWarn().addKeyValue("event","CSV_HELD").addKeyValue("reason",reason)
+        .log("Lotto CSV sospeso. Richiesta nuova conferma in THS");
   }
   private static boolean waited(Claim c){
     return c.snapshot.path("jobs").path(c.name).has("reason");
@@ -391,6 +410,7 @@ final class LotRuntime {
           if(s.path("periodic").booleanValue())
             require(!plan.csv && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
           return (state,job)->{
+            if(plan.controlled)state.put("journalVersion",2);
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);
@@ -486,7 +506,12 @@ final class LotRuntime {
         }
         JsonNode ack;
         try{
-          ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
+          var prior=s.path("journalVersion").asInt()==2 && (item.path("attempts").asLong()>1 || item.has("cumulative"))
+              ?priorReceipt(lot,message):null;
+          if(prior==null){
+            if(s.path("journalVersion").asInt()==2)owner.authorize(lot,WRITE);
+            ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
+          }else ack=prior;
         }catch(Announced pending){
           require(s.has("csvGrantHash") && fileHash!=null);
           return (Announcement)(state,job)->{
@@ -513,7 +538,23 @@ final class LotRuntime {
       }
     }
   }
-  // An unreadable receipt leaves the outcome unknown. The same key is sent again, never a new effect.
+  // A transient or unrecognized reply is never proof of absence.
+  private JsonNode priorReceipt(JsonNode lot,JsonNode message){
+    var payload=message.required("payload");
+    var identity=payload.required("sourceIdentity");
+    String id=str(payload,"handoffId");
+    JsonNode status;
+    try{status=owner.conclusions(lot,id);}
+    catch(RuntimePorts.UdpOutcomePort.UnknownHandoff absent){return null;}
+    acknowledged(status!=null && status.hasNonNull("receipt_ref") && status.hasNonNull("content_hash"));
+    require(id.equals(str(status,"handoff_id")) && str(lot,"ingestionRunId").equals(str(status,"ingestion_run_id"))
+        && str(identity,"sourceId").equals(str(status,"source_id"))
+        && str(identity,"typeCode").equals(str(status,"type_code"))
+        && str(identity,"sourceObjectId").equals(str(status,"source_object_id"))
+        && str(payload,"ingestionId").equals(str(status,"ingestion_id"))
+        && str(payload,"contentHash").equals(str(status,"content_hash")));
+    return obj().put("durable",true).put("duplicate",true).put("receiptRef",str(status,"receipt_ref"));
+  }
   private static void acknowledged(boolean valid){
     if(!valid)throw new RuntimePorts.GatewayFailure("ING_LOT_RECEIPT_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
   }
@@ -554,7 +595,7 @@ final class LotRuntime {
     int number=s.path("pages").size();
     for(var input:page.records){
       var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
-          ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"))
+          ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"),page.position.path("acquiredAt").textValue())
           :LotCells.blocked("INCOMPATIBLE_DRIFT");
       rows.add(stageRow(lot,row,number,start,rows.size()));
       if(row.has("block"))break;

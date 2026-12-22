@@ -37,6 +37,11 @@ final class LotRetry {
     long start=job.path("start").asLong(now);
     boolean spent=attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS)
         || now-start>=job.path("seconds").asInt(RetryPolicy.SECONDS);
+    if(spent && job.path("codelistV1").asBoolean()){
+      boolean first=!job.has("alert");
+      job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
+      return first;
+    }
     if(spent){
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
       int closed=Math.max(0,attempts-1);
@@ -70,8 +75,16 @@ final class LotRetry {
   static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
+    if(job.path("codelistV1").asBoolean()){
+      if(job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
+          || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS)){
+        job.put("alert",EXHAUSTED);
+        delay=Math.max(MAX_WAIT,delay);
+      }
+      if(after!=null)delay=Math.max(delay,Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after)));
+    }
     job.put("reason",reason.name()).put("due",now+delay);
-    if(after!=null)job.put("notBefore",now+seconds(after));
+    if(after!=null)job.put("notBefore",now+Math.min(Long.MAX_VALUE-now,job.path("codelistV1").asBoolean()?RetryPolicy.seconds(after):seconds(after)));
   }
 
   static long delay(int streak,Duration after){

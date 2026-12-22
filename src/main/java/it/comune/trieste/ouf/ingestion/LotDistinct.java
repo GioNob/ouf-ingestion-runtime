@@ -20,7 +20,8 @@ final class LotDistinct {
     JsonNode list=null,review=null;
     for(var leaf:state.at("/bundle/include"))if(field.equals(str(leaf,"field")))list=leaf.required("codelist");
     for(var entry:outcome.required("reviews"))if(field.equals(str(entry,"field")))review=entry;
-    require(review!=null && list!=null && str(list,"criterion").equals(str(request,"criterion"))
+    // A v1 original is available only through the provenance-authorized recovery channel.
+    require(review!=null && list!=null && !list.has("rule") && str(list,"criterion").equals(str(request,"criterion"))
         && str(list,"period").equals(str(request,"period"))
         && str(review,"originalRef").equals(str(state.required("references"),"original"))
         && str(review,"distinctRef").equals(str(state.required("references"),"distinct"))

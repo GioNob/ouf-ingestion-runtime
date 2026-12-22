@@ -275,6 +275,9 @@ final class VerticalSourceAdapter implements AdapterSpi {
       revision=r.longValue();
     }
     var properties=item.path("properties");
+    if("UPSERT".equals(op) && CodelistIndexCache.vertical(b)
+        && b.configuration().get("expectedFieldNames") instanceof List<?> projected
+        && projected.stream().anyMatch(name->!properties.has((String)name)))throw new LotRuntime.Transient(null);
     if("UPSERT".equals(op))validateProperties(properties,schema,ordinal);
     if("UPSERT".equals(op) && b.configuration().get("expectedFieldNames") instanceof List<?> expected
         && expected.stream().anyMatch(field->!properties.has((String)field)))throw badPage();

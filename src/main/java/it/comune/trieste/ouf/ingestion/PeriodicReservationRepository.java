@@ -38,7 +38,9 @@ class PeriodicReservationRepository {
     }else require(!csvSource(tenant,source));
     String name = PeriodicPreflight.name(scope);
     var current = db.sql("""
-        select preflight_name,preflight_hash,conflict_hash,to_jsonb(r)->>'csv_partition' as csv_partition,
+        select preflight_name,preflight_hash,preflight_json::text as body,conflict_hash,
+               to_jsonb(r)->>'csv_partition' as csv_partition,
+               to_jsonb(r)->>'csv_renewal_hash' as renewal_hash,
                expires_at>clock_timestamp() as fresh
         from ouf_ingestion.periodic_reservation r
         where tenant_id=:t and source_id=:s and checksum=:h for update
@@ -49,6 +51,32 @@ class PeriodicReservationRepository {
       require(java.util.Objects.equals(partition,row.get("csv_partition")));
       if (row.get("conflict_hash") != null) return false;
       if (!name.equals(row.get("preflight_name")) || row.get("preflight_hash") != null) {
+        if(partition!=null && name.equals(row.get("preflight_name")) && row.get("body")!=null
+            && (row.get("renewal_hash")!=null || !preflight.hash().equals(row.get("preflight_hash")))){
+          var original=PeriodicPreflight.of(parse(((String)row.get("body")).getBytes(StandardCharsets.UTF_8)));
+          require(original.hash().equals(row.get("preflight_hash")));
+          if(original.sameMandate(preflight)){
+            // Before the first CHECK there is no frozen binding. Afterwards the
+            // command, the activation and all receipts still refer to the first hash.
+            return db.sql("""
+                update ouf_ingestion.periodic_reservation set
+                  preflight_json=case when checked_at is null then cast(:body as jsonb) else preflight_json end,
+                  preflight_hash=case when checked_at is null then :hash else preflight_hash end,
+                  csv_owner_hash=case when checked_at is null then :hash else preflight_hash end,
+                  expires_at=case when checked_at is null then :expiry else expires_at end,
+                  csv_renewal=case when checked_at is not null then cast(:body as jsonb) end,
+                  csv_renewal_hash=case when checked_at is not null then :hash end,
+                  csv_renewal_until=case when checked_at is not null then :expiry end,
+                  csv_renewal_checked_at=case when csv_renewal_hash=:hash then csv_renewal_checked_at end
+                where preflight_name=:name and verification_block_code is null
+                  and (checked_at is null or csv_owner_hash=preflight_hash)
+                  and (:expiry>coalesce(csv_renewal_until,expires_at) or csv_renewal_hash=:hash)
+                  and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
+                  and clock_timestamp()<to_timestamp(:until/1000.0)
+                """).param("name",name).param("hash",preflight.hash()).param("body",preflight.body().toString())
+                .param("expiry",preflight.expiresAt().atOffset(ZoneOffset.UTC)).param("until",validUntil).update()==1;
+          }
+        }
         if (preflight.hash().equals(row.get("preflight_hash"))) {
           require(Boolean.TRUE.equals(row.get("fresh")));
           if(partition!=null)require(db.sql("""
@@ -120,9 +148,13 @@ class PeriodicReservationRepository {
 
   PeriodicPreflight read(JsonNode scope, boolean checked) {
     return db.sql("""
-        select preflight_json::text,preflight_hash from ouf_ingestion.periodic_reservation
-        where preflight_name=:name and conflict_hash is null and expires_at>clock_timestamp()
-          and (not :checked or checked_at is not null)
+        select coalesce(to_jsonb(r)->>'csv_renewal',preflight_json::text),
+               coalesce(to_jsonb(r)->>'csv_renewal_hash',preflight_hash)
+        from ouf_ingestion.periodic_reservation r
+        where preflight_name=:name and conflict_hash is null
+          and coalesce(cast(to_jsonb(r)->>'csv_renewal_until' as timestamptz),expires_at)>clock_timestamp()
+          and (not :checked or checked_at is not null and
+            (to_jsonb(r)->>'csv_renewal_hash' is null or to_jsonb(r)->>'csv_renewal_checked_at' is not null))
         """).param("name", PeriodicPreflight.name(scope)).param("checked", checked)
         .query((rs,n)->{
           var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
@@ -152,7 +184,8 @@ class PeriodicReservationRepository {
     return db.sql("""
         select exists(select 1 from ouf_ingestion.periodic_reservation
           where preflight_name=:name and csv_partition is not null and csv_owner_hash=preflight_hash
-          and conflict_hash is null and verification_block_code is null and expires_at>clock_timestamp())
+          and conflict_hash is null and verification_block_code is null
+          and coalesce(csv_renewal_until,expires_at)>clock_timestamp())
         """).param("name",PeriodicPreflight.name(scope)).query(Boolean.class).single();
   }
 
@@ -199,9 +232,11 @@ class PeriodicReservationRepository {
   void checked(CsvPublication csv,long validUntil){
     require(db.sql("""
         update ouf_ingestion.periodic_reservation
-        set checked_at=coalesce(checked_at,clock_timestamp()),csv_binding=cast(:binding as jsonb)
-        where preflight_name=:name and preflight_hash=:hash and csv_partition=:partition
-          and conflict_hash is null and expires_at>clock_timestamp() and verification_block_code is null
+        set checked_at=coalesce(checked_at,clock_timestamp()),csv_binding=cast(:binding as jsonb),
+            csv_renewal_checked_at=case when csv_renewal_hash=:hash
+              then coalesce(csv_renewal_checked_at,clock_timestamp()) end
+        where preflight_name=:name and coalesce(csv_renewal_hash,preflight_hash)=:hash and csv_partition=:partition
+          and conflict_hash is null and coalesce(csv_renewal_until,expires_at)>clock_timestamp() and verification_block_code is null
           and csv_owner_hash=preflight_hash and clock_timestamp()<to_timestamp(:until/1000.0)
           and (csv_binding is null or csv_binding=cast(:binding as jsonb))
         """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
@@ -223,7 +258,8 @@ class PeriodicReservationRepository {
         select preflight_json::text,preflight_hash,csv_binding::text from ouf_ingestion.periodic_reservation
         where preflight_name=:name and csv_partition=:partition and csv_binding is not null and csv_owner_hash=preflight_hash
           and csv_binding->>'stagingHash' is not null
-          and conflict_hash is null and verification_block_code is null and expires_at>clock_timestamp()
+          and conflict_hash is null and verification_block_code is null
+          and (expires_at>clock_timestamp() or csv_activated_at is not null)
         """).param("name",PeriodicPreflight.name(scope)).param("partition",partition).query((rs,n)->{
           var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)));
           require(scope.equals(proof.scope()) && proof.hash().equals(rs.getString(2)));

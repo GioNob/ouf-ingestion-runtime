@@ -39,6 +39,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
   boolean csvLocalKeyEnabled;
+  @Autowired(required=false) CodelistIndexCache codelists;
 
   @Autowired
   void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,
@@ -68,7 +69,12 @@ class MappingInstallation implements MappingWorker.Installation {
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
     require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
-    checkPeriodicAuthority(csv.proof());
+    if(authority.expired(csv.proof().expiresAt()) && CsvAdmission.completed(journal,
+        journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot")))){
+      MappingAuthority.service(scope,csv.proof().body(),periodicIdentity.tenant,periodicIdentity.onboarding,
+          Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
+      require(journal.control(scope,s->!s.has("revoked") && csv.proof().hash().equals(str(s,"csvPreflight"))));
+    }else checkPeriodicAuthority(csv.proof());
     return csv;
   }
 
@@ -301,6 +307,7 @@ class MappingInstallation implements MappingWorker.Installation {
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
+    if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
@@ -318,7 +325,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=authority.attest(candidate,grant);
+    var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null)reservations.checked(periodic);
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
@@ -464,7 +471,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
       PeriodicPreflight periodic){
     var bundle=PublishedExecutionMapper.map(activation.execution());
-    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled);
+    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled,codelists);
     var scope=archive.scope();
     var nativeBundle=activation.execution();
     boolean dynamic=periodic==null && csvScope(scope);
@@ -497,6 +504,7 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   static void checkNative(JsonNode b,MappingPlan plan){
     if(plan.localKey)CsvLocalKey.publication(b,plan);
+    if(plan.controlled)require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));
     var mapping=plan.bundle;
     String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");
     String policy=str(mapping,"authorityPolicyRef");
@@ -547,7 +555,7 @@ class MappingInstallation implements MappingWorker.Installation {
       return s.required("request");
     });
     var pair=authority.pinned(request).orElseThrow(LotJson::invalid);
-    var grant=csv.validate(request,pair,Instant.now());
+    var grant=authority.resume(csv,request,pair,Instant.now());
     var b=plan.execution;
     var published=JSON.<JsonNode>valueToTree(b.configuration().get("publishedBundle"));
     var runtime=published.at("/extractionProfile/runtime");

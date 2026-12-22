@@ -37,7 +37,8 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   }
 
   static PeriodicPreflight of(JsonNode body) {
-    require(body.isObject() && body.size() == 14);
+    require(body.isObject() && (body.has("extensions")
+        ?body.size()==15 && body.path("extensions").equals(arr().add(CodelistResolver.PROFILE)):body.size()==14));
     var scope = body.required("scope");
     require(scope.isObject() && scope.size() == 5);
     String tenant = str(scope, "tenant");
@@ -72,4 +73,12 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   }
 
   static String name(JsonNode scope) { return h(scope).substring(7) + ".preflight"; }
+
+  boolean sameMandate(PeriodicPreflight other) {
+    return identity(body).equals(identity(other.body));
+  }
+
+  private static JsonNode identity(JsonNode body) {
+    return without(without(body,"expiresAt"),"attestationExpiresAt");
+  }
 }

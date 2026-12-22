@@ -13,12 +13,18 @@ final class LotQuality {
     final TreeMap<String,Integer> histogram=new TreeMap<>(),warnings=new TreeMap<>();
     final TreeSet<String> residuals=new TreeSet<>();
     final TreeSet<String> changed=new TreeSet<>();
-    final Set<String> unmatched=new HashSet<>();
+    final Set<String> unmatched=new HashSet<>(), collisions=new HashSet<>(), pending=new HashSet<>();
+    final Map<String,String> concepts=new HashMap<>();
+    int collisionRows;
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
     final String description;
+    final boolean controlled;
     final Map<String,Set<String>> pairs=new HashMap<>();
-    Metric(JsonNode leaf){description=leaf.at("/codelist/descriptionField").textValue();}
+    Metric(JsonNode leaf){
+      description=leaf.at("/codelist/descriptionField").textValue();
+      controlled=leaf.at("/codelist/rule").isObject();
+    }
     void add(JsonNode cell,JsonNode row){
       for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       if(!cell.has("comparison")){missing++;return;}
@@ -26,6 +32,20 @@ final class LotQuality {
       var bucket=h(value);
       histogram.merge(bucket,1,Integer::sum);
       observations++;
+      if(cell.has("resolution")){
+        var resolution=cell.required("resolution");
+        if(resolution.has("iri")){
+          var iri=str(resolution,"iri");
+          var previous=concepts.putIfAbsent(bucket,iri);
+          if(previous!=null && !previous.equals(iri))unmatched.add(bucket);
+        }else{
+          pending.add(bucket);
+          if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION").contains(str(resolution,"reason"))){
+            collisions.add(bucket);
+            collisionRows++;
+          }
+        }
+      }
       if(cell.path("sentinel").asBoolean())sentinels++;
       if(!cell.hasNonNull("value")){
         unmatched.add(bucket);
@@ -55,8 +75,8 @@ final class LotQuality {
       var measure=out.withArray("measures").addObject().put("field",f)
           .put("observations",observations).put("missing",missing).put("distinct",histogram.size());
       var dist=measure.putArray("distribution");
-      histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
-      int ambiguous=0,ambiguousRows=0;
+      if(!controlled)histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
+      int ambiguous=collisions.size(),ambiguousRows=collisionRows;
       for(var pair:pairs.entrySet())if(pair.getValue().size()>1){
         ambiguous++;
         ambiguousRows+=histogram.get(pair.getKey());
@@ -212,8 +232,13 @@ final class LotQuality {
     blocks.forEach(code->out.withArray("blocks").addObject().put("code",code)
         .put("evidenceRef",code.equals("OBLIGATION_FAILED") && out.path("duplicateRows").asInt()>0?refs.duplicate:refs.trace));
     out.put("status",blocks.isEmpty()?"COMPLETE":"BLOCKED");
+    boolean controlled=CodelistIndexCache.present(bundle.path("include"));
+    if(controlled)out.putObject("pendingSummary")
+        .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
+        .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.unmatchedRows).sum());
     out.put("outcomeHash",h(out));
-    CONTRACTS.validate("/ondata2/ouf.lot-outcome.v1.schema.json",out);
+    CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
+        "/ondata2/ouf.lot-outcome.v1.schema.json",out);
     return out;
   }
 }

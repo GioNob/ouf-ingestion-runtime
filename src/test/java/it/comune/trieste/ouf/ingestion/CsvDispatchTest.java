@@ -36,6 +36,7 @@ class CsvDispatchTest {
   private MappingInstallation installation;
   private JsonNode scope,base,committed;
   private ObjectNode template;
+  private JsonNode checkedCandidate;
   private String tenant;
   private int headStatus=200,grantStatus=200,heads,posts;
   private IOException lost;
@@ -126,7 +127,7 @@ class CsvDispatchTest {
     when(reservations.nextCsv(tenant,"")).thenReturn(Optional.of(scope));
     doAnswer(call->{
       CsvPublication csv=call.getArgument(0);
-      when(reservations.csv(scope,partition)).thenReturn(csv);
+      if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
     }).when(reservations).checked(any(CsvPublication.class),anyLong());
     execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
@@ -186,6 +187,7 @@ class CsvDispatchTest {
       return CompletableFuture.failedFuture(new EOFException());
     });
     installation=replica();
+    checkedCandidate=c.deepCopy();
     var local=installation.compatibility(c,proof.body());
     owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
         .put("consumer","UDP").put("attestationRef",udp));
@@ -204,7 +206,15 @@ class CsvDispatchTest {
   }
 
   private MappingWorker worker(long seconds){
-    return new MappingWorker(replica(),execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
+    var instance=replica();
+    var clock=Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC);
+    if(lifecycle!=null && lifecycle.longOutage){
+      var authority=instance.authority;
+      ReflectionTestUtils.setField(authority,"clock",clock);
+      ReflectionTestUtils.setField(authority.withdrawals,"clock",clock);
+      ReflectionTestUtils.setField(ReflectionTestUtils.getField(authority,"decisions"),"clock",clock);
+    }
+    return new MappingWorker(instance,execution,null,false,clock);
   }
 
   private static RuntimeException database(String state){
@@ -683,6 +693,8 @@ class CsvDispatchTest {
     worker(0).poll();
     deniedRoute=null;
     assertEquals("INVALID",lifecycle.state().at("/jobs/item-0/reason").asText());
+    assertFalse(lifecycle.state().has("hold"));
+    assertEquals("CLOSEDINVALID",notices.getLast());
     worker(1).poll();
     assertEquals("ANNOUNCED",lifecycle.state().at("/jobs/item-1/delivery").asText());
     assertEquals("CLOSEDINVALID",notices.getLast());
@@ -924,6 +936,8 @@ class CsvDispatchTest {
     boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
     int reads,handoffs,promotions;
     String veto,expectedReceipt;
+    boolean longOutage;
+    String renewal;
 
     ObjectNode state(){
       return installation.journal.read(LotJournal.partition(owners.grant.required("lot")));
@@ -932,6 +946,21 @@ class CsvDispatchTest {
 
     ObjectNode decision(ObjectNode answer){
       String owner=str(answer,"producer");
+      if(renewal!=null){
+        answer.put("effectiveAt",now.plusSeconds(90000).toString())
+            .put("expiresAt",now.plusSeconds(98000).toString()).putNull("consentExpiresAt");
+        if("EXPIRED".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(89999).toString());
+        if("AUTHORIZATION".equals(owner)){
+          if(Set.of("FINITE","SEQUENCE","VERSION").contains(renewal))
+            answer.put("consentExpiresAt",now.plusSeconds(93000).toString());
+          if("MISSING".equals(renewal))answer.remove("consentExpiresAt");
+          if("OFFSET".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(93000).atOffset(ZoneOffset.ofHours(1)).toString());
+          if("LATER".equals(renewal))answer.put("consentExpiresAt",now.plusSeconds(97000).toString());
+          if("SEQUENCE".equals(renewal))answer.put("sequence",answer.path("sequence").asLong()+1);
+          if("VERSION".equals(renewal))answer.put("version",answer.path("version").asLong()+1);
+        }
+        if("INVALID".equals(renewal))answer.put("grantHash",h(arr().add("different")));
+      }
       if(expectedReceipt!=null){
         assertTrue(state().at(expectedReceipt).isValueNode(),"missing before decision "+expectedReceipt);
         expectedReceipt=null;
@@ -1238,20 +1267,79 @@ class CsvDispatchTest {
     finishOnce(240);
   }
 
-  // The mandate of a CSV lot cannot be renewed. Its end is a fact shared with Onboarding.
-  @Test void endOfTheMandateClosesTheWaitingLot(){
+  @ParameterizedTest @ValueSource(strings={"OK","LATER","SEQUENCE","VERSION","MISSING","OFFSET"})
+  void restartCannotExtendObservedConsent(String response){
     lifecycle=new Lifecycle();
     for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
-    denied="ouf.onboarding.ingestion-decision.read";
-    worker(0).poll();
-    denied=null;
-    worker(3700).poll();
-    var closed=lifecycle.state();
-    assertEquals("EXPIRED",closed.at("/jobs/recheck/reason").asText());
-    assertFalse(closed.has("reconciliationRequired"));
-    worker(5000).poll();
-    assertEquals(closed,lifecycle.state());
+    lifecycle.longOutage=true;
+    lifecycle.renewal="FINITE";
+    var lot=owners.grant.required("lot");
+    var instance=replica();
+    var clock=Clock.fixed(now.plusSeconds(92000),ZoneOffset.UTC);
+    ReflectionTestUtils.setField(instance.authority,"clock",clock);
+    ReflectionTestUtils.setField(instance.authority.withdrawals,"clock",clock);
+    ReflectionTestUtils.setField(ReflectionTestUtils.getField(instance.authority,"decisions"),"clock",clock);
+    instance.authority.run(lot,LotRuntime.READ);
+    lifecycle.renewal=response;
+    if("MISSING".equals(response))
+      assertThrows(LotRuntime.Transient.class,()->instance.authority.run(lot,LotRuntime.READ));
+    else assertThrows(IllegalArgumentException.class,()->instance.authority.run(lot,LotRuntime.READ));
+    lifecycle.renewal="OK";
+    worker(93000).poll();
+    assertEquals("EXPIRED",lifecycle.state().at("/hold/reason").asText());
     assertEquals(3,lifecycle.effects.size());
+  }
+
+  @ParameterizedTest @ValueSource(strings={"OK","VETO","REVOKED","INVALID","EXPIRED"})
+  void restartAfterTwentyFiveHoursOf403(String decision){
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.outcome==null;i++)worker(0).poll();
+    var receipt=lifecycle.state().at("/jobs/udp/receipt");
+    assertTrue(receipt.isValueNode());
+    lifecycle.longOutage=true;
+    denied="ouf.onboarding.ingestion-decision.read";
+    for(long second=0;second<=90000;second+=900)worker(second).poll();
+    assertEquals("ACCESS",lifecycle.state().at("/jobs/recheck/reason").asText());
+    assertEquals(3,lifecycle.effects.size());
+    denied=null;
+    worker(91000).poll(); // The old positive answer is still expired.
+    assertEquals(3,lifecycle.effects.size());
+    assertFalse(lifecycle.state().has("hold"));
+    lifecycle.renewal=decision;
+    if("VETO".equals(decision))lifecycle.veto="AUTHORIZATION";
+    if("REVOKED".equals(decision))worker(92000).revoke(owners.grant.required("lot"));
+    if("OK".equals(decision)){
+      var frozen=reservations.csv(scope,partition);
+      var expiry=now.plusSeconds(98000).toString();
+      var next=PeriodicPreflight.of(without(template,"events").put("expiresAt",expiry).put("attestationExpiresAt",expiry));
+      when(reservations.read(scope,false)).thenReturn(next);
+      var hash=h(owners.grant);
+      var renewed=replica();
+      var clock=Clock.fixed(now.plusSeconds(92000),ZoneOffset.UTC);
+      ReflectionTestUtils.setField(renewed.authority,"clock",clock);
+      ReflectionTestUtils.setField(renewed.authority.withdrawals,"clock",clock);
+      var fresh=renewed.compatibility(checkedCandidate,next.body());
+      assertEquals(expiry,str(fresh,"expiresAt"));
+      assertEquals(fresh,renewed.compatibility(checkedCandidate,next.body()));
+      assertEquals(frozen,reservations.csv(scope,partition));
+      finishOnce(92000);
+      worker(95000).poll();
+      assertEquals(hash,h(owners.grant));
+      assertEquals(1,lifecycle.promotions);
+      assertEquals(1,lifecycle.reads);
+    }else{
+      worker(92000).poll();
+      var held=lifecycle.state();
+      assertEquals("HELD",held.at("/hold/state").asText());
+      assertEquals(decision,held.at("/hold/reason").asText());
+      assertTrue(held.at("/hold/alert").asText().contains("THS"));
+      lifecycle.renewal="OK";
+      lifecycle.veto=null;
+      worker(95000).poll();
+      assertEquals(held,lifecycle.state());
+      assertEquals(3,lifecycle.effects.size());
+    }
+    assertEquals(receipt,lifecycle.state().at("/jobs/udp/receipt"));
   }
 
   @Test void restartCannotReopenAcquisitionAfterOutcome(){
