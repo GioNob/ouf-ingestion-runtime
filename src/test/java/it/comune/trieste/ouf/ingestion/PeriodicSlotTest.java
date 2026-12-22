@@ -165,11 +165,58 @@ class PeriodicSlotTest {
         schedules.reconcile(missing,p,verification,until)));
     assertEquals(0,count(db,source));
     tx.executeWithoutResult(status -> schedules.reconcile(publication,p,verification,until));
+    Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("36").load().migrate();
+    db.sql("""
+        update ouf_ingestion.ing_schedule set periodic_block_code='ING_ACTIVATION_GATEWAY_507',
+          periodic_attempts=7,periodic_retry_at=now()+interval '2 hours' where source_id=:s
+        """).param("s",source).update();
+    db.sql("update ouf_ingestion.periodic_reservation set verification_block_code='ING_ACTIVATION_GATEWAY_422' where source_id=:s")
+        .param("s",source).update();
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").load().migrate();
+    assertTrue(db.sql("""
+        select periodic_block_code is null and periodic_attempts=7 and periodic_retry_at>now()+interval '119 minutes'
+        from ouf_ingestion.ing_schedule where source_id=:s
+        """).param("s",source).query(Boolean.class).single());
+    assertTrue(reservations.beginVerification(p).isEmpty());
+    db.sql("update ouf_ingestion.periodic_reservation set verification_block_code=null where source_id=:s")
+        .param("s",source).update();
+    db.sql("update ouf_ingestion.ing_schedule set periodic_attempts=0,periodic_retry_at=null where source_id=:s")
+        .param("s",source).update();
     var runs = new RunStateRepository(db,JSON);
     runs.configurePeriodic(profile,true,true,true,true,true,true,true);
     var slots = new PeriodicSlotRepository(db,runs,JSON);
     var replica = new PeriodicSlotRepository(JdbcClient.create(ds),runs,JSON);
+    for(int code:List.of(408,429,500,507,599,403,422)){
+      tx.executeWithoutResult(status -> {
+        String block="ING_ACTIVATION_GATEWAY_"+code;
+        db.sql("update ouf_ingestion.ing_schedule set periodic_block_code=:block where source_id=:s")
+            .param("block",block).param("s",source).update();
+        schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
+        assertEquals(code==403 || code==422?block:"",db.sql("""
+            select coalesce(periodic_block_code,'') from ouf_ingestion.ing_schedule where source_id=:s
+            """).param("s",source).query(String.class).single());
+        status.setRollbackOnly();
+      });
+    }
+    for(boolean exchange:List.of(false,true)){
+      tx.executeWithoutResult(status -> {
+        db.sql("""
+            update ouf_ingestion.periodic_reservation set verification_started_at=now()-interval '25 hours',
+              verification_attempts=1 where source_id=:s
+            """).param("s",source).update();
+        var claim=reservations.beginVerification(p,exchange).orElseThrow();
+        var after=Duration.ofSeconds(30);
+        schedules.failed(publication,p,claim,new LotRuntime.Transient(after));
+        long base=Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(claim.attempt(),0,after));
+        long expected=exchange?3600:base;
+        assertTrue(db.sql("""
+            select verification_retry_at between now()+:seconds*interval '1 second'
+              and clock_timestamp()+:seconds*interval '1 second'
+            from ouf_ingestion.periodic_reservation where source_id=:s
+            """).param("seconds",expected).param("s",source).query(Boolean.class).single());
+        status.setRollbackOnly();
+      });
+    }
     // Age the untouched synthetic calendar before the first claim. No sleeps.
     tx.executeWithoutResult(status -> {
       db.sql("update ouf_ingestion.api_time_zero set periodic_t0=periodic_t0-interval '3 minutes' where source_id=:s")

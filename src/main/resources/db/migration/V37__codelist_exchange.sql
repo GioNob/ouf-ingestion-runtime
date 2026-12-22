@@ -31,24 +31,15 @@ create table ouf_ingestion.codelist_read_history (
   attempts bigint not null, cumulative bigint not null, primary key(read_key,fence)
 );
 
--- Reservation attempts survive preflight renewal. Keep V31 writers compatible.
+-- Previous workers persisted transport failures as verdicts. Leave deadlines,
+-- counters, ownership and the authority checks for the next claim intact.
+update ouf_ingestion.ing_schedule set periodic_block_code=null
+  where periodic_owned and periodic_block_code ~ '^ING_ACTIVATION_GATEWAY_(408|429|5[0-9]{2})$';
+update ouf_ingestion.periodic_reservation set verification_block_code=null
+  where verification_block_code ~ '^ING_ACTIVATION_GATEWAY_(408|429|5[0-9]{2})$';
+
+-- Only exchange-aware writers track verification across preflight renewal.
 alter table ouf_ingestion.periodic_reservation add column verification_started_at timestamptz;
-create function ouf_ingestion.track_periodic_verification() returns trigger language plpgsql as $$
-begin
-  if new.verification_attempts=0 then
-    new.verification_started_at=null;
-  else
-    new.verification_started_at=coalesce(old.verification_started_at,clock_timestamp());
-    if new.verification_started_at<=clock_timestamp()-interval '24 hours'
-        and old.verification_until is not null and new.verification_until is null
-        and new.verification_retry_at is not null then
-      new.verification_retry_at=greatest(new.verification_retry_at,clock_timestamp()+interval '15 minutes');
-    end if;
-  end if;
-  return new;
-end $$;
-create trigger track_periodic_verification before update of verification_attempts,verification_retry_at
-  on ouf_ingestion.periodic_reservation for each row execute function ouf_ingestion.track_periodic_verification();
 
 -- One open signal per operation, derived from durable counters until progress or a verdict.
 create view ouf_ingestion.periodic_retry_alert as

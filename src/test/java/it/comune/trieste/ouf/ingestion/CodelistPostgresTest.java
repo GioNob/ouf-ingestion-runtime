@@ -24,6 +24,54 @@ class CodelistPostgresTest {
   @Autowired PeriodicReservationRepository reservations;
   @Autowired PeriodicScheduleRepository schedules;
 
+  @Test void spentRecheckReservesOneProbeAcrossRestart(){
+    var request=CodelistExchangeTest.fixture("RECHECK").at("/request/body");
+    var owner=mock(CodelistRecoveryWorker.Owner.class);
+    var cache=mock(CodelistIndexCache.class);
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    String key=CodelistRecoveryWorker.key(request),tenant=str(request,"tenant");
+    assertTrue(store.enqueue("RECOVERY",key,"UDP",request));
+    assertEquals(1,db.update("""
+        update ouf_ingestion.codelist_work set attempts=127,cumulative=127,started_at=now()-interval '2 hours',
+          due=now()-interval '1 minute' where tenant=? and work_key=?
+        """,tenant,key));
+    var last=store.claim("RECOVERY").orElseThrow();
+    assertEquals(128,last.attempts());
+    store.pause(last,new LotRuntime.Transient(null));
+    assertHourly(tenant,key);
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
+    var lost=store.claim("RECOVERY").orElseThrow();
+    assertTrue(lost.spent());
+    assertHourly(tenant,key);
+    db.update("update ouf_ingestion.codelist_work set lease_until=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
+    var restarted=new CodelistRecoveryRepository(db,tx,2);
+    var worker=new CodelistRecoveryWorker(restarted,cache,owner);
+    worker.tick();
+    verifyNoInteractions(owner);
+    when(owner.probe(eq("READ"),any(),isNull(),anyLong()))
+        .thenThrow(new LotRuntime.Transient(null)).thenReturn("fresh");
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
+    worker.tick();
+    worker.tick();
+    verify(owner).probe(eq("READ"),any(),isNull(),anyLong());
+    assertHourly(tenant,key);
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
+    worker.tick();
+    verify(owner,times(2)).probe(eq("READ"),any(),isNull(),anyLong());
+    verifyNoMoreInteractions(owner);
+    var resumed=restarted.claim("RECOVERY").orElseThrow();
+    assertFalse(resumed.spent());
+    assertEquals(1,resumed.attempts());
+    restarted.finish(resumed,obj());
+  }
+
+  private void assertHourly(String tenant,String key){
+    assertTrue(db.queryForObject("""
+        select incident_open and spent and due between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        from ouf_ingestion.codelist_work where tenant=? and work_key=?
+        """,Boolean.class,tenant,key));
+  }
+
   @Test void delayedVerificationSurvivesExpiryRenewalAndExhaustion(){
     ObjectNode p=CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body").deepCopy();
     p.withObject("/scope").put("sourceId","delay-"+UUID.randomUUID());
@@ -114,7 +162,7 @@ class CodelistPostgresTest {
     String name=PeriodicPreflight.name(first.scope());
     db.update("""
         update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second',
-          verification_attempts=7 where preflight_name=?
+          verification_attempts=7,verification_block_code='ING_ACTIVATION_GATEWAY_507' where preflight_name=?
         """,name);
     assertTrue(reservations.exchange(next,null,0));
     assertTrue(reservations.exchange(next,null,0));
@@ -134,7 +182,8 @@ class CodelistPostgresTest {
     for(String name:List.of("ARTIFACT_I_receipt","ARTIFACT_I_evidence","MANIFEST_I","PAGE_I")){
       var v=CodelistExchangeTest.fixture(name);
       var call=when(gateway.post(eq(name),eq(v.at("/request/body"))));
-      if("PAGE_I".equals(name))call=call.thenThrow(new LotRuntime.Transient(Duration.ofHours(2)));
+      if("PAGE_I".equals(name))call=call.thenThrow(new LotRuntime.Transient(Duration.ofHours(2)))
+          .thenThrow(new LotRuntime.Transient(null));
       call.thenReturn(v.at("/response/body"));
     }
     assertThrows(LotRuntime.Transient.class,()->client.stage(mapping));
@@ -145,6 +194,13 @@ class CodelistPostgresTest {
     assertEquals(1,db.update("""
         update ouf_ingestion.codelist_read set due=now()-interval '1 minute',started_at=clock_timestamp()-interval '25 hours'
           where read_key=? and due>clock_timestamp()+interval '1 hour'
+        """,key));
+    assertThrows(LotRuntime.Transient.class,()->restarted.stage(mapping));
+    assertThrows(LotRuntime.Transient.class,()->client.stage(mapping));
+    verify(gateway,times(2)).post(eq("PAGE_I"),any());
+    assertEquals(1,db.update("""
+        update ouf_ingestion.codelist_read set due=now()-interval '1 minute'
+        where read_key=? and incident_open and due between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
         """,key));
     restarted.stage(mapping);
     clearInvocations(gateway);

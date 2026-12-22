@@ -1001,6 +1001,29 @@ class VerticalCursorRuntimeTest {
         .param("h",handoff).query(String.class).single()).isEqualTo("CONFLICT");
   }
 
+  @Test void spentCodelistCursorKeepsItsHourlyDeadlineAcrossClaims(){
+    var b=bundle();
+    var claim=newRun();
+    var lease=cursors.acquire(claim,b,VerticalSourceAdapter.profile(b)).orElseThrow();
+    db.sql("""
+        update ouf_ingestion.api_cursor set retry_started_at=now()-interval '25 hours',retry_attempts=3,
+          retry_at=now()-interval '1 minute' where scope_id=:s
+        """).param("s",lease.scope()).update();
+    assertThat(cursors.beginRead(lease,true)).isTrue();
+    assertThat(cursors.beginRead(lease,true)).isFalse();
+    assertThat(cursors.transientFailure(lease,"ING_CODELIST_DEPENDENCY",null)).isTrue();
+    assertThat(db.sql("""
+        select retry_at between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        from ouf_ingestion.api_cursor where scope_id=:s
+        """).param("s",lease.scope()).query(Boolean.class).single()).isTrue();
+    cursors.release(lease);
+    runs.release(claim);
+    assertThat(runs.claim("early",Duration.ofMinutes(2))).isEmpty();
+    db.sql("update ouf_ingestion.api_cursor set retry_at=now()-interval '1 minute' where scope_id=:s")
+        .param("s",lease.scope()).update();
+    assertThat(runs.claim("due",Duration.ofMinutes(2)).orElseThrow().runId()).isEqualTo(claim.runId());
+  }
+
   @Test void pageAndOutcomeCommitsSurviveRollbackAndReplay()throws Exception{
     journal.add(List.of(event("rollback",1,"UPSERT")));
     var b=bundle();var p=VerticalSourceAdapter.profile(b);

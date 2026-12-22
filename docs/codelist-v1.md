@@ -35,6 +35,12 @@ Una scadenza del lease richiede la sonda dell'operazione interrotta. A 128 tenta
 
 **Errori transitori.** Ogni 5xx, compreso il 500 del contratto, e ogni esito di rete ignoto sono un'attesa sulle letture ripetibili. Una risposta con contenuto invalido resta un rifiuto.
 
+Negli scambi dei vocabolari e nella verifica della pubblicazione, un 4xx chiude l'operazione, compresi 403 e 422. Fanno eccezione 401 (credenziali da aggiornare), 408 (timeout), 425 (richiesta prematura) e 429 (limite di frequenza). Per le risposte temporanee vale anche un Retry-After superiore a un'ora. Il protocollo batch dei riferimenti Semantic conserva la lettura singola su 404/405 e la suddivisione del batch su 413 con codice SEM_REFERENCE_BATCH_TOO_LARGE.
+
+V37 rimuove una volta i blocchi ING_ACTIVATION_GATEWAY_408, ING_ACTIVATION_GATEWAY_429 e ING_ACTIVATION_GATEWAY_5xx. Il rinnovo autorizzato riconosce gli stessi codici se una replica precedente li registra ancora. Restano validi i vincoli sulla pubblicazione, i contatori e i rinvii pendenti. A vocabolari spenti la verifica periodica usa il calcolo del ramo `sprint-05/task-243-costo-riga` (63fe827), con tetto di 24 ore.
+
 ## Verifica e limiti
+
+`CodelistExchangeTest` copre i 100 codici 4xx e confronta i rinvii con il calcolo del ramo base. `CodelistRecoveryRuntimeTest` verifica che RECHECK esaurito interroghi soltanto la sonda READ. `CodelistLotTest` riparte dal giornale serializzato. Le prove PostgreSQL dedicate sono `PeriodicSlotTest` (migrazione da V36, rinnovo e verifica oltre 24 ore), `CodelistPostgresTest` (caduta durante la sonda e letture Semantic) e `VerticalCursorRuntimeTest.spentCodelistCursorKeepsItsHourlyDeadlineAcrossClaims` (selezione del lavoro). Il limite orario dei lotti, dei cursori e delle verifiche periodiche regola la cadenza dei controlli esistenti. Le sonde dedicate PROBE_READ, PROBE_MANDATE e PROBE_SNAPSHOT appartengono a RECHECK e FIRST_LOT.
 
 Eseguire `node contracts/ouf.codelist-exchange.v1/verify.mjs` e `mvn -o -Dtest=CodelistExchangeTest,CodelistRecoveryRuntimeTest,CodelistExecutionTest,CodelistResolverTest,CodelistLotTest test`. Per PostgreSQL usare CodelistPostgresTest con OUF_LOT_RETURN_FIXTURE=synthetic su database isolato. Le prove accelerate non qualificano mTLS o grant reali, il carico multi-replica, la conservazione dei dati né una lunga indisponibilità reale. Limitare accessi a tabelle, backup, giornale ed evidenze. Restano da qualificare la raccolta degli incidenti operativi e l'integrazione con i produttori. Non inviare avvisi durante le prove.

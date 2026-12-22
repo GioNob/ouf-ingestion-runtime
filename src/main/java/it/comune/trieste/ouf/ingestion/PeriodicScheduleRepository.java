@@ -39,6 +39,7 @@ class PeriodicScheduleRepository {
     enableWorker(db);
     var validity=db.sql("""
         update ouf_ingestion.periodic_reservation set
+          %s
           verification_attempts=0,verification_until=null,verification_retry_at=null
         where preflight_name=:name and preflight_hash=:hash and checked_at is not null
           and conflict_hash is null and least(expires_at,:attestationExpiry)>clock_timestamp()
@@ -48,7 +49,8 @@ class PeriodicScheduleRepository {
               and other.checksum<>periodic_reservation.checksum and other.observed_sequence>=:sequence)
           and verification_generation=:generation and verification_until>clock_timestamp()
         returning least(expires_at,:attestationExpiry)
-        """).param("name",PeriodicPreflight.name(proof.scope())).param("hash",proof.hash())
+        """.formatted(verification.exchange()?"verification_started_at=null,":""))
+        .param("name",PeriodicPreflight.name(proof.scope())).param("hash",proof.hash())
         .param("publication",activation.publicationId()).param("sequence",activation.sequence())
         .param("attestationExpiry",OffsetDateTime.ofInstant(attestationExpiry,ZoneOffset.UTC))
         .param("generation",verification.generation())
@@ -119,12 +121,13 @@ class PeriodicScheduleRepository {
         .param("sync",encode(execution.configuration().get("syncProfile"))).param("bundle",encode(execution)).update();
     require(affected==1);
     // V31 has no slot columns. Only a fresh, fenced reconciliation may reopen a V32 slot.
-    if(schedule.filter(row->"ING_PERIODIC_SLOT_EXHAUSTED".equals(row.get("slot_block"))).isPresent()){
+    if(schedule.filter(row->row.get("slot_block")!=null).isPresent()){
       db.sql("""
           update ouf_ingestion.ing_schedule set periodic_block_code=null
           where source_id=:s and tenant_id=:t and publication_id=:p and periodic_owned
-            and periodic_block_code='ING_PERIODIC_SLOT_EXHAUSTED'
-          """).param("s",activation.sourceId()).param("t",activation.tenantId())
+            and (periodic_block_code='ING_PERIODIC_SLOT_EXHAUSTED' or periodic_block_code ~ :recoverableBlock)
+          """).param("recoverableBlock",PeriodicReservationRepository.RETRYABLE_BLOCK)
+          .param("s",activation.sourceId()).param("t",activation.tenantId())
           .param("p",activation.publicationId()).update();
     }
   }
@@ -147,13 +150,17 @@ class PeriodicScheduleRepository {
       PeriodicReservationRepository.Verification verification,RuntimeException failure) {
     RunStateRepository.lockAdmission(db);
     var reason=LotFailure.of(failure);
-    long delay=reason.verificationDelay(verification.attempt());
+    long delay=verification.exchange()?reason.verificationDelay(verification.attempt(),CodelistExchange.PROBE_SECONDS)
+        :Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(verification.attempt(),0,reason.after()));
+    String wait=verification.exchange()?"""
+        greatest(:delay,case when verification_started_at<=clock_timestamp()-interval '24 hours' then 3600 else 0 end)
+        """:":delay";
     int affected=db.sql("""
         update ouf_ingestion.periodic_reservation set verification_until=null,
-          verification_retry_at=case when :retry then clock_timestamp()+:delay*interval '1 second' end,
+          verification_retry_at=case when :retry then clock_timestamp()+%s*interval '1 second' end,
           verification_block_code=:block
         where preflight_name=:name and verification_generation=:generation and verification_until>clock_timestamp()
-        """).param("retry",!reason.definitive()).param("delay",delay)
+        """.formatted(wait)).param("retry",!reason.definitive()).param("delay",delay)
         .param("block",reason.definitive()?RunCoordinator.classify(failure).code():null)
         .param("name",PeriodicPreflight.name(proof.scope()))
         .param("generation",verification.generation()).update();

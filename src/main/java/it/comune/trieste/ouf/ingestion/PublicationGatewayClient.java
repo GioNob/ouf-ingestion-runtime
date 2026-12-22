@@ -269,7 +269,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   if(!writing && (reads!=null || exchangeReads.get()!=null) && CodelistExchange.retryable(status)){
+   boolean checkedRead=!writing && (reads!=null || exchangeReads.get()!=null);
+   if(checkedRead && CodelistExchange.retryable(status)){
      if(lane!=null)pacing.retryDelay(lane,response.headers());
      CodelistExchange.status(status,response.headers().allValues("Retry-After"));
    }
@@ -285,6 +286,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
    if(status!=expected){
+    if(checkedRead && CodelistExchange.refused(status))
+      throw new CodelistExchange.Refusal(status,"ING_ACTIVATION_GATEWAY_"+status);
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
     if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());

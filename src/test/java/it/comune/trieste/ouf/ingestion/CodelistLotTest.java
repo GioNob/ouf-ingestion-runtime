@@ -9,6 +9,19 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 class CodelistLotTest {
+  @Test void spentOperationWaitsAnHourEvenAfterProcessLoss(){
+    long now=90000;
+    for(var job:List.of(obj().put("attempts",128).put("start",now-1),
+                         obj().put("attempts",3).put("start",1))){
+      job.put("codelistV1",true);
+      assertTrue(LotRetry.claim(job,"worker",now,90));
+      var restarted=(ObjectNode)parse(canonical(job));
+      assertNotEquals(LotRetry.State.READY,LotRetry.state(restarted,now+3599));
+      assertEquals(LotRetry.State.READY,LotRetry.state(restarted,now+3600));
+      LotRetry.pause(job,new LotFailure(LotFailure.Reason.SERVICE,null),now+1);
+      assertEquals(now+3601,job.required("due").longValue());
+    }
+  }
   @Test void V05_V08_unknownAndCollisionAreComplete()throws Exception{
     var v=CodelistResolverTest.vector(2);
     var lot=v.at("/outcome/lot");

@@ -8,6 +8,8 @@ import java.time.Duration;
 import java.util.*;
 
 final class CodelistExchange {
+  // D-174, ouf.codelist-exchange.v1: minimum between probes of a spent operation.
+  static final int PROBE_SECONDS=3600;
   private CodelistExchange(){}
   private static JsonNode load(String name){
     try(var input=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+name)){
@@ -19,7 +21,8 @@ final class CodelistExchange {
   static void validate(String definition,JsonNode value){CONTRACTS.exchange(SCHEMA,definition,value);}
   static final class Refusal extends RuntimeException {
     final int status;
-    Refusal(int status){super("ING_CODELIST_REFUSED");this.status=status;}
+    Refusal(int status){this(status,"ING_CODELIST_REFUSED");}
+    Refusal(int status,String code){super(code);this.status=status;}
   }
   static void request(String name,JsonNode body,List<String> keys){
     var r=ROUTES.required(name);
@@ -34,11 +37,14 @@ final class CodelistExchange {
     return body;
   }
   static boolean retryable(int code){
-    return code==401 || code==408 || code==429 || code>=500 && code<=599;
+    return code==401 || code==408 || code==425 || code==429 || code>=500 && code<=599;
+  }
+  static boolean refused(int code){
+    return code>=400 && code<500 && !retryable(code);
   }
   static void status(int code,List<String> after){
     if(code==200)return;
-    if(retryable(code) || !Set.of(400,403,404,409,410,413,415,422).contains(code)){
+    if(!refused(code)){
       Duration wait=null;
       if(after.size()==1){
         String header=after.getFirst().strip();

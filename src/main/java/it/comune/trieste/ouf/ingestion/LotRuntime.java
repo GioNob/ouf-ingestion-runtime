@@ -151,7 +151,7 @@ final class LotRuntime {
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
           .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
-      job.remove(List.of("stop","token","alert","reason","since"));
+      job.remove(List.of("stop","token","alert","reason","since","probeAfter"));
       return null;
     });
   }

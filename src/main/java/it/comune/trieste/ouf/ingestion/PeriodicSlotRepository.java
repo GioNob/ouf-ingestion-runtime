@@ -17,6 +17,8 @@ class PeriodicSlotRepository {
   private final JdbcClient db;
   private final RunStateRepository runs;
   private final ObjectMapper json;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
+  private boolean codelists;
 
   PeriodicSlotRepository(JdbcClient db, RunStateRepository runs, ObjectMapper json) {
     this.db = db;
@@ -25,7 +27,7 @@ class PeriodicSlotRepository {
   }
 
   record Attempt(RunStateRepository.ScheduleClaim claim, String frozen, long sequence,
-                 UUID receipt, Instant origin, UUID firstRun, String proofHash, int number) {}
+                 UUID receipt, Instant origin, UUID firstRun, String proofHash, int number, boolean exchange) {}
 
   /** Debit before I/O, including attempts interrupted by process death. */
   @Transactional
@@ -35,16 +37,19 @@ class PeriodicSlotRepository {
     var c = claimed.get().schedule();
     var attempt = db.sql("""
         update ouf_ingestion.ing_schedule s set periodic_attempts=periodic_attempts+1,
-          periodic_started_at=coalesce(periodic_started_at,clock_timestamp()),periodic_retry_at=null
+          periodic_started_at=coalesce(periodic_started_at,clock_timestamp()),
+          periodic_retry_at=case when :enabled and jsonb_exists(pr.preflight_json,'extensions')
+            and (periodic_attempts>=128 or periodic_started_at<=clock_timestamp()-interval '24 hours')
+            then clock_timestamp()+interval '1 hour' end
         from ouf_ingestion.api_time_zero z, ouf_ingestion.periodic_reservation pr
         where s.schedule_id=:id and s.lock_version=:v and s.lease_owner=:worker and s.lease_until>clock_timestamp()
           and z.tenant_id=s.tenant_id and z.source_id=s.source_id and z.publication_id=s.publication_id
           and pr.tenant_id=s.tenant_id and pr.source_id=s.source_id and pr.checksum=s.publication_checksum
         returning s.discovered_bundle::text,s.publication_sequence,z.receipt_id,z.periodic_t0,z.run_id,
-          pr.preflight_hash,s.periodic_attempts
-        """).param("id",c.scheduleId()).param("v",c.generation()).param("worker",worker)
+          pr.preflight_hash,s.periodic_attempts,:enabled and jsonb_exists(pr.preflight_json,'extensions')
+        """).param("enabled",codelists).param("id",c.scheduleId()).param("v",c.generation()).param("worker",worker)
         .query((rs,n) -> new Attempt(c,rs.getString(1),rs.getLong(2),rs.getObject(3,UUID.class),
-            rs.getObject(4,OffsetDateTime.class).toInstant(),rs.getObject(5,UUID.class),rs.getString(6),rs.getInt(7)))
+            rs.getObject(4,OffsetDateTime.class).toInstant(),rs.getObject(5,UUID.class),rs.getString(6),rs.getInt(7),rs.getBoolean(8)))
         .optional();
     if (attempt.isEmpty()) throw new IllegalStateException("ING_PERIODIC_FENCE_LOST");
     return attempt;
@@ -112,19 +117,18 @@ class PeriodicSlotRepository {
   @Transactional
   public void failed(Attempt a, RuntimeException error) {
     var failure=LotFailure.of(error);
-    pause(a.claim(),!failure.definitive(),failure.verificationDelay(a.number()),RunCoordinator.classify(error).code());
-  }
-
-  private void pause(RunStateRepository.ScheduleClaim c, boolean retry, long delay, String code) {
+    var c=a.claim();
+    int spentDelay=a.exchange()?CodelistExchange.PROBE_SECONDS:900;
     PeriodicScheduleRepository.enableWorker(db);
     db.sql("""
         update ouf_ingestion.ing_schedule set lease_until=null,lease_owner=null,lock_version=lock_version+1,
           periodic_retry_at=case when :retry then clock_timestamp()+greatest(:delay,
-            case when periodic_started_at<=clock_timestamp()-interval '24 hours' then 900 else 0 end)*interval '1 second' end,
+            case when periodic_started_at<=clock_timestamp()-interval '24 hours' then :spent else 0 end)*interval '1 second' end,
           periodic_block_code=case when not :retry then :code end
         where schedule_id=:id and lease_owner=:worker and lock_version=:v and lease_until>clock_timestamp()
         """).param("id",c.scheduleId()).param("worker",c.worker()).param("v",c.generation())
-        .param("retry",retry).param("delay",delay).param("code",code).update();
+        .param("retry",!failure.definitive()).param("delay",failure.verificationDelay(a.number(),spentDelay))
+        .param("spent",spentDelay).param("code",RunCoordinator.classify(error).code()).update();
   }
 
   private static OffsetDateTime utc(Instant time) { return time.atOffset(ZoneOffset.UTC); }

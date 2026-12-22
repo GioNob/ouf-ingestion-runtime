@@ -12,6 +12,21 @@ import static org.mockito.ArgumentMatchers.*;
 import org.mockito.ArgumentCaptor;
 
 class CodelistRecoveryRuntimeTest {
+  @Test void spentRecheckOnlyProbesAndReservesHourlyRetry(){
+    var request=CodelistExchangeTest.fixture("RECHECK").at("/request/body");
+    var claim=new CodelistRecoveryRepository.Claim(str(request,"tenant"),str(request,"sourceId"),
+        CodelistRecoveryWorker.key(request),129,request,null,null,true,129);
+    var owner=mock(CodelistRecoveryWorker.Owner.class);
+    when(owner.probe("READ",request,null,129)).thenThrow(new LotRuntime.Transient(null));
+    var sql=mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    when(sql.update(anyString(),any(Object[].class))).thenReturn(1);
+    var store=new CodelistRecoveryRepository(sql,null,2);
+    new CodelistRecoveryWorker(store,mock(CodelistIndexCache.class),owner).run(claim);
+    verify(owner).probe("READ",request,null,129);
+    verifyNoMoreInteractions(owner);
+    verify(sql).update(contains("due=clock_timestamp()+greatest"),eq("PENDING"),eq(0L),eq(0L),eq(3600),
+        anyLong(),eq(claim.tenant()),eq(claim.source()),eq(claim.key()),eq(claim.fence()));
+  }
   @Test void V21_V23_V25_readThenCompleteLocally(){
     var v=CodelistExchangeTest.fixture("RECHECK");
     var request=v.at("/request/body");

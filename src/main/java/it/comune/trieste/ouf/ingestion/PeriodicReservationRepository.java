@@ -15,6 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Repository
 class PeriodicReservationRepository {
+  // Also recognize blocks written after V37 by a worker still on the previous version.
+  static final String RETRYABLE_BLOCK="^ING_ACTIVATION_GATEWAY_(408|429|5[0-9]{2})$";
   private final JdbcClient db;
 
   PeriodicReservationRepository(JdbcClient db) { this.db = db; }
@@ -44,9 +46,10 @@ class PeriodicReservationRepository {
             where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
               and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
               and conflict_hash is null and not observed_disabled
-              and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED')
+              and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+                or verification_block_code ~ :recoverableBlock)
               and coalesce(verification_until,'-infinity')<=clock_timestamp()
-            """).param("name",name).param("old",old.hash()).param("hash",proof.hash())
+            """).param("recoverableBlock",RETRYABLE_BLOCK).param("name",name).param("old",old.hash()).param("hash",proof.hash())
             .param("body",proof.body().toString()).param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update();
         if(changed!=1)return false;
       }else if(!receive(proof))return false;
@@ -334,19 +337,27 @@ class PeriodicReservationRepository {
   }
 
   Optional<Verification> beginVerification(PeriodicPreflight preflight,boolean exchange) {
-    // The frozen P is the time ceiling, at most 24 h including an interrupted attempt.
+    // The legacy query must also run against V31. Reserve the probe before I/O.
+    String tracking=exchange?"""
+          verification_started_at=coalesce(verification_started_at,clock_timestamp()),
+          verification_retry_at=case when verification_attempts>=128 or verification_started_at<=clock_timestamp()-interval '24 hours'
+            then clock_timestamp()+interval '1 hour' else verification_retry_at end,
+        """:"";
     return db.sql("""
         update ouf_ingestion.periodic_reservation set verification_generation=verification_generation+1,
+          %s
           verification_attempts=verification_attempts+1,verification_block_code=null,
           verification_until=least(expires_at,clock_timestamp()+interval '2 minutes')
         where preflight_name=:name and preflight_hash=:hash and checked_at is not null
           and observed_publication is not null and not observed_disabled
           and conflict_hash is null and expires_at>clock_timestamp()
-          and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED')
+          and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+            or verification_block_code ~ :recoverableBlock)
           and coalesce(verification_until,'-infinity')<=clock_timestamp()
           and coalesce(verification_retry_at,'-infinity')<=clock_timestamp()
         returning verification_generation,verification_attempts
-        """).param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
+        """.formatted(tracking)).param("recoverableBlock",RETRYABLE_BLOCK)
+        .param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
         .query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2),exchange)).optional();
   }
 

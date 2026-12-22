@@ -14,8 +14,8 @@ import org.junit.jupiter.api.Test;
 
 class CodelistExchangeTest {
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(ints={507,429})
-  void slotPreservesServerWait(int status){
+  @org.junit.jupiter.params.provider.ValueSource(ints={401,408,425,429,507,400,403,404,409,418,422,451,499})
+  void slotPublicationVerdict(int status){
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     var tenant=str(proof.scope(),"tenant");
     var installation=mock(MappingInstallation.class);
@@ -41,9 +41,35 @@ class CodelistExchangeTest {
     when(db.sql(contains("periodic_retry_at"))).thenReturn(update);
     var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),tenant,"source",60,"worker");
     new PeriodicSlotRepository(db,null,JSON).failed(new PeriodicSlotRepository.Attempt(
-        claim,null,1,null,null,null,proof.hash(),128),error);
-    verify(update).param("retry",true);
-    verify(update).param("delay",90001L);
+        claim,null,1,null,null,null,proof.hash(),128,true),error);
+    boolean retry=Set.of(401,408,425,429,507).contains(status);
+    verify(update).param("retry",retry);
+    verify(update).param("delay",retry?90001L:0L);
+    if(!retry)verify(update).param("code","ING_ACTIVATION_GATEWAY_"+status);
+  }
+
+  @Test void exchangeClassifiesEveryClientStatus(){
+    for(int code=400;code<500;code++){
+      int status=code;
+      if(Set.of(401,408,425,429).contains(code))
+        assertThrows(LotRuntime.Transient.class,()->status(status,List.of()));
+      else assertEquals(code,assertThrows(Refusal.class,()->status(status,List.of()),"HTTP "+code).status);
+    }
+  }
+
+  @Test void disabledVerificationKeepsTask243Delay(){
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
+    var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(contains("verification_retry_at"))).thenReturn(update);
+    var schedules=new PeriodicScheduleRepository(db,JSON);
+    // sprint-05/task-243-costo-riga (63fe827), PeriodicScheduleRepository.failed.
+    for(var after:List.of(Duration.ofSeconds(30),Duration.ofHours(30))){
+      long expected=Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(1,0,after));
+      schedules.failed(mock(PublishedActivation.class),proof,
+          new PeriodicReservationRepository.Verification(1,1,false),new LotRuntime.Transient(after));
+      verify(update).param("delay",expected);
+    }
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -111,7 +137,7 @@ class CodelistExchangeTest {
         RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",403,null,null),
         new SecurityException("STALE_POLICY_BUNDLE"))){
       assertFalse(LotFailure.of(failure).definitive());
-      assertEquals(900,LotFailure.of(failure).verificationDelay(128));
+      assertEquals(900,LotFailure.of(failure).verificationDelay(128,900));
     }
     assertTrue(LotFailure.of(new Refusal(403)).definitive());
     assertTrue(LotFailure.of(new IllegalArgumentException("ING_CONTENT_DRIFT")).definitive());
@@ -212,6 +238,16 @@ class CodelistExchangeTest {
         RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",429,Duration.ofSeconds(90001),null));
     verify(update).param("delay",90001L);
     verify(update).param("block",null);
+  }
+
+  @Test void exchangeVerificationWaitsOneHourAtExhaustion(){
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
+    var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(contains("verification_retry_at"))).thenReturn(update);
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    new PeriodicScheduleRepository(db,JSON).failed(mock(PublishedActivation.class),proof,
+        new PeriodicReservationRepository.Verification(3,128,true),new LotRuntime.Transient(null));
+    verify(update).param("delay",3600L);
   }
 
   @Test void bothSidesOfEveryIngestionExchange(){

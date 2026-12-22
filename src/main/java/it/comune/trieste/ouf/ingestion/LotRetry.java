@@ -20,6 +20,7 @@ final class LotRetry {
     if(job.has("receipt") || job.has("done"))return State.DONE;
     if(job.has("stop"))return State.CLOSED;
     if(job.path("due").asLong()>now)return job.has("token")?State.RUNNING:State.WAITING;
+    if(job.path("probeAfter").asLong()>now)return State.WAITING;
     return job.path("notBefore").asLong()>now?State.WAITING:State.READY;
   }
 
@@ -39,7 +40,8 @@ final class LotRetry {
         || now-start>=job.path("seconds").asInt(RetryPolicy.SECONDS);
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
-      job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
+      job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease)
+          .put("probeAfter",now+CodelistExchange.PROBE_SECONDS);
       return first;
     }
     if(spent){
@@ -56,7 +58,7 @@ final class LotRetry {
 
   static void progress(ObjectNode job){
     job.put(STREAK,0);
-    job.remove(List.of("reason","since","alert"));
+    job.remove(List.of("reason","since","alert","probeAfter"));
   }
 
   /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
@@ -79,7 +81,7 @@ final class LotRetry {
       if(job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
           || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS)){
         job.put("alert",EXHAUSTED);
-        delay=Math.max(MAX_WAIT,delay);
+        delay=Math.max(CodelistExchange.PROBE_SECONDS,delay);
       }
       if(after!=null)delay=Math.max(delay,Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after)));
     }

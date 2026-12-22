@@ -36,7 +36,7 @@ final class CodelistSemanticClient {
           started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
           incident_open=r.incident_open or r.attempts>=128 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
           due=clock_timestamp()+case when r.incident_open or r.attempts>=128 or r.started_at<=clock_timestamp()-interval '24 hours'
-            then interval '15 minutes' else interval '30 seconds' end
+            then interval '1 hour' else interval '30 seconds' end
         where r.refused is null and r.due<=clock_timestamp()
         returning fence,attempts
         """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key).stream().findFirst();
@@ -74,9 +74,9 @@ final class CodelistSemanticClient {
             update ouf_ingestion.codelist_read set
               incident_open=incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
               due=clock_timestamp()+greatest(?,case when incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
-                then 900 else 0 end)*interval '1 second'
+                then ? else 0 end)*interval '1 second'
             where read_key=? and fence=?
-            """,delay,key,lease.fence);
+            """,delay,CodelistExchange.PROBE_SECONDS,key,lease.fence);
       }
       throw failure;
     }

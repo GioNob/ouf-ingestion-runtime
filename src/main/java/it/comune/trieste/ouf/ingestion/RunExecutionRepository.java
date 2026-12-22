@@ -82,7 +82,7 @@ public class RunExecutionRepository {
           and not (r.tenant_id=:periodic_tenant and jsonb_exists(cast(:periodic_sources as jsonb),r.source_id))
           and not exists(select 1 from ouf_ingestion.api_cursor c where c.retry_run=r.run_id
             and c.block_code is distinct from 'RETRY_EXHAUSTED' and c.retry_at>clock_timestamp()
-            and c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()
+            and (c.codelist_v1 or c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp())
             and not exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=c.recovery_session
               and (g.deadline_at<=clock_timestamp() or g.attempts>=g.max_attempts)))
           and (p.retry_started_at is null or p.retry_started_at+interval '24 hours'<=clock_timestamp()

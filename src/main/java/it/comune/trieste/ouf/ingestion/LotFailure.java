@@ -42,9 +42,9 @@ record LotFailure(Reason reason,Duration after) {
     return failure instanceof RuntimeException runtime && of(runtime).definitive()?invalid:503;
   }
 
-  long verificationDelay(int attempt){
+  long verificationDelay(int attempt,int spentDelay){
     if(definitive())return 0;
-    long backoff=attempt>=RetryPolicy.ATTEMPTS?900:LotRetry.delay(attempt,null);
+    long backoff=attempt>=RetryPolicy.ATTEMPTS?spentDelay:LotRetry.delay(attempt,null);
     return Math.max(backoff,after==null?0:RetryPolicy.seconds(after));
   }
 
