@@ -42,10 +42,22 @@ final class LotLog {
     }
   }
 
+  private enum State { EMPTY, HEAD_PRESENT, MISSING_HEAD }
+
+  private static State inspect(Path target,Path log)throws IOException{
+    if(!Files.notExists(target,LinkOption.NOFOLLOW_LINKS))return State.HEAD_PRESENT;
+    if(Files.notExists(log,LinkOption.NOFOLLOW_LINKS) || stamp(log).size()==0)return State.EMPTY;
+    // Even a complete last frame may have been forced before the head was published.
+    return State.MISSING_HEAD;
+  }
+
   <T> T change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
     Path log=target.resolveSibling(target.getFileName()+".log");
     Cursor c=cache.remove(target);
-    if(Files.notExists(target)){
+    State state=inspect(target,log);
+    if(state==State.MISSING_HEAD)
+      throw new IllegalStateException("ING_LOT_HEAD_MISSING_WITH_NONEMPTY_LOG");
+    if(state==State.EMPTY){
       c=new Cursor(id);
     }else{
       require(Files.size(target)<=Math.max(limit,512));

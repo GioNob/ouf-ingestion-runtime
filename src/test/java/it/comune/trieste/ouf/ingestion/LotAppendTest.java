@@ -52,6 +52,38 @@ class LotAppendTest {
     }
   }
 
+  @Test void missingHeadPreservesCompleteAndTornLogs()throws Exception{
+    var j=open();
+    start(j);
+    step(j,0);
+    var full=Files.readAllBytes(log());
+    Files.delete(head());
+    for(var data:List.of(full,Arrays.copyOf(full,full.length-1))){
+      if(data!=full)Files.write(log(),data);
+      for(var journal:List.of(j,open())){
+        var error=assertThrows(IllegalStateException.class,()->start(journal));
+        assertEquals("ING_LOT_HEAD_MISSING_WITH_NONEMPTY_LOG",error.getMessage());
+        assertThrows(IllegalStateException.class,()->journal.read(id));
+        assertArrayEquals(data,Files.readAllBytes(log()));
+        assertTrue(Files.notExists(head()));
+      }
+    }
+  }
+
+  @Test void matchingHeadResumesAfterMissingHead()throws Exception{
+    var j=open();
+    start(j);
+    step(j,0);
+    var saved=Files.readAllBytes(head());
+    var prefix=Files.readAllBytes(log());
+    Files.delete(head());
+    assertThrows(IllegalStateException.class,()->j.read(id));
+    Files.write(head(),saved);
+    step(j,1);
+    assertArrayEquals(prefix,Arrays.copyOf(Files.readAllBytes(log()),prefix.length));
+    assertEquals(2,open().read(id).required("rows").size());
+  }
+
   @Test void tornFrameAndUnpublishedCompleteFrame()throws Exception{
     var j=open();
     start(j);
