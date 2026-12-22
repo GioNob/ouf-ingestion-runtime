@@ -60,7 +60,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     check(request,reply,body.required("fence").longValue());
     if(body.has("pin")){
       same(body,reply,"dependency","operation","pin");
-      require(reply.required("healthy").booleanValue());
+      if(!reply.required("healthy").booleanValue())throw new LotRuntime.Transient(null);
     }
     if("SNAPSHOT".equals(str(body,"action"))){
       same(body,reply,"cursor");
@@ -88,8 +88,9 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
 
   JsonNode post(String name,JsonNode body){
     var route=ROUTES.required(name);
-    require("I".equals(str(route,"from"))
-        && !org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+    require("I".equals(str(route,"from")));
+    if(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+      throw new IllegalStateException("ING_CODELIST_TRANSACTION_ACTIVE");
     request(name,body,List.of());
     var prefix="ouf.ingestion.codelist-"+switch(name){
       case "MANIFEST_I","PAGE_I" -> "semantic";
@@ -100,13 +101,17 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     var address=env.getProperty(prefix+(prefix.endsWith("-semantic")?"-index-url":"-url"),"");
     var token=env.getProperty(prefix+"-token-file","");
     if(address.isBlank() || token.isBlank())throw new LotRuntime.Transient(null);
-    var uri=URI.create(address);
-    require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
-        && uri.getQuery()==null && uri.getFragment()==null && str(route,"path").equals(uri.getRawPath()));
-    var req=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
-        .header("Content-Type","application/json")
-        .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
-        .POST(HttpRequest.BodyPublishers.ofByteArray(canonical(body))).build();
+    HttpRequest req;
+    var bytes=canonical(body);
+    try{
+      var uri=URI.create(address);
+      require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
+          && uri.getQuery()==null && uri.getFragment()==null && str(route,"path").equals(uri.getRawPath()));
+      req=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
+          .header("Content-Type","application/json")
+          .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
+          .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
+    }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
     var exchange=http.<byte[]>sendAsync(req,info->info.statusCode()==200
         ?new ExecutionGatewayClient.BoundedBody(route.required("responseBytes").intValue())
         :HttpResponse.BodySubscribers.replacing(new byte[0]));

@@ -190,14 +190,26 @@ class PeriodicSlotTest {
     });
     tx.executeWithoutResult(status -> {
       db.sql("""
-          update ouf_ingestion.ing_schedule set periodic_attempts=128,periodic_started_at=clock_timestamp()
+          update ouf_ingestion.ing_schedule set periodic_attempts=128,periodic_started_at=now()-interval '25 hours',
+            periodic_block_code='ING_PERIODIC_SLOT_EXHAUSTED',periodic_retry_at=now()+interval '2 hours'
           where source_id=:s
           """).param("s",source).update();
       assertTrue(slots.claim("exhausted").isEmpty());
-      assertTrue(replica.claim("restart").isEmpty());
-      assertEquals("ING_PERIODIC_SLOT_EXHAUSTED",db.sql(
-          "select periodic_block_code from ouf_ingestion.ing_schedule where source_id=:s")
-          .param("s",source).query(String.class).single());
+      schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
+      assertTrue(replica.claim("too-early").isEmpty());
+      db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=now()-interval '1 minute' where source_id=:s")
+          .param("s",source).update();
+      var resumed=replica.claim("restart").orElseThrow();
+      assertEquals(129,resumed.number());
+      replica.renew(resumed,p);
+      replica.failed(resumed,new LotRuntime.Transient(Duration.ofHours(30)));
+      assertEquals(1,db.sql("""
+          select count(*) from ouf_ingestion.periodic_retry_alert where source_id=:s and operation='SLOT'
+          """).param("s",source).query(Integer.class).single());
+      assertTrue(db.sql("""
+          select periodic_block_code is null and periodic_retry_at>now()+interval '29 hours'
+          from ouf_ingestion.ing_schedule where source_id=:s
+          """).param("s",source).query(Boolean.class).single());
       status.setRollbackOnly();
     });
     PeriodicSlotRepository.Attempt stale;
@@ -226,7 +238,7 @@ class PeriodicSlotTest {
         select periodic_retry_at>clock_timestamp()+interval '119 minutes' and next_run_at=periodic_t0
         from ouf_ingestion.ing_schedule join ouf_ingestion.api_time_zero using(source_id) where source_id=:s
         """).param("s",source).query(Boolean.class).single());
-    db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=clock_timestamp() where source_id=:s")
+    db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=now()-interval '1 minute' where source_id=:s")
         .param("s",source).update();
     var current = tx.execute(status -> slots.claim("resumed")).orElseThrow();
     assertEquals(3,current.number());
@@ -330,7 +342,7 @@ class PeriodicSlotTest {
     worker.poll();
     assertEquals(0,f.reads);
     assertTrue(f.journal().at("/jobs/read").has("notBefore") && !f.journal().at("/jobs/read").has("stop"));
-    db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where source_id=:s")
+    db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=now()-interval '1 minute' where source_id=:s")
         .param("s",source).update();
     var recovered=reservations.beginVerification(p).orElseThrow();
     tx.executeWithoutResult(status -> schedules.reconcile(publication,p,recovered,until));

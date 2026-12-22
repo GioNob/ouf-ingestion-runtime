@@ -153,7 +153,7 @@ class PeriodicReservationTest {
     assertTrue(r2.beginVerification(p).isEmpty());
     tx.executeWithoutResult(status -> schedules.failed(a,p,pending,new LotRuntime.Transient(Duration.ofSeconds(30))));
     assertTrue(r2.beginVerification(p).isEmpty());
-    db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where source_id=:s")
+    db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=now()-interval '1 minute' where source_id=:s")
         .param("s",source).update();
     tx.executeWithoutResult(status -> schedules.reconcile(a,p,r2.beginVerification(p).orElseThrow(),p.expiresAt()));
     var t0=db.sql("select periodic_t0 from ouf_ingestion.api_time_zero where source_id=:s")
@@ -187,7 +187,7 @@ class PeriodicReservationTest {
       db.sql("update ouf_ingestion.ing_schedule set lease_until=clock_timestamp() where source_id=:s")
           .param("s",source).update();
     });
-    assertThrows(IllegalArgumentException.class,() -> tx.executeWithoutResult(status -> schedules.reconcile(a,p,stale,p.expiresAt())));
+    assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status -> schedules.reconcile(a,p,stale,p.expiresAt())));
     assertTrue(r2.beginVerification(p).isEmpty());
     assertTrue(tx.execute(status -> replica.claimPeriodicDue("after-suspension",LEASE)).isEmpty());
     assertEquals(List.of(p.checksum()),r2.predecessorChecksums(""));

@@ -28,6 +28,26 @@ record LotFailure(Reason reason,Duration after) {
 
   boolean definitive(){return reason.definitive;}
 
+  static boolean policyUnavailable(Exception failure){
+    return failure instanceof SecurityException && ("STALE_POLICY_BUNDLE".equals(failure.getMessage())
+        || "NO_POLICY_BUNDLE".equals(failure.getMessage()));
+  }
+
+  // Only an authenticated caller rejection or a proved content error may escape as a 4xx.
+  static int response(Exception failure,int invalid){
+    if(policyUnavailable(failure))return 503;
+    if(failure instanceof SecurityException)return 403;
+    if(failure instanceof CodelistExchange.Refusal refusal)return refusal.status;
+    if(failure instanceof FrozenContractValidator.ContractViolation)return 422;
+    return failure instanceof RuntimeException runtime && of(runtime).definitive()?invalid:503;
+  }
+
+  long verificationDelay(int attempt){
+    if(definitive())return 0;
+    long backoff=attempt>=RetryPolicy.ATTEMPTS?900:LotRetry.delay(attempt,null);
+    return Math.max(backoff,after==null?0:RetryPolicy.seconds(after));
+  }
+
   /** A saved reason that closes the work. A name of a later version is not ours to reopen. */
   static boolean verdict(JsonNode saved){
     if(saved==null)return false;
@@ -39,6 +59,9 @@ record LotFailure(Reason reason,Duration after) {
   static LotFailure of(RuntimeException failure){
     return switch(failure){
       case null -> new LotFailure(Reason.PENDING,null);
+      case CodelistExchange.Refusal refused -> new LotFailure(Reason.INVALID,null);
+      case FrozenContractValidator.ContractViolation invalid -> new LotFailure(Reason.INVALID,null);
+      case java.time.DateTimeException invalid -> new LotFailure(Reason.INVALID,null);
       case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);
       case MappingDecisions.ConsentExpired expired -> new LotFailure(Reason.EXPIRED,null);
       case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->

@@ -30,3 +30,35 @@ create table ouf_ingestion.codelist_read_history (
   started_at timestamptz not null, recovered_at timestamptz not null default clock_timestamp(),
   attempts bigint not null, cumulative bigint not null, primary key(read_key,fence)
 );
+
+-- Reservation attempts survive preflight renewal. Keep V31 writers compatible.
+alter table ouf_ingestion.periodic_reservation add column verification_started_at timestamptz;
+create function ouf_ingestion.track_periodic_verification() returns trigger language plpgsql as $$
+begin
+  if new.verification_attempts=0 then
+    new.verification_started_at=null;
+  else
+    new.verification_started_at=coalesce(old.verification_started_at,clock_timestamp());
+    if new.verification_started_at<=clock_timestamp()-interval '24 hours'
+        and old.verification_until is not null and new.verification_until is null
+        and new.verification_retry_at is not null then
+      new.verification_retry_at=greatest(new.verification_retry_at,clock_timestamp()+interval '15 minutes');
+    end if;
+  end if;
+  return new;
+end $$;
+create trigger track_periodic_verification before update of verification_attempts,verification_retry_at
+  on ouf_ingestion.periodic_reservation for each row execute function ouf_ingestion.track_periodic_verification();
+
+-- One open signal per operation, derived from durable counters until progress or a verdict.
+create view ouf_ingestion.periodic_retry_alert as
+  select tenant_id,source_id,checksum,'VERIFICATION'::text as operation,
+         verification_started_at as started_at,verification_attempts as attempts,verification_retry_at as retry_at
+  from ouf_ingestion.periodic_reservation
+  where not observed_disabled and conflict_hash is null and verification_block_code is null
+    and (verification_attempts>=128 or verification_started_at<=current_timestamp-interval '24 hours')
+  union all
+  select tenant_id,source_id,publication_checksum,'SLOT',periodic_started_at,periodic_attempts,periodic_retry_at
+  from ouf_ingestion.ing_schedule
+  where periodic_owned and state<>'DISABLED' and periodic_block_code is null
+    and (periodic_attempts>=128 or periodic_started_at<=current_timestamp-interval '24 hours');

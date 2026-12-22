@@ -342,12 +342,11 @@ class PeriodicReservationRepository {
         where preflight_name=:name and preflight_hash=:hash and checked_at is not null
           and observed_publication is not null and not observed_disabled
           and conflict_hash is null and expires_at>clock_timestamp()
-          and (verification_block_code is null or (:exchange and verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'))
-          and (:exchange or verification_attempts<:limit) and coalesce(verification_until,'-infinity')<=clock_timestamp()
+          and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED')
+          and coalesce(verification_until,'-infinity')<=clock_timestamp()
           and coalesce(verification_retry_at,'-infinity')<=clock_timestamp()
         returning verification_generation,verification_attempts
         """).param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
-        .param("exchange",exchange).param("limit",RetryPolicy.ATTEMPTS)
         .query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2),exchange)).optional();
   }
 

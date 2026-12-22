@@ -56,11 +56,13 @@ final class CodelistIndexCache {
   JsonNode target(JsonNode request){
     var target=request.required("target");
     var rows=db.query("""
-        select publication from ouf_ingestion.codelist_target
-        where tenant=? and source_id=? and bundle_ref=? and rule_hash=? and generation=?
-        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),
-        str(target,"bundleRef"),str(target,"ruleHash"),str(target,"generation"));
-    if(rows.isEmpty())throw new CodelistExchange.Refusal(409);
+        select publication,generation from ouf_ingestion.codelist_target
+        where tenant=? and source_id=? and bundle_ref=? and rule_hash=?
+        """,(r,n)->{
+          if(!str(target,"generation").equals(r.getString(2)))throw new CodelistExchange.Refusal(409);
+          return parse(r.getBytes(1));
+        },str(request,"tenant"),str(request,"sourceId"),str(target,"bundleRef"),str(target,"ruleHash"));
+    if(rows.isEmpty())throw new LotRuntime.Transient(null);
     CodelistExchange.target(request,rows.getFirst());
     verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),rows.getFirst(),target);
     return rows.getFirst();

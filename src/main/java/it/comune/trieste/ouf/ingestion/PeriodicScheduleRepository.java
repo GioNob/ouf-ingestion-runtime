@@ -1,7 +1,6 @@
 package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -54,13 +53,13 @@ class PeriodicScheduleRepository {
         .param("attestationExpiry",OffsetDateTime.ofInstant(attestationExpiry,ZoneOffset.UTC))
         .param("generation",verification.generation())
         .query(OffsetDateTime.class).optional();
-    require(validity.isPresent());
+    if(validity.isEmpty())throw new IllegalStateException("ING_PERIODIC_FENCE_LOST");
 
     // Lock the source schedule before recording its first eligible DB instant.
     var schedule=db.sql("""
         select tenant_id,publication_id,publication_sequence,publication_checksum,periodic_owned,
-               lease_until>clock_timestamp() as busy
-        from ouf_ingestion.ing_schedule where source_id=:s for update
+               lease_until>clock_timestamp() as busy,to_jsonb(s)->>'periodic_block_code' as slot_block
+        from ouf_ingestion.ing_schedule s where source_id=:s for update
         """).param("s",activation.sourceId()).query().listOfRows().stream().findFirst();
     if(schedule.isPresent()){
       var row=schedule.orElseThrow();
@@ -119,6 +118,15 @@ class PeriodicScheduleRepository {
         .param("seq",activation.sequence()).param("h",execution.checksum()).param("until",validity.orElseThrow())
         .param("sync",encode(execution.configuration().get("syncProfile"))).param("bundle",encode(execution)).update();
     require(affected==1);
+    // V31 has no slot columns. Only a fresh, fenced reconciliation may reopen a V32 slot.
+    if(schedule.filter(row->"ING_PERIODIC_SLOT_EXHAUSTED".equals(row.get("slot_block"))).isPresent()){
+      db.sql("""
+          update ouf_ingestion.ing_schedule set periodic_block_code=null
+          where source_id=:s and tenant_id=:t and publication_id=:p and periodic_owned
+            and periodic_block_code='ING_PERIODIC_SLOT_EXHAUSTED'
+          """).param("s",activation.sourceId()).param("t",activation.tenantId())
+          .param("p",activation.publicationId()).update();
+    }
   }
 
   @Transactional
@@ -138,23 +146,15 @@ class PeriodicScheduleRepository {
   public void failed(PublishedActivation observation,PeriodicPreflight proof,
       PeriodicReservationRepository.Verification verification,RuntimeException failure) {
     RunStateRepository.lockAdmission(db);
-    var reason=RunCoordinator.classify(failure);
-    boolean transientFailure=failure instanceof LotRuntime.Transient || DatabaseFailure.transientDatabase(failure)
-        || reason.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-    Duration retryAfter=failure instanceof LotRuntime.Transient t?t.after:reason.retryAfter();
-    boolean exchange=verification.exchange();
-    if(exchange)transientFailure=!LotFailure.of(failure).definitive() && !(failure instanceof CodelistExchange.Refusal);
-    long delay=transientFailure?RetryPolicy.delay(verification.attempt(),0,retryAfter):0;
-    if(!exchange)delay=Math.min(RetryPolicy.SECONDS,delay);
+    var reason=LotFailure.of(failure);
+    long delay=reason.verificationDelay(verification.attempt());
     int affected=db.sql("""
         update ouf_ingestion.periodic_reservation set verification_until=null,
           verification_retry_at=case when :retry then clock_timestamp()+:delay*interval '1 second' end,
-          verification_block_code=case
-            when :retry and not :exchange and (verification_attempts>=:limit or clock_timestamp()+:delay*interval '1 second'>=expires_at)
-              then 'ING_PERIODIC_VERIFICATION_EXHAUSTED' else :block end
+          verification_block_code=:block
         where preflight_name=:name and verification_generation=:generation and verification_until>clock_timestamp()
-        """).param("retry",transientFailure).param("delay",delay).param("limit",RetryPolicy.ATTEMPTS)
-        .param("exchange",exchange).param("block",transientFailure?null:reason.code())
+        """).param("retry",!reason.definitive()).param("delay",delay)
+        .param("block",reason.definitive()?RunCoordinator.classify(failure).code():null)
         .param("name",PeriodicPreflight.name(proof.scope()))
         .param("generation",verification.generation()).update();
     if(affected==1)suspendSchedule(observation);

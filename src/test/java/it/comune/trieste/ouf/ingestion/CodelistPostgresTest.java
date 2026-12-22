@@ -56,12 +56,18 @@ class CodelistPostgresTest {
     assertTrue(reservations.exchange(next,null,0));
     reservations.checked(next);
     assertTrue(reservations.beginVerification(next,true).isEmpty());
-    db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where preflight_name=?",name);
+    db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=now()-interval '1 minute' where preflight_name=?",name);
     var resumed=reservations.beginVerification(next,true).orElseThrow();
     assertEquals(129,resumed.attempt());
+    assertEquals(1,db.queryForObject("""
+        select count(*) from ouf_ingestion.periodic_retry_alert where source_id=? and operation='VERIFICATION'
+        """,Integer.class,str(first.scope(),"sourceId")));
     assertTrue(resumed.generation()>claim.generation());
     schedules.failed(activation,next,resumed,new IllegalArgumentException("ING_CONTENT_DRIFT"));
     assertTrue(reservations.beginVerification(next,true).isEmpty());
+    assertEquals(0,db.queryForObject("""
+        select count(*) from ouf_ingestion.periodic_retry_alert where source_id=? and operation='VERIFICATION'
+        """,Integer.class,str(first.scope(),"sourceId")));
   }
 
   @Test void firstLotAtomicSnapshotReleaseAndDrift(){
@@ -137,7 +143,7 @@ class CodelistPostgresTest {
     verify(gateway,times(1)).post(eq("PAGE_I"),any());
     var key=h(arr().add(tenant).add("prisma-csv").add("PAGE_I").add(CodelistExchangeTest.fixture("PAGE_I").at("/request/body")));
     assertEquals(1,db.update("""
-        update ouf_ingestion.codelist_read set due=clock_timestamp(),started_at=clock_timestamp()-interval '25 hours'
+        update ouf_ingestion.codelist_read set due=now()-interval '1 minute',started_at=clock_timestamp()-interval '25 hours'
           where read_key=? and due>clock_timestamp()+interval '1 hour'
         """,key));
     restarted.stage(mapping);
@@ -170,7 +176,7 @@ class CodelistPostgresTest {
           and due < clock_timestamp()+interval '10 seconds'
         from ouf_ingestion.codelist_work where tenant=?
         """,Boolean.class,tenant));
-    db.update("update ouf_ingestion.codelist_work set due=clock_timestamp() where tenant=?",tenant);
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=?",tenant);
     store.finish(store.claim("FIRST_LOT").orElseThrow(),obj());
   }
 
@@ -202,7 +208,7 @@ class CodelistPostgresTest {
     assertEquals(1,db.queryForObject("""
         select count(*) from ouf_ingestion.codelist_pressure where tenant=? and incident_open
         """,Integer.class,tenant));
-    db.update("update ouf_ingestion.codelist_work set due=clock_timestamp(),retry_after=null where tenant=?",tenant);
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute',retry_after=null where tenant=?",tenant);
     assertTrue(restarted.resume(restarted.claim(kind).orElseThrow(),"probe-1"));
     var current=restarted.claim(kind).orElseThrow();
     assertFalse(current.spent());

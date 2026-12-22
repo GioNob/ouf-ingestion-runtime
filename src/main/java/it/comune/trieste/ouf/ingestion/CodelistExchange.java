@@ -33,9 +33,12 @@ final class CodelistExchange {
     validate(str(r,"response"),body);
     return body;
   }
+  static boolean retryable(int code){
+    return code==401 || code==408 || code==429 || code>=500 && code<=599;
+  }
   static void status(int code,List<String> after){
     if(code==200)return;
-    if(code==408 || code==429 || code>=500 && code<=599){
+    if(retryable(code) || !Set.of(400,403,404,409,410,413,415,422).contains(code)){
       Duration wait=null;
       if(after.size()==1){
         String header=after.getFirst().strip();
@@ -48,7 +51,7 @@ final class CodelistExchange {
       }
       throw new LotRuntime.Transient(wait);
     }
-    throw new Refusal(Set.of(400,401,403,404,409,410,413,415,422).contains(code)?code:422);
+    throw new Refusal(code);
   }
   static ObjectNode context(JsonNode mandate){
     var lot=without(mandate,"operationId");

@@ -39,13 +39,8 @@ final class CodelistIngress {
       if(failure instanceof LotRuntime.Transient busy)
         return ResponseEntity.status(503).cacheControl(CacheControl.noStore()).header("Retry-After",
             Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after))).build();
-      int code=switch(failure){
-        case ResponseStatusException denied -> denied.getStatusCode().value();
-        case CodelistExchange.Refusal refused -> refused.status;
-        case IllegalArgumentException bad -> 400;
-        case FrozenContractValidator.ContractViolation invalid -> 422;
-        default -> 503;
-      };
+      int code=failure instanceof ResponseStatusException denied?denied.getStatusCode().value()
+          :LotFailure.response(failure,400);
       return ResponseEntity.status(code).cacheControl(CacheControl.noStore()).build();
     }
   }
@@ -106,7 +101,8 @@ final class CodelistIngress {
         owner.require(capability,new ResourceContext("source",source,tenant,null,
             Map.of("module","INGESTION_RUNTIME","sourceRef",source,"generation",generation,
                 "operationId",str(request,"operationId"))));
-      }catch(RuntimeException | java.security.cert.CertificateException denied){
+      }catch(SecurityException | IllegalArgumentException | java.security.cert.CertificateException denied){
+        if(LotFailure.policyUnavailable(denied))throw new LotRuntime.Transient(null);
         throw new ResponseStatusException(HttpStatus.FORBIDDEN);
       }
     }

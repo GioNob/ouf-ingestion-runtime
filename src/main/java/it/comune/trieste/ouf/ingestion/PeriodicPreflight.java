@@ -17,6 +17,8 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   private static final Pattern NATIVE_REF = Pattern.compile("(.+):([^:]+):(sha256:[0-9a-f]{64})");
   private static final Pattern UTC = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z");
 
+  static boolean basePrecision(JsonNode body){return UTC.matcher(str(body,"expiresAt")).matches();}
+
   static PeriodicPreflight parseWire(byte[] bytes) {
     return of(parseObject(bytes));
   }
@@ -49,7 +51,7 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     LotFeed.position(body.required("withdrawalSequence"));
     var until = str(body, "expiresAt");
     if(body.has("extensions"))require(until.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z"));
-    else require(UTC.matcher(until).matches());
+    else require(basePrecision(body));
     require(until.equals(str(body, "attestationExpiresAt")));
     var expiry = LocalDateTime.parse(until.substring(0,until.length()-1)).toInstant(ZoneOffset.UTC);
     for (String field : List.of("reserved", "policyVerified", "historyVerified", "newPractice")) {

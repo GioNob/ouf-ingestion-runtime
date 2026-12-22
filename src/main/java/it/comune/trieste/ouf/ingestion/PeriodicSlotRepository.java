@@ -40,15 +40,13 @@ class PeriodicSlotRepository {
         where s.schedule_id=:id and s.lock_version=:v and s.lease_owner=:worker and s.lease_until>clock_timestamp()
           and z.tenant_id=s.tenant_id and z.source_id=s.source_id and z.publication_id=s.publication_id
           and pr.tenant_id=s.tenant_id and pr.source_id=s.source_id and pr.checksum=s.publication_checksum
-          and s.periodic_attempts<:limit and coalesce(s.periodic_started_at,clock_timestamp())+interval '24 hours'>clock_timestamp()
         returning s.discovered_bundle::text,s.publication_sequence,z.receipt_id,z.periodic_t0,z.run_id,
           pr.preflight_hash,s.periodic_attempts
         """).param("id",c.scheduleId()).param("v",c.generation()).param("worker",worker)
-        .param("limit",RetryPolicy.ATTEMPTS)
         .query((rs,n) -> new Attempt(c,rs.getString(1),rs.getLong(2),rs.getObject(3,UUID.class),
             rs.getObject(4,OffsetDateTime.class).toInstant(),rs.getObject(5,UUID.class),rs.getString(6),rs.getInt(7)))
         .optional();
-    if (attempt.isEmpty()) pause(c,false,0,"ING_PERIODIC_SLOT_EXHAUSTED");
+    if (attempt.isEmpty()) throw new IllegalStateException("ING_PERIODIC_FENCE_LOST");
     return attempt;
   }
 
@@ -78,11 +76,11 @@ class PeriodicSlotRepository {
         && c.tenantId().equals(str(proof.scope(),"tenant")) && c.sourceId().equals(str(proof.scope(),"sourceId")));
     return db.sql("""
         update ouf_ingestion.ing_schedule s set lease_until=least(clock_timestamp()+:ms*interval '1 millisecond',
-          periodic_started_at+interval '24 hours',periodic_verified_until)
+          periodic_verified_until)
         from ouf_ingestion.api_time_zero z, ouf_ingestion.periodic_reservation pr
         where s.schedule_id=:id and s.lease_owner=:w and s.lock_version=:v and s.lease_until>clock_timestamp()
           and s.periodic_owned and s.state='VERTICAL_ACTIVE' and not s.activation_blocked and s.publication_enabled
-          and s.periodic_attempts=:attempt and s.periodic_started_at+interval '24 hours'>clock_timestamp()
+          and s.periodic_attempts=:attempt
           and s.periodic_block_code is null and s.periodic_verified_until>clock_timestamp()
           and s.discovery_verified_at>clock_timestamp()-interval '5 minutes'
           and s.tenant_id=:tenant and s.source_id=:source and s.publication_id=:pub
@@ -113,26 +111,20 @@ class PeriodicSlotRepository {
 
   @Transactional
   public void failed(Attempt a, RuntimeException error) {
-    var failure = RunCoordinator.classify(error);
-    boolean retry = error instanceof LotRuntime.Transient || DatabaseFailure.transientDatabase(error)
-        || failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-    Duration after = error instanceof LotRuntime.Transient t ? t.after : failure.retryAfter();
-    long delay = retry ? Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(a.number(),0,after)) : 0;
-    pause(a.claim(),retry,delay,failure.code());
+    var failure=LotFailure.of(error);
+    pause(a.claim(),!failure.definitive(),failure.verificationDelay(a.number()),RunCoordinator.classify(error).code());
   }
 
   private void pause(RunStateRepository.ScheduleClaim c, boolean retry, long delay, String code) {
     PeriodicScheduleRepository.enableWorker(db);
     db.sql("""
         update ouf_ingestion.ing_schedule set lease_until=null,lease_owner=null,lock_version=lock_version+1,
-          periodic_retry_at=case when :retry then clock_timestamp()+:delay*interval '1 second' end,
-          periodic_block_code=case when not :retry then :code
-            when periodic_attempts>=:limit or clock_timestamp()+:delay*interval '1 second'
-              >=least(periodic_started_at+interval '24 hours',periodic_verified_until)
-            then 'ING_PERIODIC_SLOT_EXHAUSTED' end
+          periodic_retry_at=case when :retry then clock_timestamp()+greatest(:delay,
+            case when periodic_started_at<=clock_timestamp()-interval '24 hours' then 900 else 0 end)*interval '1 second' end,
+          periodic_block_code=case when not :retry then :code end
         where schedule_id=:id and lease_owner=:worker and lock_version=:v and lease_until>clock_timestamp()
         """).param("id",c.scheduleId()).param("worker",c.worker()).param("v",c.generation())
-        .param("retry",retry).param("delay",delay).param("code",code).param("limit",RetryPolicy.ATTEMPTS).update();
+        .param("retry",retry).param("delay",delay).param("code",code).update();
   }
 
   private static OffsetDateTime utc(Instant time) { return time.atOffset(ZoneOffset.UTC); }
@@ -252,7 +244,7 @@ class PeriodicSlotRepository {
         .param("s",a.claim().sourceId()).query(Boolean.class).single()) throw new LotRuntime.Transient(null);
     Instant now = renew(a,proof);
     admission(a);
-    require(now.isBefore(verified.until()));
+    if(!now.isBefore(verified.until()))throw new LotRuntime.Transient(null);
     var c = a.claim();
     var activation = publication(a);
     var prior = checkpoint(a,activation,proof);

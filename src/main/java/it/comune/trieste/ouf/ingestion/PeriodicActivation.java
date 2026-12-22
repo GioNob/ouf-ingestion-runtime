@@ -37,7 +37,7 @@ final class PeriodicActivation {
         if(claim.isEmpty())return true;
         var verification=claim.orElseThrow();
         try {
-          var validity=PublicationGatewayClient.duringExchange(verification.exchange(),
+          var validity=PublicationGatewayClient.duringExchange(true,
               ()->installation.verifyPeriodicPublication(publication,proof));
           schedules.reconcile(publication,proof,verification,validity);
         } catch(RuntimeException failure) {

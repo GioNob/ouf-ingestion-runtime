@@ -43,15 +43,16 @@ final class MappingApi {
     PeriodicPreflight proof;
     try{proof=PeriodicPreflight.parseWire(bytes);}
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
-    if(proof.body().has("extensions") && !installation.exchange(proof.body()))return preflightError(404);
-    if(installation.exchange(proof.body())){
+    boolean exchange=installation.exchange(proof.body());
+    if(!exchange && !PeriodicPreflight.basePrecision(proof.body()))return preflightError(400);
+    if(exchange){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("preflight",proof.body());
     }
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
-    boolean accepted=PublicationGatewayClient.duringExchange(installation.exchange(proof.body()),
+    boolean accepted=PublicationGatewayClient.duringExchange(exchange,
         ()->profile==MappingServiceIdentity.Profile.CSV?installation.receiveCsv(proof):installation.receive(proof));
     if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
@@ -102,6 +103,7 @@ final class MappingApi {
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   static ResponseEntity.BodyBuilder failureResponse(Exception failure,int fallback,boolean csv){
+    if(LotFailure.policyUnavailable(failure))return ResponseEntity.status(503).cacheControl(CacheControl.noStore());
     var database=DatabaseFailure.classify(failure);
     int status=switch(database){
       case TRANSIENT -> 503;
@@ -123,8 +125,7 @@ final class MappingApi {
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
-      int status=failure instanceof CodelistExchange.Refusal r?r.status:failure instanceof SecurityException?403:422;
-      var response=failureResponse(failure,status,false);
+      var response=ResponseEntity.status(LotFailure.response(failure,422)).cacheControl(CacheControl.noStore());
       if(failure instanceof LotRuntime.Transient busy)
         response.header("Retry-After",Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after)));
       return response.build();

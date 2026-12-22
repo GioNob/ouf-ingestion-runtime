@@ -269,7 +269,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   if(!writing && exchangeReads.get()!=null && (status==408 || status==429 || status>=500 && status<=599)){
+   if(!writing && (reads!=null || exchangeReads.get()!=null) && CodelistExchange.retryable(status)){
      if(lane!=null)pacing.retryDelay(lane,response.headers());
      CodelistExchange.status(status,response.headers().allValues("Retry-After"));
    }

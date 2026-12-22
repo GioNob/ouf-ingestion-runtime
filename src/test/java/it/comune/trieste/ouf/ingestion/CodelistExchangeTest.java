@@ -9,9 +9,114 @@ import java.nio.file.*;
 import java.util.*;
 import java.time.*;
 import static it.comune.trieste.ouf.ingestion.CodelistExchange.*;
+import it.comune.trieste.ouf.authorization.*;
 import org.junit.jupiter.api.Test;
 
 class CodelistExchangeTest {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={507,429})
+  void slotPreservesServerWait(int status){
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    var tenant=str(proof.scope(),"tenant");
+    var installation=mock(MappingInstallation.class);
+    var activation=mock(PublishedActivation.class);
+    when(activation.tenantId()).thenReturn(tenant);
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,"client"));
+    doReturn("synthetic").when(credentials).read(any(),any());
+    doNothing().when(credentials).verify(any());
+    var client=new PublicationGatewayClient(JSON,"https://gateway","unused",tenant,(request,handler)->{
+      java.net.http.HttpResponse<byte[]> reply=mock(java.net.http.HttpResponse.class);
+      when(reply.statusCode()).thenReturn(status);
+      when(reply.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of("Retry-After",List.of("90001")),(k,v)->true));
+      return java.util.concurrent.CompletableFuture.completedFuture(reply);
+    });
+    when(installation.verifyPeriodicPublication(activation,proof)).thenAnswer(i->{
+      client.mappingDocument("/api/internal/v1/onboarding/publications/source/active",credentials,LotRuntime.READ);
+      throw new AssertionError();
+    });
+    var error=assertThrows(RuntimeException.class,()->client.verifySlot(activation,proof,installation,()->{}));
+    verify(credentials).verify(any());
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
+    var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(contains("periodic_retry_at"))).thenReturn(update);
+    var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),tenant,"source",60,"worker");
+    new PeriodicSlotRepository(db,null,JSON).failed(new PeriodicSlotRepository.Attempt(
+        claim,null,1,null,null,null,proof.hash(),128),error);
+    verify(update).param("retry",true);
+    verify(update).param("delay",90001L);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"STALE_POLICY_BUNDLE,503","NO_POLICY_BUNDLE,503","CAPABILITY_DENIED,403"})
+  void policyAvailability(String reason,int expected){
+    var denied=new SecurityException(reason);
+    var api=new MappingApi(null,null);
+    var request=http("PREFLIGHT");
+    try(var owner=mockStatic(it.comune.trieste.ouf.authorization.OwnerAuthorization.class)){
+      owner.when(()->it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(any())).thenThrow(denied);
+      for(boolean recovery:List.of(false,true)){
+        var failure=assertThrows(RuntimeException.class,()->new CodelistIngress.Identity().verify(request,obj(),recovery));
+        assertEquals(expected,new CodelistIngress.Endpoint(){}.error(failure).getStatusCode().value());
+      }
+    }
+    assertEquals(expected,api.refused(denied,request).getStatusCode().value());
+    request.setAttribute("codelistExchange",true);
+    assertEquals(expected,api.refused(denied,request).getStatusCode().value());
+  }
+
+  @Test void disabledExchangeStillAcceptsExtendedApiPreflight()throws Exception{
+    var installation=mock(MappingInstallation.class);
+    var identity=mock(MappingServiceIdentity.class);
+    var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
+    when(installation.periodicEnabled()).thenReturn(true);
+    when(identity.verifyPreflight(any(),eq(proof))).thenReturn(MappingServiceIdentity.Profile.API);
+    when(installation.receive(proof)).thenReturn(true);
+    var result=new MappingApi(installation,identity).preflight(http("PREFLIGHT"));
+    assertEquals(200,result.getStatusCode().value());
+    assertEquals("no-store",result.getHeaders().getFirst("Cache-Control"));
+    assertEquals(fixture("PREFLIGHT").at("/response/body"),result.getBody());
+    var nanos=http("PREFLIGHT");
+    ObjectNode body=proof.body().deepCopy();
+    String until="2026-01-15T09:00:00.123456789Z";
+    nanos.setContent(canonical(body.put("expiresAt",until).put("attestationExpiresAt",until)));
+    assertEquals(400,new MappingApi(installation,identity).preflight(nanos).getStatusCode().value());
+  }
+  @Test void expiredLocalSnapshotFailsClosedUntilRefresh()throws Exception{
+    var clock=mock(Clock.class);
+    var now=Instant.parse("2026-01-15T09:00:00Z");
+    when(clock.instant()).thenReturn(now);
+    var engine=new LocalAuthorization(clock,Duration.ofMinutes(5));
+    var bundle=TestAuthorization.runtime("producer","SERVICE",Set.of(MappingAuthority.PREFLIGHT))
+        .currentSnapshot().bundle();
+    TestAuthorization.install(engine,bundle);
+    engine.refreshFailure("BUNDLE_LOAD_FAILED");
+    when(clock.instant()).thenReturn(now.plusSeconds(301));
+    var request=http("PREFLIGHT");
+    request.setUserPrincipal(TestAuthorization.principal("producer","SERVICE",Set.of(MappingAuthority.PREFLIGHT)));
+    request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,engine);
+    var installation=mock(MappingInstallation.class);
+    when(installation.periodicEnabled()).thenReturn(true);
+    var api=new MappingApi(installation,new MappingServiceIdentity(null,"producer","iam","cert","tenant-a"));
+    var stale=assertThrows(SecurityException.class,()->api.preflight(request));
+    assertEquals("STALE_POLICY_BUNDLE",stale.getMessage());
+    assertEquals(503,api.refused(stale,request).getStatusCode().value());
+    verify(installation,never()).receive(any());
+    for(boolean recovery:List.of(false,true))
+      assertThrows(LotRuntime.Transient.class,()->new CodelistIngress.Identity().verify(request,obj(),recovery));
+    TestAuthorization.install(engine,bundle);
+    assertNotNull(OwnerAuthorization.bind(request));
+  }
+  @Test void unprovenFailuresCannotCloseVerification(){
+    for(var failure:List.of(new IllegalStateException(),new LotRuntime.Transient(null),
+        RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",403,null,null),
+        new SecurityException("STALE_POLICY_BUNDLE"))){
+      assertFalse(LotFailure.of(failure).definitive());
+      assertEquals(900,LotFailure.of(failure).verificationDelay(128));
+    }
+    assertTrue(LotFailure.of(new Refusal(403)).definitive());
+    assertTrue(LotFailure.of(new IllegalArgumentException("ING_CONTENT_DRIFT")).definitive());
+    assertEquals(503,LotFailure.response(new IllegalStateException(),422));
+  }
   static final Path ROOT=Path.of("contracts/ouf.codelist-exchange.v1");
   static final JsonNode VECTORS=read("vectors.json");
   static JsonNode fixture(String name){return VECTORS.required(name);}
@@ -216,7 +321,7 @@ class CodelistExchangeTest {
     }
   }
   @Test void waitsRespectRetryAfter(){
-    for(int code:List.of(408,429,500,502,503,504)){
+    for(int code:List.of(401,408,429,500,502,503,504,507,599,302)){
       var wait=assertThrows(LotRuntime.Transient.class,()->status(code,List.of("7200")));
       assertEquals(Duration.ofHours(2),wait.after);
     }

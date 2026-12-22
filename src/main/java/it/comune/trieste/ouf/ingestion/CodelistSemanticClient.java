@@ -36,7 +36,7 @@ final class CodelistSemanticClient {
           started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
           incident_open=r.incident_open or r.attempts>=128 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
           due=clock_timestamp()+case when r.incident_open or r.attempts>=128 or r.started_at<=clock_timestamp()-interval '24 hours'
-            then interval '1 hour' else interval '30 seconds' end
+            then interval '15 minutes' else interval '30 seconds' end
         where r.refused is null and r.due<=clock_timestamp()
         returning fence,attempts
         """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key).stream().findFirst();
@@ -63,18 +63,18 @@ final class CodelistSemanticClient {
         require(count==reply.required("conceptCount").intValue());
       }
     }catch(RuntimeException failure){
-      if(failure instanceof CodelistExchange.Refusal || failure instanceof FrozenContractValidator.ContractViolation
-          || failure instanceof IllegalArgumentException){
+      var verdict=LotFailure.of(failure);
+      if(verdict.definitive()){
         db.update("update ouf_ingestion.codelist_read set refused=? where read_key=? and fence=?",
             failure instanceof CodelistExchange.Refusal r?r.status:422,key,lease.fence);
       }else{
-        var after=LotFailure.of(failure).after();
+        var after=verdict.after();
         long delay=Math.max(LotRetry.delay(lease.attempt,null),after==null?0:RetryPolicy.seconds(after));
         db.update("""
             update ouf_ingestion.codelist_read set
               incident_open=incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
               due=clock_timestamp()+greatest(?,case when incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
-                then 3600 else 0 end)*interval '1 second'
+                then 900 else 0 end)*interval '1 second'
             where read_key=? and fence=?
             """,delay,key,lease.fence);
       }
@@ -97,7 +97,7 @@ final class CodelistSemanticClient {
     return db.query("""
         select content,available from ouf_ingestion.codelist_artifact where tenant=? and source_id=? and digest=?
         """,(rs,i)->{
-          require(rs.getBoolean(2));
+          if(!rs.getBoolean(2))throw new LotRuntime.Transient(null);
           var content=parse(rs.getBytes(1));
           require(digest.equals(h(content)));
           return content;
