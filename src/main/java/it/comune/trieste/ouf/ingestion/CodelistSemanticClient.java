@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static it.comune.trieste.ouf.ingestion.CodelistRecovery.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.file.Path;
@@ -67,8 +68,17 @@ final class CodelistSemanticClient {
   }
 
   static void verifyPage(JsonNode items,JsonNode pin){
-    require(items.isArray() && !items.isEmpty() && items.size()<=256
-        && items.size()==pin.required("count").intValue() && str(pin,"digest").equals(h(items)));
+    require(matchesPage(items,pin));
+  }
+
+  private static boolean matchesPage(JsonNode items,JsonNode pin){
+    return items!=null && items.isArray() && !items.isEmpty() && items.size()<=256
+        && items.size()==pin.required("count").intValue() && str(pin,"digest").equals(h(items));
+  }
+
+  private static JsonNode cachedPage(byte[] content){
+    try{return parse(content);}
+    catch(IllegalArgumentException corrupt){return JSON.missingNode();}
   }
 
   static JsonNode lookup(JdbcTemplate db,String scope,String source,JsonNode pin){
@@ -77,20 +87,19 @@ final class CodelistSemanticClient {
         where tenant=? and source_id=? and digest=?
         """,(rs,i)->{
           if(!rs.getBoolean(2))throw new LotRuntime.Transient(null);
-          return parse(rs.getBytes(1));
+          return cachedPage(rs.getBytes(1));
         },scope,source,str(pin,"digest"));
-    if(rows.isEmpty())return null;
-    verifyPage(rows.getFirst(),pin);
-    return rows.getFirst();
+    return rows.isEmpty() || !matchesPage(rows.getFirst(),pin)?null:rows.getFirst();
   }
 
   static void store(JdbcTemplate db,String scope,String source,JsonNode pin,JsonNode items){
     verifyPage(items,pin);
-    int inserted=db.update("""
-        insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
-        values(?,?,?,?,true) on conflict do nothing
+    int written=db.update("""
+        insert into ouf_ingestion.codelist_artifact as cached(tenant,source_id,digest,content,available)
+        values(?,?,?,?,true) on conflict (tenant,source_id,digest) do update
+        set content=excluded.content where cached.available
         """,scope,source,str(pin,"digest"),canonical(items));
-    if(inserted==0 && lookup(db,scope,source,pin)==null)throw new LotRuntime.Transient(null);
+    if(written==0)throw new LotRuntime.Transient(null);
   }
 
   // Rehydrate verified pages in bounded sets, only after advancing the durable frontier.
@@ -99,16 +108,31 @@ final class CodelistSemanticClient {
         select digest,content from ouf_ingestion.codelist_artifact
         where tenant=? and source_id=? and available and digest in
           (select p->>'hash' from jsonb_array_elements(?::jsonb) p)
-        """,(rs,i)->Map.entry(rs.getString(1),parse(rs.getBytes(2))),scope,source,pages.toString());
+        """,(rs,i)->Map.entry(rs.getString(1),cachedPage(rs.getBytes(2))),scope,source,pages.toString());
     var result=new HashMap<String,JsonNode>();
     rows.forEach(row->result.put(row.getKey(),row.getValue()));
     for(var page:pages){
       String digest=str(page,"hash");
-      var items=result.get(digest);
-      if(items==null)throw new LotRuntime.Transient(null);
-      verifyPage(items,obj().put("digest",digest).put("count",page.required("count").intValue()));
+      if(!matchesPage(result.get(digest),pagePin(page)))result.remove(digest);
     }
     return result;
+  }
+
+  private static ObjectNode pagePin(JsonNode page){
+    return obj().put("digest",str(page,"hash")).put("count",page.required("count").intValue());
+  }
+
+  private JsonNode fetchPage(String scope,String source,ObjectNode resource,int ordinal,ObjectNode expected,
+                             Consumer<Target> route){
+    var requestPin=resource.deepCopy().put("ordinal",ordinal).setAll(expected);
+    route.accept(new Target(Operation.PAGE,requestPin));
+    var items=post(request(scope,resource,ordinal)).required("concepts");
+    verifyPage(items,expected);
+    var target=new Target(Operation.PAGE_STORE,expected);
+    if(route instanceof Progress progress)progress.storing(target,items);
+    else route.accept(target);
+    store(db,scope,source,expected,items);
+    return items;
   }
 
   JsonNode read(String scope,String source,JsonNode pin,Consumer<Target> route){
@@ -132,18 +156,10 @@ final class CodelistSemanticClient {
     var verified=new JsonNode[pages.size()];
     for(int i=next;i<pages.size();i++){
       var page=pages.get(i);
-      var expected=obj().put("digest",str(page,"hash")).put("count",page.required("count").intValue());
+      var expected=pagePin(page);
       route.accept(new Target(Operation.PAGE_LOOKUP,expected));
       var items=lookup(db,scope,source,expected);
-      if(items==null){
-        route.accept(new Target(Operation.PAGE,resource.deepCopy().put("ordinal",i).setAll(expected)));
-        items=post(request(scope,pin,i)).required("concepts");
-        verifyPage(items,expected);
-        var target=new Target(Operation.PAGE_STORE,expected);
-        if(progress!=null)progress.storing(target,items);
-        else route.accept(target);
-        store(db,scope,source,expected,items);
-      }
+      if(items==null)items=fetchPage(scope,source,resource,i,expected,route);
       bytes+=canonical(items).length;
       require(bytes<=64L*1024*1024);
       verified[i]=items;
@@ -155,7 +171,11 @@ final class CodelistSemanticClient {
       for(int i=start;i<end;i++)group.add(pages.get(i));
       route.accept(new Target(Operation.PAGE_LOOKUP,obj().set("pages",group)));
       var values=batch(db,scope,source,group);
-      for(int i=start;i<end;i++)verified[i]=values.get(str(pages.get(i),"hash"));
+      for(int i=start;i<end;i++){
+        var page=pages.get(i);
+        var items=values.get(str(page,"hash"));
+        verified[i]=items!=null?items:fetchPage(scope,source,resource,i,pagePin(page),route);
+      }
     }
     return assemble(pin,manifest,(i,digest)->verified[i]);
   }

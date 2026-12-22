@@ -50,7 +50,9 @@ class CodelistRecoveryRegressionTest {
     }
   }
 
-  @Test void restartContinuesAt3750AndRehydratesPrefixInBatches(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"warm","missing","truncated","wrongDigest","badOrigin"})
+  void restartContinuesAt3750AndRehydratesPrefixInBatches(String scenario) throws Exception {
     var index=obj().put("schemeIri","urn:test").put("edition","1").put("revisionId","r");
     var concepts=index.putArray("concepts");
     var pages=arr();
@@ -74,7 +76,18 @@ class CodelistRecoveryRegressionTest {
     when(progress.saved()).thenReturn(obj().put("next",3750).put("bytes",bytes).set("manifest",manifest));
     var lookups=new ArrayList<String>();
     var batches=new AtomicInteger();
+    String key=str(pages.get(100),"hash");
+    var original=rows.get(key);
+    var rs=mock(java.sql.ResultSet.class);
+    when(rs.getString(1)).thenReturn(key);
+    when(rs.getBytes(2)).thenReturn(scenario.equals("truncated")?new byte[]{'['}:canonical(rows.get(str(pages.get(101),"hash"))));
+    var stored=new ArrayList<JsonNode>();
     var staging=mock(JdbcTemplate.class,call->{
+      if(call.getMethod().getName().equals("update")){
+        assertEquals(key,call.getArgument(3,String.class));
+        stored.add(parse(call.getArgument(4,byte[].class)));
+        return 1;
+      }
       assertEquals("query",call.getMethod().getName());
       String param=call.getArgument(4);
       if(param.startsWith("[")){
@@ -82,7 +95,12 @@ class CodelistRecoveryRegressionTest {
         var values=new ArrayList<Map.Entry<String,JsonNode>>();
         for(var page:JSON.readTree(param)){
           String digest=str(page,"hash");
-          values.add(Map.entry(digest,rows.get(digest)));
+          if(key.equals(digest) && !scenario.equals("warm")){
+            if(scenario.equals("truncated") || scenario.equals("wrongDigest")){
+              org.springframework.jdbc.core.RowMapper<Map.Entry<String,JsonNode>> mapper=call.getArgument(1);
+              values.add(mapper.mapRow(rs,0));
+            }
+          }else values.add(Map.entry(digest,rows.get(digest)));
         }
         return values;
       }
@@ -90,12 +108,26 @@ class CodelistRecoveryRegressionTest {
       return List.of(rows.get(param));
     });
     var client=spy(new CodelistSemanticClient(staging,"t","",""));
+    var response=obj().set("concepts",scenario.equals("badOrigin")?arr():original);
+    doReturn(response).when(client).post(any());
+    if(scenario.equals("badOrigin")){
+      var error=assertThrows(IllegalArgumentException.class,()->client.read("t","s",pin,progress));
+      assertTrue(LotFailure.of(error).definitive());
+      verify(client).post(argThat(body->body.required("ordinal").asInt()==100));
+      assertTrue(stored.isEmpty());
+      return;
+    }
     assertEquals(index,client.read("t","s",pin,progress));
     assertEquals(str(pages.get(3750),"hash"),lookups.getFirst());
     assertEquals(346,lookups.size());
     assertEquals(118,batches.get());
     verify(progress).save(eq(manifest),eq(4096),anyLong());
-    verify(client,never()).post(any());
+    verify(progress,times(346)).save(any(),anyInt(),anyLong());
+    if(scenario.equals("warm"))verify(client,never()).post(any());
+    else {
+      verify(client).post(argThat(body->body.required("ordinal").asInt()==100));
+      assertEquals(List.of(original),stored);
+    }
   }
 
   @Test void staleLeaseCannotCloseOrRenew(){
