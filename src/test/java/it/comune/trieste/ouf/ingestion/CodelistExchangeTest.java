@@ -161,7 +161,7 @@ class CodelistExchangeTest {
       assertEquals(file.getValue().textValue(),digest(Files.readAllBytes(ROOT.resolve(file.getKey()))));
     assertEquals(str(read("routes.json"),"profileManifest"),
         digest(Files.readAllBytes(ROOT.resolveSibling("ouf.codelist.v1").resolve("manifest.json"))));
-    assertEquals("sha256:6b2302dc9cc1ef5ccedd639c58f63e7e60f8f0af956b43ef01be9f6cd5e07cad",
+    assertEquals("sha256:da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03",
         digest(Files.readAllBytes(ROOT.resolve("manifest.json"))));
   }
   @Test void nativeBundleReferenceInCompletion(){
