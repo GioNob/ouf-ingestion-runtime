@@ -85,7 +85,7 @@ jobs:
       - name: Verify the owner transport and its vectors
         working-directory: contracts/ouf.codelist-exchange.v1
         run: |
-          echo '6db18a977eb8902beac8079bf52df54b75a278c28b8614f67c179621b84e40bf  manifest.json' | sha256sum -c -
+          echo '3ee009dbd43f6eb340e46b304d0086e5b496e8a45a7fe012ba8e0205531eaaa3  manifest.json' | sha256sum -c -
           node verify.mjs
           test "$(sha256sum ../ouf.codelist.v1/manifest.json | cut -d ' ' -f1)" = "$(node -p "require('./routes.json').profileManifest.slice(7)")"
       - name: Read the current Onboarding value transform contract
