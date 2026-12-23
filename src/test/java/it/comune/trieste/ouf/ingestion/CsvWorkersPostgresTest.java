@@ -279,7 +279,8 @@ class CsvWorkersPostgresTest {
       assertTrue(raw.isEmpty() && sent.isEmpty());
       return;
     }
-    for(int i=2;i<=32;i++)new Replica(i).worker.poll();
+    // One delivery per poll: twice the objects need twice the turns.
+    for(int i=2;i<=(links?64:32);i++)new Replica(i).worker.poll();
     assertTrue(journal.control(key,s->s.has("done") && s.path("attempts").asInt()==3).booleanValue());
     var state=first.installation.journal.read(LotJournal.partition(owners.saved.required("lot")));
     var phase=second.installation.journal.control(arr().add("csv-request").add(scope),s->str(s,"stage"));

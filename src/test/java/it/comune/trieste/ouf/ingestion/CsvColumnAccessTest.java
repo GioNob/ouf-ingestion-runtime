@@ -356,6 +356,39 @@ class CsvColumnAccessTest {
     assertThrows(IllegalArgumentException.class,()->verified(c));
   }
 
+  // The row reaches the column through an object that has no column of its own.
+  static ObjectNode chained(boolean columns){
+    var c=linked(true,columns,true);
+    ObjectNode last=c.at("/mapping/nodes/0").deepCopy();
+    last.put("id","sede").put("parent","ente");
+    last.withObject("/path/0").put("propertyIri","urn:fixture:prisma:haSede").put("classIri","urn:fixture:prisma:Sede");
+    var nodes=arr().add(c.at("/mapping/nodes/0")).add(last);
+    c.withObject("/mapping").set("nodes",nodes);
+    c.withObject("/evidence/model/plan").set("nodes",nodes.deepCopy());
+    c.withObject("/evidence/model/plan/leaves/1/target").put("node","sede");
+    var projections=c.withObject("/mapping").withArray("projections");
+    ObjectNode projection=projections.get(projections.size()-1).deepCopy();
+    projections.add(projection.put("node","sede").put("typeCode","sede1").put("classIri","urn:fixture:prisma:Sede"));
+    c.withArray("/publication/dataAccessPolicies").addObject().put("scope","RELATIONSHIP")
+        .put("target","urn:fixture:prisma:haSede").put("label",columns?"OPEN":"RESTRICTED");
+    bindV3(c);
+    return c;
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void everyHopToThePublicColumnFollowsTheSameDecision(boolean columns){
+    var c=chained(columns);
+    verified(c);
+    // One hop alone can neither open nor close.
+    for(int i=2;i<=3;i++){
+      var changed=c.deepCopy();
+      changed.withObject("/publication/dataAccessPolicies/"+i).put("label",columns?"RESTRICTED":"OPEN");
+      seal(changed);
+      assertThrows(IllegalArgumentException.class,()->verified(changed));
+    }
+  }
+
   @Test void linksRequireMatchingTrueAndCurrentApproval(){
     var valid=linked(true,true,true);
     verified(valid);

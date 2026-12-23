@@ -116,13 +116,30 @@ final class MappingAccess {
       columns.merge(owner,publicField(leaf),Boolean::logicalAnd);
     }
     var result=new HashMap<String,String>();
-    for(var node:plan.bundle.required("nodes")){
-      boolean open=eligible && included && columns.getOrDefault(str(node,"id"),false);
-      for(var edge:node.required("path")){
-        result.merge(str(edge,"propertyIri"),open?"OPEN":"RESTRICTED",
-            (previous,current)->previous.equals(current)?previous:"RESTRICTED");
+    for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
+      result.put(str(edge,"propertyIri"),"RESTRICTED");
+    if(!eligible || !included)return result;
+    // The owner and the UDP reader use the same rule: a linked column constrains EVERY hop
+    // back to the row, together with the parent columns and the keys of those hops.
+    var decisions=new HashMap<String,Boolean>();
+    for(String id:columns.keySet()){
+      if(!plan.nodes.containsKey(id))continue;
+      var relations=new HashSet<String>();
+      var seen=new HashSet<String>();
+      boolean open=true;
+      for(String at=id;!"record".equals(at);){
+        var node=plan.nodes.get(at);
+        require(node!=null && seen.add(at));
+        open&=columns.getOrDefault(at,true);
+        for(var edge:node.required("path")){
+          relations.add(str(edge,"propertyIri"));
+          for(var key:edge.required("key"))open&=publicField(plan.fields.get(key.textValue()));
+        }
+        at=str(node,"parent");
       }
+      for(String iri:relations)decisions.merge(iri,open,Boolean::logicalAnd);
     }
+    decisions.forEach((iri,open)->{if(open)result.put(iri,"OPEN");});
     return result;
   }
 
