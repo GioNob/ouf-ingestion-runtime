@@ -9,6 +9,9 @@ spring:
     url: ${OUF_ING_DB_URL}
     username: ${OUF_ING_DB_USER}
     password: ${OUF_ING_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      connection-init-sql: set jit=off
   flyway:
     schemas: ouf_ingestion
     default-schema: ouf_ingestion
