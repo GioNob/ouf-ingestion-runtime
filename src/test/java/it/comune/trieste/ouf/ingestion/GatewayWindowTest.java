@@ -74,6 +74,53 @@ class GatewayWindowTest {
     assertThrows(RuntimePorts.GatewayFailure.class,pacing.lake::acquire);
   }
 
+  private static HttpHeaders declared(int limit,int remaining,int reset){
+    return HttpHeaders.of(Map.of("X-RateLimit-Limit",List.of(Integer.toString(limit)),
+        "X-RateLimit-Remaining",List.of(Integer.toString(remaining)),
+        "X-RateLimit-Reset",List.of(Integer.toString(reset))),(k,v)->true);
+  }
+
+  @Test void theDeclaredQuotaReplacesTheDefaultOnly(){
+    assertEquals(60,pacing.lake.available());
+    pacing.lake.acquire();
+    pacing.lake.observeQuota(declared(200,199,60));
+    assertEquals(199,pacing.lake.available());
+    for(int i=0;i<199;i++)pacing.lake.acquire();
+    assertEquals(0,pacing.lake.available());
+    assertThrows(RuntimePorts.GatewayFailure.class,pacing.lake::acquire);
+    now=60_000_000_000L;
+    assertEquals(200,pacing.lake.available());
+    for(int i=0;i<200;i++)pacing.lake.acquire();
+    assertThrows(RuntimePorts.GatewayFailure.class,pacing.lake::acquire);
+    assertEquals(List.of(),waits);
+    // What the installation has chosen stays a ceiling.
+    var chosen=new GatewayPacing(k->k.endsWith("lake-per-minute")?"60":null,()->now,waits::add);
+    chosen.lake.observeQuota(declared(200,199,60));
+    assertEquals(60,chosen.lake.available());
+  }
+
+  @Test void requestsInFlightAcrossTheWindowAreNotCountedTwice(){
+    pacing.lake.acquire();
+    pacing.lake.observeQuota(declared(200,199,60));
+    now=60_000_000_000L;
+    for(int i=0;i<8;i++)pacing.lake.acquire();
+    // The first answer knows only its own request.
+    pacing.lake.observeQuota(declared(200,199,60));
+    assertEquals(192,pacing.lake.available());
+  }
+
+  @Test void loadingCannotExhaustTheTurnsOfTheAnswersOwedToOthers(){
+    for(int i=0;i<60;i++)pacing.references.acquireForRead();
+    assertEquals(0,pacing.references.available());
+    pacing.checks.acquire();
+    assertEquals(List.of(),waits);
+    for(int i=0;i<59;i++)pacing.checks.acquire();
+    // The caller is waiting: it gets an answer with a term, never a queue of a minute.
+    var busy=assertThrows(RuntimePorts.GatewayFailure.class,pacing.checks::acquire);
+    assertTrue(busy.retryAfter().isPresent());
+    assertEquals(List.of(),waits);
+  }
+
   private static HttpHeaders quota(int remaining,int reset){
     return HttpHeaders.of(Map.of("RateLimit-Remaining",List.of(Integer.toString(remaining)),
         "RateLimit-Reset",List.of(Integer.toString(reset))),(k,v)->true);

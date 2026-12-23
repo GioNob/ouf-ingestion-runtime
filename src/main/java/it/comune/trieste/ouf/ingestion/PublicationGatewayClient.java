@@ -25,6 +25,15 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  // The existing verifier performs synchronous reads, including paged Semantic resolution.
  // Keep the fence local to this invocation, never to the shared client or the HTTP executor.
  private final ThreadLocal<PeriodicReads> periodicReads=new ThreadLocal<>();
+ private final ThreadLocal<Boolean> answering=new ThreadLocal<>();
+ /**
+  * References read to answer another module. That module can be answering a lot of ours: these reads have
+  * their own turns and give up in time to answer it, instead of queueing behind the loading that waits for them.
+  */
+ <T> T answering(java.util.function.Supplier<T> check){
+  answering.set(true);
+  try{return check.get();}finally{answering.remove();}
+ }
  private static final class PeriodicReads {
    final Runnable renew;
    long revision;
@@ -249,8 +258,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      String scope,boolean csvGrant,String lotState){
   boolean batch=path.equals(ReferenceBatch.PATH);
   boolean semantic=batch || path.startsWith("/api/semantic/v1/references:resolve?");
-  GatewayPacing.Lane lane=semantic?pacing.references:null;
-  if(lane!=null)lane.acquireForRead();
+  boolean answer=answering.get()!=null;
+  GatewayPacing.Lane lane=!semantic?null:answer?pacing.checks:pacing.references;
+  if(lane!=null && answer)lane.acquire();
+  else if(lane!=null)lane.acquireForRead();
   var reads=periodicReads.get();
   if(reads!=null)reads.renew.run();
   try{String token=credentials==null?WorkloadTokenFile.read(tokenFile):credentials.read(gateway,scope);

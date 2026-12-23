@@ -309,6 +309,24 @@ class ReferenceBatchTest {
     }
   }
 
+  @DisplayName("ING-401-ANSWER")
+  @Test void anAnswerOwedToAnotherModuleDoesNotQueueBehindTheLoading() throws Exception {
+    try(var peer=new SemanticGatewayFixture(directory)){
+      var waits=new ArrayList<Duration>();
+      var pacing=new GatewayPacing(k->null,()->0L,waits::add);
+      var client=new PublicationGatewayClient(peer.json,peer.url,peer.token.toString(),"tenant-a",pacing);
+      for(int i=0;i<60;i++)pacing.references.acquire();
+      client.answering(()->{client.preflight(SemanticGatewayFixture.bundle(1));return null;});
+      assertThat(peer.batches).hasSize(1);
+      for(int i=0;i<59;i++)pacing.checks.acquire();
+      // Never a wait longer than the request that asked for it.
+      assertThatThrownBy(()->client.answering(()->{client.preflight(SemanticGatewayFixture.bundle(1));return null;}))
+          .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->assertThat(e.retryAfter()).isPresent());
+      assertThat(waits).isEmpty();
+      assertThat(peer.batches).hasSize(1);
+    }
+  }
+
   @DisplayName("ING-51B-QUOTA")
   @Test void publishedWindowSlowsOnlyItsLaneBeforeExhaustion() {
     for (String prefix:List.of("RateLimit-","X-RateLimit-")) {

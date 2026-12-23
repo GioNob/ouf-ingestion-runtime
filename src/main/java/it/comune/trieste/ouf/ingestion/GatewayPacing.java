@@ -17,7 +17,7 @@ import org.springframework.stereotype.Component;
 final class GatewayPacing {
   final int batchBytes, batchItems;
   final Duration fallbackTtl;
-  final Lane lake, handoff, rowHandoff, references;
+  final Lane lake, handoff, rowHandoff, references, checks;
   private final long capNanos, otherInterval;
   private final LongSupplier nanos;
   private final Sleeper sleeper;
@@ -37,11 +37,15 @@ final class GatewayPacing {
     fallbackTtl = Duration.ofSeconds(positive(properties, "reference-fallback-seconds", 300));
     capNanos = Duration.ofSeconds(positive(properties, "server-wait-max-seconds", 86400)).toNanos();
     otherInterval = interval(positive(properties, "other-retry-per-minute", 60));
-    lake = new Lane(positive(properties, "lake-per-minute", 60));
-    int handoffsPerMinute = positive(properties, "handoff-per-minute", 60);
-    handoff = new Lane(handoffsPerMinute);
-    rowHandoff = new Lane(handoffsPerMinute);
-    references = new Lane(positive(properties, "references-per-minute", 60));
+    lake = lane(properties, "lake-per-minute");
+    handoff = lane(properties, "handoff-per-minute");
+    rowHandoff = lane(properties, "handoff-per-minute");
+    references = lane(properties, "references-per-minute");
+    // An owner waits for this answer inside a request that the loading itself may have caused.
+    checks = lane(properties, "references-per-minute");
+  }
+  private Lane lane(Function<String,String> properties, String name) {
+    return new Lane(positive(properties, name, 60), properties.apply("ouf.ingestion.gateway." + name) != null);
   }
   private static int positive(Function<String,String> properties, String name, int developmentDefault) {
     String value = properties.apply("ouf.ingestion.gateway." + name);
@@ -81,23 +85,60 @@ final class GatewayPacing {
   final class Lane {
     private final long interval;
     private static final long MINUTE=60_000_000_000L;
+    private static final Duration PATIENCE=Duration.ofSeconds(2);
     private final int limit;
     private final ArrayDeque<Long> starts=new ArrayDeque<>();
-    private long next = nanos.getAsLong(), reset = next, remaining;
-    Lane(int perMinute) { limit=perMinute; interval = interval(perMinute); }
+    // A configured limit is a ceiling. Without one, the quota declared by the Gateway replaces the default.
+    private final boolean configured;
+    private long next = nanos.getAsLong(), reset = next, remaining, declared;
+    Lane(int perMinute, boolean configured) {
+      limit=perMinute;
+      this.configured=configured;
+      interval = interval(perMinute);
+    }
+
+    /**
+     * Requests that a block opened now can start: the credits left, or those of the window about to open.
+     * Zero when acquire would hand the wait to the durable scheduler.
+     */
+    synchronized int available() {
+      long now=nanos.getAsLong();
+      expire(now);
+      if(delay(now)>PATIENCE.toNanos())return 0;
+      long credits=credits(now);
+      return (int)Math.min(Integer.MAX_VALUE,credits>0?credits:configured || declared==0?limit:declared);
+    }
+    private long delay(long now) {
+      long wait=next-now;
+      boolean open=reset-now>0;
+      // A window ends when the Gateway says. Without its word, a minute after the oldest of our requests.
+      if(open && remaining<=0)wait=Math.max(wait,reset-now);
+      boolean spent=configured || declared==0?starts.size()>=limit:!open && declared<=startedSince(reset);
+      return spent?Math.max(wait,MINUTE-(now-starts.getFirst())):wait;
+    }
+    private void expire(long now) {
+      while(!starts.isEmpty() && now-starts.getFirst()>=MINUTE)starts.removeFirst();
+    }
+    private long credits(long now) {
+      boolean open=reset-now>0;
+      if(configured || declared==0){
+        long local=limit-starts.size();
+        return open?Math.min(local,remaining):local;
+      }
+      return open?remaining:declared-startedSince(reset);
+    }
+    private long startedSince(long from) { return starts.stream().filter(start->start-from>=0).count(); }
 
     void acquireForRead() { acquire(Duration.ofMinutes(1)); }
-    void acquire() { acquire(Duration.ofSeconds(2)); }
+    void acquire() { acquire(PATIENCE); }
     private void acquire(Duration maxWait) {
       long deadline = nanos.getAsLong() + maxWait.toNanos();
       while (true) {
         long wait;
         synchronized (this) {
           long now = nanos.getAsLong();
-          while(!starts.isEmpty() && now-starts.getFirst()>=MINUTE)starts.removeFirst();
-          wait = next - now;
-          if(starts.size()>=limit)wait=Math.max(wait,MINUTE-(now-starts.getFirst()));
-          if(reset-now>0 && remaining==0)wait=Math.max(wait,reset-now);
+          expire(now);
+          wait = delay(now);
           if (wait <= 0) {
             starts.addLast(now);
             if(reset-now>0)remaining--;
@@ -128,9 +169,13 @@ final class GatewayPacing {
         }
         long credits=remaining.min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact();
         long end=now+window;
+        BigDecimal quota=RetryPolicy.decimal(headers, prefix + "Limit");
+        if(quota!=null && quota.signum()>0)declared=quota.min(BigDecimal.valueOf(Integer.MAX_VALUE)).longValue();
         // Reset is in whole seconds: an end more than a second later belongs to a new window.
         boolean same=reset-now>0 && end-reset<=1_000_000_000L;
-        this.remaining=same?Math.min(this.remaining,credits):credits;
+        // The first answer of a window does not count the requests still in flight.
+        if(!same && declared>0)credits=Math.min(credits,declared-startedSince(reset));
+        this.remaining=same?Math.min(this.remaining,credits):Math.max(0,credits);
         reset=end;
         return;
       }

@@ -21,19 +21,25 @@ Proprietà intere positive con prefisso `ouf.ingestion.gateway.`. Registrare e r
 | `reference-batch-bytes` | 262144 | Massimo di byte UTF-8 per corpo POST completo. |
 | `reference-batch-items` | 1000 | Numero massimo di tuple per blocco, da 1 a 1000. |
 | `reference-fallback-seconds` | 300 | Durata in secondi della ricaduta GET dopo un POST 404 o 405. |
-| `lake-per-minute` | 60 | Ritmo massimo per processo delle scritture lake. |
-| `handoff-per-minute` | 60 | Ritmo massimo per processo delle consegne handoff. |
-| `references-per-minute` | 60 | Ritmo massimo per processo delle richieste di risoluzione GET e POST. |
+| `lake-per-minute` | quota dichiarata | Ritmo massimo per processo delle scritture lake. |
+| `handoff-per-minute` | quota dichiarata | Ritmo massimo per processo delle consegne handoff. |
+| `references-per-minute` | quota dichiarata | Ritmo massimo per processo delle richieste di risoluzione GET e POST, separato fra caricamento e risposte ad altri moduli. |
 | `other-retry-per-minute` | 60 | Ritmo di ripresa per le rotte Gateway senza dosatore dedicato. Senza header validi, l’intervallo di base è 60 secondi diviso per il ritmo. |
 | `server-wait-max-seconds` | 86400 | Tetto in secondi dell’attesa indicata dal Gateway, incluso il jitter, e della finestra usata dal dosatore. Il backoff senza progresso e i budget durevoli si applicano separatamente. |
 
-Per lake, handoff e riferimenti il limite conta le partenze negli ultimi
-60 secondi per corsia del processo. Il valore di sviluppo 60 impegna il
-30% delle 200 richieste per rotta in 60 secondi (D-118). Lascia margine
-agli altri utilizzatori. Dimensionare il totale delle repliche sulla quota
-condivisa. Le partenze possono essere consecutive fino a esaurimento.
+Per lake, handoff e riferimenti il limite conta le partenze per corsia del
+processo. Senza una proprietà esplicita si segue la quota che il Gateway
+dichiara a ogni risposta (`X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+`X-RateLimit-Reset`). Fino alla prima dichiarazione valgono 60 partenze in 60
+secondi. Una proprietà impostata resta un tetto anche quando il Gateway
+concede di più: usarla per lasciare margine ad altri utilizzatori della stessa
+rotta (200 richieste in 60 secondi, D-118) o per dividere la quota fra
+repliche. Le partenze possono essere consecutive fino a esaurimento.
 Il residuo intero comunicato dal Gateway limita ulteriormente le partenze
 fino al reset. Per crediti frazionari resta il distanziamento prudenziale.
+Le verifiche di compatibilità chieste da un altro modulo hanno una corsia
+propria. Attendono al massimo 2 secondi, poi rispondono con un termine per
+riprovare, e non restano in coda dietro il caricamento.
 Il contatore locale è volatile. Dopo un riavvio restano le attese del
 journal e il Gateway continua a imporre la quota della rotta.
 
@@ -76,7 +82,7 @@ Le chiavi brevi hanno prefisso `ouf.ingestion.mapping-bundle.`. I profili sono s
 | `controls-enabled`, `enabled`, `ouf.ingestion.iam.enabled`, `ouf.ingestion.vertical.enabled` | Booleani, assenza equivalente a false. Ricezione con IAM e controlli. Ammissione con entrambi e enabled. V richiede anche il verticale | No | Versionare lo stato per replica. Ripartire chiusi, verificare ricezione veti e riserva anche in drenaggio |
 | `ouf.ingestion.iam.issuer`, `ouf.ingestion.iam.audience`, `ouf.ingestion.activation.tenant-id`, `ouf.ingestion.activation.gateway-url` | URL HTTPS comprensivi di host, porta e realm nell'issuer, audience e tenant del profilo | No | Catturare riferimenti e profilo rete privato. Verificare HTTPS, issuer, audience, tenant e claim source_id dopo restore |
 | `onboarding-client`, `authorization-client`, `ingestion-reader`, `udp-reader`, `gateway-certificate-sha256`, `client-certificate-sha256` | ID SERVICE distinti per produttore, due lettori distinti, pin del Gateway entrante e workload uscente | No | Salvare binding e riferimenti PKI. Riassociare truststore e identità correnti. Verificare dinieghi incrociati e rotazione |
-| `onboarding-decision-path`, `authorization-decision-path` | Path esatti `/api/internal/v1/onboarding/ingestion-decision` e `/api/internal/v1/authorization/ingestion-decision`. GET in parallelo con una nuova coppia per ogni effetto. Vedi [frequenza delle verifiche](MAPPING_BUNDLE.md#frequenza-delle-verifiche). | No | Versionare con le due route private e verificare GET con scopeHash e scope distinti |
+| `onboarding-decision-path`, `authorization-decision-path` | Path esatti `/api/internal/v1/onboarding/ingestion-decision` e `/api/internal/v1/authorization/ingestion-decision`. GET in parallelo con una nuova coppia per ogni effetto o blocco di effetti. Vedi [frequenza delle verifiche](MAPPING_BUNDLE.md#frequenza-delle-verifiche). | No | Versionare con le due route private e verificare GET con scopeHash e scope distinti |
 | `token-directory` | Percorso assoluto di file di token per scope, compresi decisioni, fonte, datalake.write, consegne e lettura delle prove | Sì | Solo percorso e riferimenti al gestore credenziali. Riottenere token dall'issuer. Esclusi da immagini, log e backup del journal |
 | `authority-directory` | Directory assoluta protetta, in sola lettura per il profilo storico. Prove preventive `<H(scope)>.preflight`, grant correnti `<H(scope)>.json`, comandi `<H(lot)>.activation`. H nei nomi senza prefisso. Contiene fileProof, riferimenti di installazione, scope nativo e decisioni HUMAN. Per C4 si applica la custodia descritta sotto | Nessuna credenziale, autorizzazioni riservate | Rigenerare le prove storiche per sostituzione atomica dalle autorità. Verificare storico, veti, due decisioni correnti e attestazioni. Le generazioni di lease provengono dal DB |
 | `directory`, `max-partition-bytes`, `poll-ms`, `publication-checksums` | Volume assoluto, limite per documento, intervallo ms, checksum nativi riservati | No | Salvare profilo, quota e riserva. Verificare atomic move, permessi, spazio e singolo volume prima di riavviare |
