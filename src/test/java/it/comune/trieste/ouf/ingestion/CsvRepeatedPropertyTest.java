@@ -97,17 +97,63 @@ class CsvRepeatedPropertyTest {
     compile(c);
   }
 
-  @org.junit.jupiter.api.Test void localKeyStillBlocksConfirmedLinks(){
+  @ParameterizedTest @CsvSource({
+      "false,true,true,OPEN",
+      "false,false,true,RESTRICTED",
+      "true,false,true,RESTRICTED",
+      "true,true,true,OPEN",
+      "false,true,false,RESTRICTED"})
+  void localKeyLinks(boolean mixed,boolean publicName,boolean confirmed,String expected){
     var c=sample("urn:test:city","urn:test:name");
-    for(int i=1;i<=2;i++)c.withObject("/evidence/model/plan/leaves/"+i)
+    var model=c.withObject("/evidence/model/plan");
+    var mapping=c.withObject("/mapping");
+    if(mixed){
+      model.withObject("/leaves/1/target").put("role","IDENTITY");
+      model.withArray("/groups/0/key").add("titolo");
+      mapping.set("groups",model.required("groups"));
+    }
+    if(confirmed){
+      mapping.put("openLinksV1",true);
+      c.withObject("/evidence/thsApproval").put("openLinksV1",true);
+    }
+    var pub=c.withObject("/publication");
+    model.withObject("/leaves/2/target").put("propertyIri","urn:test:cityName");
+    pub.withObject("/semanticMapping/propertyMappings/1").put("targetPropertyIri","urn:test:cityName");
+    pub.withArray("dataAccessPolicies").addObject().put("scope","PROPERTY")
+        .put("target","urn:test:cityName").put("label","OPEN");
+    c.withArray(UDP).add(c.withObject(UDP+"/0").deepCopy().put("sourceField","urn:test:cityName")
+        .put("propertyIri","urn:test:cityName").put("accessLabel","OPEN"));
+    for(int i=publicName?1:2;i<=2;i++)model.withObject("/leaves/"+i)
         .put("dataAccessLabel","OPEN").put("accessReason","Apertura esplicita in THS.");
-    c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
-    c.withObject(UDP+"/0").put("accessLabel","OPEN");
-    c.withObject("/mapping").put("openLinksV1",true);
-    c.withObject("/evidence/thsApproval").put("openLinksV1",true);
+    if(publicName){
+      pub.withObject("/dataAccessPolicies/0").put("label","OPEN");
+      c.withObject(UDP+"/0").put("accessLabel","OPEN");
+    }
+    var relation=pub.withObject("/dataAccessPolicies/1").put("label",expected);
     var plan=compile(c);
-    assertEquals(List.of("OPEN","RESTRICTED"),plan.access.labels().findValuesAsText("labelId"));
-    c.withObject("/publication/dataAccessPolicies/1").put("label","OPEN");
+    assertEquals(Set.of("OPEN","RESTRICTED"),new HashSet<>(plan.access.labels().findValuesAsText("labelId")));
+    var lot=CsvVectors.lot(plan);
+    String local="local-only-331";
+    assertFalse(plan.access.labels().toString().contains(local));
+    var raw=obj().put("id_sede",local).put("titolo","Academy").put("other","Rome");
+    var row=new LotCells(plan,Map.of()).read(canonical(raw)).put("ordinal",0);
+    var pos=MappingExchange.position(plan,lot);
+    pos.set("labels",plan.access.labels());
+    row.set("position",pos);
+    assertEquals(2,row.path("contributions").size());
+    var messages=arr();
+    for(var part:row.required("contributions")){
+      assertFalse(part.required("values").has("id_sede"));
+      var metadata=LotSource.metadata(lot,row,part,(type,k,bytes,key)->obj()
+          .put("objectRef","lake://"+UUID.nameUUIDFromBytes(bytes)).put("contentHash",digest(bytes))
+          .put("state","VERIFIED").put("durable",true).put("typeCode",type));
+      var message=LotHandoff.build(plan,lot,row,part,metadata).message();
+      assertFalse(message.toString().contains(local));
+      messages.add(message);
+    }
+    var outcome=CsvLocalKeyTest.measure(plan.bundle,lot,arr().add(row),messages);
+    assertFalse(outcome.toString().contains(local));
+    relation.put("label",expected.equals("OPEN")?"RESTRICTED":"OPEN");
     assertThrows(IllegalArgumentException.class,()->compile(c));
   }
 

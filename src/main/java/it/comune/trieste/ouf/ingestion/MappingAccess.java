@@ -102,23 +102,31 @@ final class MappingAccess {
   private static Map<String,String> relationLabels(MappingPlan plan){
     boolean eligible=plan.bundle.has("openLinksV1");
     boolean included=false;
+    boolean localComponent=false;
     for(var group:plan.bundle.required("groups")){
       if(!"INCLUDE".equals(str(group,"action")))continue;
       included=true;
       var key=group.path("key");
-      // Pending HUMAN decision, a technical component always prevents opening.
-      eligible &= !key.isEmpty() && key.valueStream().allMatch(k->publicField(plan.fields.get(k.textValue())));
+      eligible &= !key.isEmpty();
+      for(var component:key){
+        var leaf=plan.fields.get(component.textValue());
+        if(leaf!=null && CsvLocalKey.technical(leaf))localComponent=true;
+        else eligible &= publicField(leaf);
+      }
     }
     // MappingPlan already checks dependencies for every open field, including derived inputs.
     var columns=new HashMap<String,Boolean>();
+    boolean publicRecord=false;
     for(var leaf:plan.fields.values()){
       String owner=str(leaf.required("target"),"node");
-      columns.merge(owner,publicField(leaf),Boolean::logicalAnd);
+      boolean open=publicField(leaf);
+      if("record".equals(owner) && open)publicRecord=true;
+      columns.merge(owner,open,Boolean::logicalAnd);
     }
     var result=new HashMap<String,String>();
     for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
       result.put(str(edge,"propertyIri"),"RESTRICTED");
-    if(!eligible || !included)return result;
+    if(!eligible || !included || (localComponent && !publicRecord))return result;
     // The owner and the UDP reader use the same rule: a linked column constrains EVERY hop
     // back to the row, together with the parent columns and the keys of those hops.
     var decisions=new HashMap<String,Boolean>();
