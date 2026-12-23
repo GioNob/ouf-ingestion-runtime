@@ -165,10 +165,12 @@ final class MappingPlan {
       var def=pin.required("definition");
       int size=canonical(def).length;
       bytes+=size;
-      require(size<=786432 && bytes<=1048576 && has(manifest.path("valueMaps"),pin)
+      boolean index="INDEX_REF".equals(def.path("kind").textValue());
+      // The manifest lists local maps. CodelistResolver ties an index to its approved rule.
+      require(size<=786432 && bytes<=1048576 && (index || has(manifest.path("valueMaps"),pin))
           && ref.endsWith("@"+publication) && str(def,"targetVocabulary").equals(str(pin,"targetVocabulary"))
           && h(def).substring(7).equals(str(pin,"definitionSha256")));
-      if("INDEX_REF".equals(def.path("kind").textValue())){
+      if(index){
         require(controlled && !def.has("entries") && indexed.put(ref,pin)==null);
       }
       var codes=new HashMap<String,String>();

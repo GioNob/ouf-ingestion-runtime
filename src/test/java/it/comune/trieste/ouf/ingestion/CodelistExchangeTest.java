@@ -347,6 +347,27 @@ class CodelistExchangeTest {
       return null;
     });
   }
+  // A live catalog publishes neither turtle nor maps. The approved rule ties the index to the plan.
+  @Test void liveCatalogDoesNotListIndexes(){
+    ObjectNode candidate=fixture("CHECK_I").at("/request/body").deepCopy();
+    for(var map:candidate.at("/mapping/valueMaps"))assertEquals("INDEX_REF",map.at("/definition/kind").textValue());
+    ((ObjectNode)candidate.at("/evidence/manifest")).put("turtle","").putArray("valueMaps");
+    candidate=replace(candidate,candidate.at("/evidence/model/catalog/hash"),h(candidate.at("/evidence/manifest")));
+    candidate=replace(candidate,candidate.at("/evidence/model/result/binding/basisHash"),
+        h(without(candidate.at("/evidence/model"),"result")));
+    candidate=replace(candidate,candidate.at("/evidence/bundleHash"),h(without(candidate.required("mapping"),"bundleHash")));
+    ObjectNode grant=fixture("PREFLIGHT").at("/request/body").deepCopy();
+    for(String key:List.of("scope","generation","bundleHash"))grant.set(key,candidate.at("/evidence/"+key));
+    grant.put("evidenceHash",h(candidate.required("evidence")));
+    var plan=new MappingPlan(candidate.required("mapping"),MappingAuthority.candidateArchive(candidate,grant),null,false,
+        mock(CodelistIndexCache.class));
+    MappingInstallation.checkNative(candidate.required("publication"),plan);
+  }
+  private static ObjectNode replace(ObjectNode document,JsonNode before,String after){
+    return (ObjectNode)parse(new String(canonical(document),java.nio.charset.StandardCharsets.UTF_8)
+        .replace(before.textValue(),after).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
   @Test void selectorsAreIdenticalAcrossTheMixedPractice(){
     for(String name:List.of("VERIFY","VERIFY_PAGE","VERIFY_FINAL")){
       var base=fixture(name).at("/request/body");
