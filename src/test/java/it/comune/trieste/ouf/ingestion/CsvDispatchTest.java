@@ -45,6 +45,7 @@ class CsvDispatchTest {
   private Runnable beforeGrant=()->{};
   private Runnable beforeActive=()->{};
   private boolean delivering;
+  private LotBlock size=LotBlock.SINGLE;
   private byte[] original;
   private SSLSession session;
   private Lifecycle lifecycle;
@@ -223,7 +224,7 @@ class CsvDispatchTest {
       ReflectionTestUtils.setField(authority.withdrawals,"clock",clock);
       ReflectionTestUtils.setField(ReflectionTestUtils.getField(authority,"decisions"),"clock",clock);
     }
-    return new MappingWorker(instance,execution,null,false,clock);
+    return new MappingWorker(instance,execution,null,false,clock,1,5000,size);
   }
 
   private static RuntimeException database(String state){
@@ -366,9 +367,15 @@ class CsvDispatchTest {
     return csv;
   }
 
-  @ParameterizedTest @ValueSource(strings={"V1","V2","V3"})
-  void revisionTwoUsesRuntimeLotAndReconcilesLostReplies(String id,@TempDir Path otherDir)throws Exception{
+  // Every poll starts from the journal alone. With blocks too, each lost reply is asked again once.
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"V1,false","V2,false","V3,false","V1,true","V2,true","V3,true"})
+  void revisionTwoUsesRuntimeLotAndReconcilesLostReplies(String id,boolean blocks,@TempDir Path otherDir)throws Exception{
     var csv=local(otherDir,id);
+    if(blocks){
+      csv.size=LotBlock.STANDARD;
+      csv.lifecycle.block=csv.size.effects();
+    }
     int rows=csv.vector.path("rawRows").size();
     csv.lifecycle.loseReplies=true;
     for(int i=0;i<42;i++)csv.worker(i*60L).poll();
@@ -940,10 +947,10 @@ class CsvDispatchTest {
   private final class Lifecycle {
     final Map<String,JsonNode> effects=new LinkedHashMap<>();
     final Map<String,Integer> attempts=new HashMap<>();
-    final Set<String> afterPromotion=new HashSet<>();
+    final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();
     JsonNode outcome,promoted;
     boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
-    int reads,handoffs,promotions;
+    int reads,handoffs,promotions,covered=1,block=size.effects();
     String veto,expectedReceipt;
     boolean longOutage;
     String renewal;
@@ -993,8 +1000,13 @@ class CsvDispatchTest {
 
     @SuppressWarnings("unchecked")
     CompletableFuture<HttpResponse<byte[]>> receive(HttpRequest request){
-      assertEquals(2,fresh.size());
-      fresh.clear();
+      // One pair of decisions covers one effect, or one block when the test declares it.
+      if(!fresh.isEmpty()){
+        assertEquals(2,fresh.size());
+        fresh.clear();
+        covered=0;
+      }
+      assertTrue(++covered<=block);
       String route=request.uri().getPath();
       String key=request.headers().firstValue("Idempotency-Key").orElseThrow();
       var doc=parse(requestBody(request));
@@ -1010,7 +1022,9 @@ class CsvDispatchTest {
         assertEquals(str(doc,"idempotencyKey"),key);
         ack=obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(canonical(doc))).put("typeCode",str(doc,"typeCode"))
             .put("contentHash",str(doc,"contentHash")).put("state","VERIFIED").put("durable",true);
-        expectedReceipt=effects.size()+" rawReceipt/objectRef";
+        // A lost reply leaves its object to the next block, even when others were in flight.
+        if(!loseReplies || attempt>1)written.add(id);
+        expectedReceipt=written.size()+" rawReceipt/objectRef";
       }else if(item){
         assertTrue(promoting);
         assertEquals(outcome.required("lot"),doc.required("lot"));
@@ -1056,11 +1070,13 @@ class CsvDispatchTest {
   }
 
   @Test void restartHalfwayThrough48Writes(@TempDir Path root)throws Exception{
-    callsPerRow(48,root);
+    callsPerBlock(48,root);
   }
 
-  @ParameterizedTest @ValueSource(ints={24,240})
-  void callsPerRow(int rows,@TempDir Path root)throws Exception{
+  // The verifications follow the blocks. The same file with ten times the rows asks the owners the same
+  // things until a block is full.
+  @ParameterizedTest @ValueSource(ints={24,40,240})
+  void callsPerBlock(int rows,@TempDir Path root)throws Exception{
     var csv=new CsvDispatchTest();
     csv.dir=root;
     var input=new StringBuilder("sigla;lista;voce\n");
@@ -1089,13 +1105,16 @@ class CsvDispatchTest {
     CsvColumnAccessTest.bind(c);
     csv.setupCandidate(c,bytes);
     csv.lifecycle=csv.new Lifecycle();
+    csv.lifecycle.block=LotBlock.STANDARD.effects();
     var pacing=new GatewayPacing(k->k.endsWith("-per-minute")?"600":null,()->0L,
         delay->fail("Unexpected wait "+delay));
     ReflectionTestUtils.setField(csv.execution,"pacing",pacing);
     var clock=Clock.fixed(csv.now,ZoneOffset.UTC);
     boolean restart=rows==48;
     if(restart){
-      new MappingWorker(csv.installation,csv.execution,null,false,clock,50,5000).pollWithTimer(()->0L);
+      // verify, read, 24 RAW, recheck.
+      new MappingWorker(csv.installation,csv.execution,null,false,clock,4,5000,
+          new LotBlock(24,8,Duration.ofSeconds(5))).pollWithTimer(()->0L);
       assertEquals(24,csv.lifecycle.effects.size());
     }
     var worker=new MappingWorker(restart?csv.replica():csv.installation,csv.execution,null,false,clock,16,5000);
@@ -1117,19 +1136,20 @@ class CsvDispatchTest {
     assertTrue(state.has("finished"));
     assertEquals(2*rows+2,csv.lifecycle.effects.size());
     System.out.println("rows="+rows+" calls="+csv.calls);
-    // Two activations, the initial verification, two outcomes. Each row
-    // adds exactly a RAW and a handoff, including their receipt rechecks.
+    // Two activations, the initial verification, two outcomes. Each block of RAW
+    // or of handoffs adds one pair, which also rechecks its receipts.
+    int size=LotBlock.STANDARD.effects(),deliveries=(rows+size-1)/size,writes=restart?2:deliveries;
     assertEquals(6,csv.calls.size());
     csv.calls.forEach((path,count)->{
-      if(path.endsWith("ingestion-decision"))assertEquals(2*rows+5+(restart?1:0),count,path);
-      else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(rows+3,count);
+      if(path.endsWith("ingestion-decision"))assertEquals(writes+deliveries+5+(restart?1:0),count,path);
+      else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(writes+3,count,path);
       else assertEquals(restart?2:1,count,path);
     });
   }
 
   @Test void changedUdpAttestationAtSameExpiryInvalidatesWarmEvidence(){
     lifecycle=new Lifecycle();
-    var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000);
+    var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000,LotBlock.SINGLE);
     worker.poll();
     assertEquals(1,lifecycle.effects.size());
     owners.evidence.withObject("/attestations/1").put("compatible",false);
@@ -1140,7 +1160,7 @@ class CsvDispatchTest {
 
   @Test void restartBetweenRowsRevalidatesThePublicationAndDetectsDrift(){
     lifecycle=new Lifecycle();
-    var first=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000);
+    var first=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000,LotBlock.SINGLE);
     first.poll(); // Verify, read, first RAW and recheck.
     assertEquals(1,lifecycle.effects.size());
     assertFalse(lifecycle.state().path("jobs").has("recheck"));
@@ -1183,6 +1203,18 @@ class CsvDispatchTest {
     runThroughPromotion(lostReplies);
   }
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void blocksSurviveEveryRestart(boolean lostReplies){
+    size=LotBlock.STANDARD;
+    runThroughPromotion(lostReplies);
+  }
+
+  @ParameterizedTest @ValueSource(ints={0,2,3,4,6})
+  void vetoStopsEveryPhaseOfTheBlocks(int accepted){
+    size=LotBlock.STANDARD;
+    vetoStopsEveryPhaseWithoutErasingReceipts(accepted);
+  }
+
   private void readyForRows(){
     lifecycle=new Lifecycle();
     lifecycle.waitForList=true;
@@ -1196,7 +1228,7 @@ class CsvDispatchTest {
     readyForRows();
     routeHeaders=HttpHeaders.of(Map.of("X-RateLimit-Remaining",List.of("100"),
         "X-RateLimit-Reset",List.of("60")),(k,v)->true);
-    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000,LotBlock.SINGLE).poll();
     var state=lifecycle.state();
     assertEquals(2,lifecycle.handoffs);
     assertEquals("ANNOUNCED",state.at("/jobs/item-0/delivery").asText());
@@ -1216,7 +1248,7 @@ class CsvDispatchTest {
     deniedRoute=LotRuntime.HANDOFF;
     routeStatus=status;
     routeHeaders=HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true);
-    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000,LotBlock.SINGLE).poll();
     var state=lifecycle.state();
     assertEquals(1,sends.get());
     assertEquals("PENDING",state.at("/jobs/item-0/delivery").asText());
@@ -1249,13 +1281,19 @@ class CsvDispatchTest {
     routeStatus=202;
     routeHeaders=HttpHeaders.of(Map.of("Retry-After",List.of("45"),
         "RateLimit-Remaining",List.of("0"),"RateLimit-Reset",List.of("180")),(k,v)->true);
-    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000).poll();
+    new MappingWorker(replica(),execution,null,false,Clock.fixed(now,ZoneOffset.UTC),2,30000,LotBlock.SINGLE).poll();
     var state=lifecycle.state();
     assertEquals("ANNOUNCED",state.at("/jobs/item-0/delivery").asText());
     assertTrue(state.at("/jobs/item-0/notBefore").asLong()>=now.getEpochSecond()+45);
     assertEquals(1,sends.get());
     assertEquals("PENDING",state.at("/jobs/item-1/delivery").asText());
-    assertTrue(state.at("/jobs/item-1/notBefore").asLong()>now.getEpochSecond()+90);
+    // The quota holds the other row. It is not claimed, and the owners are not asked in vain.
+    assertFalse(state.at("/jobs/item-1").has("attempts"));
+    int asked=decisions.get();
+    worker(1).poll();
+    assertEquals(1,sends.get());
+    assertEquals(asked,decisions.get());
+    assertEquals(state,lifecycle.state());
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})

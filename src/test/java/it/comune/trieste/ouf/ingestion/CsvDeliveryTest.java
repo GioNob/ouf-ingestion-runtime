@@ -69,6 +69,8 @@ class CsvDeliveryTest {
     when(clock.instant()).thenAnswer(call->Instant.ofEpochMilli(millis));
     when(clock.millis()).thenAnswer(call->millis);
     var owner=mock(LotRuntime.Owner.class,withSettings().stubOnly());
+    when(owner.handoffs(any())).thenCallRealMethod();
+    when(owner.available(anyBoolean())).thenCallRealMethod();
     when(owner.send(eq(LotRuntime.HANDOFF),any(),anyString(),anyString(),any())).thenAnswer(call->{
       JsonNode message=call.getArgument(1);
       String key=call.getArgument(2);

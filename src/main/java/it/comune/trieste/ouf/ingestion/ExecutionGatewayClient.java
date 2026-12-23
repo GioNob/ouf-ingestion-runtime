@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.Flow;
+import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Primary;
@@ -183,7 +184,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(RuntimeException invalid){throw failure("ING_API_OUTCOME_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   private static final String LAKE_PATH="/api/internal/v1/lake/objects";
+  /** How many RAW writes or handoffs can start now within the quota of their route. */
+  int available(boolean raw){return (raw?pacing.lake:pacing.handoff).available();}
   JsonNode postLot(String route,JsonNode document,String key,LotCredentials credentials,String fileHash){
+    return startLot(route,document,key,credentials,fileHash).get();
+  }
+  Supplier<JsonNode> startLot(String route,JsonNode document,String key,LotCredentials credentials,String fileHash){
     String scope=switch(route){
       case LotRuntime.HANDOFF -> LotRuntime.WRITE;
       case LotRuntime.UDP -> LotRuntime.UDP_WRITE;
@@ -191,8 +197,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       default -> throw LotJson.invalid();
     };
     LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
-    return reply(exchangeResponse(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
-        Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash)).body());
+    var response=start(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
+        Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
+    return ()->reply(response.get().body());
   }
   // A truncated or foreign reply does not prove a failure of the effect, nor invalid data of the lot.
   private static JsonNode reply(byte[] body){
@@ -254,21 +261,26 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
   JsonNode lotRaw(JsonNode lot,String type,String object,byte[] content,String key,LotCredentials credentials,String scope){
+    return startRaw(lot,type,object,content,key,credentials,scope).get();
+  }
+  Supplier<JsonNode> startRaw(JsonNode lot,String type,String object,byte[] content,String key,LotCredentials credentials,String scope){
     String digest=hash(content);
     var body=Map.of("runId",LotJson.str(lot,"ingestionRunId"),"sourceId",LotJson.str(lot.path("scope"),"sourceId"),
         "typeCode",type,"sourceObjectId",object,"zone","RAW","contentBase64",Base64.getEncoder().encodeToString(content),
         "contentHash",digest,"idempotencyKey",key);
     LotJson.require("datalake.write".equals(scope));
     var headers=lotHeaders(LAKE_PATH,LotJson.JSON.valueToTree(body),key,null);
-    var receipt=reply(exchangeResponse(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,
-        key,credentials,scope,headers).body());
-    try{LotSource.verifiedRaw(receipt,type,digest);}
-    catch(IllegalArgumentException unusable){
-      String stored=receipt.path("contentHash").textValue();
-      if(stored!=null && !digest.equals(stored))throw failure("ING_LAKE_CONTENT_DIVERGED",AdapterSpi.ErrorClass.CONFIGURATION);
-      throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-    }
-    return receipt;
+    var response=start(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope,headers);
+    return ()->{
+      var receipt=reply(response.get().body());
+      try{LotSource.verifiedRaw(receipt,type,digest);}
+      catch(IllegalArgumentException unusable){
+        String stored=receipt.path("contentHash").textValue();
+        if(stored!=null && !digest.equals(stored))throw failure("ING_LAKE_CONTENT_DIVERGED",AdapterSpi.ErrorClass.CONFIGURATION);
+        throw failure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      }
+      return receipt;
+    };
   }
   private byte[] exchange(String path,Object body,int limit,int expected){
     return exchange(path,body,limit,expected,null);
@@ -336,6 +348,11 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
+    return start(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,headers).get();
+  }
+  /** Sends the request on the calling thread, inside the fence of its credentials. The supplier waits and classifies the reply. */
+  private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+      String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean csvHandoff=LotRuntime.HANDOFF.equals(path) && headers.containsKey("X-OUF-File-Hash")
@@ -384,6 +401,17 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
       }));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    return ()->receive(path,body,expected,timeout,source,idempotencyKey,credentials,pending,lane,quota);
+  }
+  private HttpResponse<byte[]> receive(String path,Object body,int expected,Duration timeout,boolean source,String idempotencyKey,
+      LotCredentials credentials,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota){
+    boolean lake=LAKE_PATH.equals(path);
+    boolean row=ROW_HANDOFF_PATH.equals(path);
+    boolean csvHandoff=quota!=null && lane==null;
+    boolean outcomeRead=body==null && path.startsWith("/api/internal/v1/handoffs/");
+    boolean notice=path.endsWith("/schema-surveillance");
+    boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
+    boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     HttpResponse<byte[]> response;
     try{response=pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
     catch(InterruptedException interrupted){

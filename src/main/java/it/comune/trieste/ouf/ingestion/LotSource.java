@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.*;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import java.io.IOException;
 import java.time.*;
+import java.util.function.Supplier;
 
 /** Slice the original UTF-8 item before decoding any projected numeric token. */
 final class LotSource {
@@ -70,7 +71,17 @@ final class LotSource {
   @FunctionalInterface interface Lake {
     JsonNode persist(String type,String object,byte[] content,String key);
   }
+  @FunctionalInterface interface Writes {
+    Supplier<JsonNode> start(String type,String object,byte[] content,String key);
+  }
   static LotHandoff.Native metadata(JsonNode lot,ObjectNode row,JsonNode c,Lake lake){
+    return start(lot,row,c,(type,object,bytes,key)->{
+      var receipt=lake.persist(type,object,bytes,key);
+      return ()->receipt;
+    }).get();
+  }
+  /** Starts the RAW write. The supplier waits for its receipt and proves it. */
+  static Supplier<LotHandoff.Native> start(JsonNode lot,ObjectNode row,JsonNode c,Writes lake){
     var pos=row.required("position");
     var scope=lot.required("scope");
     var occurrence=LotHandoff.occurrence(row,c);
@@ -80,7 +91,7 @@ final class LotSource {
     boolean api=pos.has("snapshot");
     byte[] raw=api?Base64.getDecoder().decode(str(row,"raw")):canonical(row.required("original"));
     require(digest(raw).equals(str(row,"rawHash")));
-    String object=key,wire=uuid(key,"handoff").toString(),ref=null,op="UPSERT";
+    String object=key,wire=uuid(key,"handoff").toString(),reference=null,action="UPSERT";
     var change=obj().put("mode","FULL_SNAPSHOT");
     var identity=obj();
     ObjectNode observation=null;
@@ -98,7 +109,7 @@ final class LotSource {
       identity.put("sourceRevision",revision).put("observedAt",str(item,"changedAt"));
       boolean deleted="DELETE".equals(str(item,"op"));
       require(!deleted || root);
-      if(deleted)op="TOMBSTONE";
+      if(deleted)action="TOMBSTONE";
       String kind=deleted?"SNAPSHOT_DELETE":"PRESENCE";
       String epoch=str(snapshot,"epoch");
       observation=obj().put("schema","ouf.api-observation.v1").put("kind",kind).put("epoch",epoch)
@@ -109,15 +120,20 @@ final class LotSource {
           .add(epoch).add(kind).add(object).add(revision).add(generation).add(str(scope,"bundleRef"))).substring(7);
       long base=row.has("basePage")?LotFeed.position(row.required("basePage")):0;
       long page=PeriodicGeneration.page(base,LotFeed.position(row.required("page")));
-      ref="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+page+"/"+LotFeed.position(row.required("offset"));
+      reference="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+page+"/"+LotFeed.position(row.required("offset"));
     }
     String expected=digest(raw);
-    var receipt=lake.persist(type,object,raw,"raw:"+key.substring(7));
-    require(expected.equals(digest(raw)));
-    String rawRef=verifiedRaw(receipt,type,expected);
-    return new LotHandoff.Native(api?wire:"handoff:"+key.substring(7),wire,uuid(key,"lineage"),
-        uuid(key,"ingestion").toString(),object,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
-        change,observation,pos.required("labels"),identity,ref,receipt);
+    String sourceObject=object,handoff=wire,ref=reference,op=action;
+    var observed=observation;
+    var write=lake.start(type,object,raw,"raw:"+key.substring(7));
+    return ()->{
+      var receipt=write.get();
+      require(expected.equals(digest(raw)));
+      String rawRef=verifiedRaw(receipt,type,expected);
+      return new LotHandoff.Native(api?handoff:"handoff:"+key.substring(7),handoff,uuid(key,"lineage"),
+          uuid(key,"ingestion").toString(),sourceObject,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
+          change,observed,pos.required("labels"),identity,ref,receipt);
+    };
   }
   private static UUID uuid(String key,String kind){
     return UUID.nameUUIDFromBytes(canonical(arr().add(key).add(kind)));

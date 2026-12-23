@@ -71,6 +71,15 @@ final class LotRetry {
     if(!LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue()))job.remove(List.of("reason","since"));
   }
 
+  static boolean failing(com.fasterxml.jackson.databind.JsonNode job){return job.path(STREAK).asInt()>0;}
+
+  /** The next operation begins from the object that stopped the previous block. A refusal does not wait: it is judged at once. */
+  static void stopped(ObjectNode job,LotFailure failure,long now,boolean hourly){
+    initialize(job);
+    if(failure.definitive())job.put(STREAK,1);
+    else pause(job,failure,now,hourly);
+  }
+
   /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
   static void pause(ObjectNode job,LotFailure failure,long now){
     pause(job,failure,now,true);

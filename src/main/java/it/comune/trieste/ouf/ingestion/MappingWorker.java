@@ -58,10 +58,14 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   // Single-step entry point for callers that inspect each durable transition.
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       boolean vertical,Clock clock){
-    this(installation,gateway,cursors,vertical,clock,1,5000);
+    this(installation,gateway,cursors,vertical,clock,1,5000,LotBlock.SINGLE);
   }
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       boolean vertical,Clock clock,int maxTicks,long maxWorkMs){
+    this(installation,gateway,cursors,vertical,clock,maxTicks,maxWorkMs,LotBlock.STANDARD);
+  }
+  MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
+      boolean vertical,Clock clock,int maxTicks,long maxWorkMs,LotBlock block){
     require(maxTicks>0 && maxWorkMs>0);
     this.maxTicks=maxTicks;
     passNanos=Math.multiplyExact(maxWorkMs,1_000_000L);
@@ -69,7 +73,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     this.cursors=cursors;
     this.installation=installation;this.gateway=gateway;
     journal=installation.journal;
-    runtime=new LotRuntime(journal,this,clock,true,vertical);
+    runtime=new LotRuntime(journal,this,clock,true,vertical,block);
   }
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
@@ -535,13 +539,11 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
 
   // Check UDP on replay and before closure, even if both decision producers still see the base.
   private void verifyCsvHead(CsvPublication csv,JsonNode grant,JsonNode state){
-    for(var job:state.required("jobs")){
-      if(!job.has("token"))continue;
-      if(job.path("attempts").asInt()<=1 && !job.has("session") && !LotRuntime.closingCsv(state))continue;
-      var head=call(()->installation.csvHead(csv));
-      if(!grant.required("base").equals(head))PeriodicAssent.promoted(grant,state.required("outcome"),head);
-      return;
-    }
+    boolean replay=state.required("jobs").valueStream().anyMatch(job->job.has("token")
+        && (job.path("attempts").asInt()>1 || job.has("session")));
+    if(!replay && !LotRuntime.closingCsv(state))return;
+    var head=call(()->installation.csvHead(csv));
+    if(!grant.required("base").equals(head))PeriodicAssent.promoted(grant,state.required("outcome"),head);
   }
   @Override public void authorize(JsonNode lot,String capability){
     call(()->{installation.authorize(lot,capability);return null;});
@@ -584,6 +586,25 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch){
     return call(()->installation.metadata(lot,ordinal,row,contribution,dispatch));
   }
+  @Override public LotRuntime.Raw raw(JsonNode lot){
+    var writes=call(()->installation.raw(lot));
+    return (ordinal,row,contribution,dispatch)->{
+      var write=call(()->writes.start(ordinal,row,contribution,dispatch));
+      return ()->call(write);
+    };
+  }
+  @Override public LotRuntime.Handoffs handoffs(JsonNode lot){
+    var grant=call(()->installation.authority.run(lot,LotRuntime.WRITE));
+    installation.authority.installed(lot,grant);
+    return (document,key,fileHash,dispatch)->{
+      require(lot.equals(document.required("lot")));
+      if(dispatch!=LotRuntime.Dispatch.DIRECT)require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
+      var credentials=installation.executionCredentials(grant,dispatch);
+      var reply=call(()->gateway.startLot(LotRuntime.HANDOFF,document,key,credentials,fileHash));
+      return ()->call(reply);
+    };
+  }
+  @Override public int available(boolean raw){return gateway==null?Integer.MAX_VALUE:gateway.available(raw);}
   @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
   @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,LotRuntime.Dispatch dispatch){
     if(dispatch!=LotRuntime.Dispatch.DIRECT){

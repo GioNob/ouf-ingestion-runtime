@@ -41,20 +41,31 @@ class MappingWorkerPacingTest {
     lot=state.required("lot");
   }
 
+  /** After the receipt of each RAW write. */
+  private void written(Runnable after){
+    doAnswer(call->{
+      var writes=(LotRuntime.Raw)call.callRealMethod();
+      return (LotRuntime.Raw)(ordinal,row,contribution,dispatch)->{
+        var reply=writes.start(ordinal,row,contribution,dispatch);
+        return ()->{
+          var receipt=reply.get();
+          after.run();
+          return receipt;
+        };
+      };
+    }).when(installation).raw(lot);
+  }
+
   @Test void anotherWorkerInheritsOneWriteAndMustRefreshForTheSecond()throws Exception{
     staged();
     var checks=(AtomicInteger)getField(csv,"checks");
     var counts=new ArrayList<Integer>();
     checks.set(100);
-    doAnswer(call->{
-      var receipt=call.callRealMethod();
-      counts.add(100-checks.get());
-      return receipt;
-    }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
+    written(()->counts.add(100-checks.get()));
 
-    new MappingWorker(installation,gateway,null,false,clock,1,30000).poll();
+    new MappingWorker(installation,gateway,null,false,clock,1,30000,LotBlock.SINGLE).poll();
     assertEquals(List.of(0),counts);
-    new MappingWorker(installation,gateway,null,false,clock,3,30000).poll();
+    new MappingWorker(installation,gateway,null,false,clock,3,30000,LotBlock.SINGLE).poll();
     // The staged read left an unused pair. Each receipt then requires its own pair.
     assertEquals(List.of(0,1),counts);
     assertEquals(98,checks.get());
@@ -68,7 +79,7 @@ class MappingWorkerPacingTest {
 
   @Test void revokeDuringFirstRecheckPreventsSecondWrite()throws Exception{
     staged();
-    var worker=new MappingWorker(installation,gateway,null,false,clock,8,30000);
+    var worker=new MappingWorker(installation,gateway,null,false,clock,8,30000,LotBlock.SINGLE);
     doAnswer(call->{
       call.callRealMethod();
       assertEquals("prepare",installation.journal.read(id).at("/jobs/recheck/after").asText());
@@ -79,18 +90,14 @@ class MappingWorkerPacingTest {
     var state=installation.journal.read(id);
     assertTrue(state.has("revoked"));
     assertEquals(1,state.required("handoffs").size());
-    verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
+    verify(installation,times(1)).raw(lot);
   }
 
   @Test void elapsedLimitLeavesTheReceiptForTheNextPass()throws Exception{
     staged();
     var elapsed=new AtomicLong();
-    doAnswer(call->{
-      var receipt=call.callRealMethod();
-      elapsed.set(5_000_000_000L);
-      return receipt;
-    }).when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
-    var worker=new MappingWorker(installation,gateway,null,false,clock,16,5000);
+    written(()->elapsed.set(5_000_000_000L));
+    var worker=new MappingWorker(installation,gateway,null,false,clock,16,5000,LotBlock.SINGLE);
     worker.pollWithTimer(elapsed::get);
     var state=installation.journal.read(id);
     assertEquals(1,state.required("handoffs").size());
@@ -104,15 +111,15 @@ class MappingWorkerPacingTest {
     var journal=spy(installation.journal);
     setField(installation,"journal",journal);
     doThrow(new LotRuntime.Transient(Duration.ofSeconds(180)))
-        .when(installation).metadata(eq(lot),anyInt(),any(),any(),any());
-    new MappingWorker(installation,gateway,null,false,clock,16,30000).poll();
+        .when(installation).raw(lot);
+    new MappingWorker(installation,gateway,null,false,clock,16,30000,LotBlock.SINGLE).poll();
     var paused=installation.journal.read(id);
     assertEquals(clock.instant().getEpochSecond()+180,paused.at("/jobs/prepare/due").asLong());
     assertEquals(1,paused.at("/jobs/prepare/attempts").asInt());
     verify(journal,times(2)).transition(eq(id),any()); // claim and pause, no empty claim
-    new MappingWorker(installation,gateway,null,false,Clock.offset(clock,Duration.ofSeconds(179)),16,30000).poll();
+    new MappingWorker(installation,gateway,null,false,Clock.offset(clock,Duration.ofSeconds(179)),16,30000,LotBlock.SINGLE).poll();
     assertEquals(paused,installation.journal.read(id));
-    verify(installation,times(1)).metadata(eq(lot),anyInt(),any(),any(),any());
+    verify(installation,times(1)).raw(lot);
   }
 
   @org.junit.jupiter.params.ParameterizedTest

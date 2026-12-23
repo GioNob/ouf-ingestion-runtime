@@ -5,9 +5,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.time.*;
 import java.util.*;
+import java.util.function.Supplier;
 import org.slf4j.*;
 
-/** One finite operation per tick. Acquisition progress is distinct from the committed prefix. */
+/** One finite operation, or one block of effects, per tick. Acquisition progress is distinct from the committed prefix. */
 final class LotRuntime {
   static final String READ="ouf.onboarding.configuration.read", WRITE="udp.candidate.write";
   static final String HANDOFF="/api/internal/v1/udp/lot-handoffs";
@@ -28,8 +29,29 @@ final class LotRuntime {
     Dispatch DIRECT=Runnable::run;
     void start(Runnable submit);
   }
+  /** Effects sharing one grant. Starting sends the request through its fence, the supplier waits for the reply. */
+  @FunctionalInterface interface Raw {
+    Supplier<LotHandoff.Native> start(int ordinal,ObjectNode row,JsonNode contribution,Dispatch dispatch);
+  }
+  @FunctionalInterface interface Handoffs {
+    Supplier<JsonNode> start(JsonNode document,String key,String fileHash,Dispatch dispatch);
+  }
   /** Only authenticated installation adapters may implement this interface. No ambient defaults. */
   interface Owner {
+    default Raw raw(JsonNode lot){
+      return (ordinal,row,contribution,dispatch)->{
+        var written=metadata(lot,ordinal,row,contribution,dispatch);
+        return ()->written;
+      };
+    }
+    default Handoffs handoffs(JsonNode lot){
+      return (document,key,fileHash,dispatch)->{
+        var acknowledged=send(HANDOFF,document,key,fileHash,dispatch);
+        return ()->acknowledged;
+      };
+    }
+    /** Requests of that kind that can start now. With none, nothing is claimed and no owner is asked. */
+    default int available(boolean raw){return Integer.MAX_VALUE;}
     default MappingDecisions.Round begin(String head){return null;}
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
@@ -65,9 +87,13 @@ final class LotRuntime {
   private final Owner owner;
   private final Clock clock;
   private final boolean enabled,vertical;
+  private final LotBlock block;
 
   LotRuntime(LotJournal store,Owner owner,Clock clock,boolean enabled,boolean vertical){
-    this.store=store;this.owner=owner;this.clock=clock;this.enabled=enabled;this.vertical=vertical;
+    this(store,owner,clock,enabled,vertical,LotBlock.SINGLE);
+  }
+  LotRuntime(LotJournal store,Owner owner,Clock clock,boolean enabled,boolean vertical,LotBlock block){
+    this.store=store;this.owner=owner;this.clock=clock;this.enabled=enabled;this.vertical=vertical;this.block=block;
   }
   /** Called only by the explicit activation owner. No run or ITEMS at discovery. */
   void activate(JsonNode lot){
@@ -159,7 +185,10 @@ final class LotRuntime {
       return null;
     });
   }
-  private record Claim(String name,String token,long tokenExpiry,long deadline,ObjectNode snapshot){}
+  // Handoffs are claimed together under one token. The jobs as they were return to the ones that never started.
+  private record Claim(String name,String token,long tokenExpiry,ObjectNode snapshot,Map<String,ObjectNode> items,int room){
+    Claim(String name,String token,long tokenExpiry,ObjectNode snapshot){this(name,token,tokenExpiry,snapshot,Map.of(),1);}
+  }
   private long now(){return clock.instant().getEpochSecond();}
   private static boolean outcomeDelivered(JsonNode jobs){
     return jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt");
@@ -191,19 +220,32 @@ final class LotRuntime {
         jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
       else if(s.has("outcome") && outcomeDelivered(jobs))CsvDelivery.order(s,order,now);
     }
+    String token=UUID.randomUUID().toString();
+    var items=new LinkedHashMap<String,ObjectNode>();
+    int room=0;
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
       if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
-      String token=UUID.randomUUID().toString();
-      if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
-      if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
-      if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
-        LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
-            .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
-      long end=job.path("start").asLong()+job.path("seconds").asInt(RetryPolicy.SECONDS);
-      return new Claim(name,token,now+LEASE,end,s.deepCopy());
+      boolean item=name.startsWith("item-");
+      if(!item){
+        if("prepare".equals(name) && nextPart(s)!=null && (room=owner.available(true))<=0)continue;
+        claim(s,name,job,token,now);
+        return new Claim(name,token,now+LEASE,s.deepCopy(),Map.of(),room);
+      }
+      if(items.isEmpty())room=Math.min(block.effects(),owner.available(false));
+      if(room<=0)return null;
+      items.put(name,job.deepCopy());
+      claim(s,name,job,token,now);
+      if(items.size()==room)break;
     }
-    return null;
+    return items.isEmpty()?null:new Claim(items.keySet().iterator().next(),token,now+LEASE,s.deepCopy(),items,room);
+  }
+  private void claim(ObjectNode s,String name,ObjectNode job,String token,long now){
+    if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
+    if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
+    if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
+      LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
+          .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
   }
   private static final int LEASE=90;
   // The previous version stopped a CSV lot for an expired token, a service 403 or a closed connection, and
@@ -221,12 +263,16 @@ final class LotRuntime {
     s.remove("reconciliationRequired");
     for(var job:s.path("jobs"))LotRetry.reopen((ObjectNode)job,now());
   }
-  private static boolean current(ObjectNode s,Claim c){
-    return !s.has("revoked") && !s.path("jobs").path(c.name).has("stop") && c.token.equals(s.path("jobs").path(c.name).path("token").asText());
+  private static boolean current(ObjectNode s,Claim c,String name){
+    return !s.has("revoked") && !s.path("jobs").path(name).has("stop") && c.token.equals(s.path("jobs").path(name).path("token").asText());
   }
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   private interface Receipt extends Commit {}
-  private interface Announcement extends Commit {}
+  /** What happened to each claimed handoff, in order. The missing tail never left this process. */
+  private record Deliveries(List<LotBlock.Result<Commit>> results,List<LotFailure> verdicts) implements Commit {
+    public void apply(ObjectNode s,ObjectNode job){throw new IllegalStateException();}
+    boolean received(){return results.stream().anyMatch(r->r.value() instanceof Receipt);}
+  }
   enum Tick { IDLE, YIELD, CONTINUE }
   boolean tick(String id){return step(id)!=Tick.IDLE;}
   Tick step(String id){return tick(id,null,null);}
@@ -286,10 +332,11 @@ final class LotRuntime {
         result=perform(c);
         // A 202 is also a dispatch. An exception or a lost commit never
         // exports this round to another claim.
-        if(round!=null && (result instanceof Receipt || result instanceof Announcement || "checkpoint".equals(c.name)))
+        if(round!=null && (result instanceof Receipt || result instanceof Deliveries || "checkpoint".equals(c.name)))
           round.consumed();
-        // A 202 used to exit directly from send. It adds neither a READ nor a receipt recheck.
-        if(!(result instanceof Announcement) && !(result instanceof Receipt && state.has("csvGrantHash"))){
+        // A CSV receipt is saved first and its recheck is a job of its own. A block without receipts has nothing to recheck.
+        if(result instanceof Deliveries d?d.received() && !state.has("csvGrantHash")
+            :!(result instanceof Receipt && state.has("csvGrantHash"))){
           if(now()>=c.tokenExpiry)throw new Transient(null);
           owner.authorize(state.required("lot"),READ);
         }
@@ -302,6 +349,7 @@ final class LotRuntime {
         :LotFailure.of(failure,()->owner.closure(c.snapshot.required("lot")));
     final boolean invalidJournal=checkingJournal;
     var saved=store.transition(id,s->{
+      if(failure==null && commit instanceof Deliveries block)return settle(s,c,block);
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
         // Record the acknowledged effect even if revoked in flight. A replaced
         // token cannot write, and this transition never advances the prefix.
@@ -312,10 +360,10 @@ final class LotRuntime {
         commit.apply(s,job);
         LotRetry.progress(job);
         jobs.putObject("recheck").put("after",c.name).put("start",now());
-        if(waited(c))owner.report(s);
+        if(waited(c) || s.at("/jobs/prepare").has("reason"))owner.report(s);
         return s.has("revoked")?Tick.YIELD:Tick.CONTINUE;
       }
-      if(!current(s,c))return Tick.YIELD;
+      if(!current(s,c,c.name))return Tick.YIELD;
       var job=(ObjectNode)s.path("jobs").get(c.name);
       long at=now();
       if(s.has("csvGrantHash") && failure instanceof MappingDecisions.CsvDenial denial){
@@ -325,21 +373,21 @@ final class LotRuntime {
       }
       job.remove("token");
       // Only a live claim may publish. A late reply can still require reconciliation.
-      // An announcement only schedules the next probe: late or not, keep the wait asked by the server.
-      boolean paused=failure!=null || !(commit instanceof Announcement) && (at>=c.tokenExpiry || at>=job.path("due").asLong());
+      boolean paused=failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong();
       if(paused){
         pause(c,job,failure,verdict,at);
-        // A rejected execution handoff closes only its row. Journal and authority failures still fence the lot.
-        var cause=failure instanceof Transient ? failure.getCause() : failure;
-        boolean rejectedRow=!invalidJournal && c.name.startsWith("item-") && verdict.reason()==LotFailure.Reason.INVALID
-            && (cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_")
-                || cause instanceof CodelistExchange.Refusal refusal && refusal.getMessage().startsWith("ING_EXECUTION_"));
-        if(s.has("csvGrantHash") && verdict.definitive() && !rejectedRow)
+        // Nothing of the block was sent. A wait concerns all its handoffs, a refusal is recorded once.
+        for(var other:c.items.entrySet())
+          if(!other.getKey().equals(c.name) && current(s,c,other.getKey())){
+            if(verdict.definitive())s.withObject("/jobs").set(other.getKey(),other.getValue());
+            else pause(c,(ObjectNode)s.path("jobs").get(other.getKey()),failure,verdict,at);
+          }
+        if(s.has("csvGrantHash") && verdict.definitive())
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
-      if(paused || job.has("stop") || waited(c))owner.report(s);
+      if(paused || job.has("stop") || waited(c) || s.at("/jobs/prepare").has("reason"))owner.report(s);
       if(job.has("receipt")){
         LotRetry.progress(job);
         job.remove("reconciling");
@@ -351,6 +399,72 @@ final class LotRuntime {
     });
     if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
     return saved.value();
+  }
+  // One result for each handoff: a failure never touches the others. Announcements and failures come
+  // first, because the first receipt also releases the announced ones.
+  private Tick settle(ObjectNode s,Claim c,Deliveries block){
+    var jobs=s.withObject("/jobs");
+    boolean csv=s.has("csvGrantHash"),revoked=s.has("revoked"),halted=revoked,report=false;
+    long at=now();
+    int first=Integer.MAX_VALUE;
+    var names=List.copyOf(c.items.keySet());
+    for(boolean receipts:new boolean[]{false,true})for(int n=0;n<names.size();n++){
+      String name=names.get(n);
+      var job=(ObjectNode)jobs.get(name);
+      var result=n<block.results.size()?block.results.get(n):null;
+      if(receipts!=(result!=null && result.value() instanceof Receipt))continue;
+      if(job==null || !c.token.equals(job.path("token").textValue()) || job.has("stop")){
+        halted=true;
+        continue;
+      }
+      if(result==null){
+        jobs.set(name,c.items.get(name));
+        continue;
+      }
+      boolean late=at>=c.tokenExpiry || at>=job.path("due").asLong();
+      // Record the acknowledged CSV effect even if revoked in flight. Everything else needs a live lot.
+      if(revoked && !(csv && receipts))continue;
+      var failure=result.failure();
+      if(failure instanceof MappingDecisions.CsvDenial denial){
+        if(late){
+          halted=true;
+          continue;
+        }
+        denial.record(store,s.at("/lot/scope"));
+        denial.record(s);
+        revoked=true;
+      }
+      job.remove("token");
+      if(failure!=null || receipts && late && !csv){
+        var verdict=block.verdicts.get(n);
+        pause(c,job,failure,verdict,at);
+        if(csv && verdict.definitive() && !rejectedRow(failure,verdict))
+          hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
+        halted=report=true;
+        continue;
+      }
+      // An announcement only schedules the next probe: late or not, keep the wait asked by the server.
+      result.value().apply(s,job);
+      report|=c.snapshot.path("jobs").path(name).has("reason");
+      if(receipts){
+        LotRetry.progress(job);
+        job.remove("reconciling");
+        first=Math.min(first,Integer.parseInt(name.substring(5)));
+      }
+    }
+    // The prefix is contiguous: up to the recheck it stops before the first receipt of the block.
+    if(csv && first<Integer.MAX_VALUE)jobs.putObject("recheck").put("after","item-"+first).put("start",at);
+    if(report)owner.report(s);
+    if(revoked)return Tick.YIELD;
+    if(!s.has("reconciliationRequired") && !jobs.has("recheck"))advance(s);
+    return halted || s.has("finished")?Tick.YIELD:Tick.CONTINUE;
+  }
+  // A rejected execution handoff closes only its row. Journal and authority failures still fence the lot.
+  private static boolean rejectedRow(RuntimeException failure,LotFailure verdict){
+    var cause=failure instanceof Transient ? failure.getCause() : failure;
+    return verdict.reason()==LotFailure.Reason.INVALID
+        && (cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_")
+            || cause instanceof CodelistExchange.Refusal refusal && refusal.getMessage().startsWith("ING_EXECUTION_"));
   }
   private static void hold(ObjectNode state,String reason,long at){
     if(state.has("hold"))return;
@@ -385,20 +499,27 @@ final class LotRuntime {
   // Owner checks can span a withdrawal or a lease takeover. Do not start a new
   // CSV effect with the snapshot taken before those checks.
   private Dispatch csvFence(Claim claim){
-    if(claim.snapshot.path("vertical").booleanValue())return Dispatch.DIRECT;
+    return claim.snapshot.path("vertical").booleanValue()?Dispatch.DIRECT:fence(claim,claim.name);
+  }
+  // Before each effect of a block, of a file or of an API: a withdrawal stops the ones that have not started.
+  private Dispatch fence(Claim claim,String name){
     var lot=claim.snapshot.required("lot");
     var id=LotJournal.partition(lot);
-    checkCsvClaim(claim,lot,store.read(id));
+    store.update(id,live->{
+      checkClaim(claim,name,lot,live);
+      return null;
+    });
+    if(claim.snapshot.path("vertical").booleanValue())return Dispatch.DIRECT;
     return submit->store.update(id,live->{
-      checkCsvClaim(claim,lot,live);
+      checkClaim(claim,name,lot,live);
       submit.run();
       return null;
     });
   }
-  private void checkCsvClaim(Claim claim,JsonNode lot,ObjectNode live){
+  private void checkClaim(Claim claim,String name,JsonNode lot,ObjectNode live){
     long at=now();
-    if(!lot.equals(live.path("lot")) || !current(live,claim) || live.has("reconciliationRequired")
-        || live.has("finished") || at>=claim.tokenExpiry || at>=live.path("jobs").path(claim.name).path("due").asLong())
+    if(!lot.equals(live.path("lot")) || !current(live,claim,name) || live.has("reconciliationRequired")
+        || live.has("finished") || at>=claim.tokenExpiry || at>=live.path("jobs").path(name).path("due").asLong())
       throw new Transient(null);
   }
   private Commit perform(Claim c){
@@ -508,59 +629,78 @@ final class LotRuntime {
       }
       default -> {
         require(name.startsWith("item-"));
-        int i=Integer.parseInt(name.substring(5));
-        verifyRaw(s,i);
-        owner.authorize(lot,WRITE);
-        long sent=clock.millis();
-        var message=s.required("handoffs").required(i);
-        var item=jobs.required(name);
-        String fileHash=null;
-        if(!s.required("vertical").booleanValue()){
-          int ordinal=message.at("/payload/lotOccurrence/ordinal").intValue();
-          var row=s.required("rows").required(ordinal);
-          var proof=s.required("pages").required(row.required("page").intValue()).at("/position/fileProof");
-          fileHash=str(item,"fileHash");
-          String technical=LotHandoff.key(lot,proof.required("unitProfileRef"),message.at("/payload/lotOccurrence"));
-          require(technical.equals(str(message.required("item"),"sourceObjectId"))
-              && technical.equals(str(message.at("/payload/sourceIdentity"),"sourceObjectId"))
-              && fileHash.equals(str(proof,"fileHash")) && proof.equals(s.required("fileProof"))
-              && ("handoff:"+technical.substring(7)).equals(str(item,"key")));
-        }
-        JsonNode ack;
-        try{
-          // Only API handoffs have a receipt to read. A CSV row is redelivered with the same key and UDP deduplicates it.
-          var prior=s.required("vertical").booleanValue() && s.path("journalVersion").asInt()==2
-              && (item.path("attempts").asLong()>1 || item.has("cumulative"))
-              ?priorReceipt(lot,message):null;
-          if(prior==null){
-            if(s.path("journalVersion").asInt()==2)owner.authorize(lot,WRITE);
-            ack=owner.send(HANDOFF,message,str(item,"key"),fileHash,csvFence(c));
-          }else ack=prior;
-        }catch(Announced pending){
-          require(s.has("csvGrantHash") && fileHash!=null);
-          return (Announcement)(state,job)->{
-            CsvDelivery.ANNOUNCED.save(job);
-            LotRetry.announced(job);
-            int streak=Math.incrementExact(job.path("announcements").asInt());
-            job.put("announcements",streak);
-            long at=now(), delay=LotRetry.delay(streak,pending.after), left=c.deadline-at;
-            // Waiting is the protocol here: bring the last probe forward, with a minute left to run it,
-            // instead of giving up early. Never before the wait asked by the server.
-            long floor=Math.max(5,pending.after==null?0:LotRetry.seconds(pending.after));
-            if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
-            LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after,ExchangeScope.active());
-          };
-        }
-        acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue()
-            && ack.path("receiptRef").isTextual() && !ack.path("receiptRef").asText().isBlank());
-        String receipt=str(ack,"receiptRef");
-        long acknowledged=clock.millis();
-        return (Receipt)(state,job)->{
-          job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
-          if(state.has("csvGrantHash"))CsvDelivery.received(state.withObject("/jobs"),job,now());
-        };
+        return deliver(c,lot);
       }
     }
+  }
+  // One grant for the block. Each handoff keeps its own proof, key, fence, result and backoff.
+  private Commit deliver(Claim c,JsonNode lot){
+    owner.authorize(lot,WRITE);
+    var handoffs=owner.handoffs(lot);
+    var names=List.copyOf(c.items.keySet());
+    var results=block.run(names.size(),clock::millis,n->handoff(c,lot,names.get(n),handoffs),
+        failure->!rejectedRow(failure,LotFailure.of(failure)));
+    var verdicts=new ArrayList<LotFailure>();
+    for(var result:results)verdicts.add(result.failure()==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(result.failure())
+        :LotFailure.of(result.failure(),()->owner.closure(lot)));
+    return new Deliveries(results,verdicts);
+  }
+  private Supplier<Commit> handoff(Claim c,JsonNode lot,String name,Handoffs handoffs){
+    var s=c.snapshot;
+    int i=Integer.parseInt(name.substring(5));
+    verifyRaw(s,i);
+    long sent=clock.millis();
+    var message=s.required("handoffs").required(i);
+    var item=s.required("jobs").required(name);
+    boolean api=s.required("vertical").booleanValue();
+    if(!api){
+      int ordinal=message.at("/payload/lotOccurrence/ordinal").intValue();
+      var row=s.required("rows").required(ordinal);
+      var proof=s.required("pages").required(row.required("page").intValue()).at("/position/fileProof");
+      String technical=LotHandoff.key(lot,proof.required("unitProfileRef"),message.at("/payload/lotOccurrence"));
+      require(technical.equals(str(message.required("item"),"sourceObjectId"))
+          && technical.equals(str(message.at("/payload/sourceIdentity"),"sourceObjectId"))
+          && str(item,"fileHash").equals(str(proof,"fileHash")) && proof.equals(s.required("fileProof"))
+          && ("handoff:"+technical.substring(7)).equals(str(item,"key")));
+    }
+    String fileHash=api?null:str(item,"fileHash");
+    try{
+      // Only API handoffs have a receipt to read. A CSV row is redelivered with the same key and UDP deduplicates it.
+      var prior=api && s.path("journalVersion").asInt()==2 && (item.path("attempts").asLong()>1 || item.has("cumulative"))
+          ?priorReceipt(lot,message):null;
+      if(prior!=null)return ()->receipt(prior,sent);
+      var reply=handoffs.start(message,str(item,"key"),fileHash,fence(c,name));
+      return ()->{
+        try{return receipt(reply.get(),sent);}
+        catch(Announced pending){return announced(s,item,pending);}
+      };
+    }catch(Announced pending){return ()->announced(s,item,pending);}
+  }
+  private Commit announced(JsonNode s,JsonNode item,Announced pending){
+    require(s.has("csvGrantHash"));
+    long end=item.path("start").asLong()+item.path("seconds").asInt(RetryPolicy.SECONDS);
+    return (state,job)->{
+      CsvDelivery.ANNOUNCED.save(job);
+      LotRetry.announced(job);
+      int streak=Math.incrementExact(job.path("announcements").asInt());
+      job.put("announcements",streak);
+      long at=now(), delay=LotRetry.delay(streak,pending.after), left=end-at;
+      // Waiting is the protocol here: bring the last probe forward, with a minute left to run it,
+      // instead of giving up early. Never before the wait asked by the server.
+      long floor=Math.max(5,pending.after==null?0:LotRetry.seconds(pending.after));
+      if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
+      LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after,ExchangeScope.active());
+    };
+  }
+  private Commit receipt(JsonNode ack,long sent){
+    acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue()
+        && ack.path("receiptRef").isTextual() && !ack.path("receiptRef").asText().isBlank());
+    String receipt=str(ack,"receiptRef");
+    long acknowledged=clock.millis();
+    return (Receipt)(state,job)->{
+      job.put("receipt",receipt).put("sentMs",sent).put("ackMs",acknowledged);
+      if(state.has("csvGrantHash"))CsvDelivery.received(state.withObject("/jobs"),job,now());
+    };
   }
   // A transient or unrecognized reply is never proof of absence.
   private JsonNode priorReceipt(JsonNode lot,JsonNode message){
@@ -642,15 +782,26 @@ final class LotRuntime {
     };
   }
 
+  private record Part(int row,int contribution){}
+  private record Prepared(Part part,LotHandoff.Entry entry,JsonNode rawReceipt){}
+  private static Part nextPart(JsonNode s){
+    var job=s.at("/jobs/prepare");
+    return part(s,job.path("row").intValue(),job.path("contribution").intValue());
+  }
+  private static Part part(JsonNode s,int row,int contribution){
+    var rows=s.path("rows");
+    for(;row<rows.size();row++,contribution=0)
+      if(contribution<rows.get(row).path("contributions").size())return new Part(row,contribution);
+    return null;
+  }
+
   // No external RAW write before the authorized input, ordinal and identity have been frozen.
   private Commit prepare(Claim claim,JsonNode lot){
     var s=claim.snapshot;
-    var job=s.at("/jobs/prepare");
-    int i=job.path("row").intValue(),k=job.path("contribution").intValue();
     var pages=s.required("pages");
     var page=pages.get(pages.size()-1);
-    while(i<s.path("rows").size() && k>=s.path("rows").get(i).path("contributions").size()){i++;k=0;}
-    if(i==s.path("rows").size())return (state,current)->{
+    var first=nextPart(s);
+    if(first==null)return (state,current)->{
       var jobs=state.withObject("/jobs");
       current.put("receipt","PREPARED");
       pageComplete(state);
@@ -663,40 +814,75 @@ final class LotRuntime {
       }
     };
     owner.authorize(lot,WRITE);
-    var row=(ObjectNode)s.path("rows").get(i);
-    var contribution=row.path("contributions").required(k);
     var plan=owner.verify(lot);
     require(plan.bundle.equals(s.path("bundle")));
-    var work=row.deepCopy();
-    work.set("position",page.required("position"));
     if(plan.access.csvV1){
       // Check the staged labels before RAW. Even an all-OPEN handoff needs the restricted CSV run.
       require(s.has("csvGrantHash") && !page.required("position").has("snapshot"));
       plan.access.handoff(plan,page.at("/position/labels"));
     }
     // Keep the journal index relative, including on the working copy passed to the RAW owner.
+    Long base=null;
     if(s.path("periodic").booleanValue()){
-      long base=LotFeed.position(s.required("basePage"));
+      base=LotFeed.position(s.required("basePage"));
       require(base==owner.basePage(lot));
-      work.put("basePage",base);
     }
-    var n=owner.metadata(lot,i,work,contribution.deepCopy(),csvFence(claim));
-    var entry=LotHandoff.build(plan,lot,row,contribution,n);
-    for(var old:s.path("jobs"))require(!entry.idempotencyKey().equals(old.path("key").textValue()));
-    for(var old:s.path("handoffs"))require(!n.handoffId().equals(str(old.path("item"),"handoffId")));
-    int ordinal=i,next=k+1;
+    // An object that has just failed is retried alone.
+    int size=LotRetry.failing(s.at("/jobs/prepare"))?1:Math.min(block.effects(),claim.room);
+    var parts=new ArrayList<Part>();
+    for(var part=first;part!=null && parts.size()<size;part=part(s,part.row,part.contribution+1))parts.add(part);
+    var writes=owner.raw(lot);
+    Long basePage=base;
+    var results=block.run(parts.size(),clock::millis,n->{
+      var part=parts.get(n);
+      var work=(ObjectNode)s.path("rows").get(part.row).deepCopy();
+      work.set("position",page.required("position"));
+      if(basePage!=null)work.put("basePage",basePage);
+      return writes.start(part.row,work,work.path("contributions").required(part.contribution).deepCopy(),fence(claim,claim.name));
+    },failure->true);
+    var keys=new HashSet<String>();
+    var ids=new HashSet<String>();
+    for(var old:s.path("jobs"))if(old.has("key"))keys.add(str(old,"key"));
+    for(var old:s.path("handoffs"))ids.add(str(old.path("item"),"handoffId"));
+    var rows=new HashMap<Integer,ObjectNode>();
+    var prepared=new ArrayList<Prepared>();
+    RuntimeException failure=null;
+    for(int n=0;n<results.size() && failure==null;n++){
+      failure=results.get(n).failure();
+      if(failure!=null)break;
+      var part=parts.get(n);
+      try{
+        var written=results.get(n).value();
+        // A copy: a refused contribution leaves no trace in the row of the previous ones.
+        var row=rows.getOrDefault(part.row,(ObjectNode)s.path("rows").get(part.row)).deepCopy();
+        var entry=LotHandoff.build(plan,lot,row,row.path("contributions").required(part.contribution),written);
+        require(keys.add(entry.idempotencyKey()) && ids.add(written.handoffId()));
+        rows.put(part.row,row);
+        prepared.add(new Prepared(part,entry,written.rawReceipt()));
+      }catch(RuntimeException refused){failure=refused;}
+    }
+    if(prepared.isEmpty())throw failure;
+    var stopped=failure;
     return (Receipt)(state,current)->{
       var jobs=state.withObject("/jobs");
       var handoffs=state.withArray("handoffs");
-      var item=jobs.putObject("item-"+handoffs.size()).put("queuedMs",clock.millis()).put("key",entry.idempotencyKey())
-          .put("occurrenceRef",entry.occurrenceRef());
-      item.set("rawReceipt",n.rawReceipt());
-      if(plan.csv)item.put("fileHash",str(page.at("/position/fileProof"),"fileHash"));
-      if(state.has("csvGrantHash"))CsvDelivery.PENDING.save(item);
-      row.withArray("items").add(handoffs.size());
-      state.withArray("rows").set(ordinal,row);
-      handoffs.add(entry.message());
-      jobs.putObject("prepare").put("row",ordinal).put("contribution",next);
+      for(var one:prepared){
+        var item=jobs.putObject("item-"+handoffs.size()).put("queuedMs",clock.millis()).put("key",one.entry.idempotencyKey())
+            .put("occurrenceRef",one.entry.occurrenceRef());
+        item.set("rawReceipt",one.rawReceipt);
+        if(plan.csv)item.put("fileHash",str(page.at("/position/fileProof"),"fileHash"));
+        if(state.has("csvGrantHash"))CsvDelivery.PENDING.save(item);
+        rows.get(one.part.row).withArray("items").add(handoffs.size());
+        handoffs.add(one.entry.message());
+      }
+      rows.forEach((ordinal,row)->state.withArray("rows").set(ordinal,row));
+      var last=prepared.getLast().part;
+      var next=jobs.putObject("prepare").put("row",last.row).put("contribution",last.contribution+1);
+      // The object that stopped the block is the first of the next one, alone. A refusal is judged there.
+      if(stopped==null)return;
+      if(state.path("journalVersion").asInt()==2)next.put("codelistV1",true);
+      if(state.path("codelistV2").asBoolean())next.put("codelistV2",true);
+      LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
     };
   }
   private static void pageComplete(ObjectNode state){

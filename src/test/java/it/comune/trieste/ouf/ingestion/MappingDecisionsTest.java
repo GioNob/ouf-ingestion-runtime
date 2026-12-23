@@ -198,4 +198,28 @@ class MappingDecisionsTest {
       assertEquals(6,calls.get());
     }
   }
+
+  // Within its validity too: a refusal by an owner reaches the next block in a few seconds.
+  @Test void aPositiveIsReadAgainAfterAFewSeconds(){
+    grant.put("expiresAt",start.plusSeconds(3600).toString());
+    var calls=new AtomicInteger();
+    var refused=new AtomicBoolean();
+    var clock=org.mockito.Mockito.mock(Clock.class);
+    var time=new AtomicReference<>(start);
+    org.mockito.Mockito.when(clock.instant()).thenAnswer(call->time.get());
+    var decisions=new MappingDecisions((owner,s)->{
+      calls.incrementAndGet();
+      return MappingExchange.answer(owner,grant).put("expiresAt",start.plusSeconds(3600).toString()).put("allowed",!refused.get());
+    },clock,journal);
+    try(var worker=decisions.begin("a")){
+      decisions.check(grant);
+      time.set(start.plusMillis(4999));
+      decisions.check(grant);
+      assertEquals(2,calls.get());
+      refused.set(true);
+      time.set(start.plusSeconds(5));
+      assertThrows(MappingDecisions.CsvDenial.class,()->decisions.check(grant));
+      assertEquals(4,calls.get());
+    }
+  }
 }

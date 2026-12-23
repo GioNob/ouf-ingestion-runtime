@@ -159,6 +159,13 @@ class CsvWorkersPostgresTest {
         verifyCsv(bytes,bytes.length,str(owners.grant.required("fileProof"),"fileHash"));
         return bytes;
       }
+      @Override java.util.function.Supplier<JsonNode> startRaw(JsonNode lot,String type,String object,byte[] data,
+          String key,LotCredentials creds,String cap){
+        return ()->lotRaw(lot,type,object,data,key,creds,cap);
+      }
+      @Override java.util.function.Supplier<JsonNode> startLot(String route,JsonNode doc,String key,LotCredentials c,String hash){
+        return ()->postLot(route,doc,key,c,hash);
+      }
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] data,String key,LotCredentials creds,String cap){
         owners.effect();
         assertEquals("datalake.write",cap);assertEquals("raw:"+object.substring(7),key);

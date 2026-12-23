@@ -43,7 +43,7 @@ sospesa esce dalla rotazione fino al prossimo passaggio. Il cursore di rotazione
 resta in memoria. I token, le scadenze e i progressi restano nel journal.
 
 Le proprietà sotto `ouf.ingestion.mapping-bundle` accettano valori positivi.
-`max-ticks-per-poll` vale 16, sufficienti per otto coppie CSV `prepare` e
+`max-ticks-per-poll` vale 16, sufficienti per otto blocchi CSV `prepare` e
 `recheck` a regime. `max-work-ms` vale 5000 e limita il tempo dedicato alle
 partizioni prima di tornare agli altri compiti anche se il Gateway è lento.
 Il limite è cooperativo e usa il tempo monotono. Un giro già avviato mantiene
@@ -53,11 +53,41 @@ Anche dopo un errore di consegna può cercare subito altre righe. A rotazione
 esaurita attende `poll-ms` (1000 ms). Ogni ripartenza rispetta le scadenze
 nel journal e lascia spazio agli altri compiti dello scheduler.
 
+### Blocchi di effetti
+
+Le scritture RAW e le consegne a UDP avanzano a blocchi. Un blocco copre al
+massimo 100 effetti avviati entro 5 secondi, con 8 richieste in volo. Si apre
+dopo una sola verifica di decisioni, prove, pubblicazione attiva e riferimenti
+Semantic. Il numero delle verifiche dipende quindi dai blocchi e dal tempo.
+
+Un blocco ha tre stati. `OPEN` avvia gli effetti in ordine. `DRAINING` non ne
+avvia altri e raccoglie le risposte di quelli partiti. `DONE` registra gli esiti
+con una sola scrittura del giornale. Numero, età, guasto o interruzione portano
+da `OPEN` a `DRAINING`. Il primo effetto parte sempre.
+
+* Prima di ogni invio restano i controlli sotto il lucchetto del giornale su
+  revoca, titolarità della presa e scadenza. Una revoca già ricevuta dal
+  processo ferma il blocco all'effetto successivo.
+* Una revoca visibile solo ai titolari ferma il carico alla verifica seguente. La
+  coppia di decisioni vale al massimo 5 secondi, poi si rilegge. Nel caso
+  peggiore gli ultimi avvii avvengono circa 12 secondi dopo la lettura: 5 di
+  validità, 5 di blocco e fino a 2 di attesa nella corsia.
+* Dopo un blocco con ricevute CSV il job `recheck` rilegge i titolari prima di far
+  avanzare il prefisso. La promozione del lotto resta una verifica separata.
+* Un guasto RAW salva gli oggetti precedenti e ferma il blocco. L'oggetto guasto è
+  il primo del blocco seguente e viene ritentato da solo, dopo l'attesa prevista.
+* Ogni consegna conserva chiave, tentativi, attesa ed esito propri. Quelle non
+  partite tornano allo stato precedente, senza consumare tentativi.
+* Con la corsia esaurita il lavoratore non prende l'operazione e non interroga i
+  titolari.
+* Dopo un arresto a metà blocco la presa scade e il blocco si ripete con le stesse
+  chiavi e gli stessi contenuti.
+
 ### Frequenza delle verifiche
 
 Onboarding e Authorization confermano in parallelo l'impronta dello stesso
-mandato. Ogni attivazione, scrittura RAW, consegna a UDP e invio di esito
-richiede una coppia letta dopo l'effetto precedente. Un rifiuto esplicito
+mandato. Ogni attivazione, blocco di scritture RAW, blocco di consegne a UDP e
+invio di esito richiede una coppia letta dopo l'effetto precedente. Un rifiuto esplicito
 di uno dei titolari prevale sempre. Per gli altri errori vale l'ordine
 sequenziale Onboarding, poi Authorization. Gli errori di lettura e formato
 precedono quelli rinviati dal controllo del rinnovo. Un 403 di Onboarding
@@ -69,8 +99,8 @@ riaprono il consenso scaduto. Per procedere servono entrambi gli assensi.
 
 Le letture e i controlli dei singoli permessi usano la coppia ancora valida
 fino al prossimo effetto. Dopo una ricevuta CSV il job `recheck` legge la
-nuova coppia. Il consenso vale per un solo effetto entro la validità ricevuta,
-per lo stesso mandato e la testa del giornale osservata. Qualunque lavoratore
+nuova coppia. Il consenso vale per un solo effetto o blocco, entro la validità
+ricevuta e comunque entro 5 secondi, per lo stesso mandato e la testa del giornale osservata. Qualunque lavoratore
 dello stesso processo che condivide l'installazione può prelevarlo una sola
 volta. Il trasferimento lo rimuove dal giro cedente e il prelievo dalla
 cache è atomico. Un riavvio, una pausa per errore o un cambio della
@@ -92,11 +122,12 @@ stato dei riferimenti Semantic si controllano
 a ogni verifica del piano. Le conferme del candidato restano quelle del
 preflight e di CHECK.
 
-Nel test CSV locale `CsvDispatchTest.callsPerRow` un lotto di N righe
-richiede 2N + 5 coppie di decisioni e N + 3 letture delle prove. Su 24 righe
-si misurano 53 coppie e 27 letture, su 240 righe 485 coppie e 243 letture.
-Una coppia comprende una GET per titolare. I conteggi riguardano il percorso
-senza interruzioni né ritentativi.
+Nel test CSV locale `CsvDispatchTest.callsPerBlock` un lotto con B blocchi di
+scritture RAW e B di consegne richiede 2B + 5 coppie di decisioni e B + 3 letture
+delle prove. Con 24 e con 40 righe si misurano 7 coppie e 4 letture, con 240 righe
+11 coppie e 6 letture. Una coppia comprende una GET per titolare. I conteggi
+riguardano il percorso senza interruzioni né ritentativi. `LotBlockTest` ripete
+la misura con orologio simulato e le quote del Gateway fino a 10.000 oggetti.
 
 ### Frequenza dei tentativi
 

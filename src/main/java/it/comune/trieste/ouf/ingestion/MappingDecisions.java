@@ -33,9 +33,9 @@ final class MappingDecisions {
   private final Reader reader,csvReader;
   private final Clock clock;
   private final LotJournal journal;
-  // One effect, for the same grant and committed head, within the received
-  // validity. Any worker sharing this installation may take it once by remove.
-  private record Positive(String hash,boolean renewal,Instant until){}
+  // One block of effects, for the same grant and committed head, within the received
+  // validity and a few seconds. Any worker sharing this installation may take it once by remove.
+  private record Positive(String hash,boolean renewal,Instant until,Instant fresh){}
   private final Map<String,Positive> pending=Collections.synchronizedMap(new LinkedHashMap<>(){
     protected boolean removeEldestEntry(Map.Entry<String,Positive> entry){return size()>8;}
   });
@@ -104,12 +104,13 @@ final class MappingDecisions {
     var round=current.get();
     if(round!=null){
       var saved=round.positive;
-      if(saved!=null && saved.hash.equals(hash) && saved.renewal==renew && clock.instant().isBefore(saved.until))
+      if(saved!=null && saved.hash.equals(hash) && saved.renewal==renew && clock.instant().isBefore(saved.until)
+          && clock.instant().isBefore(saved.fresh))
         return saved.until;
       round.consumed();
     }
     var until=readPair(grant,hash,renew);
-    if(round!=null)round.positive=new Positive(hash,renew,until);
+    if(round!=null)round.positive=new Positive(hash,renew,until,clock.instant().plus(LotBlock.STANDARD.age()));
     return until;
   }
 

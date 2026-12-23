@@ -348,7 +348,7 @@ class MappingInstallation implements MappingWorker.Installation {
       else CodelistExchange.validate("check",candidate);
       codelists.stage(candidate.required("mapping"));
     }
-    var plan=check(activation,candidate.required("mapping"),archive,periodic);
+    var plan=publications.answering(()->check(activation,candidate.required("mapping"),archive,periodic));
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null){
@@ -672,21 +672,26 @@ class MappingInstallation implements MappingWorker.Installation {
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,executionCredentials(grant,dispatch));
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch){
-    require(row.required("ordinal").intValue()==ordinal);
-    return LotSource.metadata(lot,row,contribution,(type,object,bytes,key)->{
-      var grant=authority.run(lot,LotRuntime.WRITE);
-      authority.installed(lot,grant);
+    return raw(lot).start(ordinal,row,contribution,dispatch).get();
+  }
+  // One grant for the writes of a block. Every write still passes authority.commit under the journal locks.
+  LotRuntime.Raw raw(JsonNode lot){
+    var grant=authority.run(lot,LotRuntime.WRITE);
+    authority.installed(lot,grant);
+    String scope=str(grant,"lakeCapability");
+    MappingAuthority.capability(grant,scope);
+    if(grant.has("dueAt"))periodicGrant(lot,grant,false);
+    return (ordinal,row,contribution,dispatch)->{
+      require(row.required("ordinal").intValue()==ordinal);
       var pos=row.required("position");
       if(!pos.has("snapshot")){
         require(grant.required("fileProof").equals(pos.required("fileProof"))
             && pos.at("/fileProof/unitProfileRef").equals(pos.required("unitProfileRef"))
             && ordinal==Math.addExact(LotFeed.position(pos.required("firstOrdinal")),LotFeed.position(row.required("offset"))));
       }
-      String scope=str(grant,"lakeCapability");
-      MappingAuthority.capability(grant,scope);
-      if(grant.has("dueAt"))periodicGrant(lot,grant,false);
-      return gateway.lotRaw(lot,type,object,bytes,key,executionCredentials(grant,dispatch),scope);
-    });
+      return LotSource.start(lot,row,contribution,(type,object,bytes,key)->
+          gateway.startRaw(lot,type,object,bytes,key,executionCredentials(grant,dispatch),scope));
+    };
   }
   @Override public LotQuality.Evidence evidence(JsonNode lot){
     String base="ingestion:"+h(lot).substring(7)+":";

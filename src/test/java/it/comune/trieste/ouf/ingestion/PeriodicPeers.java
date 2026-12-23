@@ -321,6 +321,13 @@ final class PeriodicPeers {
         assertNull(pages.putIfAbsent(n+"/"+i,body));
         return new RuntimePorts.SourcePage(canonical(body),str(body,"schemaVersion"),str(body,"epoch"));
       }
+      @Override java.util.function.Supplier<JsonNode> startRaw(JsonNode lot,String type,String object,byte[] bytes,
+          String key,LotCredentials c,String capability){
+        return ()->lotRaw(lot,type,object,bytes,key,c,capability);
+      }
+      @Override java.util.function.Supplier<JsonNode> startLot(String route,JsonNode doc,String key,LotCredentials c,String file){
+        return ()->postLot(route,doc,key,c,file);
+      }
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] bytes,String key,LotCredentials c,String capability){
         assertEquals("datalake.write",capability);
         assertEquals(grant.required("lot"),lot);

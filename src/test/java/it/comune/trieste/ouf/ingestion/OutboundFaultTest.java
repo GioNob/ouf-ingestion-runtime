@@ -81,7 +81,7 @@ class OutboundFaultTest {
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
     var pacing=new GatewayPacing(k->null);
-    for(String lane:List.of("lake","handoff","references","rowHandoff"))
+    for(String lane:List.of("lake","handoff","references","rowHandoff","checks"))
       ReflectionTestUtils.setField(pacing,lane,mock(GatewayPacing.Lane.class,withSettings().stubOnly()));
     var proof=PeriodicPreflight.of(CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body"));
     var scope=proof.scope();
@@ -141,6 +141,10 @@ class OutboundFaultTest {
     routes.put("schemaNoticeV4",()->e.schemaNoticeV4("src",Map.of("incidentKey","i")));
   }
 
+  private static final Set<String> TRANSPORT=Set.of("exchange","exchangeResponse","start","periodicWrite","get","getConfiguration");
+  // The lot effects start in a block and wait later. Their waiting form is the route tested here.
+  private static final Map<String,String> STARTED=Map.of("startLot","postLot","startRaw","lotRaw");
+
   // Parse the actual send sites, including overloads. A second call even in
   // an existing method changes the multiset. The path-taking wrappers have
   // their own caller inventory because their paths are supplied upstream.
@@ -163,7 +167,7 @@ class OutboundFaultTest {
             return super.visitMethod(method,method.getName().toString());
           }
           @Override public Void visitCase(CaseTree arm,String method){
-            if("postLot".equals(method))for(var label:arm.getExpressions())posts.add(label.toString());
+            if("startLot".equals(method))for(var label:arm.getExpressions())posts.add(label.toString());
             return super.visitCase(arm,method);
           }
           @Override public Void visitMethodInvocation(MethodInvocationTree call,String method){
@@ -172,9 +176,9 @@ class OutboundFaultTest {
             if(op.endsWith(".send") || op.endsWith(".sendAsync") || op.endsWith(".openConnection")
                 || op.endsWith(".openStream"))sends.add(file+"."+method);
             if((file.equals("ExecutionGatewayClient") || file.equals("PublicationGatewayClient"))
-                && Set.of("exchange","exchangeResponse","periodicWrite","get","getConfiguration").contains(op)
-                && !Set.of("exchange","exchangeResponse","periodicWrite","get","getConfiguration").contains(method))
-              names.add(method);
+                && TRANSPORT.contains(op)
+                && !TRANSPORT.contains(method))
+              names.add(STARTED.getOrDefault(method,method));
             if(op.endsWith(".mappingDocument") || op.equals("runtimeEnvelope") || op.endsWith(".fetchPage"))
               dynamic.add(file+"."+method);
             return super.visitMethodInvocation(call,method);
@@ -182,12 +186,12 @@ class OutboundFaultTest {
         }.scan(unit,"");
       }
     }
-    assertEquals(List.of("CodelistGateway.post","ExecutionGatewayClient.exchangeResponse",
+    assertEquals(List.of("CodelistGateway.post","ExecutionGatewayClient.start",
         "HttpGatewaySourceClient.fetch","PublicationGatewayClient.exchange"),builders.stream().sorted().toList());
     // Count each transport call as well as the wrapper that supplies the credentials.
     var expectedSends=new ArrayList<>(builders);
-    expectedSends.addAll(List.of("ExecutionGatewayClient.exchangeResponse","PublicationGatewayClient.exchange",
-        "LotRuntime.perform","LotRuntime.perform"));
+    expectedSends.addAll(List.of("ExecutionGatewayClient.start","PublicationGatewayClient.exchange",
+        "LotRuntime.perform"));
     assertEquals(expectedSends.stream().sorted().toList(),sends.stream().sorted().toList());
     assertEquals(List.of("MappingDecisions.gateway","MappingInstallation.fetch","MappingInstallation.fetch",
         "MappingInstallation.resolve","MappingInstallation.runtimeEnvelope","MappingInstallation.runtimeEnvelope",
