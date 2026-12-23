@@ -46,6 +46,21 @@ class CodelistV2RuntimeTest {
     second.put("frequency",2).putArray("input").add(input.get(1)).add(input.get(0));
     CodelistV2ScaleTest.seal(f);
     assertThrows(IllegalArgumentException.class,()->CodelistV2Test.verify(f));
+    second.withArray("input").addObject().put("field","description").put("original","another");
+    CodelistV2ScaleTest.seal(f);
+    assertThrows(IllegalArgumentException.class,()->CodelistV2Test.verify(f));
+  }
+
+  @Test void v3OmittedAndNullAuxiliaryFieldAreOneTuple()throws Exception{
+    var f=apiFixture(true);
+    addDescriptions(f);
+    f.withArray("/evidence/observations/0/input").remove(1);
+    f.withObject("/evidence/observations/1/input/1").putNull("original");
+    CodelistV2ScaleTest.seal(f);
+    assertThrows(IllegalArgumentException.class,()->CodelistV2Test.verify(f));
+    f.withObject("/evidence/observations/1/input/1").put("original","");
+    CodelistV2ScaleTest.seal(f);
+    CodelistV2Test.verify(f);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -68,6 +83,14 @@ class CodelistV2RuntimeTest {
         "publishedBundle",Map.of("extensions",List.of(third?CodelistV3.PROFILE:CodelistV2.PROFILE)));
     var mapping=new ConfiguredValueMapping(config,ValuePins.EMPTY,List.of(),cache,str(f.get("receipt"),"sourceId"));
     assertTrue(mapping.resolve(Map.of(),null,new HashMap<>(),true).isEmpty());
+    var absent=mapping.resolve(Map.of(),null,new HashMap<>(),false);
+    assertEquals(third?1:0,absent.size());
+    if(third){
+      var proof=(JsonNode)absent.get(property);
+      CodelistV2.schema("value",proof);
+      assertEquals("FIELD_MISSING",str(proof,"reason"));
+      assertTrue(proof.required("originals").isEmpty());
+    }
     for(boolean partial:List.of(false,true))for(String original:Arrays.asList(null,"")){
       var raw=Collections.singletonMap(field,original);
       var mapped=mapping.apply(raw,1);

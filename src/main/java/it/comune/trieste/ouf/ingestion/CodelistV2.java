@@ -179,9 +179,12 @@ final class CodelistV2 {
       // In v3 an omitted dependency and an explicit null identify the same observation.
       if(engine!=null)full.values().removeIf(Objects::isNull);
       require(seen.add(full));
+      // The evidence schema already validated these pairs. Only the rule inputs drive resolution.
       var projected=arr();
-      for(var pair:input)if(inputFields.contains(str(pair,"field")))projected.add(pair);
-      var result=resolve(projected);
+      var values=new HashMap<String,String>();
+      for(var field:inputFields)values.put(field,full.get(field));
+      for(var pair:input)if(values.containsKey(str(pair,"field")))projected.add(pair);
+      var result=resolve(projected,values);
       if(engine!=null){
         rows3.add(result,obs.get("frequency").longValue());
         distinct3.add(result,1);
@@ -211,7 +214,7 @@ final class CodelistV2 {
     }
     return resolve(input);
   }
-  private Map<String,String> tuple(JsonNode input){
+  private static Map<String,String> tuple(JsonNode input){
     var values=new HashMap<String,String>();
     for(var pair:input){
       String field=str(pair,"field");
