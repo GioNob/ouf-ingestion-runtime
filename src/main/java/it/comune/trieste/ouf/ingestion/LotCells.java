@@ -204,10 +204,10 @@ final class LotCells {
     }
     return values;
   }
-  // A rule may ignore its empty field and answer from another one.
+  // A blank original is content only if its rule found something, as in UDP. A negative found nothing.
   private static boolean answered(JsonNode proof){
     return CodelistV3.VALUE.equals(proof.path("contract").asText())
-        && !"FIELD_MISSING".equals(proof.path("reason").asText());
+        && !"NEGATIVE".equals(proof.path("class").asText());
   }
   private void project(){
     var projections=row.putArray("contributions");
