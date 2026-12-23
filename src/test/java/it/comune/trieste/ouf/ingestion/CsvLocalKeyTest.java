@@ -255,7 +255,14 @@ class CsvLocalKeyTest {
         ()->MappingInstallation.checkNative(b,p)).getMessage());
   }
 
-  private void exercise(JsonNode v,JsonNode r,MappingPlan p){
+  @ParameterizedTest @ValueSource(strings={"V1","V2","V3"})
+  void approvedHandoffBytesAreUnchanged(String id){
+    var v=vector(id);
+    var r=v.required("revision2");
+    assertArrayEquals(canonical(r.required("handoffs")),canonical(exercise(v,r,compile(r,true))));
+  }
+
+  private JsonNode exercise(JsonNode v,JsonNode r,MappingPlan p){
     var lot=r.at("/handoffs/0/lot");
     var grant=obj().put("sourceCapability",CsvPublication.CONTENT);
     grant.putObject("listChanges");
@@ -342,5 +349,6 @@ class CsvLocalKeyTest {
         assertEquals(expected,metric.required("distribution"),field);
       }
     }
+    return messages;
   }
 }

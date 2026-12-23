@@ -121,7 +121,8 @@ final class CsvLocalKey {
     var properties=new HashSet<String>();
     for(var leaf:plan.fields.values())if(!technical(leaf)){
       String iri=str(leaf.required("target"),"propertyIri");
-      material(properties.add(iri));
+      // Keep every source mapping in plan order. UDP rules are keyed by IRI.
+      properties.add(iri);
       mappings.addObject().put("sourceField",str(leaf,"field")).put("targetPropertyIri",iri)
           .put("transform",str(leaf,"reader"));
     }

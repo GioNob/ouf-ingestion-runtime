@@ -421,7 +421,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(status==202)throw new LotRuntime.Announced(pacing.announcementWait(response.headers()));
     }
     boolean lotPost=LotRuntime.HANDOFF.equals(path)||LotRuntime.UDP.equals(path)||LotRuntime.ONBOARDING.equals(path);
-    boolean retry=(lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
+    boolean csvRetry=credentials!=null && credentials.tenant()!=null && status>=500 && status<600
+        && (body==null || idempotencyKey!=null);
+    boolean retry=csvRetry || (lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected && !((notice||conflictReport) && status==200)){
@@ -449,7 +451,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         throw new RuntimePorts.GatewayFailure(LotFailure.RAW_CHANGING,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
             pacing.retryDelay(lane,response.headers()));
       Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-      throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,credentials);
+      throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,null);
     }
     return response;
   }

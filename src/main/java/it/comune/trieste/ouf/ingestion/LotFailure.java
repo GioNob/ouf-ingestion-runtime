@@ -105,7 +105,7 @@ record LotFailure(Reason reason,Duration after) {
     if(f.httpStatus()==403)return Reason.ACCESS;
     if(code.contains("TLS") || code.contains("CERTIFICATE"))return Reason.TLS;
     if(f.errorClass()==AdapterSpi.ErrorClass.AUTH_ROUTE)return Reason.ACCESS;
-    if(f.httpStatus()>0 || f instanceof RuntimePorts.CsvOwnerFailure)return Reason.SERVICE;
+    if(f.httpStatus()>0)return Reason.SERVICE;
     return f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE?Reason.NETWORK:Reason.CONFIGURATION;
   }
 }

@@ -563,6 +563,7 @@ class MappingInstallation implements MappingWorker.Installation {
     return plan;
   }
   static void checkNative(JsonNode b,MappingPlan plan){
+    if(!plan.sharedLabels.isEmpty())CsvPropertyConflict.checkPublication(b,plan);
     if(plan.localKey)CsvLocalKey.publication(b,plan);
     if(plan.controlled){
       require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));

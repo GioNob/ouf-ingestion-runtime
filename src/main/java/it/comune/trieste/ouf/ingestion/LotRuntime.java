@@ -362,7 +362,8 @@ final class LotRuntime {
     boolean periodic=c.snapshot.path("periodic").booleanValue();
     if(verdict.definitive()){
       LotRetry.close(job,verdict.reason(),at);
-      if(failure instanceof CsvLocalKey.Refusal refusal)job.put("errorCode",refusal.getMessage());
+      if(failure instanceof CsvLocalKey.Refusal || failure instanceof CsvPropertyConflict)
+        job.put("errorCode",failure.getMessage());
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
           && failure instanceof AdapterSpi.AdapterException error && error.errorLine()>0
           && Set.of("ING_MANAGED_CSV_SHORT_ROW","ING_MANAGED_TOO_MANY_COLUMNS").contains(error.code()))

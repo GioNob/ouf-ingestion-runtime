@@ -1188,7 +1188,7 @@ class CsvDispatchTest {
     assertEquals(2,lifecycle.state().at("/jobs/item-0/attempts").asInt());
   }
 
-  @ParameterizedTest @ValueSource(ints={408,429,503})
+  @ParameterizedTest @ValueSource(ints={408,429,500,503,599})
   void rowFailureYieldsAndDoesNotBlockAnotherRow(int status){
     readyForRows();
     deniedRoute=LotRuntime.HANDOFF;
@@ -1551,7 +1551,21 @@ class CsvDispatchTest {
     assertEquals("ACTIVE",command().path("stage").textValue());
   }
 
-  @ParameterizedTest @ValueSource(ints={502,504})
+  @Test void absentWorkloadTokenResumesAfterProjection()throws Exception{
+    String scope="ouf.udp.lot.ingestion.head.read";
+    var file=dir.resolve("csv").resolve(scope);
+    Files.delete(file);
+    worker(0).poll();
+    assertFalse(admission().has("stop"));
+    assertTrue(admission().path("due").asLong()>now.getEpochSecond());
+    assertEquals(0,heads);
+    Files.writeString(file,token(scope,Map.of()));
+    worker(240).poll();
+    assertEquals(1,heads);
+    assertEquals("ACTIVE",command().path("stage").textValue());
+  }
+
+  @ParameterizedTest @ValueSource(ints={500,502,504,599})
   void peerRestartDuringHeadReadIsRetried(int status){
     headStatus=status;
     worker(0).poll();

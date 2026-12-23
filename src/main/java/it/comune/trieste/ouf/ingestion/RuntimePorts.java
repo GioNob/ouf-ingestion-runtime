@@ -49,28 +49,27 @@ public final class RuntimePorts {private RuntimePorts(){}
     }
   }
   public static class GatewayFailure extends RuntimeException {
-    static GatewayFailure http(String prefix,int status,Duration wait,LotCredentials credentials){
+    static GatewayFailure http(String prefix,int status,Duration wait,Duration csvReadDelay){
       String code=prefix+status;
       var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE
           :wait!=null?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
-      var failure=new GatewayFailure(code,type,wait,status);
-      return credentials!=null && credentials.tenant()!=null?failure.forCsvOwner():failure;
+      return new GatewayFailure(code,type,wait,status,csvReadDelay);
     }
     private final int httpStatus;
-    GatewayFailure forCsvOwner(){return httpStatus==500?new CsvOwnerFailure(safeCode):this;}
+    // Semantic reads use the common workload token. Only the caller knows the CSV scope.
+    private final Duration csvReadDelay;
+    GatewayFailure forCsvOwner(){
+      return csvReadDelay==null?this:new GatewayFailure(safeCode,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,csvReadDelay,httpStatus,null);
+    }
     private final String safeCode;private final AdapterSpi.ErrorClass errorClass;private final Duration retryAfter;
     public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass){this(safeCode,errorClass,null);}
-    public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter){this(safeCode,errorClass,retryAfter,0);}
-    private GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter,int httpStatus){
-      super(safeCode);this.safeCode=safeCode;this.errorClass=errorClass;this.retryAfter=retryAfter;this.httpStatus=httpStatus;
+    public GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter){this(safeCode,errorClass,retryAfter,0,null);}
+    private GatewayFailure(String safeCode,AdapterSpi.ErrorClass errorClass,Duration retryAfter,int httpStatus,Duration csvReadDelay){
+      super(safeCode);this.httpStatus=httpStatus;this.safeCode=safeCode;this.errorClass=errorClass;this.retryAfter=retryAfter;this.csvReadDelay=csvReadDelay;
       if(retryAfter!=null&&(retryAfter.isNegative()||retryAfter.isZero()))throw new IllegalArgumentException("ING_RETRY_AFTER_INVALID");
     }
     int httpStatus(){return httpStatus;}
     public String safeCode(){return safeCode;}public AdapterSpi.ErrorClass errorClass(){return errorClass;}public Optional<Duration> retryAfter(){return Optional.ofNullable(retryAfter);}
-  }
-  // Keep owner HTTP 500 distinct from local validation errors, with no automatic retry.
-  static final class CsvOwnerFailure extends GatewayFailure {
-    private CsvOwnerFailure(String code){super(code,AdapterSpi.ErrorClass.CONFIGURATION);}
   }
   public interface ManagedObjectPort {byte[] read(String objectRef,long expectedSize,String expectedHash);}
   public interface DataLakePort {
