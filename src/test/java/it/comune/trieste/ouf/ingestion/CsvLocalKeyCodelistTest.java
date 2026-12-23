@@ -2,6 +2,8 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
@@ -16,8 +18,9 @@ class CsvLocalKeyCodelistTest {
   @Test void theNativeMappingKeepsThreeFieldsWithAVocabulary()throws Exception{
     var fixture=fixture();
     var candidate=fixture.required("candidate");
-    var cache=new CodelistIndexCache(null,true);
+    var cache=spy(new CodelistIndexCache(null,true));
     cache.v2=true;
+    doReturn(null).when(cache).compileV2(any(),any(),any(),any(),any(),any());
     var archive=MappingAuthority.candidateArchive(candidate,fixture.required("grant"));
     var plan=new MappingPlan(candidate.required("mapping"),archive,null,true,cache);
     assertTrue(plan.localKey && plan.controlled && plan.v2 && plan.csv);
