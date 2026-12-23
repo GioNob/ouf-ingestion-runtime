@@ -15,13 +15,14 @@ import org.slf4j.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.annotation.SchedulingConfigurer;
+import org.springframework.scheduling.config.ScheduledTaskRegistrar;
 import org.springframework.stereotype.Component;
 
 /** Private integration point. Discovery is never an activation. Missing owner evidence denies admission. */
 @Component
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
-final class MappingWorker implements LotRuntime.Owner {
+final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   interface Installation {
     /** Check current SERVICE client, mTLS, capability, source, run, fresh authority and revocations. */
     void authorize(JsonNode lot,String capability);
@@ -76,10 +77,20 @@ final class MappingWorker implements LotRuntime.Owner {
     call(()->{runtime.renew(lot,operation,renewal,installation::verifyHumanGrant);return null;});
   }
 
-  @Scheduled(fixedDelayString="${ouf.ingestion.mapping-bundle.poll-ms:1000}")
+  @Value("${ouf.ingestion.mapping-bundle.poll-ms:1000}") private long pollMs=1000;
+  private boolean more;
+  @Override public void configureTasks(ScheduledTaskRegistrar registrar){
+    require(pollMs>0);
+    // Resubmit through Spring after each bounded pass so other scheduled work can run.
+    registrar.addTriggerTask(this::poll,context->{
+      var end=context.lastCompletion();
+      return end==null?context.getClock().instant():end.plusMillis(more?0:pollMs);
+    });
+  }
   void poll(){pollWithTimer(System::nanoTime);}
 
   void pollWithTimer(LongSupplier nanos){
+    more=false;
     if(Thread.currentThread().isInterrupted())return;
     JsonNode failedAdmission=null;
     try{
@@ -151,6 +162,7 @@ final class MappingWorker implements LotRuntime.Owner {
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
           if(Thread.currentThread().isInterrupted() || !guaranteed && nanos.getAsLong()-started>=passNanos){
             next=index; // Selected but not served: it opens the next pass.
+            more=ticks>0;
             return;
           }
           LotRuntime.Tick result;
@@ -165,9 +177,12 @@ final class MappingWorker implements LotRuntime.Owner {
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
             repeat(state.at("/lot/scope"));
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
+          if(result==LotRuntime.Tick.YIELD && state.has("csvGrantHash") && state.has("outcome")
+              && !state.at("/jobs").has("recheck"))more=true;
         }
         catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
       }
+      more|=ticks>0 && !ready.isEmpty();
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
   }
   private static boolean pendingCheckpoint(JsonNode state){

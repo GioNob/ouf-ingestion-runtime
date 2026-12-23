@@ -43,6 +43,10 @@ final class ReferenceBatch {
   }
 
   void verify(List<?> bindings, Collection<?> expected, PublicationGatewayClient.Resolution mode) {
+    verifyPins(compile(bindings,expected),mode);
+  }
+
+  List<Pin> compile(List<?> bindings, Collection<?> expected) {
     List<Pin> pins = new ArrayList<>(bindings.size());
     var remaining = new HashSet<>(expected);
     if (remaining.size() != expected.size()) throw new IllegalArgumentException(MISMATCH);
@@ -60,7 +64,10 @@ final class ReferenceBatch {
       } catch (JsonProcessingException invalid) { throw new IllegalArgumentException("ING_REFERENCE_BATCH_ENCODING_INVALID"); }
     }
     if (!remaining.isEmpty()) throw new IllegalArgumentException(MISMATCH);
+    return List.copyOf(pins);
+  }
 
+  void verifyPins(List<Pin> pins,PublicationGatewayClient.Resolution mode) {
     if (fallbackUntil - System.nanoTime() <= 0) {
       try {
         for (int attempt = 0; attempt < 3; attempt++)

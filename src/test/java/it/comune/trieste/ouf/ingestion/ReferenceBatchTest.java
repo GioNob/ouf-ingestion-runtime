@@ -102,10 +102,10 @@ class ReferenceBatchTest {
 
   @ParameterizedTest @ValueSource(ints={404,405})
   @DisplayName("ING-51B-LEGACY")
-  void missingEndpointUsesPacedGetsUntilCapabilityExpires(int status) throws Exception {
+  void missingEndpointUsesAvailableGetQuotaUntilCapabilityExpires(int status) throws Exception {
     try(var peer=new SemanticGatewayFixture(directory)){
       var attempts=new java.util.concurrent.atomic.AtomicInteger();
-      var gets=new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var gets=new java.util.concurrent.atomic.AtomicInteger();
       peer.server.removeContext(ReferenceBatch.PATH);
       var pin=SemanticGatewayFixture.pins(1).getFirst();
       var resolved=Map.of("semantic_id",pin.get("semanticId"),"semantic_version","1","revision_id",pin.get("revisionId"),
@@ -117,18 +117,30 @@ class ReferenceBatchTest {
                 "publicationSetId",pin.get("publicationSetId"),"outcome","RESOLVED","resolved",resolved))));
       }});
       peer.server.createContext("/api/semantic/v1/references:resolve",e->{try(e){
-        gets.add(System.nanoTime());
+        gets.incrementAndGet();
         peer.reply(e,200,resolved);
       }});
-      var client=peer.client(Map.of("reference-fallback-seconds","1","references-per-minute","300"));
+      var pacing=new GatewayPacing(k->k.endsWith("reference-fallback-seconds")?"1":null,
+          ()->0L,delay->{throw new AssertionError("Unexpected wait "+delay);});
+      var client=new PublicationGatewayClient(peer.json,peer.url,peer.token.toString(),"tenant-a",pacing);
       var bundle=SemanticGatewayFixture.bundle(1);
       client.prepare(bundle);client.preflight(bundle);
       assertThat(attempts).hasValue(1);
-      assertThat(gets).hasSize(2);
-      assertThat(Duration.ofNanos(gets.getLast()-gets.getFirst())).isGreaterThan(Duration.ofMillis(150));
+      assertThat(gets).hasValue(2);
       Thread.sleep(Duration.ofMillis(1050));
       client.prepare(bundle);
-      assertThat(attempts).hasValue(2);assertThat(gets).hasSize(2);
+      assertThat(attempts).hasValue(2);assertThat(gets).hasValue(2);
+    }
+  }
+
+  @Test void preparedMappingPinsStillDetectWithdrawal() throws Exception {
+    try(var peer=new SemanticGatewayFixture(directory)){
+      var client=peer.client(Map.of());
+      var bundle=SemanticGatewayFixture.bundle(1);
+      client.mappingPins(bundle);
+      peer.revoked=SemanticGatewayFixture.id(0);
+      assertThatThrownBy(()->client.mappingPins(bundle)).isInstanceOf(ValuePins.BindingFailure.class);
+      assertThat(peer.batches).hasSize(2);
     }
   }
 

@@ -47,8 +47,11 @@ Le proprietà sotto `ouf.ingestion.mapping-bundle` accettano valori positivi.
 `recheck` a regime. `max-work-ms` vale 5000 e limita il tempo dedicato alle
 partizioni prima di tornare agli altri compiti anche se il Gateway è lento.
 Il limite è cooperativo e usa il tempo monotono. Un giro già avviato mantiene
-i propri timeout e può terminare oltre il limite. `poll-ms` resta la pausa
-fra passaggi. Il worker non attende la scadenza di un job dentro il ciclo.
+i propri timeout e può terminare oltre il limite. Quando il limite interrompe
+una rotazione attiva, il trigger di Spring riparte subito dopo il completamento.
+Anche dopo un errore di consegna può cercare subito altre righe. A rotazione
+esaurita attende `poll-ms` (1000 ms). Ogni ripartenza rispetta le scadenze
+nel journal e lascia spazio agli altri compiti dello scheduler.
 
 ### Frequenza delle verifiche
 
@@ -82,7 +85,10 @@ Ogni verifica rilegge il documento delle prove. La chiave comprende la sua
 impronta completa, incluse tutte le attestazioni. Una modifica anche a
 scadenza invariata richiede una nuova verifica. L'impronta contrattuale
 del candidato resta invariata.
-La pubblicazione attiva e lo stato dei riferimenti Semantic si controllano
+Il worker riusa la pubblicazione storica decodificata e le tuple preparate
+per la stessa istanza di configurazione. Il registro può ritirare una
+revisione anche se la tupla resta identica. La pubblicazione attiva e lo
+stato dei riferimenti Semantic si controllano
 a ogni verifica del piano. Le conferme del candidato restano quelle del
 preflight e di CHECK.
 
