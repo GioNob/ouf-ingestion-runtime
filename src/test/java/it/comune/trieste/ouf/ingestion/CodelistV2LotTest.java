@@ -13,6 +13,38 @@ class CodelistV2LotTest {
       return (ObjectNode)parse(Objects.requireNonNull(stream).readAllBytes());
     }
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void missingPrimaryOrDependency(boolean primary)throws Exception{
+    var f=vector();
+    var b=f.required("bundle");
+    var lot=f.required("lot");
+    var cache=new CodelistIndexCache(new CodelistV2ScaleTest.Artifacts(f),true);
+    cache.v2=true;
+    var plan=new MappingPlan(b,LotVectors.archive(f.required("model"),b),null,false,cache);
+    plan.required.add("/tono");
+    var raw=(ObjectNode)f.at("/records/2");
+    raw.remove(primary?"tono":"nome");
+    if(!primary){
+      var resolver=org.mockito.Mockito.mock(CodelistV2.class);
+      var proof=obj().put("status","UNRESOLVED").put("reason","FIELD_MISSING").put("failedField","/nome");
+      proof.putArray("originals").addObject().put("field","/tono").set("original",raw.get("tono"));
+      org.mockito.Mockito.when(resolver.resolve(org.mockito.ArgumentMatchers.any(java.util.function.Function.class))).thenReturn(proof);
+      plan.v2Resolvers.put("/tono",resolver);
+    }
+    var row=new LotCells(plan,Map.of()).read(MappingExchange.item(raw,0),true)
+        .put("ordinal",0).put("page",0).put("offset",0);
+    row.set("position",MappingExchange.position(plan,lot));
+    var refs=new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
+    var out=LotQuality.measure(b,lot,arr().add(row),arr(),refs,obj());
+    assertEquals(1,out.at("/measures/1/missing").intValue());
+    assertEquals(0,out.at("/measures/1/observations").intValue());
+    assertEquals(0,out.at("/pendingSummary/codes").intValue());
+    if(!primary)assertEquals("/nome",row.at("/cells/1/resolution/failedField").asText());
+    String code="REQUIRED";
+    assertEquals(code,row.at("/cells/1/warnings/0").asText());
+    assertTrue(out.path("anomalies").findValuesAsText("code").contains(code));
+  }
   @Test void crossModuleLot()throws Exception{
     var f=vector();
     var b=f.required("bundle");
@@ -45,13 +77,22 @@ class CodelistV2LotTest {
     var outcome=LotQuality.measure(b,lot,rows,messages,refs,obj());
     expected.set("outcome",outcome);
     expected.set("handoffs",messages);
-    assertTrue(f.required("expected").equals(parse(canonical(expected))));
+    // The frozen vector counted the whitespace-only FIELD_MISSING as pending.
+    var corrected=(ObjectNode)f.required("expected").deepCopy();
+    var measure=(ObjectNode)corrected.at("/outcome/measures/1");
+    measure.put("missing",4).put("observations",10).put("distinct",8);
+    measure.withObject("/coverage").put("unmatched",6).put("unmatchedRows",7);
+    corrected.withObject("/outcome/pendingSummary").put("codes",6).put("occurrences",7);
+    ((ObjectNode)corrected.at("/outcome/anomalies/0")).put("count",7);
+    var correctedOutcome=corrected.withObject("/outcome");
+    correctedOutcome.put("outcomeHash",h(without(correctedOutcome,"outcomeHash")));
+    assertTrue(corrected.equals(parse(canonical(expected))));
     assertEquals("COMPLETE",str(outcome,"status"));
-    assertEquals(3,outcome.at("/measures/1/missing").intValue());
+    assertEquals(4,outcome.at("/measures/1/missing").intValue());
     assertEquals(2,outcome.at("/measures/1/coverage/ambiguous").intValue());
     assertEquals(3,outcome.at("/measures/1/coverage/ambiguousRows").intValue());
-    assertEquals(7,outcome.at("/pendingSummary/codes").intValue());
-    assertEquals(8,outcome.at("/pendingSummary/occurrences").intValue());
+    assertEquals(6,outcome.at("/pendingSummary/codes").intValue());
+    assertEquals(7,outcome.at("/pendingSummary/occurrences").intValue());
     var reordered=rows.deepCopy();
     var tuple=(com.fasterxml.jackson.databind.node.ArrayNode)reordered.at("/5/cells/1/resolution/originals");
     tuple.add(tuple.remove(0));

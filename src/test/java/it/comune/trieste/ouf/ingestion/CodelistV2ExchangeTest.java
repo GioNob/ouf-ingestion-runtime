@@ -20,6 +20,15 @@ class CodelistV2ExchangeTest {
     return new MappingInstallation(null,null,root,1000000,root,root,"test","",tenant,"i","u",
         "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false);
   }
+  @Test void unavailableThenExpiredPreflight(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
+    var pin=request("PREFLIGHT");
+    var scope=pin.required("scope");
+    var worker=new CodelistV2ReadWorker(null,installation(dir,str(scope,"tenant")));
+    var absent=assertThrows(RuntimeException.class,()->worker.authorize(pin));
+    assertFalse(absent instanceof CodelistExchange.Refusal);
+    java.nio.file.Files.write(dir.resolve(PeriodicPreflight.name(scope)),canonical(pin.put("expiresAt","2020-01-01T00:00:00Z")));
+    assertEquals("EXPIRED",assertThrows(CodelistExchange.Refusal.class,()->worker.authorize(pin)).getMessage());
+  }
   @Test void withdrawalClosesEvenWithoutAMountedPreflight(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir){
     var pin=request("PREFLIGHT");
     var scope=pin.required("scope");

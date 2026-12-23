@@ -228,7 +228,7 @@ final class CodelistSemanticClient {
     if(failure instanceof CodelistExchange.Refusal r && CodelistV2Exchange.terminal(r.status)){
       // Only a new authenticated CHECK can reserve this object again. Keep the old fence spent.
       String reason=switch(r.getMessage()){
-        case "REVOKED","PIN_DRIFT","LIMIT" -> r.getMessage();
+        case "REVOKED","EXPIRED","PIN_DRIFT","LIMIT" -> r.getMessage();
         default -> "HTTP_"+r.status;
       };
       int closed=db.update("""

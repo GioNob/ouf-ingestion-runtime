@@ -27,7 +27,14 @@ final class CodelistV2ReadWorker {
   void authorize(JsonNode pin){
     var scope=pin.required("scope");
     if(installation.authority.revoked(scope))throw new CodelistExchange.Refusal(410,"REVOKED");
-    var grant=installation.preventive(scope);
+    JsonNode grant;
+    try{
+      grant=installation.preventive(scope);
+    }catch(RuntimeException failure){
+      var closure=installation.authority.admissionClosure(scope,java.time.Instant.now());
+      if(closure!=null)throw new CodelistExchange.Refusal(410,closure.name());
+      throw failure;
+    }
     require(scope.equals(grant.required("scope")));
     if(!CodelistV2Exchange.selected(grant) || !pin.required("generation").equals(grant.required("generation"))
         || !pin.required("bundleHash").equals(grant.required("bundleHash")))

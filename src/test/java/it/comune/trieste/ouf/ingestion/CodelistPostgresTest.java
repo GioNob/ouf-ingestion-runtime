@@ -207,6 +207,39 @@ class CodelistPostgresTest {
         """,Boolean.class,key));
   }
 
+  @Test void v2ExpiredReadClosesAndFreshCheckRestarts(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    when(gateway.post(anyString(),any())).thenThrow(new LotRuntime.Transient(null));
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping));
+    var key=receiptKey(f);
+    var owner=CodelistV2ExchangeTest.installation(dir,tenant);
+    var worker=new CodelistV2ReadWorker(client,owner);
+    db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    worker.tick();
+    assertTrue(db.queryForObject("select refused is null and attempts=2 from ouf_ingestion.codelist_read where read_key=?",Boolean.class,key));
+    java.nio.file.Files.write(dir.resolve(PeriodicPreflight.name(mapping.get("scope"))),
+        canonical(mapping.deepCopy().put("expiresAt","2020-01-01T00:00:00Z")));
+    db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    worker.tick();
+    worker.tick();
+    verify(gateway,times(1)).post(anyString(),any());
+    var closed=db.queryForObject("""
+        select retry_v2 from ouf_ingestion.codelist_read where read_key=? and refused=410
+          and not incident_open and retry_tenant is null and cumulative=3
+        """,byte[].class,key);
+    assertEquals("EXPIRED",str(parse(closed),"reason"));
+    mapping.put("bundleHash",h(mapping));
+    doAnswer(i->v2Reply(f,i.getArgument(1))).when(gateway).post(anyString(),any());
+    client.stageV2(mapping);
+    assertTrue(db.queryForObject("""
+        select refused is null and attempts=0 and cumulative=4 and fence=4 and retry_v2 is null
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+  }
   @Test void v2IntegrityIncidentAndRevocationAcrossRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
     var f=CodelistV2ScaleTest.synthetic(1);
     String tenant="synthetic-"+UUID.randomUUID();

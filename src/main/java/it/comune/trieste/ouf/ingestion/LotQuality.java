@@ -27,12 +27,13 @@ final class LotQuality {
       v2=CodelistV2Exchange.published(leaf.path("codelist"));
     }
     void add(JsonNode cell,JsonNode row){
+      for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       // Older durable traces could carry a date failure even for an absent primary.
-      if(v2 && (!cell.hasNonNull("comparison") || "".equals(cell.get("comparison").textValue()))){
+      if(v2 && (!cell.hasNonNull("comparison") || "".equals(cell.get("comparison").textValue())
+          || "FIELD_MISSING".equals(cell.at("/resolution/reason").asText()))){
         missing++;
         return;
       }
-      for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       if(!cell.has("comparison")){missing++;return;}
       var value=cell.path("comparison");
       // In v2 the same spelling can identify different periods or depend on another field.
