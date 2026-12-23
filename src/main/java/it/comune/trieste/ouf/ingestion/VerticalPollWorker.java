@@ -15,6 +15,8 @@ public class VerticalPollWorker {
   private final RunStateRepository states;
   private final CanonicalRecordPipeline pipeline;
   private final RuntimePorts.UdpOutcomePort outcomes;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
+  private boolean codelists;
   private final UUID workerInstance;
   @Autowired
   public VerticalPollWorker(VerticalCursorRepository cursors,RunExecutionRepository runs,RunStateRepository states,
@@ -38,7 +40,13 @@ public class VerticalPollWorker {
     var l=lease.get();
     try{
       Slice result;
-      try{result=slice(adapter,b,profile,l,correlation);}
+      try{result=ExchangeScope.run(codelists && CodelistIndexCache.vertical(b),()->slice(adapter,b,profile,l,correlation));}
+      catch(CodelistExchange.Refusal refused){result=block(l,refused.getMessage().replaceFirst("^ING_",""));}
+      catch(SecurityException policy){
+        if(!codelists || !CodelistIndexCache.vertical(b) || !LotFailure.policyUnavailable(policy))throw policy;
+        cursors.transientFailure(l,"ING_CODELIST_POLICY",null);
+        result=Slice.MORE;
+      }
       catch(LotRuntime.Transient unavailable){
         cursors.transientFailure(l,"ING_CODELIST_DEPENDENCY",unavailable.after);
         result=Slice.MORE;
@@ -288,9 +296,9 @@ public class VerticalPollWorker {
     return Slice.BLOCKED;
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
-    if(f.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)return block(l,f.safeCode().replaceFirst("^ING_",""));
-    // The scope owns this incident across runs. claim() wakes this partition at the durable retry_at.
-    return cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null))?Slice.MORE:Slice.BLOCKED;
+    if(ExchangeScope.active()?!LotFailure.of(f).definitive():f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
+      return cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null))?Slice.MORE:Slice.BLOCKED;
+    return block(l,f.safeCode().replaceFirst("^ING_",""));
   }
   private Slice processPage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalCursorRepository.Page page,String correlation,long deadline){

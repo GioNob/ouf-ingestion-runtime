@@ -20,6 +20,7 @@ final class LotRetry {
     if(job.has("receipt") || job.has("done"))return State.DONE;
     if(job.has("stop"))return State.CLOSED;
     if(job.path("due").asLong()>now)return job.has("token")?State.RUNNING:State.WAITING;
+    if(job.path("probeAfter").asLong()>now)return State.WAITING;
     return job.path("notBefore").asLong()>now?State.WAITING:State.READY;
   }
 
@@ -32,6 +33,9 @@ final class LotRetry {
 
   /** READY -> RUNNING. True when the previous window ended without an answer. */
   static boolean claim(ObjectNode job,String token,long now,long lease){
+    return claim(job,token,now,lease,true);
+  }
+  static boolean claim(ObjectNode job,String token,long now,long lease,boolean hourly){
     initialize(job);
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
@@ -40,6 +44,7 @@ final class LotRetry {
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
+      if(hourly)job.put("probeAfter",now+CodelistExchange.PROBE_SECONDS);
       return first;
     }
     if(spent){
@@ -56,7 +61,7 @@ final class LotRetry {
 
   static void progress(ObjectNode job){
     job.put(STREAK,0);
-    job.remove(List.of("reason","since","alert"));
+    job.remove(List.of("reason","since","alert","probeAfter"));
   }
 
   /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
@@ -67,19 +72,22 @@ final class LotRetry {
 
   /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
   static void pause(ObjectNode job,LotFailure failure,long now){
+    pause(job,failure,now,true);
+  }
+  static void pause(ObjectNode job,LotFailure failure,long now,boolean hourly){
     int streak=Math.incrementExact(job.required(STREAK).intValue());
     job.put(STREAK,streak);
-    pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after());
+    pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after(),hourly);
   }
 
-  static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after){
+  static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after,boolean hourly){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     if(job.path("codelistV1").asBoolean()){
       if(job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
           || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS)){
         job.put("alert",EXHAUSTED);
-        delay=Math.max(MAX_WAIT,delay);
+        delay=Math.max(hourly?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
       }
       if(after!=null)delay=Math.max(delay,Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after)));
     }

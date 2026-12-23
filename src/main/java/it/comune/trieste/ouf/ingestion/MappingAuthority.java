@@ -587,17 +587,23 @@ final class MappingAuthority {
     String hash=h(candidate);
     require(hash.equals(str(grant,"candidateHash")));
     var doc=candidate.required("evidence");
+    boolean exchange=ExchangeScope.active() && doc.has("extensions");
     var a=obj().put("consumer","INGESTION_RUNTIME").put("attestationRef","ingestion:"+hash.substring(7))
         .put("compatible",true).put("expiresAt",str(grant,"attestationExpiresAt"));
+    if(exchange)a.set("extensions",doc.required("extensions"));
     require(clock.instant().isBefore(Instant.parse(str(a,"expiresAt"))));
     for(String k:List.of("configurationHash","configRevision","bundleHash"))a.set(k,doc.required(k));
+    if(exchange)CodelistExchange.response("CHECK_I",200,a);
     return journal.control(doc.required("scope"),s->{
       require(!s.has("revoked"));
       if(s.has("attestation") && !a.equals(s.required("attestation"))){
         var prior=s.has("csvRenewal")?s.required("csvRenewal"):s.required("attestation");
-        require(csv && without(a,"expiresAt").equals(without(prior,"expiresAt"))
+        require((csv || exchange && !clock.instant().isBefore(Instant.parse(str(prior,"expiresAt")))) && without(a,"expiresAt").equals(without(prior,"expiresAt"))
             && !Instant.parse(str(a,"expiresAt")).isBefore(Instant.parse(str(prior,"expiresAt"))));
-        s.set("csvRenewal",a);
+        if(!csv){
+          s.withArray("previousAttestations").add(prior);
+          s.set("attestation",a);
+        }else s.set("csvRenewal",a);
       }
       if(grant.has("publicationId")){
         String id=uuid(grant,"publicationId");
@@ -639,6 +645,7 @@ final class MappingAuthority {
     return verifyAttestations(doc,str(preflight.body(),"candidateHash"),refs,null,preflight.expiresAt());
   }
   private Instant verifyAttestations(JsonNode doc,String candidateHash,JsonNode refs,UUID publicationId,Instant expiryLimit){
+    boolean exchange=ExchangeScope.active() && doc.has("extensions");
     var list=doc.required("attestations");
     exactFields(refs,"INGESTION_RUNTIME","UDP");
     require(list.isArray() && list.size()==2);
@@ -646,7 +653,7 @@ final class MappingAuthority {
     Instant until=Instant.MAX;
     for(var a:list){
       var expiry=Instant.parse(str(a,"expiresAt"));
-      require(a.size()==7 && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
+      require(a.size()==(exchange?8:7) && (!exchange || a.path("extensions").equals(doc.path("extensions"))) && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
           && clock.instant().isBefore(expiry)
           && str(a,"attestationRef").equals(str(refs,str(a,"consumer")))
           && (expiryLimit==null || !expiry.isAfter(expiryLimit)));
@@ -665,6 +672,16 @@ final class MappingAuthority {
           && str(local,"attestationRef").equals("ingestion:"+candidateHash.substring(7))
           && !str(local,"attestationRef").equals(str(refs,"UDP")));
       if(publicationId!=null){
+        if(exchange && "SCHEMA".equals(doc.at("/model/source/mode").textValue()) && s.has("installed")
+            && !record.equals(s.required("installed"))){
+          var prior=s.required("installed");
+          require(!clock.instant().isBefore(Instant.parse(str(prior,"expiresAt")))
+              && str(prior,"candidateHash").equals(candidateHash)
+              && publicationId.toString().equals(str(prior,"publicationId"))
+              && s.has("previousAttestations"));
+          s.withArray("previousInstallations").add(prior);
+          s.remove("installed");
+        }
         require((!s.has("expectedPublicationId") || publicationId.toString().equals(str(s,"expectedPublicationId")))
             && (!s.has("installed") || record.equals(s.required("installed"))));
         s.set("installed",record);

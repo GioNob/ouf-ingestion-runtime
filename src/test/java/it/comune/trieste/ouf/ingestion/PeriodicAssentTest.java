@@ -13,6 +13,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class PeriodicAssentTest {
+  @Test void udpMayOnlyShortenAttestation(){
+    ObjectNode grant=first.required("grant").deepCopy();
+    String shorter=NOW.plusSeconds(1).toString();
+    grant.put("expiresAt",shorter).put("attestationExpiresAt",shorter);
+    rejects(()->PeriodicAssent.bind(p,request,grant,NOW));
+    ExchangeScope.run(true,()->{
+      PeriodicAssent.bind(p,request,grant,NOW);
+      grant.put("attestationExpiresAt",p.expiresAt().plusSeconds(1).toString());
+      rejects(()->PeriodicAssent.bind(p,request,grant,NOW));
+      grant.put("attestationExpiresAt",NOW.toString());
+      rejects(()->PeriodicAssent.bind(p,request,grant,NOW));
+      return null;
+    });
+  }
   private static final Instant NOW=Instant.parse("2026-01-15T09:03:00Z");
   private static final Clock CLOCK=Clock.fixed(NOW,ZoneOffset.UTC);
   static JsonNode data(String name){

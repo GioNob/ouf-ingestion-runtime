@@ -184,7 +184,13 @@ final class MappingWorker implements LotRuntime.Owner {
       return;
     }
     try(var round=installation.authority.begin(null)){
-      call(()->{admit(scope,admission,round);return null;});
+      call(()->{
+        var csv=installation.csv(scope);
+        return ExchangeScope.run(installation.exchange(csv.proof().body()),()->{
+          admit(scope,admission,round,csv);
+          return null;
+        });
+      });
     }catch(RuntimeException failure){
       admission.failed(failure,()->installation.authority.admissionClosure(scope,clock.instant()));
       throw failure;
@@ -203,8 +209,7 @@ final class MappingWorker implements LotRuntime.Owner {
     }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
   }
 
-  private void admit(JsonNode scope,CsvAdmission fence,MappingDecisions.Round round){
-    var csv=installation.csv(scope);
+  private void admit(JsonNode scope,CsvAdmission fence,MappingDecisions.Round round,CsvPublication csv){
     fence.apply(Event.READ,arr().add(csv.proof().hash()).add(csv.partition()).add(csv.binding()));
     var authority=installation.authority;
     var publication=authority.withdrawals.publication(csv);
@@ -333,9 +338,9 @@ final class MappingWorker implements LotRuntime.Owner {
     }
     if(!activated && !installation.periodicEnabled())return;
     var key=arr().add(activated?"periodic-close":"periodic-start").add(h(request));
-    attempt(key,request,fence->{
+    attempt(key,request,!activated,activated && state.path("journalVersion").asInt()==2,(fence,opening)->{
       if(!activated){
-        var slot=readSlot(request);
+        var slot=opening;
         require(!slot.complete());
         JsonNode grant;
         try(var round=installation.authority.begin(null)){
@@ -383,7 +388,7 @@ final class MappingWorker implements LotRuntime.Owner {
     var lot=request.required("lot");
     var key=arr().add("admission").add(lot.required("scope")).add(lot.required("sequenceNo"));
     if(request.has("renewal"))key.add(request.required("operation")).add(request.at("/renewal/expectedSession"));
-    attempt(key,request,fence->{
+    attempt(key,request,false,false,(fence,unused)->{
       try(var round=installation.authority.begin(null)){
         installation.authority.confirmCommand(request);
         action.run();
@@ -394,27 +399,45 @@ final class MappingWorker implements LotRuntime.Owner {
   @FunctionalInterface private interface Fence {
     void commit(Consumer<Runnable> action);
   }
-  private void attempt(JsonNode key,JsonNode request,Consumer<Fence> work){
+  private void attempt(JsonNode key,JsonNode request,boolean opening,boolean controlled,
+      java.util.function.BiConsumer<Fence,PeriodicRunRepository.Slot> work){
+    boolean enabled=installation.exchangesEnabled();
     String token=UUID.randomUUID().toString();
     long now=clock.instant().getEpochSecond();
     boolean acquired=journal.control(key,s->{
       LotRetry.reopen(s,now);
       // The previous version kept the token of a paused command.
       if(s.has("stop") || s.has("done") || s.path("due").asLong()>now)return false;
-      LotRetry.claim(s,token,now,90);
+      if(enabled && request.has("dueAt")){
+        if(LotRetry.state(s,now)!=LotRetry.State.READY)return false;
+        // An older command may already be spent before its first profile-aware claim.
+        if(controlled || opening && !s.has("codelistV1") && (s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS
+            || now-s.path("start").asLong(now)>=RetryPolicy.SECONDS))s.put("codelistV1",true);
+      }
+      LotRetry.claim(s,token,now,90,enabled);
       return true;
     });
     if(!acquired)return;
     try{
-      call(()->{
+      // Grant requests have no extensions field. Select the policy from the
+      // frozen slot, never from the (possibly missing) response.
+      var slot=opening?readSlot(request):null;
+      boolean exchange=enabled && (opening?installation.exchange(slot.preflight().body()):controlled);
+      if(enabled && opening)journal.control(key,s->{
+        require(token.equals(s.path("token").asText()));
+        checkDeadline(s);
+        s.put("codelistV1",exchange);
+        return null;
+      });
+      ExchangeScope.run(exchange,()->call(()->{
         work.accept(commit->journal.control(key,s->{
           require(token.equals(s.path("token").asText()) && !s.has("stop") && !s.has("done"));
           checkDeadline(s);
           commit.accept(()->checkDeadline(s));
           return null;
-        }));
+        }),slot);
         return null;
-      });
+      }));
       journal.control(key,s->{
         if(token.equals(s.path("token").asText())){
           if(request.has("dueAt"))checkDeadline(s);
@@ -433,7 +456,7 @@ final class MappingWorker implements LotRuntime.Owner {
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
-          LotRetry.pause(s,verdict,at);
+          LotRetry.pause(s,verdict,at,enabled);
         }
         return null;
       });
@@ -451,6 +474,7 @@ final class MappingWorker implements LotRuntime.Owner {
       throw f;
     }
   }
+  @Override public boolean exchangesEnabled(){return installation.exchangesEnabled();}
   @Override public MappingDecisions.Round begin(String head){return installation.authority.begin(head);}
   @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
     var lot=state.required("lot");

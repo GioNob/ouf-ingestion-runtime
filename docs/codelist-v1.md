@@ -1,63 +1,46 @@
 # Vocabolari controllati in Ingestion
 
-Il profilo sperimentale usa la copia di ouf.codelist.v1 dal commit 344b292 di Onboarding. Maven include già contracts nel classpath. FrozenContractValidator carica gli schemi da quella copia. Per un handoff esteso CodelistValue valida la parte RC3 e le prove chiuse separatamente. Non occorre riscrivere RC3. Un contributo senza prove conserva la forma precedente perché lo schema richiede almeno una proprietà in codeResolutions quando presente.
+Il trasporto è [ouf.codelist-exchange.v1](../contracts/ouf.codelist-exchange.v1/CONTRATTO.md). La copia da Onboarding comprende manifesto, schemi, rotte, vettori e verificatore. Il manifesto di [ouf.codelist.v1](../contracts/ouf.codelist.v1/manifest.json) coincide con profileManifest. I riferimenti nativi di pubblicazione seguono lo schema di trasporto anche in RECHECK e READ.
 
-## Installazione
+## Attivazione e identità
 
-Applicare V35 con gli interruttori spenti. Il controllo preventivo richiede ouf.ingestion.codelist-v1-enabled, l'estensione negoziata in preflight, evidenza, grant e pubblicazione nativa e il controllo positivo del lettore UDP. Per LOCAL_KEY occorre anche la relativa abilitazione. Disabilitare la preparazione non revoca i lettori delle pubblicazioni già installate. Nessuna conversione retroattiva di VALUE_MAP_V1, mappe incorporate, LABEL o nativeList. Le vecchie anomalie prive di prova richiedono una rilettura autorizzata per poter essere recuperate.
+Applicare V37 dopo V36. Il controllo principale resta `ouf.ingestion.codelist-v1-enabled`, disattivato per impostazione predefinita. Conservarlo spento fino alla qualifica con Gateway, IAM e proprietari. I percorsi di installazione e di esecuzione dei lotti conservano i requisiti nativi. Per LOCAL_KEY occorre la relativa abilitazione. Disabilitare la preparazione non revoca pubblicazioni già installate.
 
-Il produttore autenticato deve predisporre in codelist_artifact gli artefatti completi della fonte e del tenant. Ogni riga contiene il digest H, i byte JSON UTF-8 e la disponibilità. Gli artefatti sono ricevuta Semantic, indice e, per LOCAL_MAP, mappa locale. La cache è limitata a 64 compilazioni e 64 ricevute per processo. Presuppone contenuti immutabili. Una revoca deve passare dall'autorità della pubblicazione, anche con cache calda.
+I nomi seguenti sono relativi a `ouf.ingestion.`. Ogni prefisso in uscita richiede `-url` HTTPS con il percorso esatto di routes.json e `-token-file` con credenziale dello scope indicato. Per il manifesto e le pagine si conservano i nomi `codelist-semantic-index-url` e `codelist-semantic-token-file`. Il certificato client usa il contesto TLS della JVM. Associare ciascuna credenziale solo alla propria capability.
 
-Il lettore opzionale usa `ouf.ingestion.codelist-semantic-enabled=false`. Per abilitarlo configurare `ouf.ingestion.codelist-semantic-index-url` con la rotta HTTPS completa del Gateway e `ouf.ingestion.codelist-semantic-token-file` con un token dedicato alla lettura. Il tenant deve coincidere con `ouf.ingestion.activation.tenant-id`. Configurare il certificato client tramite il contesto TLS della JVM. Verificare peer, grant e rotazione prima di abilitare. Ricevuta e mappa locale restano di competenza del produttore autenticato.
+| Scambio | Prefisso | Scope |
+|---|---|---|
+| MANDATE | codelist-first-lot | ouf.onboarding.codelist.mandate.read |
+| SNAPSHOT | codelist-snapshot | ouf.source.codelist.snapshot.read |
+| READ | codelist-recovery | ouf.udp.codelist.original.read |
+| PROBE_MANDATE | codelist-probe-mandate | ouf.onboarding.codelist.mandate.probe |
+| PROBE_SNAPSHOT | codelist-probe-snapshot | ouf.source.codelist.snapshot.probe |
+| PROBE_READ | codelist-probe-read | ouf.udp.codelist.original.probe |
+| MANIFEST_I e PAGE_I | codelist-semantic | ouf.semantic.row-model.read |
+| ARTIFACT_I | codelist-artifact | ouf.semantic.codelist.artifact.read |
 
-Il client legge il manifesto con ordinal -1 e conserva in V35 le pagine verificate per tenant, fonte e digest. Ricostruisce l’indice e verifica la proiezione snapshot definita da Semantic. I limiti iniziali sono 10 secondi e 4 MiB per risposta, 4096 pagine e 64 MiB di concetti canonici per indice. Non effettua chiamate in transazioni attive. Il chiamante governa le riprese. Restano da qualificare durata complessiva rispetto al lease, conservazione delle pagine e concorrenza.
+Per gli ingressi servono IAM, tenant di attivazione, certificato Gateway fissato da `mapping-bundle.gateway-certificate-sha256`, client SERVICE distinti `codelist-first-lot-client` e `codelist-recovery-client`, grant sulla fonte e generazione. Abilitare separatamente i rami `codelist-first-lot-enabled` e `codelist-recovery-enabled`. La HEAD del primo lotto richiede l'impronta mTLS `codelist-first-lot-probe-certificate-sha256` assegnata alla capability dedicata e le fonti ammesse in `codelist-first-lot-sources` separate da virgole. Il controllo di capacità precede l'emissione dell'epoch. La sonda di RECHECK usa il grant di UDP con scope esclusivo ouf.ingestion.codelist.recheck.probe.
 
-La proiezione verticale proposta usa propertyMappings con transform VALUE_MAP_V2, sourceField, targetPropertyIri, valueMapRef, descriptor, dependsOn e codelist pubblicata. Confermare questo raccordo con Onboarding. L'adattatore continua a ricevere eventi di sostituzione completa. Una dipendenza omessa sospende il cursore. Un valore esplicitamente nullo segue la regola dei mancanti. Una cancellazione resta una tombstone. UDP governa il superamento del sospeso e la generazione visibile. Nessuna nuova abilitazione di DELTA_PATCH o PROPERTY_EVENTS.
+## Pubblicazione ed esecuzione
 
-## Acquisizione e recupero
+Il rinnovo API sostituisce il preflight scaduto solo sullo stesso mandato e conserva le emissioni con ACK, i tentativi e la cadenza. La conferma CSV mantiene il vincolo al comando iniziale. La pratica mista ripete i quattro selettori solo nelle rotte di Onboarding, Semantic e MCP. La suite controlla il gruppo nei vettori. FIRST_LOT e CHECK mantengono le rispettive forme chiuse.
 
-Con IAM attivo, abilitare separatamente `ouf.ingestion.codelist-first-lot-enabled` e `ouf.ingestion.codelist-recovery-enabled`, entrambi spenti per impostazione predefinita. Gli ingressi POST JSON sotto `/api/internal/v1/ingestion/codelist/` richiedono il certificato Gateway fissato da `ouf.ingestion.mapping-bundle.gateway-certificate-sha256`, tenant di attivazione, identità SERVICE dedicata e decisione IAM sulla fonte e generazione.
+Con `codelist-semantic-enabled` il CHECK acquisisce ricevuta, evidenza, eventuale mappa locale, manifesto e pagine verificate. Altrimenti gli artefatti devono già essere presenti in codelist_artifact. Il limite di ammissione per tenant `codelist-cache-bytes` vale 512 MiB per impostazione predefinita. Le pagine sono riutilizzabili per digest. Solo dopo i controlli si conserva il target di recupero. Il lookup delle celle è locale. Si mantengono le due conferme per riga del task 243.
 
-| Rotta | Produttore | Scope esclusivo | Corpo |
-|---|---|---|---|
-| first-lot | Onboarding | ouf.ingestion.codelist.first-lot | Mandato FIRST_API_LOT con operationId UUID, tenant, sourceId, generation, lotRef, evidenceRef, expiresAt, collection, epoch, schemaVersion e fieldsSha256 |
-| recheck | UDP | ouf.ingestion.codelist.recheck | RECHECK_REQUESTED v1 |
+## Ripresa
 
-Configurare per ogni prefisso `ouf.ingestion.codelist-first-lot` e `ouf.ingestion.codelist-recovery` i suffissi `-client` (produttore), `-url` (rotta HTTPS completa del Gateway) e `-token-file` (credenziale dedicata in uscita). Il certificato client usa il contesto TLS della JVM. 429 indica pressione, 202 acquisizione durevole. UDP ripete la stessa richiesta con lo stesso operationId fino al 200 con RECHECK_COMPLETED.
+O e UDP ripetono lo stesso POST fino a 200. Un 202 ha corpo vuoto e Retry-After. Nel primo lotto la chiave è il digest per campo, il vincolo sullo snapshot è comune al lotto. Ogni pagina viene autorizzata prima e dopo la lettura. Il rilascio, anche da cache, prenota un nuovo controllo di mandato. Il worker recupera una prenotazione senza esito. UDP conserva l'autorità esclusiva su effetto e riconciliazione. Ingestion salva il completamento calcolato dalla sola READ, anche per gli stati terminali.
 
-Il raccordo Gateway proposto richiede POST con action, request integrale e fence. La risposta 200 deve attestare authorized=true per la chiamata, requestHash=H(request), generation e fence identici. Il proprietario verifica mandato, provenienza e generazione sulla propria autorità. Fence zero vale solo per MANDATE e CHANGE.
+Una scadenza del lease richiede la sonda dell'operazione interrotta. A 128 tentativi o 24 ore il lavoro resta aperto con al massimo una sonda ogni ora. Una prova positiva apre atomicamente la sessione successiva. Le letture Semantic avvengono alla ripresentazione autorizzata di CHECK, con prenotazione e attesa persistenti sullo stesso digest e ordinale. Nessuna credenziale viene conservata nella coda.
 
-- MANDATE restituisce status CURRENT o REVOKED. SNAPSHOT verifica nuovamente il mandato, riceve e ripete cursor (inizialmente null), restituisce status CURRENT e page ripetibile. Il checkpoint è atomico con la pagina. Restano da integrare trasferimento riservato a Semantic e conservazione alla scadenza.
-- STATUS restituisce CURRENT o esito terminale v1. READ richiede CURRENT e restituisce status, originalRef, origin, target, published, descriptor, original, observedAt e context.
-- RECONCILE consulta il registro degli effetti anche dopo superamento, senza rileggere il dato sorgente. Restituisce status APPLIED con receipt o ABSENT provato. APPLY riceve completion e restituisce receipt. UDP deve verificare atomicamente autorità, revisione, versione, generazione e fence e deduplicare per idempotencyKey.
-- CHANGE può attestare un cambiamento verificato tramite changeRef stabile.
+**Errori transitori.** Ogni 5xx, compreso il 500 del contratto, e ogni esito di rete ignoto sono un'attesa sulle letture ripetibili. Una risposta con contenuto invalido resta un rifiuto.
 
-Le rotte in uscita e le concessioni IAM devono essere qualificate con i proprietari prima dell’attivazione. Il contratto congelato definisce i messaggi di recupero, senza definire queste operazioni di trasporto.
+Negli scambi dei vocabolari e nella verifica della pubblicazione, un 4xx chiude l'operazione, compresi 403 e 422. Fanno eccezione 401 (credenziali da aggiornare), 408 (timeout), 425 (richiesta prematura) e 429 (limite di frequenza). Per le risposte temporanee vale anche un Retry-After superiore a un'ora. Il protocollo batch dei riferimenti Semantic conserva la lettura singola su 404/405 e la suddivisione del batch su 413 con codice SEM_REFERENCE_BATCH_TOO_LARGE.
 
-Nessun canale chatbot aggiunto. Limitare accesso a tabelle, backup, giornale, dati CURATED e handoff ai soggetti esplicitamente autorizzati sulla provenienza. Anche una proprietà OPEN può avere prove riservate. Non inoltrare esiti di lotto, log o prove a MCP. La sola proiezione ammessa è ouf.codelist.summary.v1.
+V37 rimuove una volta i blocchi ING_ACTIVATION_GATEWAY_408, ING_ACTIVATION_GATEWAY_429 e ING_ACTIVATION_GATEWAY_5xx. Il rinnovo autorizzato riconosce gli stessi codici se una replica precedente li registra ancora. Restano validi i vincoli sulla pubblicazione, i contatori e i rinvii pendenti. A vocabolari spenti la verifica periodica usa il calcolo del ramo `sprint-05/task-243-costo-riga` (63fe827), con tetto di 24 ore.
 
-## Ripresa e qualificazione
+## Verifica e limiti
 
-Il giornale v2 dei lotti resta a volume singolo. Per riconciliare una consegna incerta il lettore interroga UDP per handoffId. Qualificare anche la lettura per UUID CSV con le credenziali dedicate. Solo un'assenza esplicita autorizza un nuovo invio. La coda PostgreSQL separa mandato e recupero e conserva tentativi cumulativi e sessioni. Dopo 128 tentativi o 24 ore continua a 900 secondi salvo Retry-After. verifiedChange deve attestare una variazione reale con identificatore stabile. Il rinnovo HUMAN già presente nei lotti non è esposto per le due nuove code. La vista codelist_pressure è una sorgente di conteggi. Restano da collegare gli incidenti al produttore operativo, qualificare le soglie per dipendenza, il recupero progressivo e la conservazione dei dati. Non sono stati inviati avvisi reali.
+`CodelistExchangeTest` copre i 100 codici 4xx e confronta i rinvii con il calcolo del ramo base. `CodelistRecoveryRuntimeTest` verifica che RECHECK esaurito interroghi soltanto la sonda READ. `CodelistLotTest` riparte dal giornale serializzato. Le prove PostgreSQL dedicate sono `PeriodicSlotTest` (migrazione da V36, rinnovo e verifica oltre 24 ore), `CodelistPostgresTest` (caduta durante la sonda e letture Semantic) e `VerticalCursorRuntimeTest.spentCodelistCursorKeepsItsHourlyDeadlineAcrossClaims` (selezione del lavoro). Il limite orario dei lotti, dei cursori e delle verifiche periodiche regola la cadenza dei controlli esistenti. Le sonde dedicate PROBE_READ, PROBE_MANDATE e PROBE_SNAPSHOT appartengono a RECHECK e FIRST_LOT.
 
-Per riprodurre i fallimenti del secondo giro usare il checkout Source Onboarding della revisione CI 0bf7a926e7a348a02f348e2444a020f135769a80. In un container montarlo in sola lettura e passare la variabile con il percorso interno. Il test pairwise controlla un file esterno anche quando lo SDK è già installato.
-
-```powershell
-$env:AUTHORIZATION_PAIRWISE_ROOT=(Resolve-Path ../ouf-source-onboarding).Path
-mvn -o '-Dtest=AuthorizationIngestionPairwiseTest,CsvOwnerIngressTest,CodelistExecutionTest,CodelistResolverTest' test 2>&1 | Select-Object -Last 30
-```
-
-Con JDK 21 e dipendenze disponibili localmente eseguire in PowerShell
-
-```powershell
-mvn -o '-Dtest=MappingBundleTest,ConfiguredValueMappingTest,LotRetryTest,CodelistResolverTest,CodelistLotTest,CodelistExecutionTest,CodelistRecoveryRuntimeTest' test 2>&1 | Select-Object -Last 30
-```
-
-Per le prove persistenti usare esclusivamente un PostgreSQL sintetico isolato con OUF_ING_DB_URL, OUF_ING_DB_USER e OUF_ING_DB_PASSWORD configurati e nessun worker concorrente esterno.
-
-```powershell
-$env:OUF_LOT_RETURN_FIXTURE='synthetic'
-mvn -o '-Dtest=CanonicalRecordPipelineRuntimeTest,VerticalCursorRuntimeTest,LotCheckpointPostgresTest,CodelistPostgresTest' test 2>&1 | Select-Object -Last 30
-```
-
-I test accelerati simulano il trascorrere delle ore. Prima del rilascio servono prove di durata reale, riavvio di processo, interferenza fra repliche, carico di 5.000 occorrenze, autorizzazioni e revoche in volo, compatibilità dei produttori, rollback e verifica end-to-end con UDP. Il test delle mutazioni verifica il rifiuto, senza asserire la tassonomia completa degli errori degli altri moduli.
+Eseguire `node contracts/ouf.codelist-exchange.v1/verify.mjs` e `mvn -o -Dtest=CodelistExchangeTest,CodelistRecoveryRuntimeTest,CodelistExecutionTest,CodelistResolverTest,CodelistLotTest test`. Per PostgreSQL usare CodelistPostgresTest con OUF_LOT_RETURN_FIXTURE=synthetic su database isolato. Le prove accelerate non qualificano mTLS o grant reali, il carico multi-replica, la conservazione dei dati né una lunga indisponibilità reale. Limitare accessi a tabelle, backup, giornale ed evidenze. Restano da qualificare la raccolta degli incidenti operativi e l'integrazione con i produttori. Non inviare avvisi durante le prove.

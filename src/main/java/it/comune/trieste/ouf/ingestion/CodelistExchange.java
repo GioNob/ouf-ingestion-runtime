@@ -1,0 +1,121 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.*;
+
+final class CodelistExchange {
+  // D-174, ouf.codelist-exchange.v1: minimum between probes of a spent operation.
+  static final int PROBE_SECONDS=3600;
+  private CodelistExchange(){}
+  private static JsonNode load(String name){
+    try(var input=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+name)){
+      return JSON.readTree(input);
+    }catch(IOException failure){throw new IllegalStateException("ING_CODELIST_SCHEMA");}
+  }
+  private static final JsonNode SCHEMA=load("exchange.schema.json");
+  static final JsonNode ROUTES=load("routes.json").required("routes");
+  static void validate(String definition,JsonNode value){CONTRACTS.exchange(SCHEMA,definition,value);}
+  static final class Refusal extends RuntimeException {
+    final int status;
+    Refusal(int status){this(status,"ING_CODELIST_REFUSED");}
+    Refusal(int status,String code){super(code);this.status=status;}
+  }
+  static void request(String name,JsonNode body,List<String> keys){
+    var r=ROUTES.required(name);
+    require(keys.equals("H(body)".equals(str(r,"idempotencyKey"))?List.of(h(body)):List.of()));
+    require(canonical(body).length<=r.required("requestBytes").intValue());
+    validate(str(r,"request"),body);
+  }
+  static JsonNode response(String name,int status,JsonNode body){
+    var r=ROUTES.required(name);
+    require(status==r.required("success").intValue() && canonical(body).length<=r.required("responseBytes").intValue());
+    validate(str(r,"response"),body);
+    return body;
+  }
+  static void status(int code,List<String> after){
+    if(code!=200)throw failure(code,after,"ING_CODELIST_REFUSED");
+  }
+  // Resolve contract-specific alternatives first. Diagnostic bodies cannot override this verdict.
+  static RuntimeException failure(int code,List<String> after,String reason){
+    if(code>=400 && code<500 && !Set.of(401,408,425,429).contains(code))
+      return new Refusal(code,reason);
+    return new LotRuntime.Transient(retryAfter(after));
+  }
+  static Duration retryAfter(List<String> values){
+    if(values.size()!=1)return null;
+    String header=values.getFirst().strip();
+    try{
+      var now=java.time.Instant.now();
+      Duration wait=header.matches("[0-9]+")?Duration.ofSeconds(Long.parseLong(header)):
+          Duration.between(now,java.time.ZonedDateTime.parse(header,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+      // An unusable date (beyond year 9999) must never overflow the durable timestamp.
+      return wait.isPositive() && wait.getSeconds()<253402300799L-now.getEpochSecond()?wait:null;
+    }catch(NumberFormatException | java.time.DateTimeException invalid){return null;}
+  }
+  static String legacyKey(JsonNode mandate){
+    return h(arr().add(str(mandate,"lotRef")).add(str(mandate,"generation")));
+  }
+  static JsonNode upgrade(JsonNode mandate){
+    String id=str(mandate,"operationId");
+    require(UUID.fromString(id).toString().equals(id));
+    var current=mandate.<ObjectNode>deepCopy();
+    current.put("operationId",operationId(mandate));
+    validate("firstLot",current);
+    context(current);
+    return current;
+  }
+  private static String operationId(JsonNode mandate){
+    var basis=without(mandate,"operationId");
+    basis.remove(List.of("expiresAt","evidenceRef","lotRef","purpose","proposal","extensions",
+        "unitProfileRef","schemaVersion","collection","fieldsSha256","basis","epoch"));
+    return h(arr().add(basis).add(mandate.required("proposal")).add(mandate.required("epoch")));
+  }
+  static ObjectNode context(JsonNode mandate){
+    var lot=without(mandate,"operationId");
+    lot.remove(List.of("expiresAt","field","evidenceRef","lotRef","purpose","proposal","extensions"));
+    require(("urn:ouf:lot:"+h(lot).substring(7)).equals(str(mandate,"lotRef")));
+    lot.remove(List.of("unitProfileRef","schemaVersion","collection","fieldsSha256"));
+    lot.set("field",mandate.required("field"));
+    var proposal=mandate.required("proposal");
+    require(proposal.required("field").equals(mandate.required("field"))
+        && str(mandate,"operationId").equals(operationId(mandate)));
+    lot.set("lotRef",mandate.required("lotRef"));
+    require(("urn:ouf:evidence:"+h(lot).substring(7)).equals(str(mandate,"evidenceRef")));
+    lot.set("evidenceRef",mandate.required("evidenceRef"));
+    return lot;
+  }
+
+  static void same(JsonNode a,JsonNode b,String... keys){
+    for(String k:keys)require(a.required(k).equals(b.required(k)));
+  }
+  static void target(JsonNode request,JsonNode published){
+    var rule=published.required("rule");
+    var target=request.required("target");
+    same(request,rule,"field","propertyIri");
+    same(target,rule,"ruleId","ruleVersion");
+    require(str(target,"ruleHash").equals(h(rule)) && str(target,"ruleHash").equals(str(published,"ruleHash"))
+        && str(target,"indexHash").equals(rule.at("/vocabulary/indexHash").textValue())
+        && str(target,"approvalRef").equals(published.at("/approval/receiptRef").textValue()));
+  }
+  static void recheck(JsonNode request){
+    validate("recheck",request);
+    require(CodelistRecoveryWorker.key(request).equals(str(request,"idempotencyKey")));
+  }
+  static JsonNode completion(JsonNode request,JsonNode result){
+    response("RECHECK",200,result);
+    same(request,result,"operationId","idempotencyKey","tenant","sourceId","occurrenceId",
+        "expectedOccurrenceVersion","expectedSourceRevision");
+    var target=request.required("target");
+    require(str(target,"bundleRef").equals(str(result,"targetBundleRef")));
+    if(result.has("value")){
+      var proof=result.required("value");
+      same(target,proof,"ruleHash","ruleId","ruleVersion");
+      same(request,proof,"field","propertyIri");
+    }
+    return result;
+  }
+}

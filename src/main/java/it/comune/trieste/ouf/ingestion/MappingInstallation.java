@@ -247,12 +247,17 @@ class MappingInstallation implements MappingWorker.Installation {
     checkPeriodicAuthority(preflight);
     long until=CsvPublication.confirm(preflight,publications,csvCredentials);
     checkPeriodicAuthority(preflight);
+    if(exchange(preflight.body()))return reservations.exchange(preflight,csvPartition,until);
     return reservations.receive(preflight,csvPartition,until);
   }
+
+  boolean exchangesEnabled(){return codelists!=null && codelists.enabled;}
+  boolean exchange(JsonNode grant){return exchangesEnabled() && grant.has("extensions");}
 
   boolean receive(PeriodicPreflight preflight){
     require(periodicEnabled && periodicProfile.assigned(preflight.scope()));
     checkPeriodicAuthority(preflight);
+    if(exchange(preflight.body()))return reservations.exchange(preflight,null,0);
     return reservations.receive(preflight);
   }
 
@@ -330,17 +335,27 @@ class MappingInstallation implements MappingWorker.Installation {
     view.set("bundle",nativeDoc);
     var activation=publications.mappingPublication(view);
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
+    boolean controlled=CodelistIndexCache.present(candidate.at("/mapping/include"));
+    if(controlled){
+      CodelistExchange.validate("check",candidate);
+      codelists.stage(candidate.required("mapping"));
+    }
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
-    if(periodic!=null)reservations.checked(periodic);
+    if(periodic!=null){
+      if(exchange(grant))reservations.checkedExchange(periodic);
+      else reservations.checked(periodic);
+    }
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
       authority.preflightFile(csv.proof());
-      reservations.checked(csv,until);
+      if(exchange(grant))reservations.checkedExchange(csv,until);
+      else reservations.checked(csv,until);
       checkPeriodicAuthority(csv.proof());
       require(System.currentTimeMillis()<until);
     }
+    if(controlled)codelists.remember(plan.bundle);
     return attestation;
   }
   private LotCredentials csvCredentialsFor(JsonNode scope){
@@ -549,7 +564,23 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   static void checkNative(JsonNode b,MappingPlan plan){
     if(plan.localKey)CsvLocalKey.publication(b,plan);
-    if(plan.controlled)require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));
+    if(plan.controlled){
+      require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));
+      for(var leaf:plan.bundle.required("include")){
+        if(!leaf.at("/codelist/rule").isObject())continue;
+        var rule=leaf.at("/codelist/rule");
+        var matches=b.at("/semanticMapping/propertyMappings").valueStream().filter(field->{
+          var name=str(field,"sourceField");
+          if(!plan.csv && !name.startsWith("/"))name="/"+name.replace("~","~0").replace("/","~1");
+          return name.equals(str(rule,"field"));
+        }).toList();
+        require(matches.size()==1);
+        var field=matches.getFirst();
+        require(rule.required("propertyIri").equals(field.required("targetPropertyIri"))
+            && (!plan.csv || "VALUE_MAP_V2".equals(str(field,"transform")))
+            && (!plan.csv && !field.has("valueMapRef") || rule.required("valueMapRef").equals(field.required("valueMapRef"))));
+      }
+    }
     var mapping=plan.bundle;
     String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");
     String policy=str(mapping,"authorityPolicyRef");

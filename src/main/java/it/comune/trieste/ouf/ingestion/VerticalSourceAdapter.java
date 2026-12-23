@@ -168,8 +168,12 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
   }
   JsonNode parse(byte[] bytes){
-    try{var node=json.readTree(bytes);if(node==null || !node.isObject())throw badPage();return node;}
-    catch(IOException invalid){throw badPage();}
+    try{
+      var node=json.readTree(bytes);
+      if(node!=null && node.isObject())return node;
+    }catch(IOException malformed){ /* Unconfirmed remote reply. */ }
+    if(ExchangeScope.active())throw new LotRuntime.Transient(null);
+    throw badPage();
   }
   /** A publication can outlive source retention. Check after reading the tokenless page, before admitting it. */
   String bootstrapBlock(ExecutionBundle b,Profile p,String correlation){

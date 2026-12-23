@@ -57,8 +57,8 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
-          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
-          mvn -B -ntp -f .pairwise/udp/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          mvn -B -ntp -f .pairwise/udp/pom.xml -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           if jar tf .pairwise/onboarding/target/source-onboarding-*.jar | grep -q ServingPublisherFixture; then exit 1; fi
           if jar tf .pairwise/udp/target/udp-object-resolution-*.jar | grep -q ServingConsumerFixture; then exit 1; fi
       - name: Verify automatic acquisition, lost ACK recovery and authorized human reads

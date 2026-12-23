@@ -43,6 +43,7 @@ final class LotRuntime {
     default void lease(JsonNode lot){}
     default long basePage(JsonNode lot){return 0;}
     /** Recorded facts only: a refusal by a person, a withdrawal or the end of the mandate. Null while the lot is valid. */
+    default boolean exchangesEnabled(){return false;}
     default LotFailure.Reason closure(JsonNode lot){return null;}
     /** What a person must see: a stop, a wait with its reason, or the return to work. Never fails. */
     default void report(JsonNode state){}
@@ -151,7 +152,7 @@ final class LotRuntime {
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
           .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
-      job.remove(List.of("stop","token","alert","reason","since"));
+      job.remove(List.of("stop","token","alert","reason","since","probeAfter"));
       return null;
     });
   }
@@ -192,7 +193,7 @@ final class LotRuntime {
       if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
       String token=UUID.randomUUID().toString();
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
-      if(LotRetry.claim(job,token,now,LEASE))
+      if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
         LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
             .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
       long end=job.path("start").asLong()+job.path("seconds").asInt(RetryPolicy.SECONDS);
@@ -243,7 +244,8 @@ final class LotRuntime {
     var c=transition.value();
     if(c==null)return Tick.IDLE;
     try(var round=owner.begin(transition.before())){
-      return execute(id,c,verify,round);
+      boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.name).path("codelistV1").asBoolean();
+      return ExchangeScope.run(exchange,()->execute(id,c,verify,round));
     }
   }
   private Tick execute(String id,Claim c,CheckpointVerifier verify,MappingDecisions.Round round){
@@ -326,7 +328,8 @@ final class LotRuntime {
         // A rejected execution handoff closes only its row. Journal and authority failures still fence the lot.
         var cause=failure instanceof Transient ? failure.getCause() : failure;
         boolean rejectedRow=!invalidJournal && c.name.startsWith("item-") && verdict.reason()==LotFailure.Reason.INVALID
-            && cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_");
+            && (cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_")
+                || cause instanceof CodelistExchange.Refusal refusal && refusal.getMessage().startsWith("ING_EXECUTION_"));
         if(s.has("csvGrantHash") && verdict.definitive() && !rejectedRow)
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
@@ -367,7 +370,7 @@ final class LotRuntime {
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
-    LotRetry.pause(job,verdict,at);
+    LotRetry.pause(job,verdict,at,ExchangeScope.active());
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))
@@ -537,7 +540,7 @@ final class LotRuntime {
             // instead of giving up early. Never before the wait asked by the server.
             long floor=Math.max(5,pending.after==null?0:LotRetry.seconds(pending.after));
             if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
-            LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after);
+            LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after,ExchangeScope.active());
           };
         }
         acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("durable").booleanValue()
@@ -715,7 +718,7 @@ final class LotRuntime {
           if("TERMINAL_DISCARD".equals(str(conclusion,"disposition")))target.set("discard",conclusion);
           else target.set("conclusion",conclusion);
         }
-        LotRetry.pause(feed,LotFailure.of(null),now());
+        LotRetry.pause(feed,LotFailure.of(null),now(),ExchangeScope.active());
         // No feed position, no definitive. A discarded HELD lot remains isolated.
       };
     }
@@ -739,7 +742,7 @@ final class LotRuntime {
           if(observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
             state.withObject("/jobs/"+key).set("discard",observed);
             LotRetry.close(job,LotFailure.Reason.DISCARDED,now());
-          }else LotRetry.pause(job,LotFailure.of(null),now());
+          }else LotRetry.pause(job,LotFailure.of(null),now(),ExchangeScope.active());
         };
       }
       return (state,job)->{

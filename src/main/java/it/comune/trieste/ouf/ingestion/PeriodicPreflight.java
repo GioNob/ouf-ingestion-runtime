@@ -17,8 +17,14 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   private static final Pattern NATIVE_REF = Pattern.compile("(.+):([^:]+):(sha256:[0-9a-f]{64})");
   private static final Pattern UTC = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z");
 
+  static boolean basePrecision(JsonNode body){return UTC.matcher(str(body,"expiresAt")).matches();}
+
   static PeriodicPreflight parseWire(byte[] bytes) {
-    return of(parseObject(bytes));
+    return parseWire(bytes,ExchangeScope.active());
+  }
+
+  static PeriodicPreflight parseWire(byte[] bytes,boolean exchange) {
+    return of(parseObject(bytes),exchange);
   }
 
   static JsonNode parseObject(byte[] bytes) {
@@ -37,6 +43,10 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
   }
 
   static PeriodicPreflight of(JsonNode body) {
+    return of(body,ExchangeScope.active());
+  }
+
+  static PeriodicPreflight of(JsonNode body,boolean exchange) {
     require(body.isObject() && (body.has("extensions")
         ?body.size()==15 && body.path("extensions").equals(arr().add(CodelistResolver.PROFILE)):body.size()==14));
     var scope = body.required("scope");
@@ -48,7 +58,9 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     String checksum = checksum(scope);
     LotFeed.position(body.required("withdrawalSequence"));
     var until = str(body, "expiresAt");
-    require(UTC.matcher(until).matches() && until.equals(str(body, "attestationExpiresAt")));
+    if(exchange && body.has("extensions"))require(until.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?Z"));
+    else require(basePrecision(body));
+    require(until.equals(str(body, "attestationExpiresAt")));
     var expiry = LocalDateTime.parse(until.substring(0,until.length()-1)).toInstant(ZoneOffset.UTC);
     for (String field : List.of("reserved", "policyVerified", "historyVerified", "newPractice")) {
       require(body.path(field).isBoolean() && body.path(field).booleanValue());

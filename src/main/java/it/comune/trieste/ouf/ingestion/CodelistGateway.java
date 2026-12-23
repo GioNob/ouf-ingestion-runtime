@@ -1,22 +1,25 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.CodelistExchange.*;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.net.http.HttpClient;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Optional;
-import org.springframework.beans.factory.annotation.Value;
+import java.util.*;
+import java.util.concurrent.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
-abstract class CodelistGateway {
-  private final String url,token;
+@Component
+@ConditionalOnProperty(name="ouf.ingestion.codelist-v1-enabled",havingValue="true")
+final class CodelistGateway implements CodelistPrepublicationReader.Source,CodelistRecoveryWorker.Owner {
+  private final Environment env;
   private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
       .followRedirects(HttpClient.Redirect.NEVER).build();
-  @Value("${ouf.ingestion.activation.tenant-id:}") private String tenant;
-
-  CodelistGateway(String url,String token){this.url=url;this.token=token;}
+  CodelistGateway(Environment env){this.env=env;}
 
   static void check(JsonNode request,JsonNode reply,long fence){
     var scope=request.has("target")?request.required("target"):request;
@@ -25,66 +28,110 @@ abstract class CodelistGateway {
         && str(scope,"generation").equals(str(reply,"generation"))
         && reply.path("fence").isIntegralNumber() && reply.path("fence").canConvertToLong()
         && reply.path("fence").longValue()==fence);
+    if(request.has("target") && reply.has("status") && !reply.has("healthy")){
+      validate("readResult",reply);
+      if("CURRENT".equals(str(reply,"status"))){
+        same(request,reply,"origin","target","originalRef");
+        target(request,reply.required("published"));
+        // READ binds the descriptor to the same revision the resolver verifies against the index.
+        same(reply.required("descriptor"),reply.at("/published/rule/vocabulary"),"revisionId");
+      }
+    }
   }
 
-  final JsonNode call(String action,JsonNode request,long fence,ObjectNode body){
-    require(str(request,"tenant").equals(tenant));
-    body.put("action",action).put("fence",fence).set("request",request);
-    var reply=CodelistSemanticClient.post(http,url,token,body);
-    check(request,reply,fence);
+  static JsonNode command(String operation,JsonNode request,long fence,String cursor,boolean probe){
+    var body=obj().put("action",probe?"PROBE":operation);
+    if(fence<=Integer.MAX_VALUE)body.put("fence",(int)fence);else body.put("fence",fence);
+    body.set("request",request);
+    var pin=body;
+    if(probe){
+      body.put("operation",operation).put("dependency",switch(operation){
+        case "READ" -> "UDP";
+        case "RECHECK" -> "INGESTION";
+        default -> "SOURCE";
+      });
+      pin=body.putObject("pin");
+    }
+    if("SNAPSHOT".equals(operation))pin.put("cursor",cursor);
+    return body;
+  }
+  static JsonNode verify(JsonNode body,JsonNode reply){
+    var request=body.required("request");
+    check(request,reply,body.required("fence").longValue());
+    if(body.has("pin")){
+      same(body,reply,"dependency","operation","pin");
+      if(!reply.required("healthy").booleanValue())throw new LotRuntime.Transient(null);
+    }
+    if("SNAPSHOT".equals(str(body,"action"))){
+      same(body,reply,"cursor");
+      var page=reply.required("page");
+      same(request,page,"epoch","schemaVersion","fieldsSha256","collection");
+      MappingInput.nextSnapshot(page);
+    }
     return reply;
   }
-  public Optional<String> verifiedChange(JsonNode request){
-    var reply=call("CHANGE",request,0,obj());
-    if(!reply.hasNonNull("changeRef"))return Optional.empty();
-    return Optional.of(h(arr().add(str(reply,"changeRef"))));
+  private JsonNode call(String op,JsonNode request,long fence,String cursor,boolean probe){
+    require(str(request,"tenant").equals(env.getProperty("ouf.ingestion.activation.tenant-id")));
+    var body=command(op,request,fence,cursor,probe);
+    return verify(body,post((probe?"PROBE_":"")+op,body));
+  }
+  public boolean authorized(JsonNode mandate){
+    return "CURRENT".equals(str(call("MANDATE",mandate,0,null,false),"status"));
+  }
+  public JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence){
+    return call("SNAPSHOT",mandate,fence,cursor,false).required("page");
+  }
+  public JsonNode read(JsonNode request,long fence){return call("READ",request,fence,null,false);}
+  public String probe(String operation,JsonNode request,String cursor,long fence){
+    return h(call(operation,request,fence,cursor,true));
   }
 
-  @Component
-  @ConditionalOnProperty(name="ouf.ingestion.codelist-first-lot-enabled",havingValue="true")
-  static final class First extends CodelistGateway implements CodelistPrepublicationReader.Source {
-    First(@Value("${ouf.ingestion.codelist-first-lot-url:}") String url,
-          @Value("${ouf.ingestion.codelist-first-lot-token-file:}") String token){super(url,token);}
-    public boolean authorized(JsonNode mandate){
-      require(!mandate.has("target"));
-      var status=str(call("MANDATE",mandate,0,obj()),"status");
-      require("CURRENT".equals(status) || "REVOKED".equals(status));
-      return "CURRENT".equals(status);
-    }
-    public JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence){
-      var reply=call("SNAPSHOT",mandate,fence,obj().put("cursor",cursor));
-      require("CURRENT".equals(str(reply,"status")) && reply.required("cursor").equals(JSON.valueToTree(cursor)));
-      return reply.required("page");
-    }
-  }
-
-  @Component
-  @ConditionalOnProperty(name="ouf.ingestion.codelist-recovery-enabled",havingValue="true")
-  static final class Recovery extends CodelistGateway implements CodelistRecoveryWorker.Owner {
-    Recovery(@Value("${ouf.ingestion.codelist-recovery-url:}") String url,
-             @Value("${ouf.ingestion.codelist-recovery-token-file:}") String token){super(url,token);}
-    public String status(JsonNode request,long fence){
-      return str(call("STATUS",request,fence,obj()),"status");
-    }
-    public Optional<JsonNode> reconcile(JsonNode request,long fence){
-      var reply=call("RECONCILE",request,fence,obj());
-      return switch(str(reply,"status")){
-        case "ABSENT" -> {require(!reply.has("receipt"));yield Optional.empty();}
-        case "APPLIED" -> Optional.of(reply.required("receipt"));
-        default -> throw new LotRuntime.Transient(null);
-      };
-    }
-    public CodelistRecoveryWorker.Input authorizedRead(JsonNode request,long fence){
-      var reply=call("READ",request,fence,obj());
-      require("CURRENT".equals(str(reply,"status"))
-          && str(request,"originalRef").equals(str(reply,"originalRef"))
-          && request.required("origin").equals(reply.required("origin"))
-          && request.required("target").equals(reply.required("target")));
-      return new CodelistRecoveryWorker.Input(reply.required("published"),reply.required("descriptor"),
-          reply.required("original"),str(reply,"observedAt"),reply.required("context"));
-    }
-    public JsonNode apply(JsonNode request,JsonNode completion,long fence){
-      return call("APPLY",request,fence,obj().set("completion",completion)).required("receipt");
-    }
+  JsonNode post(String name,JsonNode body){
+    var route=ROUTES.required(name);
+    require("I".equals(str(route,"from")));
+    if(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+      throw new IllegalStateException("ING_CODELIST_TRANSACTION_ACTIVE");
+    request(name,body,List.of());
+    var prefix="ouf.ingestion.codelist-"+switch(name){
+      case "MANIFEST_I","PAGE_I" -> "semantic";
+      case "MANDATE" -> "first-lot";
+      case "READ" -> "recovery";
+      default -> name.startsWith("ARTIFACT_")?"artifact":name.toLowerCase(Locale.ROOT).replace('_','-');
+    };
+    var address=env.getProperty(prefix+(prefix.endsWith("-semantic")?"-index-url":"-url"),"");
+    var token=env.getProperty(prefix+"-token-file","");
+    if(address.isBlank() || token.isBlank())throw new LotRuntime.Transient(null);
+    HttpRequest req;
+    var bytes=canonical(body);
+    try{
+      var uri=URI.create(address);
+      require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
+          && uri.getQuery()==null && uri.getFragment()==null && str(route,"path").equals(uri.getRawPath()));
+      req=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
+          .header("Content-Type","application/json")
+          .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
+          .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
+    }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
+    var exchange=http.<byte[]>sendAsync(req,info->info.statusCode()==200
+        ?new ExecutionGatewayClient.BoundedBody(route.required("responseBytes").intValue())
+        :ExecutionGatewayClient.errorBody(0));
+    try{
+      var result=exchange.get(10,TimeUnit.SECONDS);
+      status(result.statusCode(),result.headers().allValues("Retry-After"));
+      if(!result.headers().allValues("Cache-Control").equals(List.of("no-store"))
+          || !result.headers().allValues("Content-Type").equals(List.of("application/json")))
+        throw new LotRuntime.Transient(null);
+      JsonNode bodyReceived;
+      try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
+      catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(null);}
+      return response(name,result.statusCode(),bodyReceived);
+    }catch(InterruptedException interrupted){
+      Thread.currentThread().interrupt();
+      throw new LotRuntime.Transient(null);
+    }catch(ExecutionException | TimeoutException unavailable){
+      if(unavailable.getCause() instanceof java.io.IOException io && "ING_RESPONSE_LIMIT".equals(io.getMessage()))
+        throw new Refusal(413);
+      throw new LotRuntime.Transient(null);
+    }finally{exchange.cancel(true);}
   }
 }

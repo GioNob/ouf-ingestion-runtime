@@ -31,7 +31,7 @@ final class PeriodicWorkerFixture {
     public Clock withZone(ZoneId zone){return Clock.offset(Clock.system(zone),Duration.ofSeconds(elapsed));}
     public Instant instant(){return Instant.now().plusSeconds(elapsed);}
   };
-  int reads, grants, receipts, selections, slotReads;
+  int reads, grants, receipts, selections, slotReads, grantStatus;
   boolean excludedItem;
 
   static void excludeSecond(MappingPlan plan){
@@ -177,6 +177,10 @@ final class PeriodicWorkerFixture {
       @Override JsonNode grant(JsonNode req,LotCredentials c){
         check(enabled && request.equals(req));
         grants++;
+        if(grantStatus!=0){
+          check(ExchangeScope.active());
+          throw CodelistExchange.failure(grantStatus,List.of(),"ING_ACTIVATION_GATEWAY_"+grantStatus);
+        }
         var pair=obj();
         pair.set("grant",grant);
         pair.putObject("command").set("lot",lot);
@@ -244,6 +248,7 @@ final class PeriodicWorkerFixture {
             List.of(),null,true,pos);
       }
     };
+    if(proof.body().has("extensions"))installation.codelists=new CodelistIndexCache(null,true);
     var profile=new PeriodicProfile(tenant,obj().set(str(scope,"sourceId"),obj().put("typeCode",str(scope,"typeCode"))
         .put("collection","synthetic").put("bindingRef","gateway://sources/synthetic")).toString());
     var reservations=new PeriodicReservationRepository(null){

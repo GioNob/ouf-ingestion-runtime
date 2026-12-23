@@ -106,13 +106,19 @@ public class IngestionIamSecurityConfiguration {
     };
   }
 
+  @Value("${ouf.ingestion.codelist-v1-enabled:false}") private boolean codelists;
+  @Value("${ouf.ingestion.codelist-first-lot-enabled:false}") private boolean firstLot;
+
   @Bean SecurityFilterChain ingestionIamChain(HttpSecurity http,
       Converter<Jwt, ? extends AbstractAuthenticationToken> ingestionTrustedJwtConverter) throws Exception {
     http.csrf(csrf -> csrf.disable());
     http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
-    http.authorizeHttpRequests(auth -> auth
-        .requestMatchers("/api/trusted-human/v1/ingestion/**", "/api/ingestion/**", "/api/internal/v1/**").authenticated()
-        .anyRequest().permitAll());
+    http.authorizeHttpRequests(auth -> {
+      // The exact HEAD uses the dedicated mTLS grant checked by First.ready.
+      if(codelists && firstLot)auth.requestMatchers(org.springframework.http.HttpMethod.HEAD,
+          "/api/internal/v1/ingestion/codelist/first-lot").permitAll();
+      auth.requestMatchers("/api/trusted-human/v1/ingestion/**", "/api/ingestion/**", "/api/internal/v1/**").authenticated()
+        .anyRequest().permitAll();});
     http.oauth2ResourceServer(oauth -> oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(ingestionTrustedJwtConverter)));
     // The servlet API adapter wraps the request and supplies its own principal.
     // Bind the SDK principal on the final request passed to the controller.

@@ -18,14 +18,23 @@ final class PeriodicAssent {
   }
 
   static void bind(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
+    boolean exchange=ExchangeScope.active();
     for(var e:p.body().properties()){
-      if(!"expiresAt".equals(e.getKey()))require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
+      if(!"expiresAt".equals(e.getKey()) && !(exchange && "attestationExpiresAt".equals(e.getKey())))
+        require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
     }
     request.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
     String value=str(grant,"expiresAt");
-    require(value.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z"));
+    require(value.matches(exchange && p.body().has("extensions")?"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"
+        :"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z"));
     var expiry=java.time.LocalDateTime.parse(value.substring(0,value.length()-1)).toInstant(java.time.ZoneOffset.UTC);
-    require(now.isBefore(expiry) && !expiry.isAfter(p.expiresAt()));
+    if(!exchange)require(now.isBefore(expiry) && !expiry.isAfter(p.expiresAt()));
+    else{
+      String attested=str(grant,"attestationExpiresAt");
+      require(attested.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"));
+      var ceiling=Instant.parse(attested);
+      require(now.isBefore(expiry) && !expiry.isAfter(ceiling) && !ceiling.isAfter(p.expiresAt()));
+    }
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var stream=grant.required("events").required(owner);
       require(stream.isArray() && !stream.isEmpty());

@@ -87,7 +87,7 @@ jobs:
             if [[ "$owner" == .pairwise/onboarding ]]; then
               maven=(bash scripts/ci/retry-osgeo-geotools.sh)
             fi
-            "${maven[@]}" -B -ntp -f "$owner/pom.xml" -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+            "${maven[@]}" -B -ntp -f "$owner/pom.xml" -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
             python3 - "$owner" <<'PYSDK'
           import pathlib, shutil, sys
           owner = pathlib.Path(sys.argv[1])
