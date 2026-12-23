@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static it.comune.trieste.ouf.ingestion.CodelistV2Index.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import ouf.codelist.bounds.CellBounds;
 import java.net.URI;
 import java.text.Normalizer;
 import java.time.LocalDate;
@@ -225,8 +226,16 @@ final class CodelistV2 {
     }
     return values;
   }
+  /** The v3 proof cannot carry an original beyond the contract. The cell keeps it in the private trace. */
+  static boolean oversize(JsonNode input){
+    return input.valueStream().anyMatch(pair->CellBounds.oversize(pair.path("original").textValue()));
+  }
   JsonNode resolve(JsonNode input){
-    schema("input",input,index.third);
+    if(engine!=null && oversize(input)){
+      var shape=input.deepCopy();
+      for(var pair:shape)if(CellBounds.oversize(pair.path("original").textValue()))((ObjectNode)pair).putNull("original");
+      schema("input",shape,true);
+    }else schema("input",input,index.third);
     var values=tuple(input);
     require(inputFields.containsAll(values.keySet()));
     if(engine!=null)for(var field:inputFields)values.putIfAbsent(field,null);

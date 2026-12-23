@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
 import java.util.*;
+import ouf.codelist.bounds.CellBounds;
 import ouf.codelist.v3.*;
 import ouf.codelist.v3.Projection.*;
 
@@ -64,6 +65,7 @@ final class CodelistV3 {
   private final Set<String> optional;
   private final Map<String,Entry> entries;
   private RowIndex index;
+  private CellBounds bounds;
   private final Map<Map<String,String>,RowIndex.Outcome> cache=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,String>,RowIndex.Outcome> eldest){return size()>8192;}
   };
@@ -99,9 +101,15 @@ final class CodelistV3 {
   // Cache only the decision. Each occurrence keeps its own ordered originals.
   private synchronized RowIndex.Outcome lookup(Map<String,String> values,LocalDate day){
     return cache.computeIfAbsent(values,key->{
-      if(index==null || !index.covers(day))
-        index=new RowIndex(tables,str(rule,"field"),routes,optional,range,concepts,day);
-      return index.resolve(key,day);
+      try{
+        if(index==null || !index.covers(day))
+          index=new RowIndex(tables,str(rule,"field"),routes,optional,range,concepts,day);
+        return index.resolve(key,day);
+      }catch(IllegalArgumentException stop){
+        if(!CellBounds.limit(stop))throw stop;
+        if(bounds==null)bounds=new CellBounds(tables,resource("g14.txt"),str(rule,"field"),routes,range,concepts);
+        return bounds.resolve(key,day);
+      }
     });
   }
   ObjectNode resolve(ObjectNode out,Map<String,String> values,String raw){

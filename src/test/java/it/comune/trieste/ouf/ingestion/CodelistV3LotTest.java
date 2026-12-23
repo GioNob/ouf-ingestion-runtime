@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.nio.file.*;
 import java.util.*;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -83,5 +84,68 @@ class CodelistV3LotTest {
     }
     assertEquals(key && !optional?"BLOCKED":"COMPLETE",str(lot.outcome,"status"));
     if(optional || !key)exchange(key?"optional-key":"no-key",lot);
+  }
+
+  /** Adds one concept per label and binds the index again to the rule. */
+  static void entries(ObjectNode f,String... labels){
+    var page=f.withObject("/pages/0");
+    var concepts=page.withArray("concepts");
+    var model=concepts.get(0);
+    for(String label:labels){
+      String id=Integer.toString(100000+concepts.size());
+      var c=(ObjectNode)model.deepCopy();
+      c.put("iri","urn:synthetic:"+id).putArray("notations").add(id);
+      c.putArray("labels").addObject().put("kind","PREF").put("language","it").put("value",label);
+      concepts.add(c);
+    }
+    var manifest=f.withObject("/manifest").put("conceptCount",concepts.size());
+    manifest.withObject("/pages/0").put("conceptCount",concepts.size()).put("pageHash",h(page));
+    var projection=obj();
+    for(String k:List.of("schemeIri","edition","revisionId"))projection.set(k,manifest.get(k));
+    projection.set("concepts",concepts);
+    manifest.put("snapshotHash",h(projection)).put("indexHash",h(without(manifest,"indexHash")));
+    for(String k:List.of("snapshotHash","indexHash"))f.withObject("/published/rule").set(k,manifest.get(k));
+    f.withObject("/receipt").set("indexHash",manifest.get("indexHash"));
+  }
+
+  static String words(String stem,int n){
+    var out=new StringJoiner(" ");
+    // Distinct words of letters only, all far from each other and from the labels.
+    for(int i=0;i<n;i++)out.add(stem+(char)('a'+i%26)+(char)('a'+i/26)+stem);
+    return out.toString();
+  }
+
+  @Test void aLongCellIsOnlyItsOwnOutcome()throws Exception{
+    var f=CodelistV3Test.lotVector();
+    String title=words("zeb",40);
+    entries(f,"Rosso",title);
+    var cells=new LinkedHashMap<String,String>();
+    cells.put(words("qua",60),"NEGATIVE NONE");
+    cells.put(words("qua",70),"NEGATIVE NONE");
+    cells.put(words("qua",700),"NEGATIVE NONE");
+    cells.put("w".repeat(600),"NEGATIVE NONE");
+    cells.put(" ".repeat(5000)+"quarzo","NEGATIVE NONE");
+    cells.put(title+" "+words("qua",30),"DOUBT WEAK");
+    cells.put("il ".repeat(70)+"rosso","DOUBT WEAK");
+    cells.put(" ".repeat(5000)+"rosso","DOUBT WEAK");
+    cells.put(title,"POSITIVE EXACT");
+    cells.put("rosso","POSITIVE EXACT");
+    var records=f.putArray("records");
+    for(String cell:cells.keySet())records.addObject().put("sigla","R"+records.size()).put("tono",cell).put("codice","2024-01-01");
+    var lot=read(f);
+    int i=0;
+    for(String expected:cells.values()){
+      var row=lot.rows.get(i);
+      assertFalse(row.has("block"),"row "+i);
+      var proof=row.at("/cells/1/resolution");
+      assertEquals(expected,proof.path("class").asText()+" "+proof.path("reason").asText(),"row "+i);
+      if(expected.startsWith("DOUBT"))assertEquals(i==5?"urn:synthetic:100003":"urn:synthetic:100002",
+          proof.at("/alternatives/0").asText(),"row "+i);
+      assertEquals(2,row.required("contributions").size());
+      i++;
+    }
+    assertEquals("COMPLETE",str(lot.outcome,"status"));
+    assertEquals(3,lot.outcome.at("/pendingSummary/occurrences").intValue());
+    exchange("long-cells",lot);
   }
 }
