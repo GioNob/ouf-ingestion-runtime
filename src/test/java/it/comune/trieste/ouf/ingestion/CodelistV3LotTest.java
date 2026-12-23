@@ -149,6 +149,19 @@ class CodelistV3LotTest {
     exchange("long-cells",lot);
   }
 
+  /** Written by Semantic: cells beyond the search limits beside ordinary ones, with every expected value. */
+  @Test void longCellsHaveTheSameOutcomeAsInTheOtherModules()throws Exception{
+    try(var file=getClass().getResourceAsStream("/codelist-v3-long-cells.json")){
+      var sample=parse(file.readAllBytes());
+      var reader=reader(sample);
+      for(var c:sample.get("cases")){
+        var value=reader.resolve(c.get("input"));
+        assertEquals(new String(canonical(c.get("expected"))),new String(canonical(value)));
+      }
+      assertEquals(13,sample.get("cases").size());
+    }
+  }
+
   static CodelistV2 reader(JsonNode f){
     var pages=f.required("pages");
     return new CodelistV2(f.get("published"),f.get("receipt"),f.get("evidence"),
@@ -190,6 +203,22 @@ class CodelistV3LotTest {
     long positive=f.at("/receipt/rows/positive").longValue(),negative=f.at("/receipt/rows/negative").longValue();
     assertTrue(positive>50 && negative>50);
     var reader=reader(f);
-    assertTrue(reader.engine.builds<=60,"builds "+reader.engine.builds);
+    assertTrue(reader.engine.index.builds()<=60,"builds "+reader.engine.index.builds());
+  }
+
+  /** Rows come in the order of the source: the same few intervals return again and again. */
+  @Test void rowsWithScatteredDatesShareTheirInterval()throws Exception{
+    var f=dated(40,60,300);
+    var reader=reader(f);
+    int before=reader.engine.index.builds(),row=0;
+    var days=List.of("2001-01-02","2001-05-02","2001-01-12","2001-06-02","2001-03-02","2001-07-02");
+    for(var o:f.at("/evidence/observations")){
+      var input=o.required("input").deepCopy();
+      ((ObjectNode)input.get(0)).put("original","riga "+row);
+      ((ObjectNode)input.get(1)).put("original",days.get(row++%days.size()));
+      reader.resolve(input);
+    }
+    assertEquals(300,row);
+    assertTrue(reader.engine.index.builds()-before<=6,"builds "+(reader.engine.index.builds()-before));
   }
 }

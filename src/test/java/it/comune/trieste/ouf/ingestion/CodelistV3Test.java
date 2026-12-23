@@ -75,7 +75,7 @@ class CodelistV3Test {
     var vector=read("index.json").setAll(read("vectors/04-label.json"));
     var resolver=CodelistV2Test.verify(vector);
     var engine=org.springframework.test.util.ReflectionTestUtils.getField(resolver,"engine");
-    var index=org.mockito.Mockito.spy((ouf.codelist.v3.RowIndex)
+    var index=org.mockito.Mockito.spy((ouf.codelist.bounds.CellIndex)
         org.springframework.test.util.ReflectionTestUtils.getField(engine,"index"));
     org.springframework.test.util.ReflectionTestUtils.setField(engine,"index",index);
     for(int i=0;i<100000;i++){
