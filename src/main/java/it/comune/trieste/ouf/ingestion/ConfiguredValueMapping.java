@@ -64,7 +64,7 @@ final class ConfiguredValueMapping {
       if(partial && fields.stream().noneMatch(k->source.containsKey(sourceName(k))))return;
       String primary=sourceName(fields.getFirst());
       if(partial && !source.containsKey(primary))throw new LotRuntime.Transient(null);
-      if(source.get(primary)==null || "".equals(source.get(primary))){
+      if(!resolver.third() && (source.get(primary)==null || "".equals(source.get(primary)))){
         if(partial)mapped.put(property,null);
         return;
       }

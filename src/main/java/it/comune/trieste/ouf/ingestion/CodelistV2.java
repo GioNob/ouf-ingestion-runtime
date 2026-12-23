@@ -175,9 +175,13 @@ final class CodelistV2 {
     var seen=new HashSet<Map<String,String>>();
     for(var obs:evidence.get("observations")){
       var input=obs.get("input");
-      var tuple=tuple(input);
-      require(seen.add(tuple));
-      var result=resolve(input,tuple);
+      var full=tuple(input);
+      // In v3 an omitted dependency and an explicit null identify the same observation.
+      if(engine!=null)full.values().removeIf(Objects::isNull);
+      require(seen.add(full));
+      var projected=arr();
+      for(var pair:input)if(inputFields.contains(str(pair,"field")))projected.add(pair);
+      var result=resolve(projected);
       if(engine!=null){
         rows3.add(result,obs.get("frequency").longValue());
         distinct3.add(result,1);
@@ -197,6 +201,7 @@ final class CodelistV2 {
   }
 
   boolean uses(CodelistV2Index candidate){return index==candidate;}
+  boolean third(){return engine!=null;}
   List<String> inputs(){return List.copyOf(inputFields);}
   JsonNode resolve(Function<String,JsonNode> get){
     var input=arr();
@@ -210,17 +215,19 @@ final class CodelistV2 {
     var values=new HashMap<String,String>();
     for(var pair:input){
       String field=str(pair,"field");
-      require(inputFields.contains(field) && !values.containsKey(field));
+      require(!values.containsKey(field));
       String value=pair.get("original").textValue();
       require(value==null || value.codePoints().noneMatch(cp->cp>=0xd800 && cp<=0xdfff));
       values.put(field,value);
     }
-    if(engine!=null)for(var field:inputFields)values.putIfAbsent(field,null);
     return values;
   }
   JsonNode resolve(JsonNode input){
     schema("input",input,index.third);
-    return resolve(input,tuple(input));
+    var values=tuple(input);
+    require(inputFields.containsAll(values.keySet()));
+    if(engine!=null)for(var field:inputFields)values.putIfAbsent(field,null);
+    return resolve(input,values);
   }
   private static ObjectNode failed(ObjectNode result,String reason,String field){
     if(field!=null)result.put("failedField",field);

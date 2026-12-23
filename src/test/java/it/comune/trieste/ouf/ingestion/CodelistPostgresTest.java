@@ -292,6 +292,19 @@ class CodelistPostgresTest {
     mapping.putArray("include").addObject().set("codelist",f.get("published"));
     return mapping;
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void storedFullEvidenceAndMissingApiProof(boolean third)throws Exception{
+    var f=CodelistV2RuntimeTest.apiFixture(third);
+    CodelistV2RuntimeTest.addDescriptions(f);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    when(gateway.post(anyString(),any())).thenAnswer(call->v2Reply(f,call.getArgument(1)));
+    new CodelistSemanticClient(db,tx,gateway,tenant,536870912).stageV2(mapping);
+    CodelistV2RuntimeTest.checkMissing(f,new CodelistIndexCache(db,true));
+  }
+
   private static String receiptKey(JsonNode f){
     var context=f.at("/evidence/context");
     var request=obj().put("kind","receipt").put("digest",h(f.get("receipt")));

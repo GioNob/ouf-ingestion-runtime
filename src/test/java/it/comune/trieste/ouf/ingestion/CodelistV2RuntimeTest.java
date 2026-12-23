@@ -9,6 +9,82 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class CodelistV2RuntimeTest {
+  static ObjectNode apiFixture(boolean third)throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    f.withObject("/published/rule/target").put("node","record");
+    if(third)CodelistV3Test.upgrade(f);
+    CodelistV2ScaleTest.seal(f);
+    return f;
+  }
+
+  static void addDescriptions(ObjectNode f){
+    var observations=f.withArray("/evidence/observations");
+    var first=(ObjectNode)observations.get(0);
+    first.withArray("input").addObject().put("field","description").put("original","one");
+    var second=first.deepCopy().put("frequency",2);
+    second.withObject("/input/1").put("original","two");
+    observations.add(second);
+    String count=CodelistV2.third(f.get("published"))?"positive":"matched";
+    f.withObject("/receipt/distinct").put("total",2).put(count,2);
+    f.withObject("/receipt/rows").put("total",3).put(count,3);
+    CodelistV2ScaleTest.seal(f);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void receiptCountsWholeInputsButLiveCellsOnlyAcceptRuleFields(boolean third)throws Exception{
+    var f=apiFixture(third);
+    addDescriptions(f);
+    var resolver=CodelistV2Test.verify(f);
+    var input=f.at("/evidence/observations/0/input");
+    assertThrows(IllegalArgumentException.class,()->resolver.resolve(input));
+    assertTrue(resolver.resolve(arr().add(input.get(0))).has("iri"));
+    var second=f.withObject("/evidence/observations/1");
+    second.put("frequency",3);
+    CodelistV2ScaleTest.seal(f);
+    assertThrows(IllegalArgumentException.class,()->CodelistV2Test.verify(f));
+    second.put("frequency",2).putArray("input").add(input.get(1)).add(input.get(0));
+    CodelistV2ScaleTest.seal(f);
+    assertThrows(IllegalArgumentException.class,()->CodelistV2Test.verify(f));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void apiMissingProofFollowsProfile(boolean third)throws Exception{
+    var f=apiFixture(third);
+    checkMissing(f,new CodelistIndexCache(new CodelistV2ScaleTest.Artifacts(f),true));
+  }
+
+  static void checkMissing(ObjectNode f,CodelistIndexCache cache){
+    boolean third=CodelistV2.third(f.get("published"));
+    cache.v2=!third;
+    cache.v3=third;
+    cache.tenant=str(f.get("receipt"),"tenant");
+    var rule=f.at("/published/rule");
+    String field=str(rule,"field"),property=str(rule.get("target"),"propertyIri");
+    var leaf=Map.of("sourceField",field,"targetPropertyIri",property,"transform","VALUE_MAP_V2",
+        "valueMapRef",str(rule,"valueMapRef"),"codelist",f.get("published"),"descriptor",pin(rule));
+    var config=Map.<String,Object>of("propertyMappings",List.of(leaf),"expectedFieldNames",List.of(field),
+        "publishedBundle",Map.of("extensions",List.of(third?CodelistV3.PROFILE:CodelistV2.PROFILE)));
+    var mapping=new ConfiguredValueMapping(config,ValuePins.EMPTY,List.of(),cache,str(f.get("receipt"),"sourceId"));
+    assertTrue(mapping.resolve(Map.of(),null,new HashMap<>(),true).isEmpty());
+    for(boolean partial:List.of(false,true))for(String original:Arrays.asList(null,"")){
+      var raw=Collections.singletonMap(field,original);
+      var mapped=mapping.apply(raw,1);
+      var proofs=mapping.resolve(raw,null,mapped,partial);
+      assertEquals(partial && !third,mapped.containsKey(property));
+      assertTrue(mapped.get(property)==null);
+      assertEquals(third?1:0,proofs.size());
+      if(third){
+        var proof=(JsonNode)proofs.get(property);
+        CodelistV2.schema("value",proof);
+        assertEquals("FIELD_MISSING",str(proof,"reason"));
+        assertFalse(proof.has("iri"));
+        assertTrue(proof.at("/originals/0/original").equals(JSON.valueToTree(original)));
+      }
+    }
+  }
+
   static ObjectNode pin(JsonNode rule){
     String vocabulary=str(rule.required("target"),"schemeIri")+"@"+str(rule,"publicationSetId");
     var pin=obj().put("targetVocabulary",vocabulary).put("valueMapRef",str(rule,"valueMapRef"));
