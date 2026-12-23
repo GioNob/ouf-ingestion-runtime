@@ -522,7 +522,9 @@ final class LotRuntime {
         }
         JsonNode ack;
         try{
-          var prior=s.path("journalVersion").asInt()==2 && (item.path("attempts").asLong()>1 || item.has("cumulative"))
+          // Only API handoffs have a receipt to read. A CSV row is redelivered with the same key and UDP deduplicates it.
+          var prior=s.required("vertical").booleanValue() && s.path("journalVersion").asInt()==2
+              && (item.path("attempts").asLong()>1 || item.has("cumulative"))
               ?priorReceipt(lot,message):null;
           if(prior==null){
             if(s.path("journalVersion").asInt()==2)owner.authorize(lot,WRITE);

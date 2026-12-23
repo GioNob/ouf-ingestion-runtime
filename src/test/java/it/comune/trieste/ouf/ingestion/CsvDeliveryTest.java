@@ -83,6 +83,8 @@ class CsvDeliveryTest {
       if(waiting || seen.size()<count)throw new LotRuntime.Announced(after);
       return obj().put("duplicate",duplicate).put("durable",true).put("receiptRef","ack:"+key);
     });
+    // The Gateway publishes this read for API handoffs only: a CSV identifier has no route.
+    when(owner.conclusions(any(),anyString())).thenThrow(new LotRuntime.Transient(null));
     runtime=new LotRuntime(journal,owner,clock,true,false);
   }
 
@@ -110,6 +112,14 @@ class CsvDeliveryTest {
     assertEquals(1999,sends.size());
     assertTrue(millis<=3_200_000);
     for(int i=0;i<count;i++)assertEquals(i==count-1?1:2,item(i).path("attempts").asInt());
+  }
+
+  @Test void controlledVocabularyRowsAreRedeliveredWithoutReadingAReceipt(){
+    stage(24);
+    state.put("journalVersion",2);
+    lose=7;
+    finish();
+    assertTrue(sends.size()>=47);
   }
 
   @Test void lostAnnouncementIsRepeatedWithTheSameKeyAndDocument(){
