@@ -86,11 +86,14 @@ class CodelistV3Test {
     org.mockito.Mockito.verify(index,org.mockito.Mockito.times(3)).resolve(org.mockito.Mockito.any(),org.mockito.Mockito.any());
   }
 
-  @Test void lotAndProtectedProofs()throws Exception{
-    ObjectNode f;
-    try(var in=getClass().getResourceAsStream("/codelist-v2-lot/depends-on.json")){
-      f=upgrade((ObjectNode)parse(in.readAllBytes()));
+  static ObjectNode lotVector()throws Exception{
+    try(var in=CodelistV3Test.class.getResourceAsStream("/codelist-v2-lot/depends-on.json")){
+      return upgrade((ObjectNode)parse(in.readAllBytes()));
     }
+  }
+  // Bind the bundle and its archived model again after any change to the rule or to the plan.
+  static ObjectNode seal(ObjectNode f){
+    CodelistV2ScaleTest.seal(f);
     var bundle=f.withObject("/bundle");
     var model=f.withObject("/model");
     var pub=f.withObject("/published");
@@ -108,10 +111,17 @@ class CodelistV3Test {
     bundle.withObject("/model").set("approval",model.at("/result/approval"));
     bundle.withObject("/model").set("binding",binding);
     bundle.put("bundleHash",h(without(bundle,"bundleHash")));
+    f.withObject("/lot").set("bundleHash",bundle.get("bundleHash"));
+    return bundle;
+  }
+
+  @Test void lotAndProtectedProofs()throws Exception{
+    var f=lotVector();
+    var bundle=seal(f);
     var lot=f.withObject("/lot");
-    lot.set("bundleHash",bundle.get("bundleHash"));
+    var rule=f.at("/published/rule");
     var cache=new CodelistIndexCache(new CodelistV2ScaleTest.Artifacts(f),true);
-    var archive=LotVectors.archive(model,bundle);
+    var archive=LotVectors.archive(f.get("model"),bundle);
     assertThrows(CodelistExchange.Refusal.class,()->new MappingPlan(bundle,archive,null,false,cache));
     cache.v3=true;
     var plan=new MappingPlan(bundle,archive,null,false,cache);

@@ -198,6 +198,7 @@ final class LotCells {
     for(var f:fields)for(var cell:cells){
       if(f.equals(cell.path("field")) && cell.path("index").equals(JSON.valueToTree(index)) && (cell.has("value") || cell.has("resolution"))){
         var v=cell.path(cell.has("resolution")?"original":"value");
+        if(missing(v))continue;
         values.add(v.isTextual()?TextNode.valueOf(CellWhitespace.trim(v.asText())):v);
       }
     }
@@ -266,7 +267,8 @@ final class LotCells {
         require(!numbers.contains(plan.csv?"/"+escape(k):path(k,index)));
         return get(k,index);
       });
-      if(raw.isTextual())cell.set("comparison",raw);
+      // In v3 the proof of a missing cell keeps its original, which is still no content for the node.
+      if(raw.isTextual() && !(third && missing))cell.set("comparison",raw);
       cell.set("resolution",proof);
       if(proof.has("iri"))cell.set("value",proof.get("iri"));
       else if(third){
