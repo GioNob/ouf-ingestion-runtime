@@ -30,7 +30,7 @@ final class LotVectors {
     return new MappingPlan.Archive(MappingPlan.PROFILE,model,
         fixture("catalogo"),b.required("scope"),str(b,"bundleHash"),b.at("/model/approval/receiptRef").asText(),
         str(b,"generation"),str(b,"onboardingVersionId"),b.path("configRevision").longValue(),str(b,"configurationHash"),
-        str(b.path("source"),"sourceSchemaRef"),str(b,"authorityPolicyRef"),str(b,"changeRepresentationProfile"));
+        str(b.path("source"),"sourceSchemaRef"),str(b,"authorityPolicyRef"),str(b,"changeRepresentationProfile"),false);
   }
   static MappingPlan plan(String name){
     var b=fixture("esempi/bundle-"+name);

@@ -155,6 +155,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           if(state.has("csvGrantHash")){
             if(!installation.csvEnabled())continue;
             if(!installation.csvLocalKeyEnabled && CsvLocalKey.present(state.at("/bundle/include")))continue;
+            if(!installation.linksChoice && state.path("bundle").has("openLinksV1"))continue;
             // A committed UPDATE disappears from nextCsv even if its response was lost.
             if(!state.has("revoked") && !state.path("finished").asBoolean()
                 && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));

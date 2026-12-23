@@ -66,14 +66,21 @@ class CsvWorkersPostgresTest {
     return c;
   }
 
-  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3"})
+  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3","links","links-revoked"})
   void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
+    boolean links=access.startsWith("links");
+    boolean revoke=access.equals("links-revoked");
     var vector=access.equals("historical")?null:CsvLocalKeyTest.vector(access.startsWith("V")?access:"V3");
     // The cases share one database, so each one publishes a distinct bundle.
     var revision=vector==null?null:vector.required(access.equals("mixed")?"revision1":"revision2");
     var bytes=vector==null?csvBytes():str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    var c=vector==null?candidate(bytes):access.equals("open")?CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN):
+    var c=links?CsvColumnAccessTest.linked(true,true,true):
+        vector==null?candidate(bytes):access.equals("open")?CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN):
         CsvLocalKeyTest.candidate(revision);
+    if(revoke){
+      c.withObject("/publication").put("bundleId",UUID.randomUUID().toString());
+      CsvColumnAccessTest.seal(c);
+    }
     if(access.equals("swapped")){
       c.withObject("/publication/dataAccessPolicies/0").put("label","OPEN");
       c.withObject("/publication/dataAccessPolicies/1").put("label","RESTRICTED");
@@ -169,7 +176,7 @@ class CsvWorkersPostgresTest {
         if(HANDOFF.equals(route)){
           var labels=arr();
           labels.addObject().put("labelId","OPEN");
-          if(vector==null || access.equals("open"))assertEquals(labels,doc.at("/payload/dataAccessLabels"));
+          if(vector==null || access.equals("open") || links)assertEquals(labels,doc.at("/payload/dataAccessLabels"));
           else{
             int i=doc.at("/payload/lotOccurrence/ordinal").intValue();
             assertEquals(vector.at("/expected/payload/"+i),doc.at("/payload/canonicalPayload"));
@@ -210,6 +217,7 @@ class CsvWorkersPostgresTest {
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
         installation.configureCsv(partition,csvDirectory(dir),"https://exchange.invalid");
         installation.csvLocalKeyEnabled=access.startsWith("V");
+        installation.linksChoice=links;
         long seconds=step<=2?120L*step:240L+90L*(step-2);
         worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC));
       }
@@ -263,6 +271,14 @@ class CsvWorkersPostgresTest {
     new Replica(1).worker.poll();
     assertEquals(paused,journal.control(key,ObjectNode::deepCopy));
     assertTrue(journal.read(LotJournal.partition(owners.saved.required("lot"))).at("/jobs/verify").isEmpty());
+    if(revoke){
+      var lot=owners.saved.required("lot");
+      second.worker.revoke(lot);
+      for(int i=2;i<=5;i++)new Replica(i).worker.poll();
+      assertTrue(journal.read(LotJournal.partition(lot)).path("revoked").asBoolean());
+      assertTrue(raw.isEmpty() && sent.isEmpty());
+      return;
+    }
     for(int i=2;i<=32;i++)new Replica(i).worker.poll();
     assertTrue(journal.control(key,s->s.has("done") && s.path("attempts").asInt()==3).booleanValue());
     var state=first.installation.journal.read(LotJournal.partition(owners.saved.required("lot")));
@@ -270,6 +286,7 @@ class CsvWorkersPostgresTest {
     assertEquals("ACTIVE",phase);
     assertTrue(state.path("finished").asBoolean());
     int count=vector==null?2:vector.required("rawRows").size();
+    if(links)count*=2; // Each row contributes the root and one linked object.
     assertEquals(2,owners.requests);assertEquals(count,raw.size());assertEquals(count+2,sent.size());
     assertEquals(2,state.at("/jobs/item-0/attempts").asInt());
     assertEquals(2,state.at("/jobs/udp/attempts").asInt());

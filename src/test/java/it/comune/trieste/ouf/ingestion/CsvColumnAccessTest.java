@@ -307,19 +307,102 @@ class CsvColumnAccessTest {
     refused(c);
   }
 
-  @Test void relationshipCannotBePublic(){
-    var c=sample("sigla","titolo");
+  static ObjectNode linked(boolean key,boolean columns,boolean choice){
+    var c=nativeCsv(Access.OPEN);
     var example=LotVectors.fixture("esempi/bundle-attesa");
     var mapping=c.withObject("/mapping");
     mapping.set("nodes",example.required("nodes"));
-    mapping.set("projections",example.required("projections"));
+    for(var projection:example.required("projections"))
+      if("ente".equals(str(projection,"node")))mapping.withArray("projections").add(projection);
     c.withObject("/evidence/model/plan").set("nodes",example.required("nodes"));
     c.withObject("/evidence/model/plan/leaves/1/target").put("node","ente");
-    bind(c);
-    var rel=c.withArray("/publication/dataAccessPolicies").addObject().put("scope","RELATIONSHIP")
-        .put("target","urn:fixture:prisma:gestitoDa").put("label","OPEN");
-    refused(c);
-    rel.put("label","RESTRICTED");
-    check(c);
+    for(int i=0;i<2;i++){
+      boolean open=i==0?key:columns;
+      classify(c.withObject("/evidence/model/plan/leaves/"+i),open);
+      c.withObject("/publication/dataAccessPolicies/"+i).put("label",open?"OPEN":"RESTRICTED");
+      c.withObject("/publication"+PROPS+"/"+i).put("accessLabel",open?"OPEN":"RESTRICTED");
+    }
+    if(choice){
+      mapping.put("openLinksV1",true);
+      c.withObject("/evidence/thsApproval").put("openLinksV1",true);
+    }
+    c.withArray("/publication/dataAccessPolicies").addObject().put("scope","RELATIONSHIP")
+        .put("target","urn:fixture:prisma:gestitoDa").put("label",key&&columns&&choice?"OPEN":"RESTRICTED");
+    bindV3(c);
+    return c;
+  }
+
+  private static MappingPlan verified(ObjectNode c){
+    var archive=MappingAuthority.candidateArchive(c,MappingExchange.grant(c,"2030-01-01T00:00:00Z"));
+    var p=new MappingPlan(c.required("mapping"),archive,null,true,null,true);
+    MappingInstallation.checkNative(c.required("publication"),p);
+    return p;
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={0,1,2,3,4,5,6,7})
+  void relationshipMatrix(int mask){
+    var c=linked((mask&4)!=0,(mask&2)!=0,(mask&1)!=0);
+    var p=verified(c);
+    var labels=p.access.labels();
+    assertEquals(mask!=7,labels.findValuesAsText("labelId").contains("RESTRICTED"));
+    p.access.handoff(p,labels);
+    assertThrows(IllegalArgumentException.class,()->p.access.handoff(p,arr()));
+    c.withObject("/publication/dataAccessPolicies/2").put("label",mask==7?"RESTRICTED":"OPEN");
+    seal(c);
+    assertThrows(IllegalArgumentException.class,()->verified(c));
+    c.withArray("/publication/dataAccessPolicies").remove(2);
+    seal(c);
+    assertThrows(IllegalArgumentException.class,()->verified(c));
+  }
+
+  @Test void linksRequireMatchingTrueAndCurrentApproval(){
+    var valid=linked(true,true,true);
+    verified(valid);
+    var archive=MappingAuthority.candidateArchive(valid,MappingExchange.grant(valid,"2030-01-01T00:00:00Z"));
+    assertThrows(IllegalArgumentException.class,()->new MappingPlan(valid.required("mapping"),archive));
+    for(String path:List.of("/mapping","/evidence/thsApproval")){
+      for(var value:List.of(obj(),obj().putNull("openLinksV1"),obj().put("openLinksV1",false),
+          obj().put("openLinksV1","true"))){
+        var c=valid.deepCopy();
+        c.withObject(path).remove("openLinksV1");
+        c.withObject(path).setAll(value);
+        seal(c);
+        assertThrows(IllegalArgumentException.class,()->verified(c));
+      }
+    }
+    for(String field:List.of("decisionId","configurationHash","configRevision","onboardingVersionId")){
+      var c=valid.deepCopy();
+      var decision=c.withObject("/evidence/nativeDecision");
+      if(field.equals("configRevision"))decision.put(field,decision.get(field).intValue()+1);
+      else decision.put(field,field.equals("configurationHash")?h(arr()):UUID.randomUUID().toString());
+      assertThrows(IllegalArgumentException.class,()->verified(c));
+    }
+    var proof=MappingExchange.grant(valid,"2030-01-01T00:00:00Z");
+    valid.withObject("/evidence/thsApproval").remove("openLinksV1");
+    assertThrows(IllegalArgumentException.class,()->MappingAuthority.candidateArchive(valid,proof));
+  }
+
+  @Test void publicLinkHandoffsKeepOriginalBytesSeparate(){
+    var p=verified(linked(true,true,true));
+    var lot=CsvVectors.lot(p);
+    var raw=CsvLocalKeyTest.vector("V3").at("/rawRows/0");
+    var row=new LotCells(p,Map.of()).read(canonical(raw)).put("ordinal",0);
+    var pos=MappingExchange.position(p,lot);
+    pos.set("labels",p.access.labels());
+    row.set("position",pos);
+    assertEquals(2,row.required("contributions").size());
+    for(var part:row.required("contributions")){
+      var metadata=LotSource.metadata(lot,row,part,(type,id,data,key)->{
+        assertArrayEquals(canonical(raw),data);
+        assertTrue(key.startsWith("raw:"));
+        return obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(data)).put("contentHash",digest(data))
+            .put("state","VERIFIED").put("durable",true).put("typeCode",type);
+      });
+      var payload=LotHandoff.build(p,lot,row,part,metadata).message().required("payload");
+      assertEquals(arr().add(obj().put("labelId","OPEN")),payload.required("dataAccessLabels"));
+      assertEquals(1,payload.required("canonicalPayload").size());
+      assertFalse(payload.has("original"));
+    }
   }
 }

@@ -124,6 +124,8 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    if(failure instanceof MappingAccess.InvalidChoice)
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",failure.getMessage()));
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
       var response=ResponseEntity.status(LotFailure.response(failure,422)).cacheControl(CacheControl.noStore());
       if(failure instanceof LotRuntime.Transient busy)

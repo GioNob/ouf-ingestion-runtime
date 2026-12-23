@@ -18,7 +18,19 @@ final class CodelistExchange {
   }
   private static final JsonNode SCHEMA=load("exchange.schema.json");
   static final JsonNode ROUTES=load("routes.json").required("routes");
-  static void validate(String definition,JsonNode value){CONTRACTS.exchange(SCHEMA,definition,value);}
+  static void validate(String definition,JsonNode value){
+    if("check".equals(definition) && value.path("mapping").has("openLinksV1")){
+      // Check the extension as a pair. Size, identity and attestations use the original bytes.
+      require("CSV".equals(value.at("/mapping/source/mode").textValue())
+          && value.at("/mapping/openLinksV1").booleanValue()
+          && value.at("/evidence/thsApproval/openLinksV1").booleanValue());
+      ObjectNode base=value.deepCopy();
+      base.withObject("/mapping").remove("openLinksV1");
+      base.withObject("/evidence/thsApproval").remove("openLinksV1");
+      value=base;
+    }
+    CONTRACTS.exchange(SCHEMA,definition,value);
+  }
   static final class Refusal extends RuntimeException {
     final int status;
     Refusal(int status){this(status,"ING_CODELIST_REFUSED");}
