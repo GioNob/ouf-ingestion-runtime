@@ -20,7 +20,9 @@ final class MappingPlan {
   final Map<String,CodelistResolver> resolvers=new HashMap<>();
   private final Map<String,JsonNode> indexed=new HashMap<>();
   private final CodelistIndexCache cache;
-  final boolean controlled;
+  final boolean controlled,v2;
+  final Map<String,CodelistV2> v2Resolvers=new HashMap<>();
+  private final JsonNode model;
   final Set<String> required=new HashSet<>();
   final boolean csv;
   final boolean localKey;
@@ -39,11 +41,19 @@ final class MappingPlan {
   MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled,CodelistIndexCache cache){
     this.cache=cache;
     this.execution=execution;
+    model=a.model;
     controlled=CodelistIndexCache.present(document.path("include"));
+    v2=CodelistV2Exchange.present(document.path("include"));
     if(controlled){
       require(cache!=null);
-      CONTRACTS.validate(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json",document);
-      CONTRACTS.validate(CodelistResolver.BASE+"row-model.v2.codelist-v1.schema.json",a.model);
+      if(v2){
+        CodelistV2Exchange.supported(cache.enabled && cache.v2);
+        CodelistV2Exchange.validate("bundle",document);
+        CodelistV2Exchange.validate("model",model);
+      }else{
+        CONTRACTS.validate(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json",document);
+        CONTRACTS.validate(CodelistResolver.BASE+"row-model.v2.codelist-v1.schema.json",a.model);
+      }
       require(localKeyEnabled || !CsvLocalKey.present(document.path("include")));
     }
     bundle=document.deepCopy();
@@ -118,7 +128,7 @@ final class MappingPlan {
             && model.required("evidence").valueStream().anyMatch(e->
                 has(leaf.path("evidenceRefs"),e.required("id")) && (e.required("ref").equals(modelRule.required("evidenceRef"))
                     || e.required("ref").equals(source.at("/unitProfileRef/unitRef")))));
-        cache.verifyReceipt(a.scope,modelRule,model,bundle);
+        if(!v2)cache.verifyReceipt(a.scope,modelRule,model,bundle);
         leaf.set("codelist",published);
       }
       include.add(leaf);
@@ -254,6 +264,23 @@ final class MappingPlan {
     String ref=str(l,"valueMapRef");
     if(indexed.containsKey(ref)){
       var rule=c.required("rule");
+      if(v2){
+        var target=l.required("target");
+        same(rule.required("target"),target,"propertyIri","node");
+        same(rule,l,"field","valueMapRef");
+        var node=nodes.get(str(target,"node"));
+        require(text && "FORWARD".equals(str(target,"direction"))
+            && (csv || context(f).equals(node==null?"":node.path("portion").asText()))
+            && rule.required("dependsOn").size()==deps.size());
+        for(var dep:rule.get("dependsOn")){
+          String k=dep.textValue();
+          require(deps.contains(k) && (csv || context(k).equals(context(f)))
+              && "string".equals(str(columns.get(k),"type")) && !CsvLocalKey.technical(fields.get(k)));
+        }
+        var scope=bundle.required("scope");
+        v2Resolvers.put(f,cache.compileV2(str(scope,"tenant"),str(scope,"sourceId"),c,indexed.get(ref),model,bundle));
+        return;
+      }
       same(rule,l.required("target"),"propertyIri","node");
       same(rule,l,"field","valueMapRef");
       require(Set.of("string","integer","boolean").contains(str(col,"type")));

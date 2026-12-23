@@ -1,5 +1,19 @@
 # Vocabolari controllati in Ingestion
 
+## Estensione opzionale v2
+
+Applicare anche V38 prima di abilitare `ouf.ingestion.codelist-v2-enabled` (default `false`). Il controllo principale v1 e le autorizzazioni della pubblicazione restano necessari. Per la lettura via Gateway serve anche `codelist-semantic-enabled`. Senza questa opzione gli artefatti devono essere già disponibili. Un lettore senza v2 risponde a CHECK con `CODELIST_VERSION_UNSUPPORTED`. Ogni pratica sceglie una sola versione.
+
+Il profilo locale riusa le rotte e i limiti di trasporto descritti sotto. CHECK mantiene `approval` nel bundle ed `evidenceRef` nel modello, esterni al descrittore `published` del [contratto v2](../contracts/ouf.codelist.v2/). Le richieste di lettura selezionano v2 in `extensions`. Le risposte di indice sono il manifesto e la pagina completi, quelle degli artefatti mantengono l’involucro con tipo, impronta e contenuto. Qualificare questa composizione con i produttori prima di attivarla. FIRST_LOT e RECHECK restano v1.
+
+La cache in memoria condivide l’indice tra regole della stessa fonte e dello stesso tenant. Il peso di ammissione è la somma dei byte JSON canonici di manifesto e pagine. Il limite `codelist-cache-bytes` si applica separatamente alla cache residente e allo staging persistente. Per dimensionare la JVM considerare anche strutture Java, indici in uso, costruzione e prove. Nello staging il manifesto è conservato senza il campo della propria impronta. Ogni pagina è conservata intera.
+
+V38 consente di riprendere una lettura sospesa dopo un riavvio. Il worker ricontrolla il mandato e la generazione prima e dopo la chiamata. Il contatore e la scadenza in `codelist_read` sopravvivono ai tentativi del chiamante. Dopo 128 tentativi o 24 ore `incident_open` resta attivo fino alla ripresa, con intervallo di 900 secondi salvo Retry-After maggiore. L’attestazione rimane riservata a CHECK autenticato.
+
+Le prove `codeResolutions` e gli originali sono riservati. UDP riceve l’esito intero anche se la proprietà è assente dal contenuto canonico. Un eventuale riferimento stabile richiede la decisione governata e l’abilitazione esplicita della regola esatta in `ouf.ingestion.codelist-v2-identity-rule-hashes`, vuota per default. L’oggetto della relazione resta il periodo.
+
+## Profilo v1
+
 Il trasporto è [ouf.codelist-exchange.v1](../contracts/ouf.codelist-exchange.v1/CONTRATTO.md). La copia da Onboarding comprende manifesto, schemi, rotte, vettori e verificatore. Il manifesto di [ouf.codelist.v1](../contracts/ouf.codelist.v1/manifest.json) coincide con profileManifest. I riferimenti nativi di pubblicazione seguono lo schema di trasporto anche in RECHECK e READ.
 
 ## Attivazione e identità

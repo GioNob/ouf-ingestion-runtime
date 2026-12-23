@@ -257,7 +257,9 @@ final class CsvLocalKey {
         && occurrence.required("node").equals(leaf.at("/target/node")))properties.add(str(leaf.required("target"),"propertyIri"));
     var curated=payload.required("canonicalPayload");
     material(curated.isObject() && curated.properties().stream().allMatch(e->properties.contains(e.getKey())));
+    var content=payload.has("codeResolutions") && CodelistV2Exchange.present(bundle.path("include"))
+        ?CodelistValue.content(curated,payload.get("codeResolutions")):curated;
     if(!labels.equals(payload.path("dataAccessLabels")) || !h(payload).equals(item.path("payloadHash").textValue())
-        || !h(curated).equals(payload.path("contentHash").textValue()))throw new Refusal("UDP_LOT_INVALID");
+        || !h(content).equals(payload.path("contentHash").textValue()))throw new Refusal("UDP_LOT_INVALID");
   }
 }

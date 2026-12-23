@@ -24,12 +24,123 @@ final class CodelistSemanticClient {
       @Value("${ouf.ingestion.codelist-cache-bytes:536870912}") long limit){
     this.db=db;this.tx=tx;this.gateway=gateway;this.tenant=tenant;this.limit=limit;
   }
+  // The authenticated CHECK pins the scope before any read is reserved.
+  void stageV2(JsonNode mapping){
+    var scope=mapping.required("scope");
+    String source=str(scope,"sourceId"),generation=str(mapping,"generation");
+    require(tenant.equals(str(scope,"tenant")));
+    var staged=new HashSet<String>();
+    for(var leaf:mapping.required("include")){
+      var pub=leaf.path("codelist");
+      if(!pub.has("rule"))continue;
+      var rule=CodelistV2.publication(without(pub,"approval"));
+      same(mapping,rule,"generation");
+      var receipt=artifactV2(mapping,source,generation,"receipt",str(pub.get("verification"),"receiptHash"));
+      same(pub,receipt,"ruleHash");
+      same(rule,receipt,"indexHash","field");
+      var evidence=artifactV2(mapping,source,generation,"evidence",str(receipt,"evidenceHash"));
+      evidence.get("context").fieldNames().forEachRemaining(k->same(receipt,evidence.get("context"),k));
+      String hash=str(rule,"indexHash");
+      if(!staged.add(hash))continue;
+      var request=obj().put("indexRef",str(rule,"indexRef")).put("indexHash",hash);
+      request.putArray("extensions").add(CodelistV2.PROFILE);
+      var stored=cachedV2(source,hash).orElseGet(()->readV2(mapping,"MANIFEST_I",request.put("ordinal",-1).deepCopy(),hash,null));
+      var manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
+      CodelistV2Index.checkManifest(manifest);
+      same(rule,manifest,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
+      same(rule.get("target"),manifest,"schemeIri");
+      for(var ref:manifest.get("pages")){
+        int n=ref.get("number").intValue();
+        String digest=str(ref,"pageHash");
+        if(cachedV2(source,digest).isEmpty())readV2(mapping,"PAGE_I",request.put("ordinal",n).deepCopy(),digest,manifest);
+      }
+    }
+  }
+
+  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String kind,String digest){
+    var request=obj().put("tenant",tenant).put("sourceId",source).put("generation",generation)
+        .put("kind",kind).put("digest",digest);
+    request.putArray("extensions").add(CodelistV2.PROFILE);
+    var value=cachedV2(source,digest).orElseGet(()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
+    CodelistV2.schema(kind,value);
+    same(request,"receipt".equals(kind)?value:value.get("context"),"tenant","sourceId","generation");
+    return value;
+  }
+
+  static JsonNode verifiedV2(String name,JsonNode request,JsonNode reply,String digest,JsonNode manifest){
+    if("MANIFEST_I".equals(name)){
+      CodelistV2Index.checkManifest(reply);
+      same(request,reply,"indexRef","indexHash");
+      return without(reply,"indexHash");
+    }
+    if("PAGE_I".equals(name)){
+      CodelistV2Index.checkPage(manifest,request.get("ordinal").intValue(),reply);
+      return reply;
+    }
+    same(request,reply,"kind","digest");
+    require(reply.size()==3 && h(reply.required("content")).equals(digest));
+    var value=reply.get("content");
+    CodelistV2.schema(str(request,"kind"),value);
+    same(request,value.has("context")?value.get("context"):value,"tenant","sourceId","generation");
+    return value;
+  }
+
+  private record Pending(String key,long fence,JsonNode pin){}
+  // Only a read may resume in the background. A fresh authorized CHECK still owns attestation.
+  void resumeV2(java.util.function.Consumer<JsonNode> authorize){
+    var pending=db.query("""
+        select read_key,fence,retry_v2 from ouf_ingestion.codelist_read
+        where retry_tenant=? and retry_v2 is not null and refused is null and due<=clock_timestamp()
+        order by due,read_key limit 1
+        """,(r,n)->new Pending(r.getString(1),r.getLong(2),parse(r.getBytes(3))),tenant);
+    if(pending.isEmpty())return;
+    var read=pending.getFirst();
+    var pin=read.pin();
+    var scope=pin.required("scope");
+    String source=str(scope,"sourceId"),name=str(pin,"name");
+    var request=pin.required("request");
+    require(tenant.equals(str(scope,"tenant")) && CodelistV2Exchange.selected(request)
+        && read.key.equals(h(arr().add(tenant).add(source).add(name).add(request))));
+    try{
+      fetch(source,name,request,str(pin,"digest"),null,pin,read.fence,authorize);
+    }catch(LotRuntime.Transient | CodelistExchange.Refusal paused){
+      // The fenced read row owns its deadline and incident, including across restart.
+    }
+  }
+
+  private JsonNode readV2(JsonNode mapping,String name,JsonNode request,String digest,JsonNode manifest){
+    var pin=obj().put("name",name).put("digest",digest);
+    for(String k:List.of("scope","bundleHash","generation"))pin.set(k,mapping.required(k));
+    pin.set("request",request);
+    return fetch(str(mapping.get("scope"),"sourceId"),name,request,digest,manifest,pin,null,null);
+  }
+  private Optional<Lease> claimV2(String key,JsonNode pin,Long fence){
+    return db.query("""
+        insert into ouf_ingestion.codelist_read as r
+          (read_key,fence,started_at,attempts,cumulative,due,retry_tenant,retry_v2)
+        values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds',?,?)
+        on conflict(read_key) do update set fence=r.fence+1,retry_tenant=excluded.retry_tenant,retry_v2=excluded.retry_v2,
+          started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
+          incident_open=r.incident_open or r.attempts>=127 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
+          due=clock_timestamp()+case when r.incident_open or r.attempts>=127 or r.started_at<=clock_timestamp()-interval '24 hours'
+            then interval '900 seconds' else interval '30 seconds' end
+        where r.refused is null and r.due<=clock_timestamp()
+          and (cast(? as bigint) is null or (r.fence=? and r.retry_v2=excluded.retry_v2))
+        returning fence,attempts
+        """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key,tenant,canonical(pin),fence,fence).stream().findFirst();
+  }
+
   private record Lease(long fence,int attempt){}
   // Repeating exactly this digest/ordinal is the Semantic read-only probe.
   // Reserve before network I/O so even a process death cannot restart the ladder.
   private JsonNode fetch(String source,String name,JsonNode request){
+    return fetch(source,name,request,null,null,null,null,null);
+  }
+  private JsonNode fetch(String source,String name,JsonNode request,String digest,JsonNode manifest,
+      JsonNode pin,Long fence,java.util.function.Consumer<JsonNode> authorize){
+    boolean v2=digest!=null;
     String key=h(arr().add(tenant).add(source).add(name).add(request));
-    var ticket=db.query("""
+    var ticket=v2?claimV2(key,pin,fence):db.query("""
         insert into ouf_ingestion.codelist_read as r(read_key,fence,started_at,attempts,cumulative,due)
         values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds')
         on conflict(read_key) do update set fence=r.fence+1,
@@ -51,7 +162,28 @@ final class CodelistSemanticClient {
     var lease=ticket.get();
     JsonNode reply;
     try{
+      if(authorize!=null){
+        if("PAGE_I".equals(name)){
+          String hash=str(request,"indexHash");
+          var stored=cached(source,hash).orElseThrow(()->new LotRuntime.Transient(null));
+          manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
+        }
+        authorize.accept(pin);
+      }
       reply=gateway.post(name,request);
+      if(authorize!=null)authorize.accept(pin);
+      if(v2){
+        var verified=verifiedV2(name,request,reply,digest,manifest);
+        tx.executeWithoutResult(status->{
+          if(db.update("""
+              update ouf_ingestion.codelist_read set retry_v2=null,retry_tenant=null
+              where read_key=? and fence=? and due>clock_timestamp()
+              """,key,lease.fence)!=1)throw new LotRuntime.Transient(null);
+          install(source,digest,verified,true);
+          complete(key,lease);
+        });
+        return verified;
+      }
       if(name.startsWith("ARTIFACT_"))content(request,reply);
       if("MANIFEST_I".equals(name)){
         same(request,reply,"indexRef","indexHash");
@@ -63,6 +195,9 @@ final class CodelistSemanticClient {
         require(count==reply.required("conceptCount").intValue());
       }
     }catch(RuntimeException failure){
+      if(v2 && !(failure instanceof LotRuntime.Transient)
+          && !(failure instanceof CodelistExchange.Refusal r && r.status==410))
+        failure=new LotRuntime.Transient(null);
       var verdict=LotFailure.of(failure);
       if(verdict.definitive()){
         db.update("update ouf_ingestion.codelist_read set refused=? where read_key=? and fence=?",
@@ -76,11 +211,14 @@ final class CodelistSemanticClient {
               due=clock_timestamp()+greatest(?,case when incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
                 then ? else 0 end)*interval '1 second'
             where read_key=? and fence=?
-            """,delay,CodelistExchange.PROBE_SECONDS,key,lease.fence);
+            """,delay,v2?900:CodelistExchange.PROBE_SECONDS,key,lease.fence);
       }
       throw failure;
     }
-    tx.executeWithoutResult(status->{
+    tx.executeWithoutResult(status->complete(key,lease));
+    return reply;
+  }
+  private void complete(String key,Lease lease){
       db.update("""
           insert into ouf_ingestion.codelist_read_history(read_key,fence,started_at,attempts,cumulative)
           select read_key,fence,started_at,attempts,cumulative from ouf_ingestion.codelist_read
@@ -90,8 +228,6 @@ final class CodelistSemanticClient {
           update ouf_ingestion.codelist_read set attempts=0,started_at=null,incident_open=false,due=clock_timestamp()
           where read_key=? and fence=?
           """,key,lease.fence)!=1)throw new LotRuntime.Transient(null);
-    });
-    return reply;
   }
   private Optional<JsonNode> cached(String source,String digest){
     return db.query("""
@@ -103,12 +239,25 @@ final class CodelistSemanticClient {
           return content;
         },tenant,source,digest).stream().findFirst();
   }
+  private Optional<JsonNode> cachedV2(String source,String digest){
+    try{return cached(source,digest);}
+    catch(IllegalArgumentException corrupt){return Optional.empty();}
+  }
   private void install(String source,String digest,JsonNode content){
+    install(source,digest,content,false);
+  }
+  private void install(String source,String digest,JsonNode content,boolean repair){
     require(digest.equals(h(content)));
     var bytes=canonical(content);
     tx.executeWithoutResult(status->{
       db.queryForList("select pg_advisory_xact_lock(hashtextextended(?,0))",h(arr().add(tenant).add("artifact")));
-      if(cached(source,digest).isPresent())return;
+      if((repair?cachedV2(source,digest):cached(source,digest)).isPresent())return;
+      // Replace damaged bytes atomically only with the verified bytes of that same digest.
+      // An unavailable artifact is outside this repair path.
+      if(repair)db.update("""
+          delete from ouf_ingestion.codelist_artifact
+          where tenant=? and source_id=? and digest=? and available
+          """,tenant,source,digest);
       long used=db.queryForObject("""
           select coalesce(sum(octet_length(content)),0) from ouf_ingestion.codelist_artifact where tenant=?
           """,Long.class,tenant);

@@ -29,7 +29,8 @@ final class LotQuality {
       for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       if(!cell.has("comparison")){missing++;return;}
       var value=cell.path("comparison");
-      var bucket=h(value);
+      // In v2 the same spelling can identify different periods or depend on another field.
+      var bucket=h(cell.at("/resolution/originals").isArray()?cell.at("/resolution/originals"):value);
       histogram.merge(bucket,1,Integer::sum);
       observations++;
       if(cell.has("resolution")){
@@ -40,7 +41,7 @@ final class LotQuality {
           if(previous!=null && !previous.equals(iri))unmatched.add(bucket);
         }else{
           pending.add(bucket);
-          if(Set.of("AMBIGUOUS_CODE","NORMALIZATION_COLLISION").contains(str(resolution,"reason"))){
+          if(Set.of("AMBIGUOUS","AMBIGUOUS_CODE","NORMALIZATION_COLLISION").contains(str(resolution,"reason"))){
             collisions.add(bucket);
             collisionRows++;
           }

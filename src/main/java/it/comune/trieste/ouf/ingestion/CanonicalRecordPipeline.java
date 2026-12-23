@@ -20,7 +20,7 @@ public final class CanonicalRecordPipeline {
     var result=cfg.mapping().resolve(c.record().payload(),observed,mapped,cfg.changeProfile().mode()!=ChangeMode.FULL_SNAPSHOT);
     return result.isEmpty()?null:result;
   }
-  private byte[] curatedBytes(Map<String,Object> values,Map<String,Object> proofs){
+  private byte[] deliveryBytes(Map<String,Object> values,Map<String,Object> proofs){
     return proofs==null?bytes(values):LotJson.canonical(CodelistValue.content(json.valueToTree(values),json.valueToTree(proofs)));
   }
   public CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake){this(json,contracts,durable,quarantine,lake,Clock.systemUTC());}
@@ -39,7 +39,7 @@ public final class CanonicalRecordPipeline {
     contracts.validate(ENVELOPE,envelope);
     String rawHash=hash(bytes(c.record().payload())),normalizedHash=hash(bytes(envelope));
     Map<String,Object> curated=metadata.operation()==Operation.UPSERT?mapped:tombstoneEvidence(c,metadata);
-    String outputHash=hash(curatedBytes(curated,resolutions));
+    String outputHash=hash(deliveryBytes(curated,resolutions));
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();
     Map<String,Object> refs=contractRefs(c.bundle(),cfg);
     contracts.validate(LINEAGE,lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs));
@@ -69,8 +69,11 @@ public final class CanonicalRecordPipeline {
       contracts.validate(ENVELOPE,envelope);byte[] normalized=c.claim()==null?bytes(envelope):stableBytes(envelope);String normalizedHash=hash(normalized);
       persist(RuntimePorts.DataLakePort.Zone.NORMALIZED,c,normalized,normalizedHash,"normalized",admission);
       Map<String,Object> candidate=Collections.unmodifiableMap(new LinkedHashMap<>(mapped));Map<String,Object> curatedValue=metadata.operation()==Operation.UPSERT?candidate:tombstoneEvidence(c,metadata);
-      byte[] curated=curatedBytes(curatedValue,resolutions);String outputHash=hash(curated);
-      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,outputHash,"curated",admission);
+      byte[] delivery=deliveryBytes(curatedValue,resolutions);
+      String outputHash=hash(delivery);
+      // The protected outbox binds the full proof. The curated zone gets only publishable properties.
+      byte[] curated=CodelistValue.curated(curatedValue,resolutions,delivery);
+      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,curated==delivery?outputHash:hash(curated),"curated",admission);
       Map<String,Object> refs=contractRefs(c.bundle(),cfg);
       Map<String,Object> evidence=lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs);
       Map<String,Object> payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,candidate,propertyProvenance);

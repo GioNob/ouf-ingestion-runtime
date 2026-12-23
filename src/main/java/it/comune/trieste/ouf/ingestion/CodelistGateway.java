@@ -91,7 +91,9 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     require("I".equals(str(route,"from")));
     if(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
       throw new IllegalStateException("ING_CODELIST_TRANSACTION_ACTIVE");
-    request(name,body,List.of());
+    boolean v2=CodelistV2Exchange.selected(body);
+    if(v2)CodelistV2Exchange.request(name,body,List.of());
+    else request(name,body,List.of());
     var prefix="ouf.ingestion.codelist-"+switch(name){
       case "MANIFEST_I","PAGE_I" -> "semantic";
       case "MANDATE" -> "first-lot";
@@ -117,6 +119,8 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
         :ExecutionGatewayClient.errorBody(0));
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
+      if(v2 && result.statusCode()!=200 && result.statusCode()!=410)
+        throw new LotRuntime.Transient(retryAfter(result.headers().allValues("Retry-After")));
       status(result.statusCode(),result.headers().allValues("Retry-After"));
       if(!result.headers().allValues("Cache-Control").equals(List.of("no-store"))
           || !result.headers().allValues("Content-Type").equals(List.of("application/json")))
@@ -124,7 +128,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       JsonNode bodyReceived;
       try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
       catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(null);}
-      return response(name,result.statusCode(),bodyReceived);
+      return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(null);

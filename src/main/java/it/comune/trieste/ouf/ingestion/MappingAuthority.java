@@ -538,7 +538,8 @@ final class MappingAuthority {
     require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
     var original=without(doc,"attestations");
     if(CodelistIndexCache.present(doc.at("/model/plan/leaves"))){
-      require(arr().add(CodelistResolver.PROFILE).equals(grant.path("extensions"))
+      boolean v2=CodelistV2Exchange.present(doc.at("/model/plan/leaves"));
+      require(arr().add(v2?CodelistV2.PROFILE:CodelistResolver.PROFILE).equals(grant.path("extensions"))
           && grant.required("extensions").equals(doc.required("extensions")));
     }else require(!doc.has("extensions"));
     exactFields(without(original,"extensions"),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",
@@ -593,7 +594,8 @@ final class MappingAuthority {
     if(exchange)a.set("extensions",doc.required("extensions"));
     require(clock.instant().isBefore(Instant.parse(str(a,"expiresAt"))));
     for(String k:List.of("configurationHash","configRevision","bundleHash"))a.set(k,doc.required(k));
-    if(exchange)CodelistExchange.response("CHECK_I",200,a);
+    if(CodelistV2Exchange.selected(doc))CodelistV2Exchange.validate("checkINGESTION_RUNTIME",a);
+    else if(exchange)CodelistExchange.response("CHECK_I",200,a);
     return journal.control(doc.required("scope"),s->{
       require(!s.has("revoked"));
       if(s.has("attestation") && !a.equals(s.required("attestation"))){
@@ -646,6 +648,7 @@ final class MappingAuthority {
   }
   private Instant verifyAttestations(JsonNode doc,String candidateHash,JsonNode refs,UUID publicationId,Instant expiryLimit){
     boolean exchange=ExchangeScope.active() && doc.has("extensions");
+    if(CodelistV2Exchange.selected(doc))require(exchange);
     var list=doc.required("attestations");
     exactFields(refs,"INGESTION_RUNTIME","UDP");
     require(list.isArray() && list.size()==2);

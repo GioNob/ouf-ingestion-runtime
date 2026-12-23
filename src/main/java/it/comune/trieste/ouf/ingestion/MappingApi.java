@@ -43,13 +43,14 @@ final class MappingApi {
     PeriodicPreflight proof;
     try{
       var body=PeriodicPreflight.parseObject(bytes);
+      if(CodelistV2Exchange.selected(body))CodelistV2Exchange.supported(installation.v2Enabled());
       proof=PeriodicPreflight.of(body,installation.exchange(body));
     }
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}
     boolean exchange=installation.exchange(proof.body());
     if(exchange){
       request.setAttribute("codelistExchange",true);
-      CodelistExchange.validate("preflight",proof.body());
+      CodelistV2Exchange.preflight(proof.body());
     }
     var profile=identity.verifyPreflight(request,proof);
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
@@ -66,13 +67,19 @@ final class MappingApi {
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
     require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var candidate=body(request);
-    if(installation.exchange(candidate.path("evidence"))){
+    boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled());
+    if(v2){
+      request.setAttribute("codelistExchange",true);
+      CodelistV2Exchange.request("CHECK_I",candidate,List.of());
+    }else if(installation.exchange(candidate.path("evidence"))){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.request("CHECK_I",candidate,Collections.list(request.getHeaders("Idempotency-Key")));
     }
     var mapping=candidate.required("mapping");
     var grant=authorize(request,mapping.required("scope"),MappingAuthority.CHECK,
         Map.of("onboardingVersionId",str(mapping,"onboardingVersionId"),"bundleHash",str(mapping,"bundleHash")));
+    if(v2 || CodelistV2Exchange.selected(grant))
+      CodelistV2Exchange.supported(v2 && CodelistV2Exchange.selected(grant));
     if(installation.exchange(grant) && request.getAttribute("codelistExchange")==null){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("check",candidate);
@@ -124,6 +131,8 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    if(failure instanceof CodelistExchange.Refusal && CodelistV2.UNSUPPORTED.equals(failure.getMessage()))
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",CodelistV2.UNSUPPORTED));
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
       var response=ResponseEntity.status(LotFailure.response(failure,422)).cacheControl(CacheControl.noStore());
       if(failure instanceof LotRuntime.Transient busy)

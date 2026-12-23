@@ -11,7 +11,7 @@ final class CodelistExchange {
   // D-174, ouf.codelist-exchange.v1: minimum between probes of a spent operation.
   static final int PROBE_SECONDS=3600;
   private CodelistExchange(){}
-  private static JsonNode load(String name){
+  static JsonNode load(String name){
     try(var input=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+name)){
       return JSON.readTree(input);
     }catch(IOException failure){throw new IllegalStateException("ING_CODELIST_SCHEMA");}

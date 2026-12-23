@@ -180,6 +180,81 @@ class CodelistPostgresTest {
         """,Integer.class,name));
   }
 
+  @Test void v2DamagedPageResumesAfterRestartAndSpentWindow()throws Exception{
+    var fixture=CodelistV2ScaleTest.synthetic(257);
+    var context=fixture.withObject("/evidence/context");
+    String tenant="synthetic-"+UUID.randomUUID(),source=str(context,"sourceId");
+    context.put("tenant",tenant);
+    fixture.withObject("/receipt").put("tenant",tenant);
+    CodelistV2ScaleTest.seal(fixture);
+    var mapping=obj().put("generation",str(context,"generation")).put("bundleHash",h(fixture));
+    mapping.putObject("scope").put("tenant",tenant).put("sourceId",source);
+    mapping.putArray("include").addObject().set("codelist",fixture.get("published"));
+    var gateway=mock(CodelistGateway.class);
+    when(gateway.post(anyString(),any())).thenAnswer(call->{
+      JsonNode request=call.getArgument(1);
+      String name=call.getArgument(0);
+      CodelistV2Exchange.request(name,request,List.of());
+      if(name.startsWith("ARTIFACT_")){
+        var result=obj().put("kind",str(request,"kind")).put("digest",str(request,"digest"));
+        result.set("content",fixture.get(str(request,"kind")));
+        return result;
+      }
+      if(name.equals("MANIFEST_I"))return fixture.get("manifest");
+      if(request.path("ordinal").asInt()==0)return fixture.at("/pages/0");
+      return obj();
+    });
+    var first=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    assertThrows(LotRuntime.Transient.class,()->first.stageV2(mapping));
+    var req=org.mockito.ArgumentCaptor.forClass(JsonNode.class);
+    verify(gateway,times(2)).post(eq("PAGE_I"),req.capture());
+    var last=req.getValue();
+    String key=h(arr().add(tenant).add(source).add("PAGE_I").add(last));
+    assertEquals(1,db.update("""
+        update ouf_ingestion.codelist_read set attempts=127,cumulative=127,started_at=now()-interval '25 hours',
+          due=now()-interval '1 minute' where read_key=?
+        """,key));
+    var restarted=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    doThrow(new LotRuntime.Transient(Duration.ofHours(2))).doReturn(fixture.at("/pages/1"))
+        .when(gateway).post("PAGE_I",last);
+    assertThrows(LotRuntime.Transient.class,()->restarted.stageV2(mapping));
+    assertTrue(db.queryForObject("""
+        select incident_open and attempts=128 and due>clock_timestamp()+interval '119 minutes'
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+    assertThrows(LotRuntime.Transient.class,()->first.stageV2(mapping));
+    db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where read_key=?",key);
+    restarted.resumeV2(pin->{throw new SecurityException();});
+    verify(gateway,times(3)).post(eq("PAGE_I"),any());
+    assertTrue(db.queryForObject("""
+        select incident_open and cumulative=129 and due between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+    db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where read_key=?",key);
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    restarted.resumeV2(pin->{
+      assertTrue(pin.get("bundleHash").equals(mapping.get("bundleHash")));
+      calls.incrementAndGet();
+    });
+    assertEquals(2,calls.get());
+    first.stageV2(mapping);
+    verify(gateway,times(1)).post(eq("MANIFEST_I"),any());
+    verify(gateway,times(4)).post(eq("PAGE_I"),any());
+    assertTrue(db.queryForObject("""
+        select not incident_open and attempts=0 and cumulative=130
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+    assertEquals(1,db.queryForObject("""
+        select count(*) from ouf_ingestion.codelist_read_history where read_key=? and cumulative=130
+        """,Integer.class,key));
+    var cache=new CodelistIndexCache(db,true);
+    cache.v2=true;
+    var rule=fixture.at("/published/rule");
+    var pin=CodelistV2RuntimeTest.pin(rule);
+    var resolver=cache.compileV2(tenant,source,fixture.get("published"),pin,null,null);
+    assertTrue(resolver.resolve(fixture.at("/evidence/observations/0/input")).has("iri"));
+  }
+
   @Test void semanticReadSurvivesProcessLossAndInstallsLocally(){
     var gateway=mock(CodelistGateway.class);
     var mapping=CodelistExchangeTest.fixture("CHECK_I").at("/request/body/mapping");

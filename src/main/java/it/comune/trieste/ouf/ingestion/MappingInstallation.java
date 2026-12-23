@@ -251,6 +251,7 @@ class MappingInstallation implements MappingWorker.Installation {
     return reservations.receive(preflight,csvPartition,until);
   }
 
+  boolean v2Enabled(){return exchangesEnabled() && codelists.v2;}
   boolean exchangesEnabled(){return codelists!=null && codelists.enabled;}
   boolean exchange(JsonNode grant){return exchangesEnabled() && grant.has("extensions");}
 
@@ -317,6 +318,8 @@ class MappingInstallation implements MappingWorker.Installation {
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
+    boolean v2=CodelistV2Exchange.check(candidate,v2Enabled());
+    if(v2 || CodelistV2Exchange.selected(grant))CodelistV2Exchange.supported(v2 && CodelistV2Exchange.selected(grant));
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
     if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
@@ -337,7 +340,8 @@ class MappingInstallation implements MappingWorker.Installation {
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     boolean controlled=CodelistIndexCache.present(candidate.at("/mapping/include"));
     if(controlled){
-      CodelistExchange.validate("check",candidate);
+      if(v2)CodelistV2Exchange.validate("check",candidate);
+      else CodelistExchange.validate("check",candidate);
       codelists.stage(candidate.required("mapping"));
     }
     var plan=check(activation,candidate.required("mapping"),archive,periodic);
@@ -566,7 +570,7 @@ class MappingInstallation implements MappingWorker.Installation {
     if(!plan.sharedLabels.isEmpty())CsvPropertyConflict.checkPublication(b,plan);
     if(plan.localKey)CsvLocalKey.publication(b,plan);
     if(plan.controlled){
-      require(arr().add(CodelistResolver.PROFILE).equals(b.path("extensions")));
+      require(arr().add(plan.v2?CodelistV2.PROFILE:CodelistResolver.PROFILE).equals(b.path("extensions")));
       for(var leaf:plan.bundle.required("include")){
         if(!leaf.at("/codelist/rule").isObject())continue;
         var rule=leaf.at("/codelist/rule");
@@ -577,7 +581,7 @@ class MappingInstallation implements MappingWorker.Installation {
         }).toList();
         require(matches.size()==1);
         var field=matches.getFirst();
-        require(rule.required("propertyIri").equals(field.required("targetPropertyIri"))
+        require((plan.v2?rule.required("target"):rule).required("propertyIri").equals(field.required("targetPropertyIri"))
             && (!plan.csv || "VALUE_MAP_V2".equals(str(field,"transform")))
             && (!plan.csv && !field.has("valueMapRef") || rule.required("valueMapRef").equals(field.required("valueMapRef"))));
       }

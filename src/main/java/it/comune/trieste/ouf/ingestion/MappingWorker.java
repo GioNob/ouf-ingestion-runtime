@@ -442,6 +442,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
         require(token.equals(s.path("token").asText()));
         checkDeadline(s);
         s.put("codelistV1",exchange);
+        if(exchange && CodelistV2Exchange.selected(slot.preflight().body()))s.put("codelistV2",true);
         return null;
       });
       ExchangeScope.run(exchange,()->call(()->{

@@ -26,7 +26,8 @@ final class ConfiguredValueMapping {
     LotJson.require(!path.substring(1).contains("/"));
     return path.substring(1).replace("~1","/").replace("~0","~");
   }
-  boolean controlled(){return !controlled.isEmpty();}
+  private final Map<String,CodelistV2> v2=new LinkedHashMap<>();
+  boolean controlled(){return !controlled.isEmpty() || !v2.isEmpty();}
   Map<String,Object> resolve(Map<String,?> source,String observed,Map<String,Object> mapped,boolean partial){
     var proofs=new LinkedHashMap<String,Object>();
     controlled.forEach((name,resolver)->{
@@ -58,6 +59,18 @@ final class ConfiguredValueMapping {
       if(proof.has("iri"))mapped.put(property,proof.get("iri").textValue());
       proofs.put(property,proof);
     });
+    v2.forEach((property,resolver)->{
+      var fields=resolver.inputs();
+      if(partial && fields.stream().noneMatch(k->source.containsKey(sourceName(k))))return;
+      var proof=resolver.resolve(k->{
+        String name=sourceName(k);
+        if(source.containsKey(name))return LotJson.JSON.valueToTree(source.get(name));
+        if(partial)throw new LotRuntime.Transient(null);
+        return com.fasterxml.jackson.databind.node.MissingNode.getInstance();
+      });
+      if(proof.has("iri"))mapped.put(property,proof.get("iri").textValue());
+      proofs.put(property,proof);
+    });
     return proofs;
   }
   private final Set<String> transformations = new LinkedHashSet<>();
@@ -78,6 +91,7 @@ final class ConfiguredValueMapping {
     this.evidenceFields = evidenceFields;
     included = list(config.getOrDefault("expectedFieldNames", List.of()));
     var seen = new HashSet<String>();
+    var v2Fields=new HashSet<String>();
     for (Object raw : list(config.getOrDefault("propertyMappings", List.of()))) {
       var property = object(raw);
       String field = string(property,"sourceField");
@@ -85,11 +99,26 @@ final class ConfiguredValueMapping {
       if("VALUE_MAP_V2".equals(rule)){
         var publication=LotJson.JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(config.get("publishedBundle"));
         require(cache!=null && cache.tenant!=null && !cache.tenant.isBlank() && sourceId!=null
-            && LotJson.has(publication.path("extensions"),LotJson.JSON.getNodeFactory().textNode(CodelistResolver.PROFILE)));
+            && (CodelistV2Exchange.selected(publication)
+                || LotJson.has(publication.path("extensions"),LotJson.JSON.getNodeFactory().textNode(CodelistResolver.PROFILE))));
         var leaf=LotJson.JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(property);
         var published=leaf.required("codelist");
         var policy=published.required("rule");
         String iri=string(property,"targetPropertyIri");
+        if(CodelistV2Exchange.selected(publication) || CodelistV2Exchange.published(published)){
+          CodelistV2Exchange.supported(CodelistV2Exchange.selected(publication) && CodelistV2Exchange.published(published));
+          require(absolute(iri) && seen.add(iri) && included.contains(field) && !evidenceFields.contains(field)
+              && v2Fields.add(field) && !property.containsKey("transformParams")
+              && sourceName(LotJson.str(policy,"field")).equals(field)
+              && iri.equals(policy.at("/target/propertyIri").textValue()) && "record".equals(policy.at("/target/node").textValue())
+              && LotJson.str(policy,"valueMapRef").equals(string(property,"valueMapRef"))
+              && policy.required("dependsOn").size()==leaf.path("dependsOn").size());
+          for(var dep:policy.get("dependsOn"))require(included.contains(sourceName(dep.asText()))
+              && !field.equals(sourceName(dep.asText())) && LotJson.has(leaf.path("dependsOn"),dep));
+          v2.put(iri,cache.compileV2(cache.tenant,sourceId,published,leaf.required("descriptor"),null,null));
+          transformations.add(rule);
+          continue;
+        }
         require(absolute(iri) && seen.add(iri) && included.contains(field) && !evidenceFields.contains(field)
             && sourceName(LotJson.str(policy,"field")).equals(field) && iri.equals(LotJson.str(policy,"propertyIri"))
             && "record".equals(LotJson.str(policy,"node")) && !property.containsKey("transformParams")
@@ -130,7 +159,7 @@ final class ConfiguredValueMapping {
       };
       add(seen,target,value,false);
     }
-    require(Collections.disjoint(projectedFields,controlled.keySet()));
+    require(Collections.disjoint(projectedFields,controlled.keySet()) && Collections.disjoint(projectedFields,v2Fields));
     if (targets.isEmpty() && !controlled()) throw new IllegalArgumentException("ING_PROPERTY_MAPPING_REQUIRED");
   }
 

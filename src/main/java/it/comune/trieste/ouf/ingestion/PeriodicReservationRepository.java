@@ -25,7 +25,7 @@ class PeriodicReservationRepository {
 
   @Transactional
   public boolean exchange(PeriodicPreflight proof,String partition,long until){
-    CodelistExchange.validate("preflight",proof.body());
+    CodelistV2Exchange.preflight(proof.body());
     RunStateRepository.lockAdmission(db);
     String name=PeriodicPreflight.name(proof.scope());
     if(partition==null){

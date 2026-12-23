@@ -28,7 +28,12 @@ final class LotHandoff {
   static Entry build(MappingPlan plan,JsonNode lot,ObjectNode row,JsonNode contribution,Native n){
     var entry=reconstruct(plan,lot,row,contribution,n);
     CodelistValue.validate(CONTRACTS,"/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
-    CONTRACTS.validateDefinition(plan.controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
+    // The v2 proofs were validated above. Validate the unchanged lot envelope independently.
+    if(plan.v2){
+      var envelope=entry.message.deepCopy();
+      envelope.withObject("/payload").remove("codeResolutions");
+      CONTRACTS.validateDefinition(CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json","lotHandoff",envelope);
+    }else CONTRACTS.validateDefinition(plan.controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
         "/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);
     return entry;
   }
@@ -73,7 +78,11 @@ final class LotHandoff {
       if(!"UPSERT".equals(n.operation) || CsvLocalKey.technical(leaf))continue;
       String property=str(leaf.path("target"),"propertyIri");
       if(cell.has("resolution")){
-        require(plan.resolvers.containsKey(field) && !proofs.has(property));
+        require((plan.v2?plan.v2Resolvers.containsKey(field):plan.resolvers.containsKey(field)) && !proofs.has(property));
+        if(plan.v2){
+          var proof=cell.required("resolution");
+          require(node.equals(proof.at("/target/node").textValue()) && leaf.at("/codelist/ruleHash").equals(proof.get("ruleHash")));
+        }
         proofs.set(property,cell.required("resolution"));
       }
       if(cell.hasNonNull("value")){

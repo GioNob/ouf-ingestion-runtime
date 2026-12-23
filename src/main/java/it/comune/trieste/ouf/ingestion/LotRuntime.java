@@ -112,7 +112,10 @@ final class LotRuntime {
       if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
           .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       var verify=s.putObject("jobs").putObject("verify");
-      if(grant!=null && grant.has("extensions"))verify.put("codelistV1",true);
+      if(grant!=null && grant.has("extensions")){
+        verify.put("codelistV1",true);
+        if(CodelistV2Exchange.selected(grant))s.put("codelistV2",true);
+      }
       s.putArray("rows");
       s.putArray("handoffs");
       s.put("prefix",0).put("after",0);
@@ -193,6 +196,7 @@ final class LotRuntime {
       if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
       String token=UUID.randomUUID().toString();
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
+      if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
       if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
         LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
             .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
@@ -428,6 +432,7 @@ final class LotRuntime {
             require(!plan.csv && owner.basePage(lot)==PeriodicGeneration.saved(s).basePage());
           return (state,job)->{
             if(plan.controlled)state.put("journalVersion",2);
+            if(plan.v2)state.put("codelistV2",true);
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);

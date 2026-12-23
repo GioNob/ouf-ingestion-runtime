@@ -44,7 +44,8 @@ final class LotRetry {
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
-      if(hourly)job.put("probeAfter",now+CodelistExchange.PROBE_SECONDS);
+      if(job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
+      else if(hourly)job.put("probeAfter",now+CodelistExchange.PROBE_SECONDS);
       return first;
     }
     if(spent){
@@ -87,7 +88,7 @@ final class LotRetry {
       if(job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
           || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS)){
         job.put("alert",EXHAUSTED);
-        delay=Math.max(hourly?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
+        delay=Math.max(hourly && !job.path("codelistV2").asBoolean()?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
       }
       if(after!=null)delay=Math.max(delay,Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after)));
     }
