@@ -4,3 +4,4 @@ contracts/ouf.codelist.v1/** text eol=lf
 contracts/ouf.codelist-exchange.v1/** -text
 src/main/resources/ondata2/*.csv-key-128.schema.json text eol=lf
 src/main/resources/ondata2/csv-130/*.json text eol=lf
+contracts/ouf.codelist.v2/** text eol=lf

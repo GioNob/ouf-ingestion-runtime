@@ -1,0 +1,459 @@
+{
+  "published": {
+    "contract": "ouf.codelist.rule.v2",
+    "rule": {
+      "ruleId": "urn:fixture:rule:4",
+      "ruleVersion": 1,
+      "field": "code",
+      "dependsOn": [],
+      "valueMapRef": "urn:fixture:map@10000000-0000-4000-8000-000000000001",
+      "publicationSetId": "10000000-0000-4000-8000-000000000001",
+      "indexRef": "urn:fixture:idx",
+      "revisionId": "10000000-0000-4000-8000-000000000007",
+      "generation": "urn:fixture:generation:3",
+      "edition": "7",
+      "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+      "snapshotHash": "sha256:2238166c6e6b7e007faa78ac0758f972827d7d8b64f587037c283c2c625bc96b",
+      "target": {
+        "node": "linked",
+        "propertyIri": "urn:fixture:property",
+        "rangeIri": "urn:fixture:class",
+        "schemeIri": "urn:fixture:scheme",
+        "branchIri": "urn:fixture:branch",
+        "level": "1"
+      },
+      "routes": [
+        {
+          "field": "code",
+          "criterion": "LABEL",
+          "normalization": {
+            "algorithm": "NFC_SPACE_LOWER",
+            "version": 1,
+            "unicodeVersion": "15.0.0"
+          },
+          "placeholders": [],
+          "labelPolicy": {
+            "languages": [
+              "it"
+            ],
+            "kinds": [
+              "PREF",
+              "ALT"
+            ]
+          }
+        }
+      ],
+      "combination": {
+        "sameField": "UNION",
+        "acrossFields": "INTERSECTION",
+        "ignoreEmpty": []
+      },
+      "validity": {
+        "clock": "FIXED_DATE",
+        "date": "2024-06-01",
+        "requireInterval": true,
+        "from": "1999-01-01",
+        "until": "2040-01-01"
+      },
+      "unmatchedPolicy": "PENDING"
+    },
+    "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+    "verification": {
+      "assessmentRef": "10000000-0000-4000-8000-000000000104",
+      "receiptHash": "sha256:8800f15b22cb5af94daf54c4a9b0241b51e2fcc0215894fbe6a2ae9efa949699"
+    }
+  },
+  "receipt": {
+    "contract": "ouf.codelist.receipt.v2",
+    "tenant": "example",
+    "sourceId": "synthetic",
+    "practiceRef": "10000000-0000-4000-8000-000000000002",
+    "analysisId": "10000000-0000-4000-8000-000000000003",
+    "revision": 1,
+    "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+    "pinVersion": 1,
+    "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+    "generation": "urn:fixture:generation:3",
+    "basis": "CSV_FILE",
+    "evidenceRef": "urn:fixture:evidence",
+    "sourceCurrent": false,
+    "observedDate": "2024-06-01",
+    "assessmentRef": "10000000-0000-4000-8000-000000000104",
+    "field": "code",
+    "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+    "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+    "evidenceHash": "sha256:df95734137536e96872b6d4b40f6365b60934d459656d101ca4cbbee65b4a8ee",
+    "status": "VERIFIED_PARTIAL",
+    "distinct": {
+      "total": 7,
+      "matched": 2,
+      "unmatched": 5,
+      "missing": 0,
+      "ambiguous": 1,
+      "conflicting": 0,
+      "outOfPeriod": 0
+    },
+    "rows": {
+      "total": 7,
+      "matched": 2,
+      "unmatched": 5,
+      "missing": 0,
+      "ambiguous": 1,
+      "conflicting": 0,
+      "outOfPeriod": 0
+    }
+  },
+  "evidence": {
+    "context": {
+      "tenant": "example",
+      "sourceId": "synthetic",
+      "practiceRef": "10000000-0000-4000-8000-000000000002",
+      "analysisId": "10000000-0000-4000-8000-000000000003",
+      "revision": 1,
+      "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+      "pinVersion": 1,
+      "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+      "generation": "urn:fixture:generation:3",
+      "basis": "CSV_FILE",
+      "evidenceRef": "urn:fixture:evidence",
+      "sourceCurrent": false,
+      "observedDate": "2024-06-01"
+    },
+    "observations": [
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "  CITTÀ\t  ALTA "
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "Citta Alta"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "L’ISOLA"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "L'Isola"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "High"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "iσ"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "Senza"
+          }
+        ],
+        "frequency": 1
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "homonyms",
+      "input": [
+        {
+          "field": "code",
+          "original": "  CITTÀ\t  ALTA "
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "  CITTÀ\t  ALTA "
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "AMBIGUOUS"
+      }
+    },
+    {
+      "id": "accent",
+      "input": [
+        {
+          "field": "code",
+          "original": "Citta Alta"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "Citta Alta"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "NOT_FOUND",
+        "failedField": "code"
+      }
+    },
+    {
+      "id": "apostrophe",
+      "input": [
+        {
+          "field": "code",
+          "original": "L’ISOLA"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "L’ISOLA"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "RESOLVED",
+        "routesUsed": [
+          {
+            "field": "code",
+            "route": 0,
+            "criterion": "LABEL"
+          }
+        ],
+        "iri": "urn:fixture:a"
+      }
+    },
+    {
+      "id": "punctuation",
+      "input": [
+        {
+          "field": "code",
+          "original": "L'Isola"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "L'Isola"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "NOT_FOUND",
+        "failedField": "code"
+      }
+    },
+    {
+      "id": "language",
+      "input": [
+        {
+          "field": "code",
+          "original": "High"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "High"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "NOT_FOUND",
+        "failedField": "code"
+      }
+    },
+    {
+      "id": "simple-case",
+      "input": [
+        {
+          "field": "code",
+          "original": "iσ"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "iσ"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "RESOLVED",
+        "routesUsed": [
+          {
+            "field": "code",
+            "route": 0,
+            "criterion": "LABEL"
+          }
+        ],
+        "iri": "urn:fixture:a"
+      }
+    },
+    {
+      "id": "untagged",
+      "input": [
+        {
+          "field": "code",
+          "original": "Senza"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:4",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:06bbaaacea1b7fc2d16acfafbbef631f084a846bcb3584883a2cff24b3525863",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "Senza"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "NOT_FOUND",
+        "failedField": "code"
+      }
+    }
+  ],
+  "reject": []
+}

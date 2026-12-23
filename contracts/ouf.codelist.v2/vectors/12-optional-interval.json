@@ -1,0 +1,216 @@
+{
+  "published": {
+    "contract": "ouf.codelist.rule.v2",
+    "rule": {
+      "ruleId": "urn:fixture:rule:12",
+      "ruleVersion": 1,
+      "field": "code",
+      "dependsOn": [],
+      "valueMapRef": "urn:fixture:map@10000000-0000-4000-8000-000000000001",
+      "publicationSetId": "10000000-0000-4000-8000-000000000001",
+      "indexRef": "urn:fixture:idx",
+      "revisionId": "10000000-0000-4000-8000-000000000007",
+      "generation": "urn:fixture:generation:3",
+      "edition": "7",
+      "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+      "snapshotHash": "sha256:2238166c6e6b7e007faa78ac0758f972827d7d8b64f587037c283c2c625bc96b",
+      "target": {
+        "node": "linked",
+        "propertyIri": "urn:fixture:property",
+        "rangeIri": "urn:fixture:class",
+        "schemeIri": "urn:fixture:scheme",
+        "branchIri": "urn:fixture:branch",
+        "level": "1"
+      },
+      "routes": [
+        {
+          "field": "code",
+          "criterion": "NOTATION",
+          "normalization": {
+            "algorithm": "LEXICAL",
+            "version": 1,
+            "unicodeVersion": "15.0.0"
+          },
+          "placeholders": []
+        }
+      ],
+      "combination": {
+        "sameField": "UNION",
+        "acrossFields": "INTERSECTION",
+        "ignoreEmpty": []
+      },
+      "validity": {
+        "clock": "FIXED_DATE",
+        "date": "2024-06-01",
+        "requireInterval": false,
+        "from": "1999-01-01",
+        "until": "2040-01-01"
+      },
+      "unmatchedPolicy": "PENDING"
+    },
+    "ruleHash": "sha256:dc97140bfa47d4283cb6f34fe51b0f828e2630df9cb401862bf3f8bf78f21e73",
+    "verification": {
+      "assessmentRef": "10000000-0000-4000-8000-000000000112",
+      "receiptHash": "sha256:2fd16ecda08cae4fa944fb675307b23a2547663caa163d9c9eefc027bcd91623"
+    }
+  },
+  "receipt": {
+    "contract": "ouf.codelist.receipt.v2",
+    "tenant": "example",
+    "sourceId": "synthetic",
+    "practiceRef": "10000000-0000-4000-8000-000000000002",
+    "analysisId": "10000000-0000-4000-8000-000000000003",
+    "revision": 1,
+    "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+    "pinVersion": 1,
+    "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+    "generation": "urn:fixture:generation:3",
+    "basis": "CSV_FILE",
+    "evidenceRef": "urn:fixture:evidence",
+    "sourceCurrent": false,
+    "observedDate": "2024-06-01",
+    "assessmentRef": "10000000-0000-4000-8000-000000000112",
+    "field": "code",
+    "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+    "ruleHash": "sha256:dc97140bfa47d4283cb6f34fe51b0f828e2630df9cb401862bf3f8bf78f21e73",
+    "evidenceHash": "sha256:3e609e8083acb2978baeabffdfbfa98404f2a96ce2effd916f3a09b9f7e26ccd",
+    "status": "VERIFIED_PARTIAL",
+    "distinct": {
+      "total": 2,
+      "matched": 1,
+      "unmatched": 1,
+      "missing": 0,
+      "ambiguous": 0,
+      "conflicting": 0,
+      "outOfPeriod": 0
+    },
+    "rows": {
+      "total": 2,
+      "matched": 1,
+      "unmatched": 1,
+      "missing": 0,
+      "ambiguous": 0,
+      "conflicting": 0,
+      "outOfPeriod": 0
+    }
+  },
+  "evidence": {
+    "context": {
+      "tenant": "example",
+      "sourceId": "synthetic",
+      "practiceRef": "10000000-0000-4000-8000-000000000002",
+      "analysisId": "10000000-0000-4000-8000-000000000003",
+      "revision": 1,
+      "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+      "pinVersion": 1,
+      "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+      "generation": "urn:fixture:generation:3",
+      "basis": "CSV_FILE",
+      "evidenceRef": "urn:fixture:evidence",
+      "sourceCurrent": false,
+      "observedDate": "2024-06-01"
+    },
+    "observations": [
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "006"
+          }
+        ],
+        "frequency": 1
+      },
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "004"
+          }
+        ],
+        "frequency": 1
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "timeless",
+      "input": [
+        {
+          "field": "code",
+          "original": "006"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:12",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:dc97140bfa47d4283cb6f34fe51b0f828e2630df9cb401862bf3f8bf78f21e73",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "006"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "RESOLVED",
+        "routesUsed": [
+          {
+            "field": "code",
+            "route": 0,
+            "criterion": "NOTATION"
+          }
+        ],
+        "iri": "urn:fixture:f"
+      }
+    },
+    {
+      "id": "empty",
+      "input": [
+        {
+          "field": "code",
+          "original": "004"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v2",
+        "ruleId": "urn:fixture:rule:12",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:dc97140bfa47d4283cb6f34fe51b0f828e2630df9cb401862bf3f8bf78f21e73",
+        "indexHash": "sha256:4a2f0ccbaba001564ae18b681496e27c9f327baf1ae2ace6177a4a9f3442e958",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "004"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "status": "UNRESOLVED",
+        "routesUsed": [],
+        "reason": "INVALID_INTERVAL",
+        "failedField": "code"
+      }
+    }
+  ],
+  "reject": []
+}

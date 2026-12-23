@@ -1,0 +1,21 @@
+{
+  "version": "ouf.codelist.v2",
+  "files": {
+    "index.json": "sha256:d339210760b3d49e020cca0a641f6c39308853a162674eb2498b66c9a190a093",
+    "negotiation.json": "sha256:52a12320ca917c54035120b50d513c7e689933da7cb3afef2235f4264b780cb2",
+    "ouf.codelist.v2.schema.json": "sha256:bf7b634dafefe1edd9df8801875044eddd98268c3b9acf545aa288beeb221634",
+    "vectors/01-lexical.json": "sha256:a21eea5f09f172d2d9aa360ab65100d298c20feddb4dd9f0213d730d49c62671",
+    "vectors/02-identifier.json": "sha256:212987635f8b0b32ea4ce2303e785f2e910650a417dacde9497979f23e194c76",
+    "vectors/03-datatype.json": "sha256:79c6ec730131d330d8502f9807fd1dc229fc1d225c7e0d921f7cdd8ef2978a03",
+    "vectors/04-label.json": "sha256:67e7a80f54f26e097a8611d361b256f3ad367509eafd98c84c4d0462514b62f1",
+    "vectors/05-languages.json": "sha256:681ddacd9e2e88d3bcd8160dd57e19d727e7ca68b3389d1eb3b114c3806f9801",
+    "vectors/06-union.json": "sha256:ff607cfe96daf4b86318c23820264aeaad10a56632fa0b2e4ff8bda99485c836",
+    "vectors/07-collision.json": "sha256:fcd0470e4540c0bbef09589ab1c0d822750fe92fa121b05e4e848aea04fe4819",
+    "vectors/08-intersection.json": "sha256:212d7f22bc0c9fb7791474637f1dddb572a57a0fce54f5ef766a65383aa8f880",
+    "vectors/09-optional.json": "sha256:37278ac0e04c1ffb5dadf528cd49fc1129a7029935a2dae53f24aeba0ffcf6c8",
+    "vectors/10-time.json": "sha256:c9905edaa19f70db8049389b0c65b1ce807051f7e1c2ee3c77d123593e8bceec",
+    "vectors/11-observed.json": "sha256:92d12d570c0be1965862b6e2d8bee9e698376b858d5be5c64d3e7bf54cd49b60",
+    "vectors/12-optional-interval.json": "sha256:516edae23ccc80809427ce3f16bd6d32f937a21689a3250830c9da9322fd1641",
+    "verify.mjs": "sha256:91da6e75bf570ddc0ce79296515011bdde3af3847e5c3722b4972841989ec441"
+  }
+}
