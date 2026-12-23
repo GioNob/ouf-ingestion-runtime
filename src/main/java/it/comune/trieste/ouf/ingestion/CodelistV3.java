@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.LocalDate;
 import java.util.*;
-import ouf.codelist.bounds.CellBounds;
+import ouf.codelist.bounds.CellIndex;
 import ouf.codelist.v3.*;
 import ouf.codelist.v3.Projection.*;
 
@@ -18,6 +18,7 @@ final class CodelistV3 {
     throw new LotRuntime.Transient(null);
   }
   static final JsonNode SCHEMA=parse(resource(PROFILE+".schema.json"));
+  private static byte[] lists;
   private static G14.Tables tables;
   static synchronized void verify(JsonNode rule){
     if(tables!=null)return; // The schema pins both constants on every publication.
@@ -25,7 +26,7 @@ final class CodelistV3 {
     require(engine.size()==4 && h(engine).equals(str(rule,"engineHash")));
     for(String name:List.of("G14.java","Neighbors.java","Projection.java","RowIndex.java"))
       require(digest(resource("engine/"+name)).equals(str(engine,name)));
-    byte[] lists=resource("g14.txt");
+    lists=resource("g14.txt");
     require(digest(lists).equals(str(rule,"listsHash")));
     tables=G14.tables(lists);
   }
@@ -59,14 +60,8 @@ final class CodelistV3 {
 
 
   private final JsonNode rule;
-  private final List<RowIndex.Concept> concepts;
-  private final List<RowIndex.Route> routes;
-  private final RowIndex.Period range;
-  private final Set<String> optional;
   private final Map<String,Entry> entries;
-  private RowIndex index;
-  private CellBounds bounds;
-  int builds;
+  final CellIndex index;
   private final Map<Map<String,String>,RowIndex.Outcome> cache=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,String>,RowIndex.Outcome> eldest){return size()>8192;}
   };
@@ -74,19 +69,18 @@ final class CodelistV3 {
   CodelistV3(JsonNode rule,Map<String,Entry> entries,CodelistV2Index.Period validity,Set<String> optional){
     this.rule=rule;
     this.entries=entries;
-    this.optional=Set.copyOf(optional);
-    range=period(validity);
     var filters=new ArrayList<Filter>();
     for (var r:rule.get("routes")) {
       String field=r.get("field").asText();
       var route=new RowIndex.Route(field,RowIndex.Criterion.valueOf(r.get("criterion").asText()),list(r.get("placeholders")));
       filters.add(new Filter(route,type(r.path("identifierType")),list(r.at("/labelPolicy/languages")),list(r.at("/labelPolicy/kinds"))));
     }
-    routes=filters.stream().map(Filter::route).toList();
+    var routes=filters.stream().map(Filter::route).toList();
     var t=rule.get("target");
     var target=new Target(t.get("rangeIri").asText(),t.get("branchIri").textValue(),t.get("level").textValue());
     boolean required=rule.at("/validity/requireInterval").asBoolean();
-    concepts=Projection.project(target,filters,entries.values().stream().map(e->item(e,required)).toList());
+    var concepts=Projection.project(target,filters,entries.values().stream().map(e->item(e,required)).toList());
+    index=new CellIndex(tables,lists,str(rule,"field"),routes,Set.copyOf(optional),period(validity),concepts);
   }
 
   private void stable(ObjectNode out,String iri) {
@@ -101,19 +95,7 @@ final class CodelistV3 {
 
   // Cache only the decision. Each occurrence keeps its own ordered originals.
   private synchronized RowIndex.Outcome lookup(Map<String,String> values,LocalDate day){
-    return cache.computeIfAbsent(values,key->{
-      try{
-        if(index==null || !index.covers(day)){
-          builds++;
-          index=new RowIndex(tables,str(rule,"field"),routes,optional,range,concepts,day);
-        }
-        return index.resolve(key,day);
-      }catch(IllegalArgumentException stop){
-        if(!CellBounds.limit(stop))throw stop;
-        if(bounds==null)bounds=new CellBounds(tables,resource("g14.txt"),str(rule,"field"),routes,range,concepts);
-        return bounds.resolve(key,day);
-      }
-    });
+    return cache.computeIfAbsent(values,key->index.resolve(key,day));
   }
   ObjectNode resolve(ObjectNode out,Map<String,String> values,String raw){
     var day=CodelistV2.date(raw)?day(raw):null;
