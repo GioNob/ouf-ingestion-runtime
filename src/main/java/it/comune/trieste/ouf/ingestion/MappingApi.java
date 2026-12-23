@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.*;
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 @RequestMapping("/api/internal/v1/ingestion")
 final class MappingApi {
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(MappingApi.class);
   private final MappingInstallation installation;
   private final MappingServiceIdentity identity;
   MappingApi(MappingInstallation installation,MappingServiceIdentity identity){
@@ -132,8 +133,22 @@ final class MappingApi {
       response.header("Retry-After",Long.toString(f.retryAfter().map(RetryPolicy::seconds).orElse(5L)));
     return response;
   }
+  // The caller receives only a status. The reason stays here: a code or a type and its position, never a value.
+  static String trace(Throwable failure){
+    var out=new StringBuilder();
+    for(int depth=0;failure!=null && depth<4;depth++,failure=failure.getCause()){
+      if(depth>0)out.append(" < ");
+      out.append(failure.getClass().getSimpleName());
+      String code=failure.getMessage();
+      if(code!=null && code.matches("[A-Z][A-Z0-9_]{1,63}"))out.append(':').append(code);
+      Arrays.stream(failure.getStackTrace()).filter(f->f.getClassName().startsWith("it.comune.trieste.ouf.")).limit(3)
+          .forEach(f->out.append(" at ").append(f.getFileName()).append(':').append(f.getLineNumber()));
+    }
+    return out.toString();
+  }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    LOG.warn("ING_MAPPING_REFUSED path={} cause={}",request.getRequestURI(),trace(failure));
     if(failure instanceof CodelistExchange.Refusal && CodelistV2.UNSUPPORTED.equals(failure.getMessage()))
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",CodelistV2.UNSUPPORTED));
     if(failure instanceof MappingAccess.InvalidChoice)
