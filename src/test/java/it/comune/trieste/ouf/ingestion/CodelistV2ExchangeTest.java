@@ -61,13 +61,17 @@ class CodelistV2ExchangeTest {
       assertEquals(http.getHeader(name),response.getHeaders().getFirst(name));
   }
 
-  @Test void checkAndInstallKeepApprovalAndEvidenceOutsidePublished(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void checkAndInstallKeepApprovalAndEvidenceOutsidePublished(boolean third,@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
     ObjectNode check=fixture("CHECK_I").at("/request/body").deepCopy();
     var bundle=check.withObject("/mapping");
     var model=check.withObject("/evidence/model");
     var leaf=bundle.withObject("/include/1/codelist");
     var source=model.withObject("/plan/leaves/1/codelist");
     var f=CodelistV2ScaleTest.synthetic(1);
+    if(third)CodelistV3Test.upgrade(f);
+    String profile=third?CodelistV3.PROFILE:CodelistV2.PROFILE;
     var pub=f.withObject("/published");
     var rule=f.withObject("/published/rule");
     for(String key:List.of("field","publicationSetId","valueMapRef"))rule.set(key,leaf.get("rule").get(key));
@@ -104,9 +108,9 @@ class CodelistV2ExchangeTest {
     bundle.withObject("/model").set("approval",model.at("/result/approval"));
     bundle.withObject("/model").set("binding",binding);
     var proof=check.withObject("/evidence");
-    proof.putArray("extensions").add("ouf.codelist.v2");
+    proof.putArray("extensions").add(profile);
     var publication=check.withObject("/publication");
-    publication.putArray("extensions").add("ouf.codelist.v2");
+    publication.putArray("extensions").add(profile);
     String old=str(publication,"checksum");
     publication.put("checksum",h(without(publication,"checksum")));
     var scope=bundle.withObject("/scope");
@@ -115,15 +119,18 @@ class CodelistV2ExchangeTest {
     bundle.put("bundleHash",h(without(bundle,"bundleHash")));
     proof.set("bundleHash",bundle.get("bundleHash"));
     var grant=request("PREFLIGHT").put("candidateHash",h(check)).put("evidenceHash",h(proof));
+    grant.putArray("extensions").add(profile);
     grant.set("scope",scope);
     grant.set("bundleHash",bundle.get("bundleHash"));
-    assertTrue(CodelistV2Exchange.check(check,true));
+    if(third)assertThrows(CodelistExchange.Refusal.class,()->CodelistV2Exchange.check(check,true,false));
+    assertTrue(CodelistV2Exchange.check(check,!third,third));
     CodelistV2Exchange.request("CHECK_I",check,List.of());
     assertTrue(without(leaf,"approval").equals(pub) && without(source,"evidenceRef").equals(pub));
     CodelistV2.publication(without(leaf,"approval"));
     var db=new CodelistV2ScaleTest.Artifacts(f);
     var cache=new CodelistIndexCache(db,true);
-    cache.v2=true;
+    cache.v2=!third;
+    cache.v3=third;
     var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(check,grant),null,false,cache);
     MappingInstallation.checkNative(publication,plan);
     var clock=Clock.fixed(Instant.parse("2026-03-02T09:00:00Z"),ZoneOffset.UTC);
@@ -132,11 +139,11 @@ class CodelistV2ExchangeTest {
     ExchangeScope.run(true,()->{
       var ack=authority.attest(check,grant,true);
       var expected=fixture("CHECK_I").at("/response/body").<ObjectNode>deepCopy();
-      expected.putArray("extensions").add("ouf.codelist.v2");
+      expected.putArray("extensions").add(profile);
       expected.put("attestationRef","ingestion:"+h(check).substring(7)).set("bundleHash",bundle.get("bundleHash"));
       assertTrue(expected.equals(ack));
       var udp=fixture("CHECK_U").at("/response/body").<ObjectNode>deepCopy();
-      udp.putArray("extensions").add("ouf.codelist.v2");
+      udp.putArray("extensions").add(profile);
       udp.set("bundleHash",bundle.get("bundleHash"));
       var install=proof.deepCopy();
       install.putArray("attestations").add(ack).add(udp);
@@ -291,8 +298,12 @@ class CodelistV2ExchangeTest {
     return mapping;
   }
 
-  @Test void emittedRequestsMatchThePinnedDocumentsExactly()throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void emittedRequestsMatchThePinnedDocumentsExactly(boolean third)throws Exception{
     var f=CodelistV2ScaleTest.synthetic(1);
+    if(third)CodelistV3Test.upgrade(f);
+    String profile=third?CodelistV3.PROFILE:CodelistV2.PROFILE;
     var receipt=f.get("receipt");
     var manifest=f.required("manifest");
     var gateway=mock(CodelistGateway.class);
@@ -305,18 +316,19 @@ class CodelistV2ExchangeTest {
       var reply=obj().put("kind",kind).put("digest",h(f.get(kind)));
       var request=reply.deepCopy();
       for(String key:List.of("tenant","sourceId","generation"))request.set(key,receipt.required(key));
-      request.putArray("extensions").add("ouf.codelist.v2");
+      request.putArray("extensions").add(profile);
       requests.put(name,request);
       replies.put(name,reply.set("content",f.get(kind)));
     }
     var index=obj().put("indexRef",str(manifest,"indexRef")).put("indexHash",str(manifest,"indexHash"));
-    index.putArray("extensions").add("ouf.codelist.v2");
+    index.putArray("extensions").add(profile);
     requests.put("MANIFEST_I",index.deepCopy().put("ordinal",-1));
     requests.put("PAGE_I",index.deepCopy().put("ordinal",0));
     replies.put("MANIFEST_I",manifest);
     replies.put("PAGE_I",f.at("/pages/0"));
     when(gateway.post(anyString(),any())).thenAnswer(call->{
       String name=call.getArgument(0);
+      CodelistV2Exchange.request(name,call.getArgument(1),List.of());
       assertTrue(call.getArgument(1).equals(requests.remove(name)));
       return replies.get(name);
     });

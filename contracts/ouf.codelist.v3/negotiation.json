@@ -1,0 +1,422 @@
+[
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v1",
+    "supportsV2": false,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": false,
+    "supportsV3": true,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "PIN",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v1",
+    "supportsV2": false,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": false,
+    "supportsV3": true,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "VERIFY",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v1",
+    "supportsV2": false,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": false,
+    "supportsV3": true,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "CHECK",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v1",
+    "supportsV2": false,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": false,
+    "supportsV3": true,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "INSTALL",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v1",
+    "supportsV2": false,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": false,
+    "supportsV3": true,
+    "expected": "ACCEPT"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": false,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v2"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v3"
+      ]
+    },
+    "pinned": "ouf.codelist.v2",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  },
+  {
+    "message": {
+      "stage": "GRANT",
+      "extensions": [
+        "ouf.codelist.v1"
+      ]
+    },
+    "pinned": "ouf.codelist.v3",
+    "supportsV2": true,
+    "supportsV3": true,
+    "expected": "CODELIST_VERSION_UNSUPPORTED"
+  }
+]

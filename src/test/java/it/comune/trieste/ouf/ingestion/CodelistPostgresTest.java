@@ -196,7 +196,7 @@ class CodelistPostgresTest {
         from ouf_ingestion.codelist_read where read_key=?
         """,Boolean.class,status,key));
     db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
-    client.resumeV2(pin->fail("closed"));
+    client.resumeV2(true,false,pin->fail("closed"));
     verify(gateway,times(1)).post(anyString(),any());
     mapping.put("bundleHash",h(mapping));
     doAnswer(i->v2Reply(f,i.getArgument(1))).when(gateway).post(anyString(),any());
@@ -217,6 +217,8 @@ class CodelistPostgresTest {
     assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping));
     var key=receiptKey(f);
     var owner=CodelistV2ExchangeTest.installation(dir,tenant);
+    owner.codelists=new CodelistIndexCache(db,true);
+    owner.codelists.v2=true;
     var worker=new CodelistV2ReadWorker(client,owner);
     db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
     worker.tick();
@@ -240,8 +242,11 @@ class CodelistPostgresTest {
         from ouf_ingestion.codelist_read where read_key=?
         """,Boolean.class,key));
   }
-  @Test void v2IntegrityIncidentAndRevocationAcrossRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void v2IntegrityIncidentAndRevocationAcrossRestart(boolean third,@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
     var f=CodelistV2ScaleTest.synthetic(1);
+    if(third)CodelistV3Test.upgrade(f);
     String tenant="synthetic-"+UUID.randomUUID();
     var mapping=v2Mapping(f,tenant);
     var gateway=mock(CodelistGateway.class);
@@ -260,7 +265,14 @@ class CodelistPostgresTest {
     var owner=CodelistV2ExchangeTest.installation(dir,tenant);
     owner.journal.control(mapping.get("scope"),s->s.put("revoked",true));
     db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    owner.codelists=new CodelistIndexCache(db,true);
+    owner.codelists.v2=third;
+    owner.codelists.v3=!third;
     var worker=new CodelistV2ReadWorker(new CodelistSemanticClient(db,tx,gateway,tenant,536870912),owner);
+    worker.tick();
+    assertEquals(1,db.queryForObject("select attempts from ouf_ingestion.codelist_read where read_key=?",Integer.class,key));
+    owner.codelists.v2=!third;
+    owner.codelists.v3=third;
     worker.tick();
     worker.tick();
     verify(gateway,times(1)).post(anyString(),any());
@@ -283,7 +295,7 @@ class CodelistPostgresTest {
   private static String receiptKey(JsonNode f){
     var context=f.at("/evidence/context");
     var request=obj().put("kind","receipt").put("digest",h(f.get("receipt")));
-    request.putArray("extensions").add("ouf.codelist.v2");
+    request.putArray("extensions").add(CodelistV2.third(f.get("published"))?CodelistV3.PROFILE:CodelistV2.PROFILE);
     for(String k:List.of("tenant","sourceId","generation"))request.set(k,context.get(k));
     return h(arr().add(context.get("tenant")).add(context.get("sourceId")).add("ARTIFACT_I_receipt").add(request));
   }
@@ -293,8 +305,11 @@ class CodelistPostgresTest {
     return obj().put("kind",kind).put("digest",h(f.get(kind))).set("content",f.get(kind));
   }
 
-  @Test void v2DamagedPageResumesAfterRestartAndSpentWindow()throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void v2DamagedPageResumesAfterRestartAndSpentWindow(boolean third)throws Exception{
     var fixture=CodelistV2ScaleTest.synthetic(257);
+    if(third)CodelistV3Test.upgrade(fixture);
     var context=fixture.withObject("/evidence/context");
     String tenant="synthetic-"+UUID.randomUUID(),source=str(context,"sourceId");
     context.put("tenant",tenant);
@@ -322,6 +337,7 @@ class CodelistPostgresTest {
     var req=org.mockito.ArgumentCaptor.forClass(JsonNode.class);
     verify(gateway,times(2)).post(eq("PAGE_I"),req.capture());
     var last=req.getValue();
+    assertEquals(third,CodelistV2Exchange.third(last));
     String key=h(arr().add(tenant).add(source).add("PAGE_I").add(last));
     assertEquals(1,db.update("""
         update ouf_ingestion.codelist_read set attempts=127,cumulative=127,started_at=now()-interval '25 hours',
@@ -337,7 +353,7 @@ class CodelistPostgresTest {
         """,Boolean.class,key));
     assertThrows(LotRuntime.Transient.class,()->first.stageV2(mapping));
     db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where read_key=?",key);
-    restarted.resumeV2(pin->{throw new SecurityException();});
+    restarted.resumeV2(!third,third,pin->{throw new SecurityException();});
     verify(gateway,times(3)).post(eq("PAGE_I"),any());
     assertTrue(db.queryForObject("""
         select incident_open and cumulative=129 and due between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
@@ -345,7 +361,7 @@ class CodelistPostgresTest {
         """,Boolean.class,key));
     db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where read_key=?",key);
     var calls=new java.util.concurrent.atomic.AtomicInteger();
-    restarted.resumeV2(pin->{
+    restarted.resumeV2(!third,third,pin->{
       assertTrue(pin.get("bundleHash").equals(mapping.get("bundleHash")));
       calls.incrementAndGet();
     });
@@ -361,7 +377,8 @@ class CodelistPostgresTest {
         select count(*) from ouf_ingestion.codelist_read_history where read_key=? and cumulative=130
         """,Integer.class,key));
     var cache=new CodelistIndexCache(db,true);
-    cache.v2=true;
+    cache.v2=!third;
+    cache.v3=third;
     var rule=fixture.at("/published/rule");
     var pin=CodelistV2RuntimeTest.pin(rule);
     var resolver=cache.compileV2(tenant,source,fixture.get("published"),pin,null,null);

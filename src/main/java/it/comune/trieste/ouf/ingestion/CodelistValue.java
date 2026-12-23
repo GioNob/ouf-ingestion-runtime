@@ -16,9 +16,12 @@ final class CodelistValue {
   }
   static byte[] curated(Map<String,Object> values,Map<String,Object> proofs,byte[] delivery){
     if(proofs!=null && proofs.values().stream().anyMatch(p->p instanceof JsonNode n
-        && "ouf.codelist.value.v2".equals(n.path("contract").textValue())))
+        && modern(n)))
       return canonical(JSON.valueToTree(values));
     return delivery;
+  }
+  private static boolean modern(JsonNode n){
+    return "ouf.codelist.value.v2".equals(n.path("contract").textValue()) || CodelistV3.VALUE.equals(n.path("contract").textValue());
   }
   static void validate(FrozenContractValidator contracts,String base,Object payload){
     JsonNode wire=JSON.valueToTree(payload);
@@ -27,10 +30,11 @@ final class CodelistValue {
     var proofs=wire.required("codeResolutions");
     var values=wire.required("canonicalPayload");
     require(proofs.isObject() && !proofs.isEmpty() && "UPSERT".equals(str(wire,"operation")));
-    boolean v2="ouf.codelist.value.v2".equals(proofs.elements().next().path("contract").textValue());
+    var first=proofs.elements().next();
+    boolean v2=modern(first);
     proofs.fields().forEachRemaining(e->{
       var proof=e.getValue();
-      if(v2)CodelistV2.schema("value",proof);
+      if(v2)CodelistV2.schema("value",proof,CodelistV2.third(first));
       else contracts.validate(CodelistResolver.BASE+"codelist.value.v1.schema.json",proof);
       require(e.getKey().equals(str(v2?proof.get("target"):proof,"propertyIri")) && (proof.has("iri")
           ?proof.get("iri").equals(values.get(e.getKey())):!values.has(e.getKey())));

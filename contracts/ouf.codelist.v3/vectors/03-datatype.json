@@ -1,0 +1,198 @@
+{
+  "published": {
+    "contract": "ouf.codelist.rule.v3",
+    "rule": {
+      "ruleId": "urn:fixture:rule:3",
+      "ruleVersion": 1,
+      "field": "code",
+      "dependsOn": [],
+      "valueMapRef": "urn:fixture:map@10000000-0000-4000-8000-000000000001",
+      "publicationSetId": "10000000-0000-4000-8000-000000000001",
+      "indexRef": "urn:fixture:idx",
+      "revisionId": "10000000-0000-4000-8000-000000000007",
+      "generation": "urn:fixture:generation:3",
+      "edition": "7",
+      "indexHash": "sha256:419163e51c2be12310fb322ca4a079049de24d4eef2814223f499592d472906e",
+      "snapshotHash": "sha256:f9c214a0d56d237a80d4a405c6641c90aa74824ca1c3411f2f2f0e7f909cecf0",
+      "target": {
+        "node": "linked",
+        "propertyIri": "urn:fixture:property",
+        "rangeIri": "urn:fixture:class",
+        "schemeIri": "urn:fixture:scheme",
+        "branchIri": "urn:fixture:branch",
+        "level": "1"
+      },
+      "routes": [
+        {
+          "field": "code",
+          "criterion": "IDENTIFIER",
+          "normalization": {
+            "algorithm": "LEXICAL",
+            "version": 1,
+            "unicodeVersion": "15.0.0"
+          },
+          "placeholders": [
+            "ND"
+          ],
+          "identifierType": {
+            "predicate": "urn:fixture:type",
+            "value": "Registro",
+            "datatype": "urn:fixture:type:string"
+          },
+          "comparison": "EXACT"
+        }
+      ],
+      "combination": {
+        "sameField": "UNION",
+        "acrossFields": "INTERSECTION",
+        "ignoreEmpty": []
+      },
+      "validity": {
+        "clock": "FIXED_DATE",
+        "date": "2024-06-01",
+        "requireInterval": true,
+        "from": "1999-01-01",
+        "until": "2040-01-01"
+      },
+      "unmatchedPolicy": "CONTINUE",
+      "engineHash": "sha256:20f255a79baff0e23bd0e44504b51ce43c40aab974f352eccd9ec7b16746158a",
+      "listsHash": "sha256:7bb5a0dba81adbe6824fdd27f7e723c0d2e530abf9024e5425cc8962090127b4"
+    },
+    "ruleHash": "sha256:ec16c935005e0968bd2182304a72d518a5c5732259c55e7a700f18d6842dffee",
+    "verification": {
+      "assessmentRef": "10000000-0000-4000-8000-000000000103",
+      "receiptHash": "sha256:303d3219650ca52c16ac86b77c70c7304554c57b32ffd884d9dc9f7a985c99f2"
+    }
+  },
+  "receipt": {
+    "contract": "ouf.codelist.receipt.v3",
+    "tenant": "example",
+    "sourceId": "synthetic",
+    "practiceRef": "10000000-0000-4000-8000-000000000002",
+    "analysisId": "10000000-0000-4000-8000-000000000003",
+    "revision": 1,
+    "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+    "pinVersion": 1,
+    "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+    "generation": "urn:fixture:generation:3",
+    "basis": "CSV_FILE",
+    "evidenceRef": "urn:fixture:evidence",
+    "sourceCurrent": false,
+    "observedDate": "2024-06-01",
+    "assessmentRef": "10000000-0000-4000-8000-000000000103",
+    "field": "code",
+    "indexHash": "sha256:419163e51c2be12310fb322ca4a079049de24d4eef2814223f499592d472906e",
+    "ruleHash": "sha256:ec16c935005e0968bd2182304a72d518a5c5732259c55e7a700f18d6842dffee",
+    "evidenceHash": "sha256:898c323849a46092f8ccca7aa204795dfaa3ad4c2f86174d82eaa04efb81e225",
+    "status": "VERIFIED",
+    "distinct": {
+      "total": 1,
+      "positive": 1,
+      "negative": 0,
+      "doubt": 0,
+      "missing": 0
+    },
+    "rows": {
+      "total": 1,
+      "positive": 1,
+      "negative": 0,
+      "doubt": 0,
+      "missing": 0
+    }
+  },
+  "evidence": {
+    "context": {
+      "tenant": "example",
+      "sourceId": "synthetic",
+      "practiceRef": "10000000-0000-4000-8000-000000000002",
+      "analysisId": "10000000-0000-4000-8000-000000000003",
+      "revision": 1,
+      "profileHash": "sha256:2021b7c372990f797e86cb0f85931f66372edc040135039b0a741c1827b3475c",
+      "pinVersion": 1,
+      "catalogHash": "sha256:12ea5e22b2603f39d9541c790c8c28f30d35adf7df422773762948cfaae4b4a5",
+      "generation": "urn:fixture:generation:3",
+      "basis": "CSV_FILE",
+      "evidenceRef": "urn:fixture:evidence",
+      "sourceCurrent": false,
+      "observedDate": "2024-06-01"
+    },
+    "observations": [
+      {
+        "input": [
+          {
+            "field": "code",
+            "original": "X-01"
+          }
+        ],
+        "frequency": 1
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "datatype",
+      "input": [
+        {
+          "field": "code",
+          "original": "X-01"
+        }
+      ],
+      "expected": {
+        "contract": "ouf.codelist.value.v3",
+        "ruleId": "urn:fixture:rule:3",
+        "ruleVersion": 1,
+        "ruleHash": "sha256:ec16c935005e0968bd2182304a72d518a5c5732259c55e7a700f18d6842dffee",
+        "indexHash": "sha256:419163e51c2be12310fb322ca4a079049de24d4eef2814223f499592d472906e",
+        "revisionId": "10000000-0000-4000-8000-000000000007",
+        "target": {
+          "node": "linked",
+          "propertyIri": "urn:fixture:property",
+          "rangeIri": "urn:fixture:class",
+          "schemeIri": "urn:fixture:scheme",
+          "branchIri": "urn:fixture:branch",
+          "level": "1"
+        },
+        "dependsOn": [],
+        "originals": [
+          {
+            "field": "code",
+            "original": "X-01"
+          }
+        ],
+        "referenceDate": "2024-06-01",
+        "routesUsed": [
+          {
+            "field": "code",
+            "route": 0,
+            "criterion": "IDENTIFIER"
+          }
+        ],
+        "iri": "urn:fixture:b",
+        "class": "POSITIVE",
+        "reason": "EXACT"
+      }
+    }
+  ],
+  "reject": [
+    {
+      "path": "/published/rule/engineHash",
+      "set": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "error": "SCHEMA"
+    },
+    {
+      "path": "/published/rule/listsHash",
+      "set": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "error": "SCHEMA"
+    },
+    {
+      "path": "/published/rule/ruleVersion",
+      "set": 2,
+      "error": "CODELIST_RULE_HASH"
+    },
+    {
+      "path": "/receipt/rows/total",
+      "set": 99,
+      "error": "CODELIST_RECEIPT_HASH"
+    }
+  ]
+}

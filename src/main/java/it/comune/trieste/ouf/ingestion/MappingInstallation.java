@@ -254,6 +254,7 @@ class MappingInstallation implements MappingWorker.Installation {
     return reservations.receive(preflight,csvPartition,until);
   }
 
+  boolean v3Enabled(){return exchangesEnabled() && codelists.v3;}
   boolean v2Enabled(){return exchangesEnabled() && codelists.v2;}
   boolean exchangesEnabled(){return codelists!=null && codelists.enabled;}
   boolean exchange(JsonNode grant){return exchangesEnabled() && grant.has("extensions");}
@@ -321,8 +322,8 @@ class MappingInstallation implements MappingWorker.Installation {
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
-    boolean v2=CodelistV2Exchange.check(candidate,v2Enabled());
-    if(v2 || CodelistV2Exchange.selected(grant))CodelistV2Exchange.supported(v2 && CodelistV2Exchange.selected(grant));
+    boolean v2=CodelistV2Exchange.check(candidate,v2Enabled(),v3Enabled());
+    if(v2 || CodelistV2Exchange.selected(grant))CodelistV2Exchange.supported(v2 && grant.path("extensions").equals(candidate.at("/evidence/extensions")));
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
     if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
@@ -573,7 +574,7 @@ class MappingInstallation implements MappingWorker.Installation {
     if(!plan.sharedLabels.isEmpty())CsvPropertyConflict.checkPublication(b,plan);
     if(plan.localKey)CsvLocalKey.publication(b,plan);
     if(plan.controlled){
-      require(arr().add(plan.v2?CodelistV2.PROFILE:CodelistResolver.PROFILE).equals(b.path("extensions")));
+      require(arr().add(CodelistV2Exchange.profile(plan.bundle.path("include"))).equals(b.path("extensions")));
       for(var leaf:plan.bundle.required("include")){
         if(!leaf.at("/codelist/rule").isObject())continue;
         var rule=leaf.at("/codelist/rule");

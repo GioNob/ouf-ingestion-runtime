@@ -260,7 +260,8 @@ final class LotCells {
     if(missing && plan.required.contains(f))warnings.add("REQUIRED");
     var v2=plan.v2Resolvers.get(f);
     if(v2!=null){
-      if(raw.isMissingNode() || raw.isNull() || raw.isTextual() && raw.textValue().isEmpty())return;
+      boolean third=CodelistV2.third(leaf.path("codelist"));
+      if(!third && (raw.isMissingNode() || raw.isNull() || raw.isTextual() && raw.textValue().isEmpty()))return;
       var proof=v2.resolve(k->{
         require(!numbers.contains(plan.csv?"/"+escape(k):path(k,index)));
         return get(k,index);
@@ -268,6 +269,9 @@ final class LotCells {
       if(raw.isTextual())cell.set("comparison",raw);
       cell.set("resolution",proof);
       if(proof.has("iri"))cell.set("value",proof.get("iri"));
+      else if(third){
+        if("DOUBT".equals(proof.path("class").asText()))warnings.add("DOUBT");
+      }
       else if("FIELD_MISSING".equals(proof.path("reason").asText())){
         if(!f.equals(proof.path("failedField").asText()))warnings.add("REQUIRED");
       }

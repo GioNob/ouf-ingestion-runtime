@@ -1,0 +1,488 @@
+{
+  "manifest": {
+    "contract": "ouf.codelist.manifest.v3",
+    "indexRef": "urn:fixture:idx",
+    "revisionId": "10000000-0000-4000-8000-000000000007",
+    "generation": "urn:fixture:generation:3",
+    "publicationSetId": "10000000-0000-4000-8000-000000000001",
+    "schemeIri": "urn:fixture:scheme",
+    "edition": "7",
+    "extractionProfileHash": "sha256:2430f1a2ad2982d0067885488a4c89e21ad1d7c83b115ba8f1b20acc88dfaea8",
+    "conceptCount": 14,
+    "pageSize": 256,
+    "pages": [
+      {
+        "number": 0,
+        "conceptCount": 14,
+        "pageHash": "sha256:daffbe4024a1d4ee8a56cf3df725e3980e1017380c838b3f22292f122278027c"
+      }
+    ],
+    "anomalies": {
+      "emptyIntervals": 2,
+      "invalidIntervals": 2,
+      "multiplePositive": 1
+    },
+    "snapshotHash": "sha256:f9c214a0d56d237a80d4a405c6641c90aa74824ca1c3411f2f2f0e7f909cecf0",
+    "indexHash": "sha256:419163e51c2be12310fb322ca4a079049de24d4eef2814223f499592d472906e"
+  },
+  "pages": [
+    {
+      "contract": "ouf.codelist.page.v3",
+      "indexRef": "urn:fixture:idx",
+      "revisionId": "10000000-0000-4000-8000-000000000007",
+      "generation": "urn:fixture:generation:3",
+      "number": 0,
+      "concepts": [
+        {
+          "iri": "urn:fixture:a",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "007"
+          ],
+          "identifiers": [
+            {
+              "identifierType": {
+                "predicate": "urn:fixture:type",
+                "value": "Registro",
+                "language": "it"
+              },
+              "value": "X-01"
+            },
+            {
+              "identifierType": {
+                "predicate": "urn:fixture:type",
+                "value": "Registro",
+                "language": "it"
+              },
+              "value": "ND"
+            },
+            {
+              "identifierType": {
+                "predicate": "urn:fixture:type",
+                "value": "Registro",
+                "language": "it"
+              },
+              "value": "007"
+            }
+          ],
+          "labels": [
+            {
+              "kind": "PREF",
+              "language": "it",
+              "value": "Città Alta"
+            },
+            {
+              "kind": "ALT",
+              "language": "it",
+              "value": "L’Isola"
+            },
+            {
+              "kind": "PREF",
+              "language": "en",
+              "value": "High"
+            },
+            {
+              "kind": "ALT",
+              "language": "it",
+              "value": "İΣ"
+            }
+          ],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2020-03-01"
+            },
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": [
+            {
+              "predicate": "urn:fixture:direct",
+              "source": "urn:fixture:origin",
+              "iri": "fixture://authority/one"
+            }
+          ]
+        },
+        {
+          "iri": "urn:fixture:b",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "002"
+          ],
+          "identifiers": [
+            {
+              "identifierType": {
+                "predicate": "urn:fixture:type",
+                "value": "Registro",
+                "datatype": "urn:fixture:type:string"
+              },
+              "value": "X-01"
+            }
+          ],
+          "labels": [
+            {
+              "kind": "PREF",
+              "language": "it",
+              "value": "Città Alta"
+            },
+            {
+              "kind": "ALT",
+              "language": "it",
+              "value": "007"
+            },
+            {
+              "kind": "ALT",
+              "language": "it",
+              "value": "Solo"
+            }
+          ],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": [
+            {
+              "predicate": "urn:fixture:direct",
+              "source": "urn:fixture:origin",
+              "iri": "fixture://authority/two"
+            },
+            {
+              "predicate": "urn:fixture:direct",
+              "source": "urn:fixture:origin",
+              "iri": "fixture://authority/three"
+            }
+          ]
+        },
+        {
+          "iri": "urn:fixture:c",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "007"
+          ],
+          "identifiers": [],
+          "labels": [
+            {
+              "kind": "PREF",
+              "language": "it",
+              "value": "Prima"
+            }
+          ],
+          "intervals": [
+            {
+              "from": "2000-01-01",
+              "until": "2020-03-01"
+            }
+          ],
+          "identities": [
+            {
+              "predicate": "urn:fixture:direct",
+              "source": "urn:fixture:origin",
+              "iri": "fixture://authority/one"
+            }
+          ]
+        },
+        {
+          "iri": "urn:fixture:d",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "004"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2020-03-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:e",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "005"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2000-01-01",
+              "until": "2020-03-01"
+            },
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:f",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "006"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:g",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "007"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:h",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "2"
+          ],
+          "notations": [
+            "007"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:i",
+          "types": [
+            "urn:fixture:other"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "007"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:j",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "010"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-02-31",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:k",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "011"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2030-01-01",
+              "until": "2000-01-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:l",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "012"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": null,
+              "until": "2020-03-01"
+            }
+          ],
+          "identities": []
+        },
+        {
+          "iri": "urn:fixture:m",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "013"
+          ],
+          "identifiers": [],
+          "labels": [],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": null
+            }
+          ],
+          "identities": [
+            {
+              "predicate": "urn:fixture:direct",
+              "source": "urn:fixture:origin",
+              "iri": "fixture://excluded/one"
+            }
+          ]
+        },
+        {
+          "iri": "urn:fixture:n",
+          "types": [
+            "urn:fixture:class"
+          ],
+          "branches": [
+            "urn:fixture:branch"
+          ],
+          "levels": [
+            "1"
+          ],
+          "notations": [
+            "014"
+          ],
+          "identifiers": [],
+          "labels": [
+            {
+              "kind": "PREF",
+              "language": null,
+              "value": "Senza"
+            }
+          ],
+          "intervals": [
+            {
+              "from": "2020-03-01",
+              "until": "2030-01-01"
+            }
+          ],
+          "identities": []
+        }
+      ]
+    }
+  ]
+}

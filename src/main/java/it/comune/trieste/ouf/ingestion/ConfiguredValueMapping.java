@@ -112,7 +112,8 @@ final class ConfiguredValueMapping {
         var policy=published.required("rule");
         String iri=string(property,"targetPropertyIri");
         if(CodelistV2Exchange.selected(publication) || CodelistV2Exchange.published(published)){
-          CodelistV2Exchange.supported(CodelistV2Exchange.selected(publication) && CodelistV2Exchange.published(published));
+          CodelistV2Exchange.supported(CodelistV2Exchange.selected(publication) && CodelistV2Exchange.published(published)
+              && CodelistV2Exchange.third(publication)==CodelistV2.third(published));
           require(absolute(iri) && seen.add(iri) && included.contains(field) && !evidenceFields.contains(field)
               && v2Fields.add(field) && !property.containsKey("transformParams")
               && sourceName(LotJson.str(policy,"field")).equals(field)

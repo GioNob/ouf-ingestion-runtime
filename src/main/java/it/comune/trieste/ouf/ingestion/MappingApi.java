@@ -39,13 +39,13 @@ final class MappingApi {
     if(!installation.periodicEnabled() && !installation.csvEnabled())return preflightError(404);
     if(request.getQueryString()!=null)return preflightError(400);
     boolean v2Enabled=installation.v2Enabled();
-    int limit=v2Enabled?CodelistV2Exchange.MAX_BYTES:PeriodicPreflight.MAX_BYTES;
+    int limit=v2Enabled || installation.v3Enabled()?CodelistV2Exchange.MAX_BYTES:PeriodicPreflight.MAX_BYTES;
     var bytes=request.getInputStream().readNBytes(limit+1);
     if(bytes.length>limit)return preflightError(413);
     PeriodicPreflight proof;
     try{
       var body=PeriodicPreflight.parseObject(bytes);
-      if(CodelistV2Exchange.selected(body))CodelistV2Exchange.supported(v2Enabled);
+      if(CodelistV2Exchange.selected(body))CodelistV2Exchange.supported(CodelistV2Exchange.third(body)?installation.v3Enabled():v2Enabled);
       else if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
       proof=PeriodicPreflight.of(body,installation.exchange(body));
     }
@@ -70,7 +70,7 @@ final class MappingApi {
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
     require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     var candidate=body(request);
-    boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled());
+    boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled(),installation.v3Enabled());
     if(v2){
       request.setAttribute("codelistExchange",true);
       CodelistV2Exchange.request("CHECK_I",candidate,List.of());
@@ -82,7 +82,7 @@ final class MappingApi {
     var grant=authorize(request,mapping.required("scope"),MappingAuthority.CHECK,
         Map.of("onboardingVersionId",str(mapping,"onboardingVersionId"),"bundleHash",str(mapping,"bundleHash")));
     if(v2 || CodelistV2Exchange.selected(grant))
-      CodelistV2Exchange.supported(v2 && CodelistV2Exchange.selected(grant));
+      CodelistV2Exchange.supported(v2 && grant.path("extensions").equals(candidate.at("/evidence/extensions")));
     if(installation.exchange(grant) && request.getAttribute("codelistExchange")==null){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.validate("check",candidate);

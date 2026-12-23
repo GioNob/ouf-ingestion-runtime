@@ -549,8 +549,8 @@ final class MappingAuthority {
     require(doc.isObject() && (!doc.has("attestations") || doc.path("attestations").isArray()));
     var original=without(doc,"attestations");
     if(CodelistIndexCache.present(doc.at("/model/plan/leaves"))){
-      boolean v2=CodelistV2Exchange.present(doc.at("/model/plan/leaves"));
-      require(arr().add(v2?CodelistV2.PROFILE:CodelistResolver.PROFILE).equals(grant.path("extensions"))
+      String profile=CodelistV2Exchange.profile(doc.at("/model/plan/leaves"));
+      require(arr().add(profile).equals(grant.path("extensions"))
           && grant.required("extensions").equals(doc.required("extensions")));
     }else require(!doc.has("extensions"));
     exactFields(without(original,"extensions"),"contracts","scope","bundleHash","onboardingVersionId","configRevision","configurationHash",

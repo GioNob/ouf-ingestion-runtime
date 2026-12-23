@@ -26,17 +26,23 @@ final class CodelistV2 {
       return JSON.readTree(in);
     }catch(java.io.IOException bad){throw new IllegalStateException("ING_CODELIST_SCHEMA");}
   }
-  static void schema(String name,JsonNode node){
+  static boolean third(JsonNode node){return node.path("contract").asText().endsWith(".v3");}
+  static void schema(String name,JsonNode node){schema(name,node,third(node));}
+  static void schema(String name,JsonNode node,boolean third){
     if("evidence".equals(name) && node.path("observations").size()>100000)
       throw new CodelistExchange.Refusal(422,"LIMIT");
-    try{CONTRACTS.exchange(SCHEMA,name,node);}
+    try{CONTRACTS.exchange(third?CodelistV3.SCHEMA:SCHEMA,name,node);}
     catch(FrozenContractValidator.ContractViolation bad){throw new IllegalArgumentException("SCHEMA");}
   }
   static String negotiate(JsonNode message,String stage,String pinned,boolean supportsV2){
-    try{schema("negotiation",message);}
+    return negotiate(message,stage,pinned,supportsV2,false);
+  }
+  static String negotiate(JsonNode message,String stage,String pinned,boolean supportsV2,boolean supportsV3){
+    boolean v3=CodelistV3.PROFILE.equals(pinned);
+    try{schema("negotiation",message,v3);}
     catch(IllegalArgumentException bad){return UNSUPPORTED;}
     return stage.equals(str(message,"stage")) && arr().add(pinned).equals(message.get("extensions"))
-        && (supportsV2 || CodelistResolver.PROFILE.equals(pinned))?"ACCEPT":UNSUPPORTED;
+        && (v3?supportsV3:supportsV2 || CodelistResolver.PROFILE.equals(pinned))?"ACCEPT":UNSUPPORTED;
   }
   static void check(boolean valid,String code){if(!valid)throw new IllegalArgumentException(code);}
   static void same(JsonNode a,JsonNode b,String... keys){
@@ -73,11 +79,13 @@ final class CodelistV2 {
   private final String dateField,fixed;
   private final ObjectNode template;
   private final CodelistV2Index index;
+  private final CodelistV3 engine;
   private final List<String> inputFields=new ArrayList<>();
 
   static JsonNode publication(JsonNode published){
     schema("published",published);
     var rule=published.get("rule");
+    if(third(published))CodelistV3.verify(rule);
     check(h(rule).equals(str(published,"ruleHash")),"CODELIST_RULE_HASH");
     require(str(rule,"valueMapRef").endsWith("@"+str(rule,"publicationSetId")));
     return rule;
@@ -86,8 +94,8 @@ final class CodelistV2 {
     var rule=publication(published).deepCopy();
     this.index=index;
     index.bind(rule);
-    schema("receipt",receipt);
-    schema("evidence",evidence);
+    schema("receipt",receipt,index.third);
+    schema("evidence",evidence,index.third);
     check(h(receipt).equals(published.at("/verification/receiptHash").textValue()),"CODELIST_RECEIPT_HASH");
     check(h(evidence).equals(str(receipt,"evidenceHash")),"CODELIST_EVIDENCE");
     same(receipt,published.get("verification"),"assessmentRef");
@@ -130,7 +138,8 @@ final class CodelistV2 {
       inputFields.add(dep.textValue());
     }
     require(deps.isEmpty());
-    template=obj().put("contract","ouf.codelist.value.v2").put("ruleHash",str(published,"ruleHash"));
+    engine=index.third?new CodelistV3(rule,index.entries,validity,optional):null;
+    template=obj().put("contract",index.third?CodelistV3.VALUE:"ouf.codelist.value.v2").put("ruleHash",str(published,"ruleHash"));
     for(String k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))template.set(k,rule.get(k));
     verifyCounts(receipt,evidence);
   }
@@ -161,14 +170,26 @@ final class CodelistV2 {
   private void verifyCounts(JsonNode receipt,JsonNode evidence){
     var rows=new Counts();
     var distinct=new Counts();
+    var rows3=new CodelistV3.Counts();
+    var distinct3=new CodelistV3.Counts();
     var seen=new HashSet<Map<String,String>>();
     for(var obs:evidence.get("observations")){
       var input=obs.get("input");
       var tuple=tuple(input);
       require(seen.add(tuple));
       var result=resolve(input,tuple);
+      if(engine!=null){
+        rows3.add(result,obs.get("frequency").longValue());
+        distinct3.add(result,1);
+        continue;
+      }
       rows.add(result,obs.get("frequency").longValue());
       distinct.add(result,1);
+    }
+    if(engine!=null){
+      require(h(rows3.json()).equals(h(receipt.get("rows"))) && h(distinct3.json()).equals(h(receipt.get("distinct"))));
+      require(rows3.positive>0 && (rows3.negative+rows3.doubt==0?"VERIFIED":"VERIFIED_PARTIAL").equals(str(receipt,"status")));
+      return;
     }
     rows.verify(receipt.get("rows"));
     distinct.verify(receipt.get("distinct"));
@@ -194,10 +215,11 @@ final class CodelistV2 {
       require(value==null || value.codePoints().noneMatch(cp->cp>=0xd800 && cp<=0xdfff));
       values.put(field,value);
     }
+    if(engine!=null)for(var field:inputFields)values.putIfAbsent(field,null);
     return values;
   }
   JsonNode resolve(JsonNode input){
-    schema("input",input);
+    schema("input",input,index.third);
     return resolve(input,tuple(input));
   }
   private static ObjectNode failed(ObjectNode result,String reason,String field){
@@ -209,6 +231,7 @@ final class CodelistV2 {
     result.set("originals",input.deepCopy());
     var used=result.putArray("routesUsed");
     String date=dateField==null?fixed:values.get(dateField);
+    if(engine!=null)return engine.resolve(result,values,date);
     result.putNull("referenceDate");
     if(date==null || date.isEmpty())return failed(result,"REFERENCE_DATE_MISSING",dateField);
     if(!date(date))return failed(result,"REFERENCE_DATE_INVALID",dateField);

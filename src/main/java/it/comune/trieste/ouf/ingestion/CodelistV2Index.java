@@ -26,6 +26,8 @@ final class CodelistV2Index {
   record Key(String criterion,String lexical,JsonNode identifierType){}
   record Hit(Concept concept,String language,String kind){}
   private final Map<Key,List<Hit>> keys=new HashMap<>();
+  final Map<String,CodelistV3.Entry> entries=new LinkedHashMap<>();
+  final boolean third;
   private final JsonNode manifest;
   private long bytes;
   private int empty,invalidIntervals,multiple;
@@ -52,7 +54,7 @@ final class CodelistV2Index {
 
   static void checkPage(JsonNode manifest,int number,JsonNode page){
     check(page!=null && page.isObject(),"CODELIST_INCOMPLETE");
-    schema("page",page);
+    schema("page",page,third(manifest));
     var ref=manifest.get("pages").get(number);
     integrity(h(page).equals(str(ref,"pageHash")),"CODELIST_PAGE_HASH");
     check(page.get("number").longValue()==number && page.get("concepts").size()==ref.get("conceptCount").intValue(),
@@ -60,12 +62,14 @@ final class CodelistV2Index {
     same(manifest,page,"indexRef","revisionId","generation");
   }
   void bind(JsonNode rule){
+    require(third==rule.has("engineHash"));
     same(manifest,rule,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
     same(manifest,rule.required("target"),"schemeIri");
   }
 
   CodelistV2Index(JsonNode doc,BiFunction<Integer,String,JsonNode> fetch,long limit){
     checkManifest(doc);
+    third=CodelistV2.third(doc);
     manifest=doc.deepCopy();
     bytes=canonical(manifest).length;
     // Feed the canonical projection incrementally. Never retain the page trees or concatenate a second index.
@@ -126,6 +130,10 @@ final class CodelistV2Index {
   }
   private static List<String> strings(JsonNode items){return items.valueStream().map(JsonNode::textValue).toList();}
   private void add(JsonNode c,String iri){
+    if(third){
+      entries.put(iri,new CodelistV3.Entry(iri,c.deepCopy(),period(c.get("intervals"))));
+      return;
+    }
     var identities=c.get("identities").valueStream().map(i->new Identity(str(i,"predicate"),str(i,"source"),str(i,"iri"))).toList();
     var value=new Concept(iri,strings(c.get("types")),strings(c.get("branches")),strings(c.get("levels")),
         period(c.get("intervals")),c.get("intervals").isEmpty(),identities);

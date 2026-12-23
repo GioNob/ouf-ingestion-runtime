@@ -1,5 +1,6 @@
 ouf.ingestion.codelist-v1-enabled: false
 ouf.ingestion.codelist-v2-enabled: false
+ouf.ingestion.codelist-v3-enabled: false
 ouf.ingestion.codelist-first-lot-enabled: false
 ouf.ingestion.codelist-recovery-enabled: false
 spring:

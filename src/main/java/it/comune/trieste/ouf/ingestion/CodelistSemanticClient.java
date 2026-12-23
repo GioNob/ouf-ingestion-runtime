@@ -30,23 +30,25 @@ final class CodelistSemanticClient {
     var scope=mapping.required("scope");
     String source=str(scope,"sourceId"),generation=str(mapping,"generation");
     require(tenant.equals(str(scope,"tenant")));
+    String profile=CodelistV2Exchange.profile(mapping.required("include"));
     var staged=new HashSet<String>();
     for(var leaf:mapping.required("include")){
       var pub=leaf.path("codelist");
       if(!pub.has("rule"))continue;
       var rule=CodelistV2.publication(without(pub,"approval"));
       same(mapping,rule,"generation");
-      var receipt=artifactV2(mapping,source,generation,"receipt",str(pub.get("verification"),"receiptHash"));
+      var receipt=artifactV2(mapping,source,generation,profile,"receipt",str(pub.get("verification"),"receiptHash"));
       same(pub,receipt,"ruleHash");
       same(rule,receipt,"indexHash","field");
-      var evidence=artifactV2(mapping,source,generation,"evidence",str(receipt,"evidenceHash"));
+      var evidence=artifactV2(mapping,source,generation,profile,"evidence",str(receipt,"evidenceHash"));
       evidence.get("context").fieldNames().forEachRemaining(k->same(receipt,evidence.get("context"),k));
       String hash=str(rule,"indexHash");
       if(!staged.add(hash))continue;
       var request=obj().put("indexRef",str(rule,"indexRef")).put("indexHash",hash);
-      request.putArray("extensions").add(CodelistV2.PROFILE);
+      request.putArray("extensions").add(profile);
       var stored=cachedV2(source,hash).orElseGet(()->readV2(mapping,"MANIFEST_I",request.put("ordinal",-1).deepCopy(),hash,null));
       var manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
+      require(CodelistV2.third(manifest)==CodelistV3.PROFILE.equals(profile));
       CodelistV2Index.checkManifest(manifest);
       same(rule,manifest,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
       same(rule.get("target"),manifest,"schemeIri");
@@ -58,17 +60,18 @@ final class CodelistSemanticClient {
     }
   }
 
-  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String kind,String digest){
+  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String profile,String kind,String digest){
     var request=obj().put("tenant",tenant).put("sourceId",source).put("generation",generation)
         .put("kind",kind).put("digest",digest);
-    request.putArray("extensions").add(CodelistV2.PROFILE);
+    request.putArray("extensions").add(profile);
     var value=cachedV2(source,digest).orElseGet(()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
-    CodelistV2.schema(kind,value);
+    CodelistV2.schema(kind,value,CodelistV3.PROFILE.equals(profile));
     same(request,"receipt".equals(kind)?value:value.get("context"),"tenant","sourceId","generation");
     return value;
   }
 
   static JsonNode verifiedV2(String name,JsonNode request,JsonNode reply,String digest,JsonNode manifest){
+    if(!name.startsWith("ARTIFACT_"))require(CodelistV2.third(reply)==CodelistV2Exchange.third(request));
     if("MANIFEST_I".equals(name)){
       CodelistV2Index.checkManifest(reply);
       integrity(digest.equals(str(reply,"indexHash")),"CODELIST_INDEX_HASH");
@@ -84,7 +87,7 @@ final class CodelistSemanticClient {
     same(request,reply,"kind");
     require(reply.size()==3 && str(reply,"digest").matches("sha256:[0-9a-f]{64}"));
     var value=reply.required("content");
-    CodelistV2.schema(str(request,"kind"),value);
+    CodelistV2.schema(str(request,"kind"),value,CodelistV2Exchange.third(request));
     integrity(digest.equals(str(request,"digest")) && digest.equals(str(reply,"digest")) && digest.equals(h(value)),
         "CODELIST_ARTIFACT_HASH");
     same(request,value.has("context")?value.get("context"):value,"tenant","sourceId","generation");
@@ -93,12 +96,14 @@ final class CodelistSemanticClient {
 
   private record Pending(String key,long fence,JsonNode pin){}
   // Only a read may resume in the background. A fresh authorized CHECK still owns attestation.
-  void resumeV2(java.util.function.Consumer<JsonNode> authorize){
+  void resumeV2(boolean v2,boolean v3,java.util.function.Consumer<JsonNode> authorize){
     var pending=db.query("""
         select read_key,fence,retry_v2 from ouf_ingestion.codelist_read
         where retry_tenant=? and retry_v2 is not null and refused is null and due<=clock_timestamp()
+          and (convert_from(retry_v2,'UTF8')::jsonb #>> '{request,extensions,0}') in (?,?)
         order by due,read_key limit 1
-        """,(r,n)->new Pending(r.getString(1),r.getLong(2),parse(r.getBytes(3))),tenant);
+        """,(r,n)->new Pending(r.getString(1),r.getLong(2),parse(r.getBytes(3))),tenant,
+        v2?CodelistV2.PROFILE:null,v3?CodelistV3.PROFILE:null);
     if(pending.isEmpty())return;
     var read=pending.getFirst();
     var pin=read.pin();

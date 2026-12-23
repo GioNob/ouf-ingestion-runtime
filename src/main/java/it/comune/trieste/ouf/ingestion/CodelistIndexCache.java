@@ -36,12 +36,13 @@ final class CodelistIndexCache {
     this.enabled=enabled;
   }
   @Value("${ouf.ingestion.codelist-v2-enabled:false}") boolean v2;
+  @Value("${ouf.ingestion.codelist-v3-enabled:false}") boolean v3;
   @Value("${ouf.ingestion.codelist-cache-bytes:536870912}") long byteLimit=536870912;
   @Value("${ouf.ingestion.codelist-v2-identity-rule-hashes:}") Set<String> approvedIdentity=Set.of();
   private final CodelistV2Cache indexes=new CodelistV2Cache();
 
   CodelistV2 compileV2(String tenant,String source,JsonNode publication,JsonNode pin,JsonNode model,JsonNode bundle){
-    CodelistV2Exchange.supported(enabled && v2);
+    CodelistV2Exchange.supported(enabled && (CodelistV2.third(publication)?v3:v2));
     var published=without(publication,"approval");
     var rule=published.required("rule");
     var key=new Key(tenant,source,str(rule,"indexHash"));
@@ -58,7 +59,7 @@ final class CodelistIndexCache {
       require("INDEX_REF".equals(str(def,"kind")) && h(def).substring(7).equals(str(pin,"definitionSha256"))
           && (str(rule.get("target"),"schemeIri")+"@"+str(rule,"publicationSetId")).equals(str(pin,"targetVocabulary")));
       var receipt=artifact(key,str(published.get("verification"),"receiptHash"));
-      CodelistV2.schema("receipt",receipt);
+      CodelistV2.schema("receipt",receipt,CodelistV2.third(publication));
       require(tenant.equals(str(receipt,"tenant")) && source.equals(str(receipt,"sourceId")));
       var evidence=artifact(key,str(receipt,"evidenceHash"));
       var index=indexes.get(tenant,source,key.hash,byteLimit,()->{
@@ -87,7 +88,7 @@ final class CodelistIndexCache {
   void stage(JsonNode mapping){
     require(enabled);
     if(CodelistV2Exchange.present(mapping.path("include"))){
-      CodelistV2Exchange.supported(v2);
+      CodelistV2Exchange.supported(CodelistV3.PROFILE.equals(CodelistV2Exchange.profile(mapping.path("include")))?v3:v2);
       if(semantic!=null)semantic.stageV2(mapping);
     }else if(semantic!=null)semantic.stage(mapping);
   }

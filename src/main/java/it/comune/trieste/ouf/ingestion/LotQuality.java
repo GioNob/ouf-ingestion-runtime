@@ -19,15 +19,38 @@ final class LotQuality {
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
     final String description;
-    final boolean controlled,v2;
+    final boolean controlled,v2,third;
+    final CodelistV3.Counts rows=new CodelistV3.Counts(),distinct=new CodelistV3.Counts();
+    final Set<String> seen=new HashSet<>();
     final Map<String,Set<String>> pairs=new HashMap<>();
     Metric(JsonNode leaf){
       description=leaf.at("/codelist/descriptionField").textValue();
       controlled=leaf.at("/codelist/rule").isObject();
       v2=CodelistV2Exchange.published(leaf.path("codelist"));
+      third=CodelistV2.third(leaf.path("codelist"));
     }
     void add(JsonNode cell,JsonNode row){
       for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
+      if(third){
+        var proof=cell.required("resolution");
+        var tuple=obj();
+        for(var pair:proof.required("originals"))require(tuple.replace(str(pair,"field"),pair.required("original"))==null);
+        for(var dep:proof.required("dependsOn"))if(!tuple.has(dep.asText()))tuple.putNull(dep.asText());
+        String field=str(cell,"field");
+        if(!tuple.has(field))tuple.putNull(field);
+        String key=h(tuple);
+        rows.add(proof,1);
+        if(seen.add(key))distinct.add(proof,1);
+        if("FIELD_MISSING".equals(str(proof,"reason"))){missing++;return;}
+        observations++;
+        histogram.merge(key,1,Integer::sum);
+        if(!proof.has("iri")){
+          unmatched.add(key);
+          unmatchedRows++;
+          if("DOUBT".equals(str(proof,"class")))pending.add(key);
+        }
+        return;
+      }
       // Older durable traces could carry a date failure even for an absent primary.
       if(v2 && (!cell.hasNonNull("comparison") || "".equals(cell.get("comparison").textValue())
           || "FIELD_MISSING".equals(cell.at("/resolution/reason").asText()))){
@@ -89,6 +112,15 @@ final class LotQuality {
     void render(String f,ObjectNode out,Evidence refs,ObjectNode evidence){
       var measure=out.withArray("measures").addObject().put("field",f)
           .put("observations",observations).put("missing",missing).put("distinct",histogram.size());
+      if(third){
+        var summary=measure.putObject("summary").put("contract","ouf.codelist.summary.v3")
+            .put("status",rows.negative+rows.doubt==0?"VERIFIED":"VERIFIED_PARTIAL");
+        summary.set("rows",rows.json());
+        summary.set("distinct",distinct.json());
+        summary.put("route","Combinazioni distinte esaminate: "+seen.size()+".")
+            .put("meaning","Relazioni confermate: "+rows.positive+".")
+            .put("explanation","Esiti negativi: "+rows.negative+". Dubbi: "+rows.doubt+". Mancanti: "+rows.missing+".");
+      }
       var dist=measure.putArray("distribution");
       if(!controlled)histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
       int ambiguous=collisions.size(),ambiguousRows=collisionRows;
@@ -250,9 +282,10 @@ final class LotQuality {
     boolean controlled=CodelistIndexCache.present(bundle.path("include"));
     if(controlled)out.putObject("pendingSummary")
         .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
-        .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.unmatchedRows).sum());
+        .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.third?m.rows.doubt:m.unmatchedRows).sum());
     out.put("outcomeHash",h(out));
-    CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
+    if(fields.values().stream().anyMatch(m->m.third))CodelistV3.validateOutcome(out);
+    else CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
         "/ondata2/ouf.lot-outcome.v1.schema.json",out);
     return out;
   }

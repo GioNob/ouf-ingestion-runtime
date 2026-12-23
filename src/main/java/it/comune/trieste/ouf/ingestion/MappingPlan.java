@@ -56,7 +56,9 @@ final class MappingPlan {
     if(controlled){
       require(cache!=null);
       if(v2){
-        CodelistV2Exchange.supported(cache.enabled && cache.v2);
+        var profile=CodelistV2Exchange.profile(document.path("include"));
+        CodelistV2Exchange.supported(profile.equals(CodelistV2Exchange.profile(model.at("/plan/leaves")))
+            && cache.enabled && (CodelistV3.PROFILE.equals(profile)?cache.v3:cache.v2));
         CodelistV2Exchange.validate("bundle",base);
         CodelistV2Exchange.validate("model",model);
       }else{
