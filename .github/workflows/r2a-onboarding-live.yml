@@ -42,7 +42,7 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
-          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
+          bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
           if jar tf .pairwise/onboarding/target/source-onboarding-*.jar | grep -q ActivationPublisherFixture; then exit 1; fi
       - name: Automatic activation and restart without manual coordinator calls
         run: timeout --signal=TERM --kill-after=15s 5m python3 pairwise/r2a_activation.py
