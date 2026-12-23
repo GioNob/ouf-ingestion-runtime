@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -18,10 +19,18 @@ final class CodelistV2ReadWorker {
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
   void tick(){
-    semantic.resumeV2(pin->{
-      var grant=installation.preventive(pin.required("scope"));
-      require(CodelistV2Exchange.selected(grant));
-      CodelistV2.same(grant,pin,"scope","generation","bundleHash");
+    ExchangeScope.run(true,()->{
+      semantic.resumeV2(this::authorize);
+      return null;
     });
+  }
+  void authorize(JsonNode pin){
+    var scope=pin.required("scope");
+    if(installation.authority.revoked(scope))throw new CodelistExchange.Refusal(410,"REVOKED");
+    var grant=installation.preventive(scope);
+    require(scope.equals(grant.required("scope")));
+    if(!CodelistV2Exchange.selected(grant) || !pin.required("generation").equals(grant.required("generation"))
+        || !pin.required("bundleHash").equals(grant.required("bundleHash")))
+      throw new CodelistExchange.Refusal(409,"PIN_DRIFT");
   }
 }

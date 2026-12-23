@@ -9,6 +9,8 @@ import java.util.List;
 /** Local v2 binding of the existing transport. Never rewrite a message or the v1 validator. */
 final class CodelistV2Exchange {
   private CodelistV2Exchange(){}
+  static final int MAX_BYTES=2*1024*1024;
+  static boolean terminal(int code){return code==400 || code==409 || code==410 || code==422;}
   private static final JsonNode EXTENSIONS=arr().add(PROFILE);
   static boolean selected(JsonNode message){return EXTENSIONS.equals(message.path("extensions"));}
   static boolean published(JsonNode c){return "ouf.codelist.rule.v2".equals(c.path("contract").textValue());}
@@ -69,7 +71,7 @@ final class CodelistV2Exchange {
   static void request(String name,JsonNode body,List<String> keys){
     var route=CodelistExchange.ROUTES.required(name);
     require(keys.equals("H(body)".equals(str(route,"idempotencyKey"))?List.of(h(body)):List.of())
-        && canonical(body).length<=route.get("requestBytes").intValue());
+        && canonical(body).length<=MAX_BYTES);
     validate(str(route,"request"),body);
   }
 }

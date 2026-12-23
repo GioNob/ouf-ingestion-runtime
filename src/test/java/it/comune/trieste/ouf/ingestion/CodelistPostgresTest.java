@@ -180,6 +180,86 @@ class CodelistPostgresTest {
         """,Integer.class,name));
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={400,409,410,422})
+  void v2RefusalClosesOnlyTheReadAndNewCheckCanFetchTheSameDigest(int status)throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    when(gateway.post(anyString(),any())).thenThrow(new CodelistExchange.Refusal(status));
+    assertEquals(status,assertThrows(CodelistExchange.Refusal.class,()->client.stageV2(mapping)).status);
+    var key=receiptKey(f);
+    assertTrue(db.queryForObject("""
+        select refused=? and not incident_open and retry_tenant is null
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,status,key));
+    db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    client.resumeV2(pin->fail("closed"));
+    verify(gateway,times(1)).post(anyString(),any());
+    mapping.put("bundleHash",h(mapping));
+    doAnswer(i->v2Reply(f,i.getArgument(1))).when(gateway).post(anyString(),any());
+    new CodelistSemanticClient(db,tx,gateway,tenant,536870912).stageV2(mapping);
+    assertTrue(db.queryForObject("""
+        select refused is null and attempts=0 and cumulative=2 and fence=2 and retry_v2 is null
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+  }
+
+  @Test void v2IntegrityIncidentAndRevocationAcrossRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    when(gateway.post(anyString(),any())).thenAnswer(i->{
+      var reply=v2Reply(f,i.getArgument(1)).deepCopy();
+      reply.withObject("/content").put("assessmentRef",UUID.randomUUID().toString());
+      return reply;
+    });
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    assertEquals(Duration.ofSeconds(900),assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping)).after);
+    var key=receiptKey(f);
+    assertTrue(db.queryForObject("""
+        select incident_open and attempts=1 and due>clock_timestamp()+interval '14 minutes'
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+    var owner=CodelistV2ExchangeTest.installation(dir,tenant);
+    owner.journal.control(mapping.get("scope"),s->s.put("revoked",true));
+    db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    var worker=new CodelistV2ReadWorker(new CodelistSemanticClient(db,tx,gateway,tenant,536870912),owner);
+    worker.tick();
+    worker.tick();
+    verify(gateway,times(1)).post(anyString(),any());
+    var closed=db.queryForObject("""
+        select retry_v2 from ouf_ingestion.codelist_read where read_key=? and refused=410
+          and not incident_open and retry_tenant is null and cumulative=2
+        """,byte[].class,key);
+    assertEquals("REVOKED",str(parse(closed),"reason"));
+    assertEquals(0,db.queryForObject("select count(*) from ouf_ingestion.codelist_artifact where tenant=?",Integer.class,tenant));
+  }
+  private static com.fasterxml.jackson.databind.node.ObjectNode v2Mapping(com.fasterxml.jackson.databind.node.ObjectNode f,String tenant){
+    var context=f.withObject("/evidence/context").put("tenant",tenant);
+    f.withObject("/receipt").put("tenant",tenant);
+    CodelistV2ScaleTest.seal(f);
+    var mapping=obj().put("generation",str(context,"generation")).put("bundleHash",h(f));
+    mapping.putObject("scope").put("tenant",tenant).put("sourceId",str(context,"sourceId")).put("bundleRef","urn:synthetic:bundle");
+    mapping.putArray("include").addObject().set("codelist",f.get("published"));
+    return mapping;
+  }
+  private static String receiptKey(JsonNode f){
+    var context=f.at("/evidence/context");
+    var request=obj().put("kind","receipt").put("digest",h(f.get("receipt")));
+    request.putArray("extensions").add("ouf.codelist.v2");
+    for(String k:List.of("tenant","sourceId","generation"))request.set(k,context.get(k));
+    return h(arr().add(context.get("tenant")).add(context.get("sourceId")).add("ARTIFACT_I_receipt").add(request));
+  }
+  private static JsonNode v2Reply(JsonNode f,JsonNode request){
+    if(request.has("ordinal"))return request.path("ordinal").asInt()==-1?f.get("manifest"):f.at("/pages/0");
+    String kind=str(request,"kind");
+    return obj().put("kind",kind).put("digest",h(f.get(kind))).set("content",f.get(kind));
+  }
+
   @Test void v2DamagedPageResumesAfterRestartAndSpentWindow()throws Exception{
     var fixture=CodelistV2ScaleTest.synthetic(257);
     var context=fixture.withObject("/evidence/context");

@@ -115,26 +115,27 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
           .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
     }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
     var exchange=http.<byte[]>sendAsync(req,info->info.statusCode()==200
-        ?new ExecutionGatewayClient.BoundedBody(route.required("responseBytes").intValue())
+        ?new ExecutionGatewayClient.BoundedBody(v2?CodelistV2Exchange.MAX_BYTES:route.required("responseBytes").intValue())
         :ExecutionGatewayClient.errorBody(0));
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
-      if(v2 && result.statusCode()!=200 && result.statusCode()!=410)
-        throw new LotRuntime.Transient(retryAfter(result.headers().allValues("Retry-After")));
+      var after=v2?retryAfter(result.headers().allValues("Retry-After")):null;
+      if(v2 && result.statusCode()!=200 && !CodelistV2Exchange.terminal(result.statusCode()))
+        throw new LotRuntime.Transient(after);
       status(result.statusCode(),result.headers().allValues("Retry-After"));
       if(!result.headers().allValues("Cache-Control").equals(List.of("no-store"))
           || !result.headers().allValues("Content-Type").equals(List.of("application/json")))
-        throw new LotRuntime.Transient(null);
+        throw new LotRuntime.Transient(after);
       JsonNode bodyReceived;
       try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
-      catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(null);}
+      catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(after);}
       return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(null);
     }catch(ExecutionException | TimeoutException unavailable){
       if(unavailable.getCause() instanceof java.io.IOException io && "ING_RESPONSE_LIMIT".equals(io.getMessage()))
-        throw new Refusal(413);
+        throw v2?new Refusal(422,"LIMIT"):new Refusal(413);
       throw new LotRuntime.Transient(null);
     }finally{exchange.cancel(true);}
   }

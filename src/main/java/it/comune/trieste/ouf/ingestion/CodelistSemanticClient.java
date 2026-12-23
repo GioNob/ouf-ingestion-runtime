@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static it.comune.trieste.ouf.ingestion.CodelistExchange.same;
+import static it.comune.trieste.ouf.ingestion.CodelistV2Index.integrity;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.*;
 import java.util.function.BiFunction;
@@ -70,17 +71,22 @@ final class CodelistSemanticClient {
   static JsonNode verifiedV2(String name,JsonNode request,JsonNode reply,String digest,JsonNode manifest){
     if("MANIFEST_I".equals(name)){
       CodelistV2Index.checkManifest(reply);
+      integrity(digest.equals(str(reply,"indexHash")),"CODELIST_INDEX_HASH");
       same(request,reply,"indexRef","indexHash");
       return without(reply,"indexHash");
     }
     if("PAGE_I".equals(name)){
-      CodelistV2Index.checkPage(manifest,request.get("ordinal").intValue(),reply);
+      int number=request.get("ordinal").intValue();
+      CodelistV2Index.checkPage(manifest,number,reply);
+      integrity(digest.equals(str(manifest.get("pages").get(number),"pageHash")),"CODELIST_PAGE_HASH");
       return reply;
     }
-    same(request,reply,"kind","digest");
-    require(reply.size()==3 && h(reply.required("content")).equals(digest));
-    var value=reply.get("content");
+    same(request,reply,"kind");
+    require(reply.size()==3 && str(reply,"digest").matches("sha256:[0-9a-f]{64}"));
+    var value=reply.required("content");
     CodelistV2.schema(str(request,"kind"),value);
+    integrity(digest.equals(str(request,"digest")) && digest.equals(str(reply,"digest")) && digest.equals(h(value)),
+        "CODELIST_ARTIFACT_HASH");
     same(request,value.has("context")?value.get("context"):value,"tenant","sourceId","generation");
     return value;
   }
@@ -120,14 +126,16 @@ final class CodelistSemanticClient {
           (read_key,fence,started_at,attempts,cumulative,due,retry_tenant,retry_v2)
         values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds',?,?)
         on conflict(read_key) do update set fence=r.fence+1,retry_tenant=excluded.retry_tenant,retry_v2=excluded.retry_v2,
-          started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
-          incident_open=r.incident_open or r.attempts>=127 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
-          due=clock_timestamp()+case when r.incident_open or r.attempts>=127 or r.started_at<=clock_timestamp()-interval '24 hours'
+          refused=null,started_at=case when r.refused is null then coalesce(r.started_at,clock_timestamp()) else clock_timestamp() end,
+          attempts=case when r.refused is null then r.attempts+1 else 1 end,cumulative=r.cumulative+1,
+          incident_open=r.refused is null and (r.incident_open or r.attempts>=127 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false)),
+          due=clock_timestamp()+case when r.refused is null and (r.incident_open or r.attempts>=127 or r.started_at<=clock_timestamp()-interval '24 hours')
             then interval '900 seconds' else interval '30 seconds' end
-        where r.refused is null and r.due<=clock_timestamp()
-          and (cast(? as bigint) is null or (r.fence=? and r.retry_v2=excluded.retry_v2))
+        where (r.refused is null and r.due<=clock_timestamp() and
+          (cast(? as bigint) is null or (r.fence=? and r.retry_v2=excluded.retry_v2)))
+          or (r.refused is not null and cast(? as bigint) is null)
         returning fence,attempts
-        """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key,tenant,canonical(pin),fence,fence).stream().findFirst();
+        """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key,tenant,canonical(pin),fence,fence,fence).stream().findFirst();
   }
 
   private record Lease(long fence,int attempt){}
@@ -163,12 +171,12 @@ final class CodelistSemanticClient {
     JsonNode reply;
     try{
       if(authorize!=null){
+        authorize.accept(pin);
         if("PAGE_I".equals(name)){
           String hash=str(request,"indexHash");
           var stored=cached(source,hash).orElseThrow(()->new LotRuntime.Transient(null));
           manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
         }
-        authorize.accept(pin);
       }
       reply=gateway.post(name,request);
       if(authorize!=null)authorize.accept(pin);
@@ -195,9 +203,7 @@ final class CodelistSemanticClient {
         require(count==reply.required("conceptCount").intValue());
       }
     }catch(RuntimeException failure){
-      if(v2 && !(failure instanceof LotRuntime.Transient)
-          && !(failure instanceof CodelistExchange.Refusal r && r.status==410))
-        failure=new LotRuntime.Transient(null);
+      if(v2)throw failedV2(key,lease,pin,failure);
       var verdict=LotFailure.of(failure);
       if(verdict.definitive()){
         db.update("update ouf_ingestion.codelist_read set refused=? where read_key=? and fence=?",
@@ -211,12 +217,39 @@ final class CodelistSemanticClient {
               due=clock_timestamp()+greatest(?,case when incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
                 then ? else 0 end)*interval '1 second'
             where read_key=? and fence=?
-            """,delay,v2?900:CodelistExchange.PROBE_SECONDS,key,lease.fence);
+            """,delay,CodelistExchange.PROBE_SECONDS,key,lease.fence);
       }
       throw failure;
     }
     tx.executeWithoutResult(status->complete(key,lease));
     return reply;
+  }
+  private RuntimeException failedV2(String key,Lease lease,JsonNode pin,RuntimeException failure){
+    if(failure instanceof CodelistExchange.Refusal r && CodelistV2Exchange.terminal(r.status)){
+      // Only a new authenticated CHECK can reserve this object again. Keep the old fence spent.
+      String reason=switch(r.getMessage()){
+        case "REVOKED","PIN_DRIFT","LIMIT" -> r.getMessage();
+        default -> "HTTP_"+r.status;
+      };
+      int closed=db.update("""
+          update ouf_ingestion.codelist_read set refused=?,incident_open=false,retry_tenant=null,retry_v2=?
+          where read_key=? and fence=? and due>clock_timestamp() and retry_v2 is not null
+          """,r.status,canonical(without(pin,"request").put("reason",reason)),key,lease.fence);
+      return closed==1?r:new LotRuntime.Transient(null);
+    }
+    boolean integrity=failure instanceof CodelistV2Index.Integrity;
+    var after=LotFailure.of(failure).after();
+    long delay=Math.max(LotRetry.delay(lease.attempt,null),after==null?0:RetryPolicy.seconds(after));
+    var incident=db.query("""
+        update ouf_ingestion.codelist_read set
+          incident_open=? or incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours',
+          due=clock_timestamp()+greatest(?,case when ? or incident_open or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
+            then 900 else 0 end)*interval '1 second'
+        where read_key=? and fence=? and retry_v2 is not null and refused is null
+        returning incident_open
+        """,(rs,n)->rs.getBoolean(1),integrity,delay,integrity,key,lease.fence);
+    if(integrity || incident.contains(true))delay=Math.max(delay,900);
+    return new LotRuntime.Transient(java.time.Duration.ofSeconds(delay));
   }
   private void complete(String key,Lease lease){
       db.update("""

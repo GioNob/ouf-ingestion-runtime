@@ -423,10 +423,12 @@ final class MappingAuthority {
     if(!(grant instanceof Reissued))throw new LotRuntime.Transient(null);
     return grant;
   }
+  boolean revoked(JsonNode scope){
+    return journal.control(scope,state->state.has("revoked")) || withdrawals.withdrawn(scope);
+  }
   LotFailure.Reason closure(JsonNode lot,Instant now){
     var scope=lot.required("scope");
-    if(journal.control(scope,state->state.has("revoked")) || withdrawals.withdrawn(scope))
-      return LotFailure.Reason.REVOKED;
+    if(revoked(scope))return LotFailure.Reason.REVOKED;
     return journal.control(scope,state->{
       var pin=state.path("lotGrants").path(h(lot));
       return pin.has("consentExpiresAt") && !now.isBefore(Instant.parse(str(pin,"consentExpiresAt")))
@@ -438,7 +440,7 @@ final class MappingAuthority {
     return closure(now,scope,directory.resolve(PeriodicPreflight.name(scope)));
   }
   private LotFailure.Reason closure(Instant now,JsonNode scope,Path mandate){
-    if(journal.control(scope,state->state.has("revoked")) || withdrawals.withdrawn(scope))return LotFailure.Reason.REVOKED;
+    if(revoked(scope))return LotFailure.Reason.REVOKED;
     return now.isBefore(Instant.parse(str(load(mandate),"expiresAt")))?null:LotFailure.Reason.EXPIRED;
   }
   void announce(JsonNode scope){decisions.announce(scope);}

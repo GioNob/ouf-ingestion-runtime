@@ -118,8 +118,10 @@ final class MappingDecisions {
       try{return new Reply(reader.read(owner,scope),null);}
       catch(RuntimeException failure){return new Reply(null,failure);}
     }
-    JsonNode validated(String owner,JsonNode scope,boolean renew){
+    JsonNode validated(String owner,JsonNode scope,boolean renew,boolean v2){
       // Service 401/403 do not establish anything about the mandate.
+      if(v2 && failure instanceof CodelistExchange.Refusal r && !CodelistV2Exchange.terminal(r.status))
+        throw new LotRuntime.Transient(r.after);
       if(failure!=null)throw failure;
       if(!(answer.isObject() && answer.size()==(renew && answer.has("consentExpiresAt")?10:9)
           && answer.has("grantHash") && answer.has("effectiveAt") && answer.has("expiresAt")
@@ -127,7 +129,17 @@ final class MappingDecisions {
           && "INGESTION_RUNTIME".equals(answer.path("recipient").textValue()) && scope.equals(answer.path("scope"))
           && answer.path("allowed").isBoolean()))
         throw new RuntimePorts.GatewayFailure("ING_DECISION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-      require(LotFeed.position(answer.required("sequence"))>0 && LotFeed.position(answer.required("version"))>0);
+      try{
+        require(LotFeed.position(answer.required("sequence"))>0 && LotFeed.position(answer.required("version"))>0);
+        if(v2){
+          Instant.parse(str(answer,"effectiveAt"));
+          Instant.parse(str(answer,"expiresAt"));
+          if(answer.hasNonNull("consentExpiresAt"))Instant.parse(str(answer,"consentExpiresAt"));
+        }
+      }catch(IllegalArgumentException | DateTimeException malformed){
+        if(!v2)throw malformed;
+        throw new LotRuntime.Transient(null);
+      }
       return answer;
     }
   }
@@ -139,6 +151,7 @@ final class MappingDecisions {
     // Exactly one call to each dependency. Keep Onboarding (notice and
     // credentials) on the caller. Only the caller touches durable state.
     boolean exchange=ExchangeScope.active();
+    boolean v2=exchange && CodelistV2Exchange.selected(grant);
     var authorization=CompletableFuture.supplyAsync(
         ()->ExchangeScope.run(exchange,()->Reply.fetch(selected,"AUTHORIZATION",scope)),Thread::startVirtualThread);
     var onboarding=Reply.fetch(selected,"ONBOARDING",scope);
@@ -150,7 +163,7 @@ final class MappingDecisions {
     String denial=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       try{
-        var answer=replies.get(owner).validated(owner,scope,renew);
+        var answer=replies.get(owner).validated(owner,scope,renew,v2);
         if(!answer.path("allowed").booleanValue()){
           if(denial==null)denial=h(answer);
         }else if(renew){

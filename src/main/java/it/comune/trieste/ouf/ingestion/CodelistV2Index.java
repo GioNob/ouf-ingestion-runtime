@@ -32,9 +32,14 @@ final class CodelistV2Index {
   long bytes(){return bytes;}
   List<Hit> lookup(Key key){return keys.getOrDefault(key,List.of());}
 
+  static final class Integrity extends IllegalArgumentException {
+    Integrity(String code){super(code);}
+  }
+  static void integrity(boolean valid,String code){if(!valid)throw new Integrity(code);}
+
   static void checkManifest(JsonNode manifest){
     schema("manifest",manifest);
-    check(h(without(manifest,"indexHash")).equals(str(manifest,"indexHash")),"CODELIST_INDEX_HASH");
+    integrity(h(without(manifest,"indexHash")).equals(str(manifest,"indexHash")),"CODELIST_INDEX_HASH");
     long remaining=manifest.get("conceptCount").longValue();
     int number=0;
     for(var ref:manifest.get("pages")){
@@ -49,7 +54,7 @@ final class CodelistV2Index {
     check(page!=null && page.isObject(),"CODELIST_INCOMPLETE");
     schema("page",page);
     var ref=manifest.get("pages").get(number);
-    check(h(page).equals(str(ref,"pageHash")),"CODELIST_PAGE_HASH");
+    integrity(h(page).equals(str(ref,"pageHash")),"CODELIST_PAGE_HASH");
     check(page.get("number").longValue()==number && page.get("concepts").size()==ref.get("conceptCount").intValue(),
         "CODELIST_INCOMPLETE");
     same(manifest,page,"indexRef","revisionId","generation");

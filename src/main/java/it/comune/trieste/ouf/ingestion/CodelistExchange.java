@@ -21,8 +21,10 @@ final class CodelistExchange {
   static void validate(String definition,JsonNode value){CONTRACTS.exchange(SCHEMA,definition,value);}
   static final class Refusal extends RuntimeException {
     final int status;
+    final Duration after;
     Refusal(int status){this(status,"ING_CODELIST_REFUSED");}
-    Refusal(int status,String code){super(code);this.status=status;}
+    Refusal(int status,String code){this(status,code,null);}
+    Refusal(int status,String code,Duration after){super(code);this.status=status;this.after=after;}
   }
   static void request(String name,JsonNode body,List<String> keys){
     var r=ROUTES.required(name);
@@ -42,7 +44,7 @@ final class CodelistExchange {
   // Resolve contract-specific alternatives first. Diagnostic bodies cannot override this verdict.
   static RuntimeException failure(int code,List<String> after,String reason){
     if(code>=400 && code<500 && !Set.of(401,408,425,429).contains(code))
-      return new Refusal(code,reason);
+      return new Refusal(code,reason,retryAfter(after));
     return new LotRuntime.Transient(retryAfter(after));
   }
   static Duration retryAfter(List<String> values){

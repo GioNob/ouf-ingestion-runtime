@@ -85,4 +85,30 @@ class CodelistV2Test {
       assertEquals("CODELIST_VERSION_UNSUPPORTED",CodelistV2.negotiate(message,"CHECK",CodelistV2.PROFILE,true));
     }
   }
+
+  @Test void normalizedEmptySkipsOnlyEmptyRoutes()throws Exception{
+    var labels=read("index.json").setAll(read("vectors/04-label.json"));
+    var blank=obj().put("field","code").put("original"," \u2009 ");
+    assertEquals("FIELD_MISSING",verify(labels).resolve(arr().add(blank)).path("reason").textValue());
+    var optional=read("index.json").setAll(read("vectors/09-optional.json"));
+    var resolver=verify(optional);
+    var input=optional.at("/evidence/observations/0/input");
+    var main=arr().add(input.get(0));
+    var withBlank=main.deepCopy().add(blank.deepCopy().put("field","title"));
+    assertTrue(without(resolver.resolve(main),"originals").equals(without(resolver.resolve(withBlank),"originals")));
+  }
+
+  @Test void originIsExactAndAuthorityCannotContainPath()throws Exception{
+    for(String suffix:java.util.List.of("REGISTRY.example","registry.example/")){
+      ObjectNode f=read("index.json").setAll(read("vectors/10-time.json"));
+      f.withObject("/published/rule/identityPolicy").put("authority","https://"+suffix);
+      CodelistV2ScaleTest.seal(f);
+      if(suffix.endsWith("/"))assertThrows(IllegalArgumentException.class,()->verify(f));
+      else {
+        var resolver=verify(f);
+        var example=f.get("cases").valueStream().filter(c->c.get("expected").has("stableIri")).findFirst().orElseThrow();
+        assertFalse(resolver.resolve(example.get("input")).has("stableIri"));
+      }
+    }
+  }
 }

@@ -257,9 +257,9 @@ final class LotCells {
     var warnings=cell.putArray("warnings");
     boolean missing=missing(raw);
     if(!raw.isMissingNode())cell.set("original",raw);
-    if(missing && plan.required.contains(f))warnings.add("REQUIRED");
     var v2=plan.v2Resolvers.get(f);
     if(v2!=null){
+      if(raw.isMissingNode() || raw.isNull() || raw.isTextual() && raw.textValue().isEmpty())return;
       var proof=v2.resolve(k->{
         require(!numbers.contains(plan.csv?"/"+escape(k):path(k,index)));
         return get(k,index);
@@ -267,9 +267,10 @@ final class LotCells {
       if(raw.isTextual())cell.set("comparison",raw);
       cell.set("resolution",proof);
       if(proof.has("iri"))cell.set("value",proof.get("iri"));
-      else if(!"FIELD_MISSING".equals(proof.path("reason").textValue()))warnings.add("UNRESOLVED_CODE");
+      else warnings.add("UNRESOLVED_CODE");
       return;
     }
+    if(missing && plan.required.contains(f))warnings.add("REQUIRED");
     if(missing && !leaf.has("constructor"))return;
     String reader=str(leaf,"reader");
     String text=CellWhitespace.trim(raw.asText());

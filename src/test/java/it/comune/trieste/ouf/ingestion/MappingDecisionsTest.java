@@ -31,6 +31,47 @@ class MappingDecisionsTest {
           .put("effectiveAt",start.toString()).set("scope",scope);
   }
 
+  @Test void v2GrantDecisionsKeepTheNineFieldsAndOnlyConsentOnRenewal(){
+    grant.putArray("extensions").add("ouf.codelist.v2");
+    var clock=Clock.fixed(start,ZoneOffset.UTC);
+    MappingDecisions.Reader reader=(owner,s)->{
+      var decision=obj().put("producer",owner).put("recipient","INGESTION_RUNTIME")
+          .put("sequence",1).put("version",1).put("effectiveAt",start.toString())
+          .put("expiresAt",start.plusSeconds(10).toString()).put("allowed",true).put("grantHash",h(grant));
+      decision.set("scope",scope);
+      return decision;
+    };
+    new MappingDecisions(reader,clock,journal).check(grant);
+    var extra=new MappingDecisions((owner,s)->{
+      var answer=(ObjectNode)reader.read(owner,s);
+      answer.set("extensions",grant.get("extensions"));
+      return answer;
+    },clock,journal);
+    assertThrows(RuntimePorts.GatewayFailure.class,()->extra.check(grant));
+    journal.control(scope,s->s.put("grantHash",h(grant)).withObject("/lotGrants")
+        .putObject(h(grant.get("lot"))).put("grant",h(grant)));
+    var renewal=new MappingDecisions((owner,s)->((ObjectNode)reader.read(owner,s))
+        .put("effectiveAt",start.plusSeconds(10).toString()).put("expiresAt",start.plusSeconds(60).toString())
+        .put("consentExpiresAt",start.plusSeconds(45).toString()),Clock.fixed(start.plusSeconds(11),ZoneOffset.UTC),journal);
+    assertEquals(start.plusSeconds(45),renewal.check(grant,true));
+  }
+
+  @Test void v2DecisionOutageAndMalformedReplyDoNotRevoke(){
+    grant.putArray("extensions").add("ouf.codelist.v2");
+    var clock=Clock.fixed(start,ZoneOffset.UTC);
+    for(int status:new int[]{403,404,200}){
+      var decisions=new MappingDecisions((owner,s)->{
+        if(status==200)return MappingExchange.answer(owner,grant).put("sequence",0);
+        throw CodelistExchange.failure(status,java.util.List.of("7200"),"ING_ACTIVATION_GATEWAY_"+status);
+      },clock,journal);
+      var failure=assertThrows(RuntimeException.class,()->ExchangeScope.run(true,()->decisions.check(grant,false)));
+      var verdict=LotFailure.of(failure);
+      assertFalse(verdict.definitive());
+      if(status!=200)assertEquals(Duration.ofHours(2),verdict.after());
+      assertFalse(journal.<Boolean>control(scope,s->s.has("revoked")));
+    }
+  }
+
   @ParameterizedTest @ValueSource(strings={"ONBOARDING","AUTHORIZATION"})
   void parallelVetoWinsOverPeerTimeout(String refusing){
     var both=new CountDownLatch(2);

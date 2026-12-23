@@ -38,12 +38,15 @@ final class MappingApi {
   ResponseEntity<JsonNode> preflight(HttpServletRequest request)throws IOException{
     if(!installation.periodicEnabled() && !installation.csvEnabled())return preflightError(404);
     if(request.getQueryString()!=null)return preflightError(400);
-    var bytes=request.getInputStream().readNBytes(PeriodicPreflight.MAX_BYTES+1);
-    if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
+    boolean v2Enabled=installation.v2Enabled();
+    int limit=v2Enabled?CodelistV2Exchange.MAX_BYTES:PeriodicPreflight.MAX_BYTES;
+    var bytes=request.getInputStream().readNBytes(limit+1);
+    if(bytes.length>limit)return preflightError(413);
     PeriodicPreflight proof;
     try{
       var body=PeriodicPreflight.parseObject(bytes);
-      if(CodelistV2Exchange.selected(body))CodelistV2Exchange.supported(installation.v2Enabled());
+      if(CodelistV2Exchange.selected(body))CodelistV2Exchange.supported(v2Enabled);
+      else if(bytes.length>PeriodicPreflight.MAX_BYTES)return preflightError(413);
       proof=PeriodicPreflight.of(body,installation.exchange(body));
     }
     catch(IllegalArgumentException | java.time.DateTimeException invalid){return preflightError(400);}

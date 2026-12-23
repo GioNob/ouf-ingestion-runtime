@@ -43,19 +43,35 @@ final class CodelistIndexCache {
   CodelistV2 compileV2(String tenant,String source,JsonNode publication,JsonNode pin,JsonNode model,JsonNode bundle){
     CodelistV2Exchange.supported(enabled && v2);
     var published=without(publication,"approval");
-    var rule=CodelistV2.publication(published);
-    CONTRACTS.validateDefinition(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json","valueMap",pin);
-    var def=pin.required("definition");
-    CodelistV2.same(def,rule,"indexHash","indexRef");
-    CodelistV2.same(pin,rule,"valueMapRef","revisionId");
-    CodelistV2.same(pin,def,"targetVocabulary");
-    require("INDEX_REF".equals(str(def,"kind")) && h(def).substring(7).equals(str(pin,"definitionSha256"))
-        && (str(rule.get("target"),"schemeIri")+"@"+str(rule,"publicationSetId")).equals(str(pin,"targetVocabulary")));
+    var rule=published.required("rule");
     var key=new Key(tenant,source,str(rule,"indexHash"));
-    var receipt=artifact(key,str(published.get("verification"),"receiptHash"));
-    CodelistV2.schema("receipt",receipt);
-    require(tenant.equals(str(receipt,"tenant")) && source.equals(str(receipt,"sourceId")));
+    // The verified receipt hash commits to evidenceHash. Never reuse a grant or a model decision.
+    boolean identity=approvedIdentity.contains(str(published,"ruleHash"));
+    var binding=h(arr().add(published).add(pin).add(identity));
+    var verified=indexes.verified(tenant,source,key.hash,binding,byteLimit,()->{
+      CodelistV2.publication(published);
+      CONTRACTS.validateDefinition(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json","valueMap",pin);
+      var def=pin.required("definition");
+      CodelistV2.same(def,rule,"indexHash","indexRef");
+      CodelistV2.same(pin,rule,"valueMapRef","revisionId");
+      CodelistV2.same(pin,def,"targetVocabulary");
+      require("INDEX_REF".equals(str(def,"kind")) && h(def).substring(7).equals(str(pin,"definitionSha256"))
+          && (str(rule.get("target"),"schemeIri")+"@"+str(rule,"publicationSetId")).equals(str(pin,"targetVocabulary")));
+      var receipt=artifact(key,str(published.get("verification"),"receiptHash"));
+      CodelistV2.schema("receipt",receipt);
+      require(tenant.equals(str(receipt,"tenant")) && source.equals(str(receipt,"sourceId")));
+      var evidence=artifact(key,str(receipt,"evidenceHash"));
+      var index=indexes.get(tenant,source,key.hash,byteLimit,()->{
+        var manifest=(ObjectNode)artifact(key,key.hash);
+        manifest.put("indexHash",key.hash);
+        return new CodelistV2Index(manifest,(i,digest)->artifact(key,digest),byteLimit);
+      });
+      var resolver=new CodelistV2(published,receipt,evidence,index,identity);
+      long weight=(long)canonical(published).length+canonical(pin).length+canonical(receipt).length+canonical(evidence).length;
+      return new CodelistV2Cache.Verified(resolver,receipt,weight);
+    });
     if(model!=null){
+      var receipt=verified.receipt();
       CodelistV2.same(receipt,model,"analysisId","revision");
       CodelistV2.same(receipt,bundle,"generation");
       CodelistV2.same(rule,model.get("catalog"),"publicationSetId");
@@ -65,13 +81,7 @@ final class CodelistIndexCache {
       var leaf=model.at("/plan/leaves").valueStream().filter(l->rule.get("field").equals(l.get("field"))).findFirst().orElseThrow();
       CodelistV2.same(receipt,leaf.get("codelist"),"evidenceRef");
     }
-    var evidence=artifact(key,str(receipt,"evidenceHash"));
-    var index=indexes.get(tenant,source,key.hash,byteLimit,()->{
-      var manifest=(ObjectNode)artifact(key,key.hash);
-      manifest.put("indexHash",key.hash);
-      return new CodelistV2Index(manifest,(i,digest)->artifact(key,digest),byteLimit);
-    });
-    return new CodelistV2(published,receipt,evidence,index,approvedIdentity.contains(str(published,"ruleHash")));
+    return verified.resolver();
   }
 
   void stage(JsonNode mapping){

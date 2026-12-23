@@ -19,18 +19,31 @@ final class LotQuality {
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
     final String description;
-    final boolean controlled;
+    final boolean controlled,v2;
     final Map<String,Set<String>> pairs=new HashMap<>();
     Metric(JsonNode leaf){
       description=leaf.at("/codelist/descriptionField").textValue();
       controlled=leaf.at("/codelist/rule").isObject();
+      v2=CodelistV2Exchange.published(leaf.path("codelist"));
     }
     void add(JsonNode cell,JsonNode row){
+      // Older durable traces could carry a date failure even for an absent primary.
+      if(v2 && (!cell.hasNonNull("comparison") || "".equals(cell.get("comparison").textValue()))){
+        missing++;
+        return;
+      }
       for(var warning:cell.path("warnings"))warnings.merge(warning.asText(),1,Integer::sum);
       if(!cell.has("comparison")){missing++;return;}
       var value=cell.path("comparison");
       // In v2 the same spelling can identify different periods or depend on another field.
-      var bucket=h(cell.at("/resolution/originals").isArray()?cell.at("/resolution/originals"):value);
+      var originals=cell.at("/resolution/originals");
+      String bucket;
+      if(v2){
+        require(originals.isArray());
+        var tuple=obj();
+        for(var pair:originals)require(tuple.replace(str(pair,"field"),pair.required("original"))==null);
+        bucket=h(tuple);
+      }else bucket=h(value);
       histogram.merge(bucket,1,Integer::sum);
       observations++;
       if(cell.has("resolution")){

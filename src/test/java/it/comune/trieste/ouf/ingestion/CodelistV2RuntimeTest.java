@@ -88,6 +88,8 @@ class CodelistV2RuntimeTest {
       }
     }
     assertTrue(mapping.resolve(Map.of(),null,new HashMap<>(),true).isEmpty());
+    for(var empty:List.of(Collections.singletonMap(field,(String)null),Map.of(field,""),Map.<String,String>of()))
+      assertTrue(mapping.resolve(empty,null,new HashMap<>(),false).isEmpty());
   }
 
   @Test void duplicateInputAndUnauthorizedStableIdentityFailClosed()throws Exception{
@@ -150,6 +152,37 @@ class CodelistV2RuntimeTest {
     }
   }
 
+  @Test void verifiedResolversShareOneByteBudgetAndBindEvidence()throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    var pub=f.withObject("/published");
+    var original=pub.deepCopy();
+    var receipt=f.withObject("/receipt");
+    var pin=pin(pub.get("rule"));
+    var db=new CodelistV2ScaleTest.Artifacts(f);
+    var cache=new CodelistIndexCache(db,true);
+    cache.v2=true;
+    cache.byteLimit=0;
+    for(var doc:List.of(f.get("manifest"),f.at("/pages/0"),pub,pin,receipt,f.get("evidence")))
+      cache.byteLimit+=canonical(doc).length;
+    java.util.function.Function<JsonNode,CodelistV2> compile=p->cache.compileV2(str(receipt,"tenant"),
+        str(receipt,"sourceId"),p,pin,null,null);
+    var first=compile.apply(original);
+    assertSame(first,compile.apply(original.deepCopy()));
+    assertEquals(4,db.reads);
+    f.withObject("/evidence/observations/0").put("frequency",2);
+    receipt.withObject("/rows").put("matched",2).put("total",2);
+    CodelistV2ScaleTest.seal(f);
+    db.stored.put(h(receipt),canonical(receipt));
+    assertThrows(LotRuntime.Transient.class,()->compile.apply(pub));
+    db.stored.put(h(f.get("evidence")),canonical(f.get("evidence")));
+    var second=compile.apply(pub);
+    assertNotSame(first,second);
+    assertSame(second,compile.apply(pub));
+    assertEquals(8,db.reads);
+    assertNotSame(first,compile.apply(original));
+    assertEquals(10,db.reads);
+  }
+
   @Test void terminalNodeOnlyAndUnknownRemainsPrivate()throws Exception{
     var f=CodelistV2ScaleTest.synthetic(3);
     var b=LotVectors.fixture("esempi/bundle-attesa").<ObjectNode>deepCopy();
@@ -195,6 +228,12 @@ class CodelistV2RuntimeTest {
     doReturn(resolver).when(cache).compileV2(anyString(),anyString(),any(),any(),any(),any());
     var plan=new MappingPlan(b,LotVectors.archive(model,b),null,false,cache);
     var lot=LotVectors.fixture("esempi/esito").required("lot");
+    for(String value:Arrays.asList(null,"")){
+      var raw=LotVectors.fixture("lotto-sintetico").at("/records/0").<ObjectNode>deepCopy();
+      raw.put(field.substring(1),value);
+      var cell=new LotCells(plan,Map.of()).read(MappingExchange.item(raw,0),true).at("/cells/1");
+      assertTrue(cell.has("warnings") && cell.get("warnings").isEmpty() && !cell.has("comparison") && !cell.has("resolution"));
+    }
     for(boolean known:List.of(true,false)){
       var raw=LotVectors.fixture("lotto-sintetico").at("/records/0").<ObjectNode>deepCopy();
       String value=known?f.at("/pages/0/concepts/2/notations/0").textValue():"unknown-synthetic";

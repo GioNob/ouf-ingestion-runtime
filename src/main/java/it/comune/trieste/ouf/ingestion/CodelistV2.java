@@ -27,6 +27,8 @@ final class CodelistV2 {
     }catch(java.io.IOException bad){throw new IllegalStateException("ING_CODELIST_SCHEMA");}
   }
   static void schema(String name,JsonNode node){
+    if("evidence".equals(name) && node.path("observations").size()>100000)
+      throw new CodelistExchange.Refusal(422,"LIMIT");
     try{CONTRACTS.exchange(SCHEMA,name,node);}
     catch(FrozenContractValidator.ContractViolation bad){throw new IllegalArgumentException("SCHEMA");}
   }
@@ -97,6 +99,10 @@ final class CodelistV2 {
     target=rule.get("target");
     identity=rule.get("identityPolicy");
     require(identity==null || identityAuthorized);
+    if(identity!=null){
+      String authority=str(identity,"authority");
+      check(authority.equals(origin(authority)),"CODELIST_AUTHORITY");
+    }
     var clock=rule.get("validity");
     requireInterval=clock.get("requireInterval").booleanValue();
     if(clock.has("observedDate"))same(clock,context,"sourceCurrent","observedDate");
@@ -169,6 +175,7 @@ final class CodelistV2 {
     require(rows.matched>0 && (rows.unmatched==0?"VERIFIED":"VERIFIED_PARTIAL").equals(str(receipt,"status")));
   }
 
+  boolean uses(CodelistV2Index candidate){return index==candidate;}
   List<String> inputs(){return List.copyOf(inputFields);}
   JsonNode resolve(Function<String,JsonNode> get){
     var input=arr();
@@ -217,10 +224,12 @@ final class CodelistV2 {
       }
       var routes=new HashMap<String,Route>();
       var candidates=new HashMap<String,Concept>();
-      int reason=3;
+      int reason=4;
       for(var route:entry.getValue()){
         String key=route.lexical(original);
+        if(key.isEmpty())continue;
         if(route.placeholders.contains(key)){reason=Math.min(reason,2);continue;}
+        reason=Math.min(reason,3);
         for(var hit:index.lookup(new Key(route.criterion,key,route.type))){
           var c=hit.concept();
           if(!route.accepts(hit) || !c.accepts(target))continue;
@@ -230,7 +239,10 @@ final class CodelistV2 {
           routes.putIfAbsent(c.iri(),route);
         }
       }
-      if(candidates.isEmpty())return failed(result,FAILURES.get(reason),field);
+      if(candidates.isEmpty()){
+        if(reason==4 && optional.contains(field))continue;
+        return failed(result,FAILURES.get(reason),field);
+      }
       proofs.put(field,routes);
       if(common==null)common=candidates;
       else common.keySet().retainAll(candidates.keySet());
@@ -245,20 +257,20 @@ final class CodelistV2 {
     if(identity!=null)stable(result,found);
     return result.put("status","RESOLVED").put("iri",found.iri());
   }
+  private static String origin(String value){
+    try{
+      var uri=URI.create(value);
+      if(uri.getHost()!=null && uri.getRawUserInfo()==null)return uri.getScheme()+"://"+uri.getRawAuthority();
+    }catch(IllegalArgumentException invalidOrigin){ /* The period remains authoritative. */ }
+    return null;
+  }
   private void stable(ObjectNode result,Concept found){
     String predicate=str(identity,"predicate"),source=str(identity,"source");
     var direct=new HashSet<String>();
     for(var i:found.identities())if(predicate.equals(i.predicate()) && source.equals(i.source()))direct.add(i.iri());
     if(direct.size()!=1)return;
-    try{
-      var expected=URI.create(str(identity,"authority"));
-      var candidate=URI.create(direct.iterator().next());
-      if(expected.getHost()!=null && expected.getUserInfo()==null && candidate.getUserInfo()==null
-          && expected.getRawQuery()==null && expected.getRawFragment()==null
-          && (expected.getRawPath().isEmpty() || "/".equals(expected.getRawPath()))
-          && expected.getScheme().equalsIgnoreCase(candidate.getScheme()) && expected.getHost().equalsIgnoreCase(candidate.getHost())
-          && expected.getPort()==candidate.getPort())
-        result.put("stableIri",candidate.toString()).put("stablePredicate",predicate).put("stableSource",source);
-    }catch(IllegalArgumentException invalidOrigin){ /* The period remains authoritative. */ }
+    String iri=direct.iterator().next();
+    if(str(identity,"authority").equals(origin(iri)))
+      result.put("stableIri",iri).put("stablePredicate",predicate).put("stableSource",source);
   }
 }

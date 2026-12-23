@@ -72,6 +72,61 @@ class CodelistV2ScaleTest {
     System.gc();
     return java.lang.management.ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
   }
+  static final class Artifacts extends org.springframework.jdbc.core.JdbcTemplate {
+    final java.util.Map<String,byte[]> stored=new java.util.HashMap<>();
+    int reads;
+    Artifacts(JsonNode fixture){
+      for(var value:List.of(fixture.get("receipt"),fixture.get("evidence"),without(fixture.get("manifest"),"indexHash")))
+        stored.put(h(value),canonical(value));
+      for(var page:fixture.get("pages"))stored.put(h(page),canonical(page));
+    }
+    @Override @SuppressWarnings("unchecked")
+    public <T> List<T> query(String sql,org.springframework.jdbc.core.RowMapper<T> mapper,Object... args){
+      assertTrue(sql.startsWith("select content from ouf_ingestion.codelist_artifact"));
+      reads++;
+      var value=stored.get(args[2]);
+      return value==null?List.of():List.of((T)value);
+    }
+  }
+
+  @Test void tenThousandDeliveriesReverifyNoObservationsOnCacheHit()throws Exception{
+    var f=synthetic(5000);
+    var published=f.withObject("/published");
+    var pin=CodelistV2RuntimeTest.pin(published.get("rule"));
+    var receipt=f.withObject("/receipt");
+    var observations=f.withObject("/evidence").putArray("observations");
+    for(int i=0;i<5000;i++)observations.addObject().put("frequency",2).putArray("input")
+        .addObject().put("field",str(published.get("rule"),"field")).put("original",key(i));
+    for(String name:List.of("rows","distinct")){
+      int n=name.equals("rows")?10000:5000;
+      receipt.withObject("/"+name).put("matched",n).put("total",n);
+    }
+    seal(f);
+    var db=new Artifacts(f);
+    var cache=new CodelistIndexCache(db,true);
+    cache.v2=true;
+    String tenant=str(receipt,"tenant"),source=str(receipt,"sourceId");
+    java.util.function.Supplier<CodelistV2> compile=()->cache.compileV2(tenant,source,published,pin,null,null);
+    long start=System.nanoTime();
+    var first=compile.get();
+    int cold=db.reads;
+    assertEquals(3+f.get("pages").size(),cold);
+    for(int i=0;i<10000;i++){
+      var resolver=compile.get();
+      assertSame(first,resolver);
+      assertTrue(resolver.resolve(observations.get(i%5000).get("input")).has("iri"));
+    }
+    assertEquals(cold,db.reads);
+    System.out.printf("V2 deliveries=10000 tuples=5000 coldReads=%d totalReads=%d elapsedMs=%d%n",
+        cold,db.reads,(System.nanoTime()-start)/1000000);
+    assertThrows(IllegalArgumentException.class,()->cache.compileV2(tenant,source,published,pin,obj(),obj()));
+    assertThrows(IllegalArgumentException.class,()->cache.compileV2(tenant,source,published,pin.deepCopy().put("definitionSha256","0".repeat(64)),null,null));
+    published.withObject("/verification").put("receiptHash",h(arr()));
+    assertThrows(LotRuntime.Transient.class,compile::get);
+    seal(f);
+    published.withObject("/rule").put("ruleVersion",2);
+    assertThrows(IllegalArgumentException.class,compile::get);
+  }
   @Test void sharedIndexAndNewOccurrences()throws Exception{
     var fixture=synthetic(35700);
     var manifest=fixture.get("manifest");
