@@ -27,12 +27,23 @@ final class CsvPropertyConflict extends IllegalArgumentException {
     var b=columns.get(str(next,"field"));
     if(!a.path("type").equals(b.path("type")) || !a.path("format").equals(b.path("format")))throw datatype();
     if(!first.path("dataAccessLabel").equals(next.path("dataAccessLabel")))throw access();
-    for(String key:List.of("reader","transformations","valueMapRef"))
+    for(String key:List.of("reader","transformations"))
       if(!first.path(key).equals(next.path(key)))throw rule();
+    if(!vocabulary(first).equals(vocabulary(next)))throw rule();
     // Field bindings and evidence are local to the node, not part of the output rule.
     if(!constructor(first).equals(constructor(next))
         || !first.at("/nativeList/kind").equals(next.at("/nativeList/kind"))
         || !first.at("/nativeList/scope").equals(next.at("/nativeList/scope")))throw rule();
+  }
+
+  // From v2 every column has its own rule, and the map takes its name from the rule. Fields, routes and dates
+  // say how a column is read. The columns of one property share the terms they can give.
+  private static JsonNode vocabulary(JsonNode leaf){
+    if(!CodelistV2Exchange.published(leaf.path("codelist")))return leaf.path("valueMapRef");
+    ObjectNode shared=leaf.at("/codelist/rule").deepCopy();
+    shared.remove(List.of("ruleId","ruleVersion","field","dependsOn","valueMapRef","routes","combination","validity"));
+    ((ObjectNode)shared.required("target")).remove("node");
+    return shared.put("contract",str(leaf.get("codelist"),"contract"));
   }
 
   private static JsonNode constructor(JsonNode leaf){
@@ -54,6 +65,8 @@ final class CsvPropertyConflict extends IllegalArgumentException {
       if(!pending.remove(field))throw rule();
       var leaf=plan.fields.get(field);
       var transform=without(mapping,"sourceField");
+      // checkNative compares the map of each column with its own rule.
+      if(CodelistV2Exchange.published(leaf.path("codelist")))transform.remove("valueMapRef");
       var previous=transforms.putIfAbsent(iri,transform);
       if(previous!=null && !previous.equals(transform))throw rule();
       if(!iri.equals(leaf.at("/target/propertyIri").textValue())

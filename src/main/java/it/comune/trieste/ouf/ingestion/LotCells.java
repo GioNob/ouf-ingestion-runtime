@@ -198,10 +198,16 @@ final class LotCells {
     for(var f:fields)for(var cell:cells){
       if(f.equals(cell.path("field")) && cell.path("index").equals(JSON.valueToTree(index)) && (cell.has("value") || cell.has("resolution"))){
         var v=cell.path(cell.has("resolution")?"original":"value");
-        values.add(v.isTextual()?TextNode.valueOf(CellWhitespace.trim(v.asText())):v);
+        // A code can carry an outcome for an empty cell. That is no key, in UDP too.
+        if(!missing(v))values.add(v.isTextual()?TextNode.valueOf(CellWhitespace.trim(v.asText())):v);
       }
     }
     return values;
+  }
+  // A rule may ignore its empty field and answer from another one.
+  private static boolean answered(JsonNode proof){
+    return CodelistV3.VALUE.equals(proof.path("contract").asText())
+        && !"FIELD_MISSING".equals(proof.path("reason").asText());
   }
   private void project(){
     var projections=row.putArray("contributions");
@@ -222,7 +228,7 @@ final class LotCells {
           boolean same=owner.equals(id);
           while(!owner.equals(id) && plan.nodes.containsKey(owner))owner=str(plan.nodes.get(owner),"parent");
           if(!owner.equals(id) || !prefix(index,cell.path("index")))continue;
-          if(cell.has("comparison"))content=true;
+          if(cell.has("comparison") || answered(cell.path("resolution")))content=true;
           if(same && (node==null || step==node.path("path").size()) && cell.has("value")){
             require(!values.has(f));
             values.set(f,cell.get("value"));
