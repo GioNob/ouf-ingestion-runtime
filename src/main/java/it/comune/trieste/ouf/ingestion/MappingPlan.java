@@ -13,7 +13,7 @@ final class MappingPlan {
   record Archive(List<String> contracts, JsonNode model, JsonNode manifest, JsonNode scope,
                  String bundleHash,String receiptRef,String generation,String onboardingVersionId,
                  long configRevision,String configurationHash,String sourceSchemaRef,
-                 String authorityPolicyRef,String changeRepresentationProfile) {}
+                 String authorityPolicyRef,String changeRepresentationProfile,boolean openLinks) {}
   final JsonNode bundle, source;
   final Map<String,JsonNode> fields=new LinkedHashMap<>(), columns=new HashMap<>(), nodes=new HashMap<>();
   final Map<String,Map<String,String>> maps=new HashMap<>();
@@ -39,6 +39,15 @@ final class MappingPlan {
     this(document,a,execution,localKeyEnabled,null);
   }
   MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled,CodelistIndexCache cache){
+    this(document,a,execution,localKeyEnabled,cache,false);
+  }
+  MappingPlan(JsonNode document,Archive a,ExecutionBundle execution,boolean localKeyEnabled,CodelistIndexCache cache,
+      boolean linksChoice){
+    require(document.has("openLinksV1")==a.openLinks);
+    require(!a.openLinks || linksChoice && document.path("openLinksV1").booleanValue());
+    // Validate the optional extension separately from the three frozen schemas.
+    // All hashes and execution checks still use the complete document.
+    var base=a.openLinks?without(document,"openLinksV1"):document;
     this.cache=cache;
     this.execution=execution;
     model=a.model;
@@ -48,10 +57,10 @@ final class MappingPlan {
       require(cache!=null);
       if(v2){
         CodelistV2Exchange.supported(cache.enabled && cache.v2);
-        CodelistV2Exchange.validate("bundle",document);
+        CodelistV2Exchange.validate("bundle",base);
         CodelistV2Exchange.validate("model",model);
       }else{
-        CONTRACTS.validate(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json",document);
+        CONTRACTS.validate(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json",base);
         CONTRACTS.validate(CodelistResolver.BASE+"row-model.v2.codelist-v1.schema.json",a.model);
       }
       require(localKeyEnabled || !CsvLocalKey.present(document.path("include")));
@@ -60,12 +69,12 @@ final class MappingPlan {
     localKey=localKeyEnabled && (CsvLocalKey.present(bundle.path("include"))
         || CsvLocalKey.present(a.model.at("/plan/leaves")));
     if(localKey){
-      if(!controlled)CsvLocalKey.schema(bundle,false);
+      if(!controlled)CsvLocalKey.schema(base,false);
       // Check the unprojected, approved leaves before clearing alternatives.
       CsvLocalKey.validatePlan(a.model);
       if(!controlled)CsvLocalKey.schema(a.model,true);
       CsvLocalKey.verifyBinding(a.model);
-    }else if(!controlled)CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",bundle);
+    }else if(!controlled)CONTRACTS.validate("/ondata2/ouf.mapping-bundle.v1.schema.json",base);
     require(PROFILE.equals(a.contracts) && a.scope.equals(bundle.get("scope"))
         && a.bundleHash.equals(str(bundle,"bundleHash")) && h(without(bundle,"bundleHash")).equals(a.bundleHash)
         && a.generation.equals(str(bundle,"generation")) && a.onboardingVersionId.equals(str(bundle,"onboardingVersionId"))
@@ -113,6 +122,7 @@ final class MappingPlan {
     require(rules.equals(bundle.path("obligations")) && (csv || !rules.isEmpty()));
     var include=arr();
     access=new MappingAccess(csv,plan.required("leaves"));
+    require(!a.openLinks || access.csvV1);
     for(var l:plan.required("leaves")){
       access.leaf(l);
       if("EXCLUDE".equals(str(l,"action")))continue;

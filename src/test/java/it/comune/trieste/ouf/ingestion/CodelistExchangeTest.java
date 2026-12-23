@@ -13,6 +13,16 @@ import it.comune.trieste.ouf.authorization.*;
 import org.junit.jupiter.api.Test;
 
 class CodelistExchangeTest {
+  @Test void csvCheckAllowsOnlyPairedTrueWithoutChangingBytes(){
+    ObjectNode c=fixture("CHECK_I").at("/request/body").deepCopy();
+    c.withObject("/mapping").put("openLinksV1",true);
+    c.withObject("/evidence/thsApproval").put("openLinksV1",true);
+    var original=canonical(c);
+    validate("check",c);
+    assertArrayEquals(original,canonical(c));
+    c.withObject("/evidence/thsApproval").put("openLinksV1",false);
+    assertThrows(IllegalArgumentException.class,()->validate("check",c));
+  }
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints={401,408,425,429,507,400,403,404,409,418,422,451,499})
   void slotPublicationVerdict(int status){

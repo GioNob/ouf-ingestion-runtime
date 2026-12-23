@@ -495,6 +495,15 @@ final class MappingAuthority {
     }else exactFields(candidate,"publication","mapping","evidence");
     var doc=candidate.required("evidence");
     require(!doc.has("attestations"));
+    if(candidate.path("mapping").has("openLinksV1") || doc.path("thsApproval").has("openLinksV1")){
+      try{
+        var archive=archive(doc,grant);
+        require(archive.openLinks() && candidate.at("/mapping/openLinksV1").booleanValue());
+        return archive;
+      }catch(IllegalArgumentException invalid){
+        throw new MappingAccess.InvalidChoice();
+      }
+    }
     return archive(doc,grant);
   }
   private static void verifyAsset(JsonNode candidate){
@@ -566,7 +575,9 @@ final class MappingAuthority {
         && receipt.equals(str(ths,"receiptRef")) && receipt.equals(doc.at("/model/result/approval/receiptRef").textValue()));
     switch(str(doc.at("/model/source"),"mode")){
       case "CSV" -> {
-        exactFields(ths,"channel","decisionId","configurationHash","receiptRef");
+        require(ths.isObject());
+        exactFields(without(ths,"openLinksV1"),"channel","decisionId","configurationHash","receiptRef");
+        require(!ths.has("openLinksV1") || ths.path("openLinksV1").booleanValue());
         require(thsId.equals(nativeId) && str(ths,"configurationHash").equals(str(doc,"configurationHash")));
       }
       case "SCHEMA" -> {
@@ -581,7 +592,8 @@ final class MappingAuthority {
     return new MappingPlan.Archive(MappingPlan.PROFILE,doc.required("model"),doc.required("manifest"),
         doc.required("scope"),str(doc,"bundleHash"),receipt,str(doc,"generation"),
         str(doc,"onboardingVersionId"),LotFeed.position(doc.required("configRevision")),str(doc,"configurationHash"),
-        str(doc,"sourceSchemaRef"),str(doc,"authorityPolicyRef"),str(doc,"changeRepresentationProfile"));
+        str(doc,"sourceSchemaRef"),str(doc,"authorityPolicyRef"),str(doc,"changeRepresentationProfile"),
+        ths.has("openLinksV1"));
   }
   JsonNode attest(JsonNode candidate,JsonNode grant){
     return attest(candidate,grant,false);

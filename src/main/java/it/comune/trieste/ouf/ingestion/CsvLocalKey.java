@@ -144,7 +144,8 @@ final class CsvLocalKey {
   static void verifyJournal(JsonNode state,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache){
     var lot=state.required("lot");
     var bundle=state.required("bundle");
-    var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true,cache);
+    var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true,cache,
+        binding.path("openLinksV1").booleanValue());
     MappingInstallation.checkNative(candidate.required("publication"),plan);
     var changes=MappingInput.listChanges(grant);
     var asset=candidate.required("asset");

@@ -6,6 +6,9 @@ import java.util.*;
 
 /** One classification for the approved leaves, their executable targets and the staged handoff. */
 final class MappingAccess {
+  static final class InvalidChoice extends IllegalArgumentException {
+    InvalidChoice(){super("CSV_LINK_APPROVAL_INVALID");}
+  }
   private static final String POLICY="urn:ouf:csv:access:v1";
   private static final Set<String> LEGACY=Set.of("OPEN","ANONYMOUS");
   final boolean csvV1;
@@ -39,10 +42,10 @@ final class MappingAccess {
 
   void publication(MappingPlan plan,JsonNode udp,JsonNode policies){
     var materialization=udp.path("materialization");
-    var relationships=new HashSet<String>();
-    for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
-      relationships.add(str(edge,"propertyIri"));
     if(!csvV1){
+      var relationships=new HashSet<String>();
+      for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
+        relationships.add(str(edge,"propertyIri"));
       var properties=new HashSet<>(materialization.findValuesAsText("propertyIri"));
       for(var leaf:plan.fields.values())require(properties.contains(str(leaf.required("target"),"propertyIri")));
       for(var rule:policies)if("RELATIONSHIP".equals(rule.path("scope").textValue()))
@@ -52,6 +55,7 @@ final class MappingAccess {
       return;
     }
 
+    var labelsByRelation=relationLabels(plan);
     var properties=new HashMap<String,String>();
     String point=null;
     for(var leaf:plan.fields.values()){
@@ -71,12 +75,12 @@ final class MappingAccess {
       String iri=str(rule,"target"),label=str(rule,"label");
       switch(str(rule,"scope")){
         case "PROPERTY" -> require(label.equals(remaining.remove(iri)));
-        case "RELATIONSHIP" -> require(relationships.remove(iri) && "RESTRICTED".equals(label));
+        case "RELATIONSHIP" -> require(label.equals(labelsByRelation.remove(iri)));
         default -> throw invalid();
       }
       ordered.add(label);
     }
-    require(remaining.isEmpty() && relationships.isEmpty());
+    require(remaining.isEmpty() && labelsByRelation.isEmpty());
     var entries=materialization.path("properties");
     require(entries.isArray());
     var geometry=udp.at("/spatial/geometry");
@@ -93,6 +97,62 @@ final class MappingAccess {
     for(String label:ordered)labels.addObject().put("labelId",label);
     require(handoffLabels==null || handoffLabels.equals(labels));
     handoffLabels=labels;
+  }
+
+  private static Map<String,String> relationLabels(MappingPlan plan){
+    boolean eligible=plan.bundle.has("openLinksV1");
+    boolean included=false;
+    boolean localComponent=false;
+    for(var group:plan.bundle.required("groups")){
+      if(!"INCLUDE".equals(str(group,"action")))continue;
+      included=true;
+      var key=group.path("key");
+      eligible &= !key.isEmpty();
+      for(var component:key){
+        var leaf=plan.fields.get(component.textValue());
+        if(leaf!=null && CsvLocalKey.technical(leaf))localComponent=true;
+        else eligible &= publicField(leaf);
+      }
+    }
+    // MappingPlan already checks dependencies for every open field, including derived inputs.
+    var columns=new HashMap<String,Boolean>();
+    boolean publicRecord=false;
+    for(var leaf:plan.fields.values()){
+      String owner=str(leaf.required("target"),"node");
+      boolean open=publicField(leaf);
+      if("record".equals(owner) && open)publicRecord=true;
+      columns.merge(owner,open,Boolean::logicalAnd);
+    }
+    var result=new HashMap<String,String>();
+    for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
+      result.put(str(edge,"propertyIri"),"RESTRICTED");
+    if(!eligible || !included || (localComponent && !publicRecord))return result;
+    // The owner and the UDP reader use the same rule: a linked column constrains EVERY hop
+    // back to the row, together with the parent columns and the keys of those hops.
+    var decisions=new HashMap<String,Boolean>();
+    for(String id:columns.keySet()){
+      if(!plan.nodes.containsKey(id))continue;
+      var relations=new HashSet<String>();
+      var seen=new HashSet<String>();
+      boolean open=true;
+      for(String at=id;!"record".equals(at);){
+        var node=plan.nodes.get(at);
+        require(node!=null && seen.add(at));
+        open&=columns.getOrDefault(at,true);
+        for(var edge:node.required("path")){
+          relations.add(str(edge,"propertyIri"));
+          for(var key:edge.required("key"))open&=publicField(plan.fields.get(key.textValue()));
+        }
+        at=str(node,"parent");
+      }
+      for(String iri:relations)decisions.merge(iri,open,Boolean::logicalAnd);
+    }
+    decisions.forEach((iri,open)->{if(open)result.put(iri,"OPEN");});
+    return result;
+  }
+
+  private static boolean publicField(JsonNode leaf){
+    return leaf!=null && !CsvLocalKey.technical(leaf) && "OPEN".equals(str(leaf,"dataAccessLabel"));
   }
 
   JsonNode labels(){return handoffLabels.deepCopy();}

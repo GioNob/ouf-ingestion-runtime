@@ -46,6 +46,8 @@ class MappingInstallation implements MappingWorker.Installation {
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
   boolean csvLocalKeyEnabled;
+  @Value("${ouf.ingestion.mapping-bundle.links-choice:false}")
+  boolean linksChoice;
   @Autowired(required=false) CodelistIndexCache codelists;
 
   @Autowired
@@ -76,6 +78,7 @@ class MappingInstallation implements MappingWorker.Installation {
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
     require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
+    require(linksChoice || !csv.binding().has("openLinksV1"));
     if(authority.expired(csv.proof().expiresAt()) && CsvAdmission.completed(journal,
         journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot")))){
       MappingAuthority.service(scope,csv.proof().body(),periodicIdentity.tenant,periodicIdentity.onboarding,
@@ -535,7 +538,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
       PeriodicPreflight periodic){
     var bundle=PublishedExecutionMapper.map(activation.execution());
-    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled,codelists);
+    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled,codelists,linksChoice);
     var scope=archive.scope();
     var nativeBundle=activation.execution();
     boolean dynamic=periodic==null && csvScope(scope);

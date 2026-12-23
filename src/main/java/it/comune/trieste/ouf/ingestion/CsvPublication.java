@@ -52,6 +52,7 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     binding.set("configRevision",plan.bundle.required("configRevision"));
     // Private CHECK binding only. The grant and fileProof stay unchanged.
     if(plan.localKey)binding.set("localKeyLabels",plan.access.labels());
+    if(plan.bundle.has("openLinksV1"))binding.put("openLinksV1",true);
     // The disabled CHECK view and the live envelope have different publication IDs.
     // Pin the original reference independently of the hash of its bytes.
     if(plan.execution!=null)binding.put("stagingHash",h(JSON.valueToTree(plan.execution.bindingRef())));
