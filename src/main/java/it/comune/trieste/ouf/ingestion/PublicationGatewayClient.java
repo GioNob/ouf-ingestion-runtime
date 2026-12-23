@@ -164,11 +164,25 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    }
    return decode(json.convertValue(document,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
  }
+ // Only reuse the exact frozen publication instance. Never cache ACTIVE or a registry version.
+ private final Map<ExecutionBundle,List<ReferenceBatch.Pin>> preparedPins=new IdentityHashMap<>();
  void mappingPins(ExecutionBundle nativeBundle){
+   List<ReferenceBatch.Pin> prepared;
+   synchronized(preparedPins){prepared=preparedPins.get(nativeBundle);}
+   if(prepared==null){
+     prepared=compileMappingPins(nativeBundle);
+     synchronized(preparedPins){
+       if(preparedPins.size()>=8)preparedPins.clear();
+       preparedPins.put(nativeBundle,prepared);
+     }
+   }
+   references.verifyPins(prepared,Resolution.PREPARATION);
+ }
+ private List<ReferenceBatch.Pin> compileMappingPins(ExecutionBundle nativeBundle){
    var bindings=PublishedActivation.map(nativeBundle.configuration(),"publishedBundle").get("semanticReferenceBindings");
    if(!(bindings instanceof List<?> pins) || pins.isEmpty())throw LotJson.invalid();
    ValuePins.embedded(pins);
-   references.verify(pins,(Collection<?>)nativeBundle.configuration().get("pinnedReferences"),Resolution.PREPARATION);
+   return references.compile(pins,(Collection<?>)nativeBundle.configuration().get("pinnedReferences"));
  }
  @Override public void preflight(Collection<String> refs){throw new IllegalArgumentException("ING_EXACT_SEMANTIC_BINDINGS_REQUIRED");}
  @Override public ExecutionBundle loadHistoricalAndVerify(String source,String reference){

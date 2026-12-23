@@ -27,6 +27,16 @@ Proprietà intere positive con prefisso `ouf.ingestion.gateway.`. Registrare e r
 | `other-retry-per-minute` | 60 | Ritmo di ripresa per le rotte Gateway senza dosatore dedicato. Senza header validi, l’intervallo di base è 60 secondi diviso per il ritmo. |
 | `server-wait-max-seconds` | 86400 | Tetto in secondi dell’attesa indicata dal Gateway, incluso il jitter, e della finestra usata dal dosatore. Il backoff senza progresso e i budget durevoli si applicano separatamente. |
 
+Per lake, handoff e riferimenti il limite conta le partenze negli ultimi
+60 secondi per corsia del processo. Il valore di sviluppo 60 impegna il
+30% delle 200 richieste per rotta in 60 secondi (D-118). Lascia margine
+agli altri utilizzatori. Dimensionare il totale delle repliche sulla quota
+condivisa. Le partenze possono essere consecutive fino a esaurimento.
+Il residuo intero comunicato dal Gateway limita ulteriormente le partenze
+fino al reset. Per crediti frazionari resta il distanziamento prudenziale.
+Il contatore locale è volatile. Dopo un riavvio restano le attese del
+journal e il Gateway continua a imporre la quota della rotta.
+
 ## Limiti di `managed-xlsx-v1`
 
 Worker e probe leggono gli stessi default da `managed-xlsx.properties`. La proprietà JVM con prefisso `ouf.ingestion.xlsx.` ha precedenza sulla variabile d’ambiente indicata. Registrare i valori effettivi nel profilo d’installazione e ripristinarli per entrambi i processi. I sei parametri sono pubblici e positivi.

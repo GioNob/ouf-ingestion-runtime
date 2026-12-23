@@ -21,7 +21,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
   // Share the fetch, never the caller's validation or its mutable MappingPlan.
-  private record Documents(JsonNode evidence,JsonNode publication,JsonNode mapping){}
+  private record Documents(JsonNode evidence,JsonNode publication,JsonNode mapping,PublishedActivation frozen){}
   private final Map<String,CompletableFuture<Documents>> documents=Collections.synchronizedMap(new LinkedHashMap<>(8,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<String,CompletableFuture<Documents>> entry){return size()>8;}
   });
@@ -418,7 +418,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var publication=runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected);
     var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
         selected,LotRuntime.READ);
-    return new Documents(doc,publication.deepCopy(),mapping.deepCopy());
+    return new Documents(doc,publication.deepCopy(),mapping.deepCopy(),publications.mappingPublication(publication));
   }
   private MappingPlan resolve(JsonNode lot){
     PeriodicPreflight periodic;
@@ -448,7 +448,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var archive=MappingAuthority.archive(doc,grant);
     var active=publications.mappingPublication(runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected));
     var publication=inputs.publication;
-    var published=publications.mappingPublication(publication);
+    var published=inputs.frozen;
     require(active.enabled() && active.equals(published)
         && published.publicationId().toString().equals(str(publication,"publicationId"))
         && !UNPUBLISHED.equals(published.publicationId()));

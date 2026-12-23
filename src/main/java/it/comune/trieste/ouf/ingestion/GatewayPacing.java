@@ -5,6 +5,8 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.function.LongSupplier;
 import java.util.function.Function;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
@@ -17,10 +19,18 @@ final class GatewayPacing {
   final Duration fallbackTtl;
   final Lane lake, handoff, rowHandoff, references;
   private final long capNanos, otherInterval;
+  private final LongSupplier nanos;
+  private final Sleeper sleeper;
+  interface Sleeper { void sleep(Duration delay) throws InterruptedException; }
   static final HttpHeaders NO_HEADERS = HttpHeaders.of(java.util.Map.of(), (k,v) -> true);
 
   @Autowired GatewayPacing(Environment env) { this(env::getProperty); }
   GatewayPacing(Function<String,String> properties) {
+    this(properties,System::nanoTime,Thread::sleep);
+  }
+  GatewayPacing(Function<String,String> properties,LongSupplier nanos,Sleeper sleeper) {
+    this.nanos=nanos;
+    this.sleeper=sleeper;
     batchBytes = positive(properties, "reference-batch-bytes", 262144);
     batchItems = positive(properties, "reference-batch-items", 1000);
     if (batchItems > 1000) throw new IllegalArgumentException("ING_REFERENCE_BATCH_LIMIT_INVALID");
@@ -52,7 +62,7 @@ final class GatewayPacing {
 
   Duration retryDelay(Lane lane, HttpHeaders headers) {
     Duration wait = RetryPolicy.serverWait(headers, Instant.now(), lane == null ? otherInterval : lane.interval, capNanos);
-    if (lane != null) lane.postpone(System.nanoTime(), wait.toNanos());
+    if (lane != null) lane.postpone(nanos.getAsLong(), wait.toNanos());
     return wait;
   }
 
@@ -70,27 +80,34 @@ final class GatewayPacing {
 
   final class Lane {
     private final long interval;
-    private long next = System.nanoTime(), reset = next, advertisedInterval;
-    Lane(int perMinute) { interval = interval(perMinute); }
+    private static final long MINUTE=60_000_000_000L;
+    private final int limit;
+    private final ArrayDeque<Long> starts=new ArrayDeque<>();
+    private long next = nanos.getAsLong(), reset = next, remaining;
+    Lane(int perMinute) { limit=perMinute; interval = interval(perMinute); }
 
     void acquireForRead() { acquire(Duration.ofMinutes(1)); }
     void acquire() { acquire(Duration.ofSeconds(2)); }
     private void acquire(Duration maxWait) {
-      long deadline = System.nanoTime() + maxWait.toNanos();
+      long deadline = nanos.getAsLong() + maxWait.toNanos();
       while (true) {
         long wait;
         synchronized (this) {
-          long now = System.nanoTime();
+          long now = nanos.getAsLong();
+          while(!starts.isEmpty() && now-starts.getFirst()>=MINUTE)starts.removeFirst();
           wait = next - now;
+          if(starts.size()>=limit)wait=Math.max(wait,MINUTE-(now-starts.getFirst()));
+          if(reset-now>0 && remaining==0)wait=Math.max(wait,reset-now);
           if (wait <= 0) {
-            next = now + (reset - now > 0 ? Math.max(interval, advertisedInterval) : interval);
+            starts.addLast(now);
+            if(reset-now>0)remaining--;
             return;
           }
         }
         // Hand longer waits to the durable scheduler, leaving time for claim fencing.
-        if (wait > deadline - System.nanoTime())
+        if (wait > deadline - nanos.getAsLong())
           throw new RuntimePorts.GatewayFailure("ING_GATEWAY_PACING_WAIT", AdapterSpi.ErrorClass.TRANSIENT_SOURCE, Duration.ofNanos(wait));
-        try { Thread.sleep(Duration.ofNanos(wait)); }
+        try { sleeper.sleep(Duration.ofNanos(wait)); }
         catch (InterruptedException cancelled) {
           Thread.currentThread().interrupt();
           throw new RuntimePorts.GatewayFailure("ING_GATEWAY_PACING_INTERRUPTED", AdapterSpi.ErrorClass.CONFIGURATION);
@@ -99,14 +116,22 @@ final class GatewayPacing {
     }
 
     synchronized void observeQuota(HttpHeaders headers) {
-      long now = System.nanoTime();
+      long now = nanos.getAsLong();
       for (String prefix : new String[]{"X-RateLimit-", "RateLimit-"}) {
         BigDecimal remaining = RetryPolicy.decimal(headers, prefix + "Remaining");
         Long window = RetryPolicy.resetNanos(headers, prefix, Instant.now(), capNanos);
         if (remaining == null || window == null || window == 0) continue;
-        reset = now + window;
-        advertisedInterval = BigDecimal.valueOf(window).divide(remaining.max(BigDecimal.ONE), 0, RoundingMode.CEILING).longValueExact();
-        postpone(now, advertisedInterval);
+        // Fractional credits cannot be counted as requests. Keep the previous conservative spacing.
+        if(remaining.stripTrailingZeros().scale()>0){
+          postpone(now,BigDecimal.valueOf(window).divide(remaining.max(BigDecimal.ONE),0,RoundingMode.CEILING).longValueExact());
+          return;
+        }
+        long credits=remaining.min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact();
+        long end=now+window;
+        // Reset is in whole seconds: an end more than a second later belongs to a new window.
+        boolean same=reset-now>0 && end-reset<=1_000_000_000L;
+        this.remaining=same?Math.min(this.remaining,credits):credits;
+        reset=end;
         return;
       }
     }

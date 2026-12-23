@@ -1055,6 +1055,10 @@ class CsvDispatchTest {
     }
   }
 
+  @Test void restartHalfwayThrough48Writes(@TempDir Path root)throws Exception{
+    callsPerRow(48,root);
+  }
+
   @ParameterizedTest @ValueSource(ints={24,240})
   void callsPerRow(int rows,@TempDir Path root)throws Exception{
     var csv=new CsvDispatchTest();
@@ -1085,11 +1089,29 @@ class CsvDispatchTest {
     CsvColumnAccessTest.bind(c);
     csv.setupCandidate(c,bytes);
     csv.lifecycle=csv.new Lifecycle();
-    var worker=new MappingWorker(csv.installation,csv.execution,null,false,Clock.fixed(csv.now,ZoneOffset.UTC),16,30000);
-    for(int i=0;i<rows;i++){
-      worker.poll();
-      if(csv.lifecycle.state().has("finished"))break;
+    var pacing=new GatewayPacing(k->k.endsWith("-per-minute")?"600":null,()->0L,
+        delay->fail("Unexpected wait "+delay));
+    ReflectionTestUtils.setField(csv.execution,"pacing",pacing);
+    var clock=Clock.fixed(csv.now,ZoneOffset.UTC);
+    boolean restart=rows==48;
+    if(restart){
+      new MappingWorker(csv.installation,csv.execution,null,false,clock,50,5000).pollWithTimer(()->0L);
+      assertEquals(24,csv.lifecycle.effects.size());
     }
+    var worker=new MappingWorker(restart?csv.replica():csv.installation,csv.execution,null,false,clock,16,5000);
+    var context=new org.springframework.scheduling.support.SimpleTriggerContext(clock);
+    context.update(csv.now,csv.now,csv.now);
+    var tasks=new org.springframework.scheduling.config.ScheduledTaskRegistrar();
+    worker.configureTasks(tasks);
+    var trigger=tasks.getTriggerTaskList().getFirst().getTrigger();
+    for(int i=0;i<rows;i++){
+      worker.pollWithTimer(()->0L);
+      if(csv.lifecycle.state().has("finished"))break;
+      assertEquals(csv.now,trigger.nextExecution(context));
+    }
+    worker.pollWithTimer(()->0L);
+    assertEquals(csv.now.plusSeconds(1),trigger.nextExecution(context));
+    assertTrue(csv.lifecycle.attempts.values().stream().allMatch(n->n==1));
     var state=csv.lifecycle.state();
     assertEquals(rows,state.path("prefix").asInt(),state.path("jobs")::toString);
     assertTrue(state.has("finished"));
@@ -1099,9 +1121,9 @@ class CsvDispatchTest {
     // adds exactly a RAW and a handoff, including their receipt rechecks.
     assertEquals(6,csv.calls.size());
     csv.calls.forEach((path,count)->{
-      if(path.endsWith("ingestion-decision"))assertEquals(2*rows+5,count,path);
+      if(path.endsWith("ingestion-decision"))assertEquals(2*rows+5+(restart?1:0),count,path);
       else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(rows+3,count);
-      else assertEquals(1,count,path);
+      else assertEquals(restart?2:1,count,path);
     });
   }
 
