@@ -80,7 +80,7 @@ final class CodelistV2 {
   private final String dateField,fixed;
   private final ObjectNode template;
   private final CodelistV2Index index;
-  private final CodelistV3 engine;
+  final CodelistV3 engine;
   private final List<String> inputFields=new ArrayList<>();
 
   static JsonNode publication(JsonNode published){
@@ -168,13 +168,20 @@ final class CodelistV2 {
           && counts.get("outOfPeriod").longValue()==outside);
     }
   }
+  private String reference(JsonNode input){
+    for(var pair:input)if(dateField.equals(str(pair,"field")))return pair.path("original").asText("");
+    return "";
+  }
   private void verifyCounts(JsonNode receipt,JsonNode evidence){
     var rows=new Counts();
     var distinct=new Counts();
     var rows3=new CodelistV3.Counts();
     var distinct3=new CodelistV3.Counts();
     var seen=new HashSet<Map<String,String>>();
-    for(var obs:evidence.get("observations")){
+    var observations=evidence.get("observations").valueStream();
+    // The engine keeps one index per interval. Adjacent dates share it, whatever the order of the source.
+    if(engine!=null && dateField!=null)observations=observations.sorted(Comparator.comparing(o->reference(o.get("input"))));
+    for(var obs:(Iterable<JsonNode>)observations::iterator){
       var input=obs.get("input");
       var full=tuple(input);
       // In v3 an omitted dependency and an explicit null identify the same observation.

@@ -148,4 +148,48 @@ class CodelistV3LotTest {
     assertEquals(3,lot.outcome.at("/pendingSummary/occurrences").intValue());
     exchange("long-cells",lot);
   }
+
+  static CodelistV2 reader(JsonNode f){
+    var pages=f.required("pages");
+    return new CodelistV2(f.get("published"),f.get("receipt"),f.get("evidence"),
+        new CodelistV2Index(f.get("manifest"),(i,d)->pages.get(i),Long.MAX_VALUE),true);
+  }
+
+  /** Evidence whose reference date comes from a column, in the order of the source and not of the dates. */
+  static ObjectNode dated(int concepts,int dates,int tuples)throws Exception{
+    var f=CodelistV3Test.lotVector();
+    var labels=new String[concepts];
+    for(int i=0;i<concepts;i++)labels[i]=words("qua",1+i%3)+" "+i;
+    var first=java.time.LocalDate.of(2001,1,1);
+    entries(f,labels);
+    for(int i=2;i<concepts+2;i++)f.withObject("/pages/0/concepts/"+i+"/intervals/0").put("from",first.plusDays(i%dates*10L).toString());
+    entries(f);
+    CodelistV2ScaleTest.seal(f);
+    var plain=reader(f);
+    var observations=arr();
+    var rows=new CodelistV3.Counts();
+    for(int i=0;i<tuples;i++){
+      var o=observations.addObject().put("frequency",1);
+      var input=o.putArray("input");
+      input.addObject().put("field","/tono").put("original",labels[i%concepts]);
+      // One step past half of the calendar: no two consecutive rows share an interval.
+      input.addObject().put("field","/codice").put("original",first.plusDays((i*(dates/2+1L))%dates*10+i/dates%10).toString());
+      input.addObject().put("field","/nome").putNull("original");
+      rows.add(plain.resolve(input),1);
+    }
+    f.withObject("/evidence").set("observations",observations);
+    var receipt=f.withObject("/receipt").put("status","VERIFIED_PARTIAL");
+    receipt.set("rows",rows.json());
+    receipt.set("distinct",rows.json());
+    CodelistV2ScaleTest.seal(f);
+    return f;
+  }
+
+  @Test void evidenceVisitsAdjacentDatesTogether()throws Exception{
+    var f=dated(40,60,300);
+    long positive=f.at("/receipt/rows/positive").longValue(),negative=f.at("/receipt/rows/negative").longValue();
+    assertTrue(positive>50 && negative>50);
+    var reader=reader(f);
+    assertTrue(reader.engine.builds<=60,"builds "+reader.engine.builds);
+  }
 }

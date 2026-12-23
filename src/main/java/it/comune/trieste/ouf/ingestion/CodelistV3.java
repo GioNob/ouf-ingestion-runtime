@@ -66,6 +66,7 @@ final class CodelistV3 {
   private final Map<String,Entry> entries;
   private RowIndex index;
   private CellBounds bounds;
+  int builds;
   private final Map<Map<String,String>,RowIndex.Outcome> cache=new LinkedHashMap<>(128,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Map<String,String>,RowIndex.Outcome> eldest){return size()>8192;}
   };
@@ -102,8 +103,10 @@ final class CodelistV3 {
   private synchronized RowIndex.Outcome lookup(Map<String,String> values,LocalDate day){
     return cache.computeIfAbsent(values,key->{
       try{
-        if(index==null || !index.covers(day))
+        if(index==null || !index.covers(day)){
+          builds++;
           index=new RowIndex(tables,str(rule,"field"),routes,optional,range,concepts,day);
+        }
         return index.resolve(key,day);
       }catch(IllegalArgumentException stop){
         if(!CellBounds.limit(stop))throw stop;
