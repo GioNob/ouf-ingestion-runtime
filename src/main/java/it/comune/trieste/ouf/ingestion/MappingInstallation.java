@@ -495,6 +495,7 @@ class MappingInstallation implements MappingWorker.Installation {
     return plan;
   }
   static void checkNative(JsonNode b,MappingPlan plan){
+    if(!plan.sharedLabels.isEmpty())CsvPropertyConflict.checkPublication(b,plan);
     if(plan.localKey)CsvLocalKey.publication(b,plan);
     var mapping=plan.bundle;
     String type=str(mapping.path("scope"),"typeCode"),schema=str(mapping.path("source"),"sourceSchemaRef");

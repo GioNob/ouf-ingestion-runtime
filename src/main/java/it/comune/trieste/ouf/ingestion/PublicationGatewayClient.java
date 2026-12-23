@@ -258,7 +258,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    int status=response.statusCode();
    // Reads can always be repeated: a restarting peer answers 502 or 504 through the Gateway.
    // Only a write without proven deduplication keeps the narrower set.
-   boolean retry=(!writing || csvGrant?Set.of(429,502,503,504):Set.of(429,503)).contains(status);
+   boolean serverError=status>=500 && status<600;
+   boolean csv=credentials!=null && credentials.tenant()!=null;
+   boolean retry=(!writing || csvGrant)
+       ?Set.of(429,502,503,504).contains(status) || csv && serverError
+       :Set.of(429,503).contains(status);
    if(lane!=null && !retry)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
@@ -273,7 +277,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }
-    throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,credentials);
+    Duration csvReadDelay=semantic && serverError && !retry
+        ?RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),Duration.ofSeconds(5).toNanos(),Duration.ofHours(24).toNanos())
+        :null;
+    throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,csvReadDelay);
    }
    if((periodic || CANDIDATE.equals(scope)) && credentials!=null)PeriodicPreflight.parseObject(response.body());
    if(batch){

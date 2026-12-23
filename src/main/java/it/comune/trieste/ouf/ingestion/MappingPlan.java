@@ -21,6 +21,7 @@ final class MappingPlan {
   final boolean csv;
   final boolean localKey;
   final MappingAccess access;
+  final Map<String,String> sharedLabels;
 
   final ExecutionBundle execution;
 
@@ -101,13 +102,24 @@ final class MappingPlan {
     verifyMaps(a.manifest,str(catalog,"publicationSetId"));
     verifyGraph(plan);
     var targets=new HashSet<List<String>>();
+    var first=new HashMap<String,JsonNode>();
+    var shared=new LinkedHashMap<String,String>();
     for(var leaf:fields.values()){
       verifyLeaf(leaf,model.required("evidence"));
       access.dependencies(leaf,fields);
       if(CsvLocalKey.technical(leaf))continue;
       var target=leaf.required("target");
-      require(targets.add(List.of(str(target,"node"),str(target,"propertyIri"))));
+      String iri=str(target,"propertyIri");
+      require(targets.add(List.of(str(target,"node"),iri)));
+      if(csv){
+        var previous=first.putIfAbsent(iri,leaf);
+        if(previous!=null){
+          CsvPropertyConflict.checkLeaves(previous,leaf,columns);
+          shared.put(iri,str(leaf,"dataAccessLabel"));
+        }
+      }
     }
+    sharedLabels=Map.copyOf(shared);
     var used=new HashSet<String>();
     for(var l:fields.values())if(l.has("valueMapRef"))used.add(str(l,"valueMapRef"));
     require(used.equals(maps.keySet()));

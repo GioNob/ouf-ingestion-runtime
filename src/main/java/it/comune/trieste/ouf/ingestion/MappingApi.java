@@ -92,7 +92,6 @@ final class MappingApi {
       case TRANSIENT -> 503;
       case INTERVENTION -> 500;
       case OTHER -> switch(failure){
-        case RuntimePorts.CsvOwnerFailure permanent -> 500;
         case RuntimePorts.GatewayFailure f when f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE -> 503;
         case LotRuntime.Transient busy -> 503;
         default -> fallback;
@@ -107,6 +106,9 @@ final class MappingApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
+    if(failure instanceof CsvPropertyConflict conflict)
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore())
+          .body(Map.of("code",conflict.getMessage(),"reason",conflict.reason));
     if(failure instanceof CsvLocalKey.Refusal refusal)
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",refusal.getMessage()));
     return failureResponse(failure,403,MappingServiceIdentity.csvRequest(request)).body(Map.of("code","VALUE_EVIDENCE_MISSING"));

@@ -58,7 +58,7 @@ final class MappingAccess {
       if(CsvLocalKey.technical(leaf))continue;
       String iri=str(leaf.required("target"),"propertyIri"),label=str(leaf,"dataAccessLabel");
       if("POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").textValue())){
-        require(point==null);
+        require(point==null || point.equals(iri));
         point=iri;
       }
       String previous=properties.putIfAbsent(iri,label);

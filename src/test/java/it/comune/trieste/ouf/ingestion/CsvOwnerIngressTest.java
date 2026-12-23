@@ -196,7 +196,7 @@ class CsvOwnerIngressTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.CsvSource({"403,403","409,403","500,500","503,503"})
+  @org.junit.jupiter.params.provider.CsvSource({"403,403","409,403","500,503","501,503","503,503","599,503"})
   void csvOwnerResponses(int status,int expected)throws Exception{
     var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,"reader-i");
     for(String scope:List.of("ouf.onboarding.lot-candidate.read",LotRuntime.ONBOARDING_WRITE,LotRuntime.UDP_WRITE,
@@ -271,14 +271,12 @@ class CsvOwnerIngressTest {
     var result=api.exchangeFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,
         expected,Map.of(),"OWNER");
     assertEquals(fallback?List.of(confirm,ReferenceBatch.PATH,single):List.of(confirm,ReferenceBatch.PATH),paths);
-    if(expected==500)assertInstanceOf(RuntimePorts.CsvOwnerFailure.class,result.getResolvedException());
     var wait=result.getResponse().getHeader("Retry-After");
     if(expected==503)assertTrue(Long.parseLong(wait)>=180);
     else assertNull(wait);
   }
 
   private static void assertOwnerResponse(int status,RuntimePorts.GatewayFailure failure){
-    if(status==500)assertInstanceOf(RuntimePorts.CsvOwnerFailure.class,failure);
     var response=MappingApi.failureResponse(failure,403,true).build();
     assertEquals(status,response.getStatusCode().value());
     var wait=response.getHeaders().getFirst("Retry-After");
