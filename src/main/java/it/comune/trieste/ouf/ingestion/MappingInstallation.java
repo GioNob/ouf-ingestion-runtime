@@ -587,7 +587,9 @@ class MappingInstallation implements MappingWorker.Installation {
         var field=matches.getFirst();
         require((plan.v2?rule.required("target"):rule).required("propertyIri").equals(field.required("targetPropertyIri"))
             && (!plan.csv || "VALUE_MAP_V2".equals(str(field,"transform")))
-            && (!plan.csv && !field.has("valueMapRef") || rule.required("valueMapRef").equals(field.required("valueMapRef"))));
+            // A local key closes the native mapping to three fields. The plan has already tied the map to the rule.
+            && ((!plan.csv || plan.localKey) && !field.has("valueMapRef")
+                || rule.required("valueMapRef").equals(field.required("valueMapRef"))));
       }
     }
     var mapping=plan.bundle;
