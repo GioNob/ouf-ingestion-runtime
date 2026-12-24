@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -118,6 +119,20 @@ class CsvAgreementV3Test {
       Files.write(file,canonical(result));
     }
     assertEquals(h(parse(Files.readAllBytes(file))),h(result));
+  }
+
+  /** The person confirmed day/month/year: the calendar date is stored, the cell of the file is kept. */
+  @Test
+  void italianDatesBecomeCalendarDates()throws Exception{
+    var lot=parse(Files.readAllBytes(ROOT.resolve("lots/dated-dmy.json")));
+    var dates=new ArrayList<String>();
+    for(var message:lot.required("handoffs"))for(var field:List.of("scadenza","chiusura"))
+      if(message.at("/payload/canonicalPayload").has("urn:fixture:prisma:"+field))
+        dates.add(message.at("/payload/canonicalPayload").get("urn:fixture:prisma:"+field).textValue());
+    assertTrue(dates.containsAll(List.of("1999-10-22","2026-04-03","2024-02-29","2025-11-12")),dates::toString);
+    assertTrue(dates.stream().allMatch(d->d.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")),dates::toString);
+    assertEquals("22/10/1999",lot.at("/rows/0/scadenza").textValue());
+    assertEquals(" 12-11-2025 ",lot.at("/rows/4/chiusura").textValue());
   }
 
   @ParameterizedTest @ValueSource(strings={"/target/schemeIri","/target/level","/indexHash","/unmatchedPolicy"})
