@@ -392,6 +392,12 @@ final class MappingAuthority {
       this.until=until;
     }
   }
+  /** The proofs last until the first attestation expires, or as long as the live owners have extended them. */
+  static Instant until(JsonNode grant,JsonNode evidence){
+    if(grant instanceof Reissued proof)return proof.until;
+    return evidence.required("attestations").valueStream().map(a->Instant.parse(str(a,"expiresAt")))
+        .min(Comparator.naturalOrder()).orElseThrow();
+  }
   boolean expired(Instant until){return !clock.instant().isBefore(until);}
   private void live(JsonNode grant){
     if(grant instanceof Reissued proof){
@@ -531,6 +537,8 @@ final class MappingAuthority {
   JsonNode checkedAsset(String hash){
     return journal.control(assetKey(hash),state->state.required("asset"));
   }
+  /** What was derived from the local CHECK copy holds only while nobody writes that copy again. */
+  LotLog.Stamp assetStamp(JsonNode grant){return journal.stamp(assetKey(str(grant,"candidateHash")));}
   // Reassemble the exact CHECK locally. Resuming a delivery must not fetch a new plan.
   JsonNode checkedLocalCsv(JsonNode grant,JsonNode bundle){
     String hash=str(grant,"candidateHash");

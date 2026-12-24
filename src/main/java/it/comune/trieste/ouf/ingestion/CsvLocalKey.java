@@ -2,7 +2,10 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.lang.ref.SoftReference;
 import java.util.*;
+import java.util.function.Supplier;
 
 /** Invariants specific to an explicitly chosen technical component in a managed CSV. */
 final class CsvLocalKey {
@@ -142,106 +145,199 @@ final class CsvLocalKey {
     verifyJournal(state,binding,grant,candidate,null);
   }
   static void verifyJournal(JsonNode state,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache){
-    var lot=state.required("lot");
-    var bundle=state.required("bundle");
-    var plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true,cache,
-        binding.path("openLinksV1").booleanValue());
-    MappingInstallation.checkNative(candidate.required("publication"),plan);
-    var changes=MappingInput.listChanges(grant);
-    var asset=candidate.required("asset");
-    var hashes=asset.required("rowHashes");
-    var pages=state.required("pages");
-    var rows=state.required("rows");
-    var messages=state.required("handoffs");
-    var jobs=state.required("jobs");
-    var labels=plan.access.labels();
-    matches(plan.localKey && labels.equals(binding.required("localKeyLabels"))
-        && lot.required("scope").equals(bundle.path("scope"))
-        && lot.required("revision").equals(bundle.at("/model/revision"))
-        && lot.required("bundleHash").equals(bundle.path("bundleHash"))
-        && rows.isArray() && pages.isArray() && messages.isArray()
-        && rows.size()<=hashes.size() && !state.has("checkpoint"));
-    int ordinal=0,index=0,prefix=0,cursorRow=0,cursorPart=0;
-    String cursor=null;
-    boolean closed=false;
-    var manifest=new TreeMap<String,JsonNode>();
-    var pending=jobs.path("recheck").path("after");
-    for(int page=0;page<pages.size();page++){
-      var saved=pages.required(page);
+    new Replay(state.required("bundle"),binding,grant,candidate,cache).advance(state);
+  }
+
+  /**
+   * One algorithm for both proofs. From the beginning it proves the whole journal. Resumed on the same journal,
+   * it proves only the rows, the handoffs and the receipts that came after the last proof. Whoever resumes it
+   * must know that nobody else wrote in between, see LotProofs. A refusal leaves it unusable.
+   */
+  static final class Replay {
+    private final JsonNode bundle,binding,asset,hashes,labels;
+    private final String candidateHash;
+    private final Map<String,String> changes;
+    // The plan holds the resolvers of its codelists: between two proofs it leaves when memory is needed.
+    private final Supplier<MappingPlan> compile;
+    private SoftReference<MappingPlan> compiled;
+    private MappingPlan plan;
+    // Rows of the last page as recomputed here, waiting for their handoffs.
+    private final List<ObjectNode> open=new ArrayList<>();
+    private final Set<String> handoffIds=new HashSet<>();
+    private int page=-1,start,ordinal,row,contribution,index,prefix,cursorRow,cursorPart;
+    private String cursor,handoffsHash;
+
+    Replay(JsonNode bundle,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache){
+      this.bundle=bundle;
+      this.binding=binding;
+      candidateHash=grant.path("candidateHash").textValue();
+      var archive=MappingAuthority.candidateArchive(candidate,grant);
+      boolean links=binding.path("openLinksV1").booleanValue();
+      compile=()->new MappingPlan(bundle,archive,null,true,cache,links);
+      var plan=compile.get();
+      compiled=new SoftReference<>(plan);
+      MappingInstallation.checkNative(candidate.required("publication"),plan);
+      changes=MappingInput.listChanges(grant);
+      asset=candidate.required("asset");
+      hashes=asset.required("rowHashes");
+      labels=plan.access.labels();
+      matches(plan.localKey && labels.equals(binding.required("localKeyLabels")));
+    }
+    boolean proves(JsonNode binding,JsonNode grant){
+      return this.binding.equals(binding) && candidateHash!=null && candidateHash.equals(grant.path("candidateHash").textValue());
+    }
+
+    void advance(JsonNode state){
+      plan=compiled.get();
+      if(plan==null)compiled=new SoftReference<>(plan=compile.get());
+      try{replay(state);}
+      finally{plan=null;}
+    }
+    private void replay(JsonNode state){
+      var lot=state.required("lot");
+      var pages=state.required("pages");
+      var rows=state.required("rows");
+      var messages=state.required("handoffs");
+      var jobs=state.required("jobs");
+      matches(lot.required("scope").equals(bundle.path("scope"))
+          && lot.required("revision").equals(bundle.at("/model/revision"))
+          && lot.required("bundleHash").equals(bundle.path("bundleHash"))
+          && rows.isArray() && pages.isArray() && messages.isArray()
+          && rows.size()<=hashes.size() && !state.has("checkpoint"));
+      boolean closed=false;
+      // The last proven page may have been prepared since.
+      for(int p=Math.max(page,0);p<pages.size();p++)closed=page(state,p);
+      deliveries(state);
+      matches(ordinal==rows.size() && index==messages.size() && items(jobs)
+          && prefix==LotFeed.position(state.required("prefix"))
+          && (cursor==null?!state.has("cursor"):cursor.equals(state.path("cursor").textValue())));
+      if(pages.isEmpty())matches(!jobs.has("prepare") && !state.has("closed"));
+      else{
+        var prepare=jobs.required("prepare");
+        boolean prepared=pages.required(pages.size()-1).path("prepared").booleanValue();
+        var read=jobs.required("read");
+        matches((prepared && !closed?!read.has("receipt"):"STAGED".equals(read.path("receipt").textValue()))
+            && cursorRow==LotFeed.position(prepare.required("row"))
+            && cursorPart==LotFeed.position(prepare.required("contribution"))
+            && (prepared?"PREPARED".equals(prepare.path("receipt").textValue()):!prepare.has("receipt"))
+            && (prepared && closed)==state.path("closed").booleanValue());
+      }
+      if(state.has("outcome")){
+        // No handoff can follow the outcome: its manifest is hashed once.
+        if(handoffsHash==null)handoffsHash=manifest(messages);
+        matches(closed && state.path("closed").booleanValue()
+            && handoffsHash.equals(state.at("/outcome/handoffsHash").textValue())
+            && LotFeed.position(state.at("/outcome/handoffCount"))==index);
+      }
+    }
+
+    private boolean page(JsonNode state,int p){
+      var pages=state.required("pages");
+      var rows=state.required("rows");
+      var messages=state.required("handoffs");
+      var lot=state.required("lot");
+      var saved=pages.required(p);
       var position=saved.required("position");
-      int start=ordinal,end=Math.toIntExact(LotFeed.position(saved.required("end")));
+      if(p!=page){
+        page=p;
+        start=cursorRow=row=ordinal;
+        cursorPart=contribution=0;
+        open.clear();
+      }
+      int end=Math.toIntExact(LotFeed.position(saved.required("end")));
       boolean prepared=saved.path("prepared").booleanValue();
       boolean blocked=saved.path("blocked").booleanValue();
-      cursorRow=start;
-      cursorPart=0;
-      matches(start<=end && end<=rows.size() && start==LotFeed.position(position.required("firstOrdinal"))
+      matches(start<=end && ordinal<=end && end<=rows.size() && start==LotFeed.position(position.required("firstOrdinal"))
           && !position.has("snapshot") && labels.equals(position.path("labels"))
           && binding.required("fileProof").equals(position.path("fileProof"))
           && position.required("fileProof").equals(state.path("fileProof"))
           && position.required("unitProfileRef").equals(asset.path("unitProfileRef")));
-      closed=blocked || end==hashes.size();
+      boolean closed=blocked || end==hashes.size();
       matches(saved.required("closed").isBoolean() && saved.path("closed").booleanValue()==closed
-          && (page+1==pages.size() || prepared && !closed)
+          && (p+1==pages.size() || prepared && !closed)
           && (closed || Integer.toString(end).equals(saved.path("next").textValue())));
       if(prepared && !closed)cursor=Integer.toString(end);
-      for(;ordinal<end;ordinal++){
-        var row=rows.required(ordinal);
-        var expected=row.has("original")?new LotCells(plan,changes).read(canonical(row.required("original")))
-            :LotCells.blocked("INCOMPATIBLE_DRIFT");
-        LotRuntime.stageRow(lot,expected,page,start,ordinal-start);
-        matches(expected.has("block")==(blocked && ordinal==end-1));
-        if(expected.has("original"))matches(expected.required("rawHash").equals(hashes.required(ordinal))
-            && expected.required("group").equals(asset.path("rowGroups").required(ordinal)));
-        boolean delivered=prepared && !expected.has("block");
-        for(var part:expected.path("contributions")){
-          if(index==messages.size()){
-            matches(!prepared);
-            break;
-          }
-          String name="item-"+index;
-          var job=jobs.required(name);
-          expected.set("position",position);
-          var metadata=LotSource.metadata(lot,expected,part,(type,id,bytes,key)->job.required("rawReceipt"));
-          expected.remove("position");
-          var entry=LotHandoff.reconstruct(plan,lot,expected,part,metadata);
-          if(!entry.message().equals(messages.required(index))){
-            // Preserve the contractual diagnostic, including for a substituted technical value.
-            verifyMessage(bundle,expected.required("original"),asset,messages.required(index),lot,labels);
-            throw new Refusal("CSV_LOCAL_KEY_MISMATCH");
-          }
-          matches(entry.idempotencyKey().equals(str(job,"key"))
-              && job.required("fileHash").equals(asset.required("fileHash")));
-          var item=entry.message().required("item");
-          matches(manifest.put(str(item,"handoffId"),item)==null);
-          expected.withArray("items").add(index++);
-          cursorRow=ordinal;
-          cursorPart=expected.path("items").size();
-          if(job.has("receipt"))str(job,"receipt");
-          // An acknowledged write advances the prefix only after the authority recheck.
-          delivered &= job.has("receipt") && !name.equals(pending.textValue());
+      for(int r=row;r<end;r++){
+        boolean changed=r==ordinal;
+        if(changed){
+          open.add(staged(lot,rows.required(r),p,r,blocked && r==end-1));
+          ordinal++;
         }
-        matches(expected.equals(row));
-        if(delivered && prefix==ordinal)prefix++;
+        var expected=open.get(r-start);
+        var parts=expected.path("contributions");
+        if(r==row){
+          for(;contribution<parts.size() && index<messages.size();contribution++){
+            handoff(state,position,expected,parts.get(contribution));
+            changed=true;
+          }
+          if(contribution==parts.size()){
+            row++;
+            contribution=0;
+          }
+        }
+        matches(r<row || !prepared);
+        if(changed)matches(expected.equals(rows.required(r)));
+      }
+      return closed;
+    }
+
+    private ObjectNode staged(JsonNode lot,JsonNode saved,int page,int ordinal,boolean blocked){
+      var expected=saved.has("original")?new LotCells(plan,changes).read(canonical(saved.required("original")))
+          :LotCells.blocked("INCOMPATIBLE_DRIFT");
+      LotRuntime.stageRow(lot,expected,page,start,ordinal-start);
+      matches(expected.has("block")==blocked);
+      if(expected.has("original"))matches(expected.required("rawHash").equals(hashes.required(ordinal))
+          && expected.required("group").equals(asset.path("rowGroups").required(ordinal)));
+      return expected;
+    }
+
+    private void handoff(JsonNode state,JsonNode position,ObjectNode expected,JsonNode part){
+      var lot=state.required("lot");
+      var message=state.required("handoffs").required(index);
+      var job=state.required("jobs").required("item-"+index);
+      expected.set("position",position);
+      var metadata=LotSource.metadata(lot,expected,part,(type,id,bytes,key)->job.required("rawReceipt"));
+      expected.remove("position");
+      var entry=LotHandoff.reconstruct(plan,lot,expected,part,metadata);
+      if(!entry.message().equals(message)){
+        // Preserve the contractual diagnostic, including for a substituted technical value.
+        verifyMessage(bundle,expected.required("original"),asset,message,lot,labels);
+        throw new Refusal("CSV_LOCAL_KEY_MISMATCH");
+      }
+      matches(entry.idempotencyKey().equals(str(job,"key"))
+          && job.required("fileHash").equals(asset.required("fileHash")));
+      matches(handoffIds.add(str(message.required("item"),"handoffId")));
+      if(job.has("receipt"))str(job,"receipt");
+      expected.withArray("items").add(index++);
+      cursorRow=expected.required("ordinal").intValue();
+      cursorPart=expected.path("items").size();
+    }
+
+    // An acknowledged write advances the prefix only after the authority recheck.
+    private void deliveries(JsonNode state){
+      var jobs=state.required("jobs");
+      var pending=jobs.path("recheck").path("after").textValue();
+      for(;prefix<row;prefix++){
+        var saved=state.required("rows").required(prefix);
+        if(saved.has("block") || !state.required("pages").required(saved.required("page").intValue()).path("prepared").booleanValue())return;
+        for(var item:saved.required("items")){
+          String name="item-"+item.intValue();
+          var job=jobs.required(name);
+          if(!job.has("receipt") || name.equals(pending))return;
+          str(job,"receipt");
+        }
       }
     }
-    matches(ordinal==rows.size() && index==messages.size()
-        && index==jobs.properties().stream().filter(e->e.getKey().startsWith("item-")).count()
-        && prefix==LotFeed.position(state.required("prefix"))
-        && (cursor==null?!state.has("cursor"):cursor.equals(state.path("cursor").textValue())));
-    if(pages.isEmpty())matches(!jobs.has("prepare") && !state.has("closed"));
-    else{
-      var prepare=jobs.required("prepare");
-      boolean prepared=pages.required(pages.size()-1).path("prepared").booleanValue();
-      var read=jobs.required("read");
-      matches((prepared && !closed?!read.has("receipt"):"STAGED".equals(read.path("receipt").textValue()))
-          && cursorRow==LotFeed.position(prepare.required("row"))
-          && cursorPart==LotFeed.position(prepare.required("contribution"))
-          && (prepared?"PREPARED".equals(prepare.path("receipt").textValue()):!prepare.has("receipt"))
-          && (prepared && closed)==state.path("closed").booleanValue());
+
+    private boolean items(JsonNode jobs){
+      return index==jobs.properties().stream().filter(e->e.getKey().startsWith("item-")).count();
     }
-    if(state.has("outcome"))matches(closed && state.path("closed").booleanValue()
-        && h(JSON.valueToTree(manifest.values())).equals(state.at("/outcome/handoffsHash").textValue())
-        && LotFeed.position(state.at("/outcome/handoffCount"))==index);
+
+    private static String manifest(JsonNode messages){
+      var manifest=new TreeMap<String,JsonNode>();
+      for(var message:messages)manifest.put(str(message.required("item"),"handoffId"),message.required("item"));
+      return h(JSON.valueToTree(manifest.values()));
+    }
   }
 
   static void verifyMessage(JsonNode bundle,JsonNode raw,JsonNode asset,JsonNode message,JsonNode lot,JsonNode labels){

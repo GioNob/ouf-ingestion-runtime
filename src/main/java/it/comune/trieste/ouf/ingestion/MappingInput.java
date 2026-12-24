@@ -17,6 +17,10 @@ final class MappingInput {
   }
   static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
                               ExecutionGatewayClient gateway,LotCredentials credentials){
+    return page(lot,plan,bundle,grant,cursor,gateway,credentials,CsvFiles.none());
+  }
+  static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
+                              ExecutionGatewayClient gateway,LotCredentials credentials,CsvFiles files){
     var config=bundle.configuration();
     var position=obj().put("acquiredAt",Instant.now().toString());
     position.set("unitProfileRef",plan.source.required("unitProfileRef"));
@@ -41,10 +45,16 @@ final class MappingInput {
         require(bundle.bindingRef().equals(ref) && hash.equals(str(grant.required("fileProof"),"fileHash")));
         return gateway.lotCsv(bundle,credentials,oauth);
       });
-      try(var rows=adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset)))){
-        while(records.size()<512 && offset<count){
+      var reading=files.take(lot,bundle,offset);
+      var rows=reading.orElseGet(()->adapter.open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",offset))));
+      long next=offset;
+      boolean kept=false;
+      try{
+        // Without a download no request passes the fence. Claim, permission and withdrawal still admit the page.
+        if(reading.isPresent() && credentials!=null)credentials.dispatch().start(()->{});
+        while(records.size()<512 && next<count){
           var record=rows.next().orElseThrow();
-          require(record.ordinal()==++offset);
+          require(record.ordinal()==++next);
           var selected=obj();
           for(String field:fields){
             require(record.payload().containsKey(field));
@@ -54,9 +64,12 @@ final class MappingInput {
           }
           records.add(new LotRuntime.Input(canonical(selected),str(plan.source,"schemaHash"),true,changes));
         }
-        if(offset==count)require(rows.next().isEmpty());
+        if(next==count)require(rows.next().isEmpty());
+        else kept=files.keep(lot,bundle,rows,next);
+      }finally{
+        if(!kept)rows.close();
       }
-      return new LotRuntime.Page(records,offset==count?null:Long.toString(offset),offset==count,position);
+      return new LotRuntime.Page(records,next==count?null:Long.toString(next),next==count,position);
     }
     var profile=VerticalSourceAdapter.profile(bundle);
     long generation=LotFeed.position(grant.required("snapshotGeneration"));

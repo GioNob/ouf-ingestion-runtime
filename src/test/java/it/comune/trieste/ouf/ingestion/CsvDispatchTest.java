@@ -24,16 +24,16 @@ import org.springframework.test.util.ReflectionTestUtils;
 /** Real admission, journal and HTTP clients. Only SQL and the network are replaced. */
 class CsvDispatchTest {
   @TempDir Path dir;
-  private final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
+  final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
   private final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
   private final HttpClient http=mock(HttpClient.class);
   private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
   private final AtomicInteger sends=new AtomicInteger();
   private final AtomicInteger checks=new AtomicInteger();
   private final CountDownLatch lastCheck=new CountDownLatch(1),resume=new CountDownLatch(1);
-  private MappingActivation.Gateway owners;
-  private ExecutionGatewayClient execution;
-  private MappingInstallation installation;
+  MappingActivation.Gateway owners;
+  ExecutionGatewayClient execution;
+  MappingInstallation installation;
   private JsonNode scope,base,committed;
   private ObjectNode template;
   private JsonNode checkedCandidate;
@@ -45,14 +45,16 @@ class CsvDispatchTest {
   private Runnable beforeGrant=()->{};
   private Runnable beforeActive=()->{};
   private boolean delivering;
-  private LotBlock size=LotBlock.SINGLE;
+  LotBlock size=LotBlock.SINGLE;
   private byte[] original;
   private SSLSession session;
-  private Lifecycle lifecycle;
+  Lifecycle lifecycle;
   private String staging="object://test/file";
-  private int downloads;
+  int downloads;
   private final AtomicInteger decisions=new AtomicInteger();
-  private final Map<String,Integer> calls=new ConcurrentHashMap<>();
+  /** Onboarding no longer resolves the version: withdrawn, source disabled or reader revoked. */
+  boolean withdrawn;
+  final Map<String,Integer> calls=new ConcurrentHashMap<>();
   private final Set<String> fresh=ConcurrentHashMap.newKeySet();
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
@@ -61,7 +63,7 @@ class CsvDispatchTest {
   private int routeStatus=403;
   private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
-  private boolean localKeyEnabled;
+  boolean localKeyEnabled;
   private final List<String> notices=new ArrayList<>();
 
   private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
@@ -77,7 +79,7 @@ class CsvDispatchTest {
 
   private void setupCandidate(ObjectNode classified)throws Exception{setupCandidate(classified,null);}
 
-  private void setupCandidate(ObjectNode classified,byte[] generated)throws Exception{
+  void setupCandidate(ObjectNode classified,byte[] generated)throws Exception{
     byte[] bytes=generated!=null?generated:vector==null?CsvWorkersPostgresTest.csvBytes():
         str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     var c=classified!=null?classified:vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):
@@ -116,6 +118,8 @@ class CsvDispatchTest {
         }
         calls.merge(path.split("[?]")[0],1,Integer::sum);
         if(path.endsWith("/active"))beforeActive.run();
+        if(withdrawn && (path.contains("/active") || path.contains("/mapping-evidence/")))
+          throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
         var result=super.mappingDocument(path,credentials,capability,lotState);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
           return lifecycle.decision((ObjectNode)result);
@@ -204,7 +208,7 @@ class CsvDispatchTest {
     MappingExchange.project(installation.authority,template,owners.evidence);
   }
 
-  private MappingInstallation replica(){
+  MappingInstallation replica(){
     var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
@@ -215,7 +219,7 @@ class CsvDispatchTest {
     return i;
   }
 
-  private MappingWorker worker(long seconds){
+  MappingWorker worker(long seconds){
     var instance=replica();
     var clock=Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC);
     if(lifecycle!=null && lifecycle.longOutage){
@@ -357,7 +361,7 @@ class CsvDispatchTest {
     }
   }
 
-  private static CsvDispatchTest local(Path dir,String id)throws Exception{
+  static CsvDispatchTest local(Path dir,String id)throws Exception{
     var csv=new CsvDispatchTest();
     csv.dir=dir;
     csv.vector=CsvLocalKeyTest.vector(id);
@@ -944,7 +948,7 @@ class CsvDispatchTest {
   }
 
   // The two decision producers observe UDP independently. WAITING has no promoted head.
-  private final class Lifecycle {
+  final class Lifecycle {
     final Map<String,JsonNode> effects=new LinkedHashMap<>();
     final Map<String,Integer> attempts=new HashMap<>();
     final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();
@@ -1146,25 +1150,38 @@ class CsvDispatchTest {
     assertEquals(2*rows+2,csv.lifecycle.effects.size());
     System.out.println("rows="+rows+" calls="+csv.calls);
     // Two activations, the initial verification, two outcomes. Each block of RAW
-    // or of handoffs adds one pair, which also rechecks its receipts.
+    // or of handoffs adds one pair, which also rechecks its receipts. Before each block of RAW
+    // Onboarding resolves the publication again. The proofs are asked once by each process.
     int size=LotBlock.STANDARD.effects(),deliveries=(rows+size-1)/size,writes=restart?2:deliveries;
     assertEquals(6,csv.calls.size());
     csv.calls.forEach((path,count)->{
       if(path.endsWith("ingestion-decision"))assertEquals(writes+deliveries+5+(restart?1:0),count,path);
-      else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(writes+3,count,path);
+      else if(path.endsWith("/active"))assertEquals(writes+3,count,path);
       else assertEquals(restart?2:1,count,path);
     });
   }
 
-  @Test void changedUdpAttestationAtSameExpiryInvalidatesWarmEvidence(){
+  // The archive that holds the proofs is immutable. A process that has already bound them does not ask again:
+  // it relies on the live owners, which also read the installation at UDP. A new process asks and refuses.
+  @Test void changedUdpAttestationIsRefusedByTheNextProcess(){
     lifecycle=new Lifecycle();
     var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000,LotBlock.SINGLE);
     worker.poll();
     assertEquals(1,lifecycle.effects.size());
     owners.evidence.withObject("/attestations/1").put("compatible",false);
-    worker.poll();
+    worker(0).poll();
     assertEquals(1,lifecycle.effects.size());
     assertEquals("INVALID",lifecycle.state().at("/jobs/prepare/reason").asText());
+  }
+  @Test void udpInstallationNoLongerValidStopsAWarmProcess(){
+    lifecycle=new Lifecycle();
+    var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),3,30000,LotBlock.SINGLE);
+    worker.poll(); // Verify, read, first RAW. Its recheck asks both owners.
+    assertEquals(1,lifecycle.effects.size());
+    lifecycle.veto="AUTHORIZATION";
+    worker.poll();
+    assertEquals(1,lifecycle.effects.size());
+    assertTrue(lifecycle.state().path("revoked").asBoolean());
   }
 
   @Test void restartBetweenRowsRevalidatesThePublicationAndDetectsDrift(){

@@ -41,6 +41,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   private final LotJournal journal;
   private final LotRuntime runtime;
   private final LotRest rest=new LotRest();
+  private final LotProofs proofs=new LotProofs(16);
   private int next,command,sourceIndex;
   private String csvAfter="";
   private final String worker=UUID.randomUUID().toString();
@@ -139,6 +140,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     // Run discovery, periodic work and commands once per pass. Rotate after
     // every claim, including the last one before a time or tick boundary.
     long started=nanos.getAsLong();
+    installation.releaseIdle();
     try{
       var ids=journal.partitions();
       var ready=new ArrayDeque<Integer>();
@@ -164,7 +166,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           // A late worker must not advance its successor's job in this poll.
           if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
           if(state.path("finished").asBoolean()){
-            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))journal.forget(id);
+            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id);
             continue;
           }
           if(state.has("csvGrantHash")){
@@ -189,7 +191,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
           else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
-              clock.instant().getEpochSecond()))journal.forget(id);
+              clock.instant().getEpochSecond()))release(id);
           // A definitive failure yields. Send its due notice after the partition lock is released.
           if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
@@ -202,6 +204,12 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
       }
       more|=ticks>0 && !ready.isEmpty();
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
+  }
+  // Only a new commit can move this lot again: keep nothing of it in memory.
+  private void release(String id){
+    journal.forget(id);
+    proofs.forget(id);
+    installation.release(id);
   }
   private static boolean pendingCheckpoint(JsonNode state){
     var job=state.at("/jobs/checkpoint");
@@ -510,7 +518,10 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   }
   @Override public boolean exchangesEnabled(){return installation.exchangesEnabled();}
   @Override public MappingDecisions.Round begin(String head){return installation.authority.begin(head);}
-  @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
+  @Override public void committed(String id,String before,String after){proofs.committed(id,before,after);}
+  @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){verifyJournal(state,assigned,null);}
+  // Reservation, approval, permission and withdrawal are checked at every job, whatever is proven of the journal.
+  @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned,String head){
     var lot=state.required("lot");
     require(installation.periodicScope(lot.required("scope"))==(assigned!=null));
     if(assigned==null){
@@ -533,8 +544,11 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
         }
         if(state.has("bundle")){
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
-          if(local)CsvLocalKey.verifyJournal(state,csv.binding(),grant,
-              installation.authority.checkedLocalCsv(grant,state.required("bundle")),installation.codelists);
+          if(local){
+            var bundle=state.required("bundle");
+            proofs.prove(LotJournal.partition(lot),head,installation.authority.assetStamp(grant),state,csv.binding(),grant,()->new CsvLocalKey.Replay(bundle,csv.binding(),
+                grant,installation.authority.checkedLocalCsv(grant,bundle),installation.codelists));
+          }
         }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
       }

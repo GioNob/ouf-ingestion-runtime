@@ -62,6 +62,10 @@ final class LotRuntime {
     JsonNode outcomes(JsonNode lot,String after);
     JsonNode conclusions(JsonNode lot,String id);
     default void verifyJournal(JsonNode state,PeriodicGeneration assigned){require(assigned==null);}
+    /** The same proof for a state read at that head. It may start from what is already proven of that head. */
+    default void verifyJournal(JsonNode state,PeriodicGeneration assigned,String head){verifyJournal(state,assigned);}
+    /** A commit of this process moved the journal from one head to the other. */
+    default void committed(String id,String before,String after){}
     default void lease(JsonNode lot){}
     default long basePage(JsonNode lot){return 0;}
     /** Recorded facts only: a refusal by a person, a withdrawal or the end of the mandate. Null while the lot is valid. */
@@ -291,14 +295,15 @@ final class LotRuntime {
       if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
       return claim;
     });
+    owner.committed(id,transition.before(),transition.after());
     var c=transition.value();
     if(c==null)return Tick.IDLE;
     try(var round=owner.begin(transition.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.name).path("codelistV1").asBoolean();
-      return ExchangeScope.run(exchange,()->execute(id,c,verify,round));
+      return ExchangeScope.run(exchange,()->execute(id,c,transition.after(),verify,round));
     }
   }
-  private Tick execute(String id,Claim c,CheckpointVerifier verify,MappingDecisions.Round round){
+  private Tick execute(String id,Claim c,String head,CheckpointVerifier verify,MappingDecisions.Round round){
     Commit result=null;
     RuntimeException error=null;
     boolean checkingJournal=true;
@@ -315,7 +320,7 @@ final class LotRuntime {
             && outcome.required("outcomeHash").equals(state.at("/jobs/measure/receipt"))
             && h(without(outcome,"outcomeHash")).equals(str(outcome,"outcomeHash")));
       }
-      if(verify==null)owner.verifyJournal(state,assigned);
+      if(verify==null)owner.verifyJournal(state,assigned,head);
       checkingJournal=false;
       if(verify!=null){
         String proof=checkpointProof(c.snapshot);
@@ -397,6 +402,7 @@ final class LotRuntime {
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
     });
+    owner.committed(id,saved.before(),saved.after());
     if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
     return saved.value();
   }
@@ -850,10 +856,10 @@ final class LotRuntime {
     Long basePage=base;
     var results=block.run(parts.size(),clock::millis,n->{
       var part=parts.get(n);
-      var work=(ObjectNode)s.path("rows").get(part.row).deepCopy();
+      var work=shallow(s.path("rows").get(part.row));
       work.set("position",page.required("position"));
       if(basePage!=null)work.put("basePage",basePage);
-      return writes.start(part.row,work,work.path("contributions").required(part.contribution).deepCopy(),fence(claim,claim.name));
+      return writes.start(part.row,work,work.path("contributions").required(part.contribution),fence(claim,claim.name));
     },failure->true);
     var keys=new HashSet<String>();
     var ids=new HashSet<String>();
@@ -869,7 +875,7 @@ final class LotRuntime {
       try{
         var written=results.get(n).value();
         // A copy: a refused contribution leaves no trace in the row of the previous ones.
-        var row=rows.getOrDefault(part.row,(ObjectNode)s.path("rows").get(part.row)).deepCopy();
+        var row=working(rows.getOrDefault(part.row,(ObjectNode)s.path("rows").get(part.row)));
         var entry=LotHandoff.build(plan,lot,row,row.path("contributions").required(part.contribution),written);
         require(keys.add(entry.idempotencyKey()) && ids.add(written.handoffId()));
         rows.put(part.row,row);
@@ -899,6 +905,16 @@ final class LotRuntime {
       if(state.path("codelistV2").asBoolean())next.put("codelistV2",true);
       LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
     };
+  }
+  /** Copies only what a handoff writes: the lineage of the cells and the list of the items. */
+  private static ObjectNode working(ObjectNode row){
+    var copy=shallow(row);
+    if(row.has("cells")){
+      var cells=copy.putArray("cells");
+      for(var cell:row.path("cells"))cells.add(shallow(cell));
+    }
+    copy.putArray("items").addAll((ArrayNode)row.required("items"));
+    return copy;
   }
   private static void pageComplete(ObjectNode state){
     var pages=state.withArray("pages");

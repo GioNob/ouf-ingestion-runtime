@@ -23,8 +23,9 @@ final class LotLog {
 
   private final IntConsumer written;
   LotLog(long limit,IntConsumer written){this.limit=limit;this.written=written;}
-  private record Stamp(Object key,FileTime modified,long size){}
-  private static Stamp stamp(Path path)throws IOException{
+  /** Another stamp is another file, or another writing of it. */
+  record Stamp(Object key,FileTime modified,long size){}
+  static Stamp stamp(Path path)throws IOException{
     var a=Files.readAttributes(path,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
     require(a.isRegularFile());
     return new Stamp(a.fileKey(),a.lastModifiedTime(),a.size());
