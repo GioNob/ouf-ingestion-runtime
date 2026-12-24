@@ -100,11 +100,15 @@ public final class RowIndex {
   private static final class Hits {
     final Map<String,Proof> proofs=new TreeMap<>();
     final Map<String,Reason> reasons=new TreeMap<>();
-    final Set<String> doubts=new TreeSet<>();
+    final Map<String,Offer> doubts=new HashMap<>();
     Reason uncertain,miss=Reason.FIELD_MISSING;
     void add(String iri,Proof proof,Reason reason) {
       proofs.putIfAbsent(iri,proof);
       reasons.putIfAbsent(iri,reason);
+    }
+    Result doubt(Reason reason,Set<String> certain) {
+      for (String iri:certain) Offer.add(doubts,iri,Offer.EXACT);
+      return Result.doubt(reason,doubts);
     }
   }
 
@@ -128,7 +132,7 @@ public final class RowIndex {
         continue;
       }
       if (problem!=null && exact.isEmpty()) continue;
-      Result result=via.matcher.constrained(raw,context);
+      Result result=via.matcher.constrained(raw,context,hits.doubts);
       switch (result.reason()) {
         case EXACT_RETIRED, UNIQUE_RETIRED -> hits.miss=Reason.OUT_OF_PERIOD;
         case EXACT, UNIQUE -> hits.add(result.iri(),proof,result.reason());
@@ -136,14 +140,19 @@ public final class RowIndex {
           for (String id:exact) if (context==null || context.contains(id)) hits.add(id,proof,Reason.EXACT);
         }
         default -> {
-          if (result.kind()==Kind.DOUBT) {
-            hits.uncertain=result.reason();
-            hits.doubts.addAll(result.alternatives());
-          }
+          if (result.kind()==Kind.DOUBT) hits.uncertain=result.reason();
         }
       }
     }
     return hits;
+  }
+
+  /** Each column shares one vote among the entries it indicates. */
+  private static Map<String,Offer> votes(Collection<Hits> columns) {
+    var votes=new HashMap<String,Offer>();
+    for (Hits hits:columns) for (String iri:hits.proofs.keySet())
+      votes.merge(iri,new Offer(0,true,1.0/hits.proofs.size()),(a,b)->new Offer(0,true,a.share()+b.share()));
+    return votes;
   }
 
   private static Outcome unresolved(Result result) { return new Outcome(result,List.of()); }
@@ -152,29 +161,24 @@ public final class RowIndex {
     if (date==null) return unresolved(Result.no(Reason.REFERENCE_DATE_MISSING));
     if (!validity.contains(date)) return unresolved(Result.no(Reason.RULE_OUT_OF_PERIOD));
     if (!covers(date)) throw new IllegalArgumentException("G14_PERIOD");
-    var evidence=new HashMap<String,Hits>();
+    var evidence=new LinkedHashMap<String,Hits>();
     var order=new ArrayList<>(columns.keySet());
     order.remove(primary);
     order.add(primary);
     Set<String> intersection=null;
-    var all=new TreeSet<String>();
     for (String field:order) {
       Hits hits=union(field,originals.get(field),primary.equals(field)?intersection:null);
-      if (hits.uncertain!=null) {
-        hits.doubts.addAll(hits.proofs.keySet());
-        return unresolved(Result.doubt(hits.uncertain,hits.doubts));
-      }
+      if (hits.uncertain!=null) return unresolved(hits.doubt(hits.uncertain,hits.proofs.keySet()));
       if (hits.proofs.isEmpty()) {
         if (optional.contains(field) && hits.miss==Reason.FIELD_MISSING) continue;
         return unresolved(Result.no(hits.miss));
       }
       evidence.put(field,hits);
-      all.addAll(hits.proofs.keySet());
       if (intersection==null) intersection=new TreeSet<>(hits.proofs.keySet());
       else intersection.retainAll(hits.proofs.keySet());
-      if (intersection.isEmpty()) return unresolved(Result.doubt(Reason.CONFLICTING_EVIDENCE,all));
+      if (intersection.isEmpty()) return unresolved(Result.doubt(Reason.CONFLICTING_EVIDENCE,votes(evidence.values())));
     }
-    if (intersection.size()!=1) return unresolved(Result.doubt(Reason.HOMONYM,intersection));
+    if (intersection.size()!=1) return unresolved(evidence.get(primary).doubt(Reason.HOMONYM,intersection));
     String id=intersection.iterator().next();
     var proofs=new ArrayList<Proof>();
     Reason reason=Reason.EXACT;

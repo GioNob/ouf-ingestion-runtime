@@ -12,7 +12,7 @@ import ouf.codelist.v3.RowIndex.*;
 
 /** Outcome of one cell when the frozen engine stops with G14_LIMIT. Never a positive.
  * NEGATIVE is a proof: some column has no entry satisfying the conditions every G14 candidate satisfies.
- * Otherwise DOUBT, whose alternatives are the entries that the proof leaves open.
+ * Otherwise DOUBT, whose alternatives are the entries that the proof leaves open, those in force first.
  * Keep this file identical in Ingestion and UDP. */
 public final class CellBounds {
   /** Scalars of an original that the v3 contract can carry. */
@@ -140,14 +140,17 @@ public final class CellBounds {
   }
 
   // Ceased entries compete in the search, future ones do not.
-  private Set<String> entries(Column column,String raw,LocalDate date) {
+  private Set<String> entries(Column column,String raw,LocalDate date,Set<String> current) {
     var ids=new TreeSet<String>();
     for (var c:column.codes.getOrDefault(raw,List.of())) if (contains(c.period(),date)) ids.add(c.iri());
+    current.addAll(ids);
     if (numeric(raw)) return ids;
     var text=text(raw);
     if (!text.words.isEmpty()) for (var label:column.labels)
-      if (started(label.concept.period(),date) && !ids.contains(label.concept.iri()) && open(text,label.text))
+      if (started(label.concept.period(),date) && !ids.contains(label.concept.iri()) && open(text,label.text)) {
         ids.add(label.concept.iri());
+        if (contains(label.concept.period(),date)) current.add(label.concept.iri());
+      }
     return ids;
   }
 
@@ -160,27 +163,32 @@ public final class CellBounds {
     }
   }
 
-  private static Outcome outcome(Kind kind,Reason reason,Collection<String> ids) {
-    return new Outcome(new Result(kind,null,reason,ids.stream().limit(5).toList()),List.of());
+  private static Outcome negative(Reason reason) {
+    return new Outcome(new Result(Kind.NEGATIVE,null,reason,List.of()),List.of());
+  }
+  private static Outcome doubt(Reason reason,Set<String> ids,Set<String> current) {
+    var order=Comparator.comparing((String iri)->!current.contains(iri)).thenComparing(Comparator.naturalOrder());
+    return new Outcome(new Result(Kind.DOUBT,null,reason,ids.stream().sorted(order).limit(5).toList()),List.of());
   }
 
   public Outcome resolve(Map<String,String> originals,LocalDate date) {
-    if (!contains(validity,date)) return outcome(Kind.NEGATIVE,Reason.RULE_OUT_OF_PERIOD,List.of());
+    if (!contains(validity,date)) return negative(Reason.RULE_OUT_OF_PERIOD);
     if (originals.get(primary)==null || originals.get(primary).isEmpty())
-      return outcome(Kind.NEGATIVE,Reason.FIELD_MISSING,List.of());
+      return negative(Reason.FIELD_MISSING);
     var present=columns.keySet().stream().filter(f->originals.get(f)!=null && !originals.get(f).isEmpty()).toList();
     var suspects=present.stream().filter(f->excessive(originals.get(f))).toList();
     Set<String> common=null;
     var all=new TreeSet<String>();
+    var current=new HashSet<String>();
     // The search itself can also stop on a short text: then no column is known to be innocent.
     for (String field:suspects.isEmpty()?present:suspects) {
-      var ids=entries(columns.get(field),originals.get(field),date);
-      if (ids.isEmpty()) return outcome(Kind.NEGATIVE,Reason.NONE,List.of());
+      var ids=entries(columns.get(field),originals.get(field),date,current);
+      if (ids.isEmpty()) return negative(Reason.NONE);
       all.addAll(ids);
       if (common==null) common=ids;
       else common.retainAll(ids);
     }
-    if (common.isEmpty()) return outcome(Kind.DOUBT,Reason.CONFLICTING_EVIDENCE,all);
-    return outcome(Kind.DOUBT,common.size()==1?Reason.WEAK:Reason.MULTIPLE,common);
+    if (common.isEmpty()) return doubt(Reason.CONFLICTING_EVIDENCE,all,current);
+    return doubt(common.size()==1?Reason.WEAK:Reason.MULTIPLE,common,current);
   }
 }
