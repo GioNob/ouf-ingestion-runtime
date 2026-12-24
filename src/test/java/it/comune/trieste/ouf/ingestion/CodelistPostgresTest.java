@@ -349,7 +349,8 @@ class CodelistPostgresTest {
     assertThrows(LotRuntime.Transient.class,()->first.stageV2(mapping));
     var req=org.mockito.ArgumentCaptor.forClass(JsonNode.class);
     verify(gateway,times(2)).post(eq("PAGE_I"),req.capture());
-    var last=req.getValue();
+    // Pages are asked together: only the ordinal names the damaged one.
+    var last=req.getAllValues().stream().filter(q->q.get("ordinal").intValue()==1).findFirst().orElseThrow();
     assertEquals(third,CodelistV2Exchange.third(last));
     String key=h(arr().add(tenant).add(source).add("PAGE_I").add(last));
     assertEquals(1,db.update("""

@@ -116,6 +116,12 @@ final class CodelistIndexCache {
           return parse(r.getBytes(1));
         },str(request,"tenant"),str(request,"sourceId"),str(target,"bundleRef"),str(target,"ruleHash"));
     if(rows.isEmpty())throw new LotRuntime.Transient(null);
+    // The proofs leave with the withdrawal of their bundle. Waiting would not bring them back.
+    if(!db.queryForObject("""
+        select exists(select 1 from ouf_ingestion.codelist_practice
+          where tenant=? and source_id=? and (practice='' or scope->>'bundleRef'=?))
+        """,Boolean.class,str(request,"tenant"),str(request,"sourceId"),str(target,"bundleRef")))
+      throw new CodelistExchange.Refusal(410,"REVOKED");
     CodelistExchange.target(request,rows.getFirst());
     verifyRecoveryGeneration(str(request,"tenant"),str(request,"sourceId"),rows.getFirst(),target);
     return rows.getFirst();

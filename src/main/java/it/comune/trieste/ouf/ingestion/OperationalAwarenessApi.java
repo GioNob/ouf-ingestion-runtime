@@ -128,7 +128,18 @@ public class OperationalAwarenessApi {
   @PostMapping("/incidents/explain")
   Map<String,Object> explain(@RequestBody ExplainQuery q,HttpServletRequest request){
     if(q==null||q.incidentId()==null)throw new IllegalArgumentException("ING_OPERATIONAL_INCIDENT_ID_REQUIRED");
-    var actor=authorization.owner(request,"operations.incident.explain");var row=issues.get(q.incidentId(),actor);
+    var actor=authorization.owner(request,"operations.incident.explain");
+    Map<String,Object> row;
+    try{row=issues.get(q.incidentId(),actor);}
+    catch(org.springframework.web.server.ResponseStatusException absent){
+      // The only incident without a run.
+      var storage=service.storageIncident(q.incidentId(),actor).orElseThrow(()->absent);
+      service.requireVisible("operations.incident.explain",storage,actor);
+      String code=(String)storage.get("error_code");
+      return Map.of("issueId",q.incidentId(),"classification",code,"severity","ERROR","status","OPEN",
+          "impactSummary",storage.get("impact_summary"),
+          "recommendedAction","RAISE_CODELIST_CACHE_BYTES_OR_WITHDRAW_UNUSED_BUNDLES","explanationCode","EXPLAIN_"+code);
+    }
     service.requireVisible("operations.incident.explain",row,actor);
     var result=issues.explain(q.incidentId(),actor);result.remove("evidenceRef");result.remove("quarantineId");return result;
   }

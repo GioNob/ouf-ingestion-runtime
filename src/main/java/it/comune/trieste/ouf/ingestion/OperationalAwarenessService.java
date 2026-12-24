@@ -313,8 +313,33 @@ public class OperationalAwarenessService {
 
   public List<Map<String,Object>> incidents(String state,String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
     if(state!=null&&!Set.of("OPEN","RECOVERING","RESOLVED").contains(state))throw new IllegalArgumentException("ING_OPERATIONAL_STATE_INVALID");
-    return sql.sql("select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,r.correlation_id,case when i.status='OPEN' then true else false end as action_required,i.evidence_ref,concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where r.tenant_id=:t and (cast(:s as text) is null or i.source_id=:s) and (cast(:since as timestamptz) is null or i.last_updated_at>=:since) and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st) order by case when i.status='OPEN' then 0 else 1 end,case when i.severity='ERROR' then 2 else 1 end desc,i.last_updated_at desc,i.issue_id asc limit :n")
+    var storage="RESOLVED".equals(state)?List.<Map<String,Object>>of():storage(null,source,since,actor);
+    var issues=sql.sql("select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,r.correlation_id,case when i.status='OPEN' then true else false end as action_required,i.evidence_ref,concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where r.tenant_id=:t and (cast(:s as text) is null or i.source_id=:s) and (cast(:since as timestamptz) is null or i.last_updated_at>=:since) and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st) order by case when i.status='OPEN' then 0 else 1 end,case when i.severity='ERROR' then 2 else 1 end desc,i.last_updated_at desc,i.issue_id asc limit :n")
       .param("t",actor.tenantId()).param("s",source).param("since",since).param("st",state).param("n",bound(limit,100)).query().listOfRows();
+    if(storage.isEmpty())return issues;
+    var all=new ArrayList<>(storage);
+    all.addAll(issues);
+    return all.subList(0,Math.min(all.size(),bound(limit,100)));
+  }
+
+  /** The indexes in force fill the space of the Ente. It belongs to no run and is open only while somebody waits. */
+  private List<Map<String,Object>> storage(UUID id,String source,OffsetDateTime since,TrustedAuthorizationContext.Context actor){
+    return sql.sql("""
+        select * from (select cast(md5(a.tenant||':'||a.reason||':'||a.started_at) as uuid) as incident_id,'INGESTION' as module,
+          a.reason as event_type,'OPEN' as lifecycle_state,'ERROR' as severity,a.started_at as first_seen_at,a.last_seen_at,
+          cast(null as timestamptz) as resolved_at,cast(null as uuid) as job_ref,cast(null as text) as source_ref,
+          a.reason as error_code,cast(null as text) as correlation_id,true as action_required,cast(null as text) as evidence_ref,
+          format('Published indexes in force use %s of %s bytes: %s practices wait for space',a.used_bytes,a.limit_bytes,a.affected)
+            as impact_summary,
+          a.reason as dedup_key,'TENANT_OPERATIONAL' as visibility_class
+        from ouf_ingestion.codelist_storage_alert a where a.tenant=:t and (cast(:s as text) is null or exists(
+          select 1 from ouf_ingestion.codelist_practice p
+          where p.tenant=a.tenant and p.source_id=:s and p.waiting_since is not null))) incident
+        where (cast(:id as uuid) is null or incident_id=:id) and (cast(:since as timestamptz) is null or last_seen_at>=:since)
+        """).param("t",actor.tenantId()).param("s",source).param("id",id).param("since",since).query().listOfRows();
+  }
+  public Optional<Map<String,Object>> storageIncident(UUID id,TrustedAuthorizationContext.Context actor){
+    return storage(id,null,null,actor).stream().findFirst();
   }
 
   public Map<String,Object> summary(String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){

@@ -119,7 +119,7 @@ jobs:
       - name: Verify the codelist exchange against PostgreSQL
         env:
           OUF_LOT_RETURN_FIXTURE: synthetic
-        run: mvn -B -ntp -Dtest=CodelistPostgresTest test
+        run: mvn -B -ntp '-Dtest=CodelistPostgresTest,CodelistIndexReuseTest,CodelistStorageTest' test
       - name: Validate OpenAPI release contract
         run: |
           bash scripts/install-authorization-sdk.sh

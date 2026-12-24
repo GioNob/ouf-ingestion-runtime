@@ -288,6 +288,8 @@ class CodelistV2ExchangeTest {
     doAnswer(i->List.of(i.<RowMapper<?>>getArgument(1).mapRow(rs,0))).when(db)
         .query(contains("returning fence"),any(RowMapper.class),any(Object[].class));
     when(db.update(contains("set refused"),any(Object[].class))).thenReturn(1);
+    // The reservation of the index renews its deadline at every page.
+    when(db.update(contains("set retry_v2=?,due="),any(Object[].class))).thenReturn(1);
     return db;
   }
   private static JsonNode mapping(JsonNode f){
@@ -342,7 +344,8 @@ class CodelistV2ExchangeTest {
     var mapping=mapping(f);
     var db=leasedRead();
     var gateway=mock(CodelistGateway.class);
-    var client=new CodelistSemanticClient(db,null,gateway,str(receipt,"tenant"),Long.MAX_VALUE);
+    var client=new CodelistSemanticClient(db,mock(org.springframework.transaction.support.TransactionTemplate.class),
+        gateway,str(receipt,"tenant"),Long.MAX_VALUE);
     for(int code:List.of(400,409,410,422)){
       doThrow(new CodelistExchange.Refusal(code)).when(gateway).post(anyString(),any());
       assertEquals(code,assertThrows(CodelistExchange.Refusal.class,()->client.stageV2(mapping)).status);
