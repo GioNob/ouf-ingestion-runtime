@@ -52,7 +52,9 @@ class CsvDispatchTest {
   private String staging="object://test/file";
   int downloads;
   private final AtomicInteger decisions=new AtomicInteger();
-  private final Map<String,Integer> calls=new ConcurrentHashMap<>();
+  /** Onboarding no longer resolves the version: withdrawn, source disabled or reader revoked. */
+  boolean withdrawn;
+  final Map<String,Integer> calls=new ConcurrentHashMap<>();
   private final Set<String> fresh=ConcurrentHashMap.newKeySet();
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
@@ -116,6 +118,8 @@ class CsvDispatchTest {
         }
         calls.merge(path.split("[?]")[0],1,Integer::sum);
         if(path.endsWith("/active"))beforeActive.run();
+        if(withdrawn && (path.contains("/active") || path.contains("/mapping-evidence/")))
+          throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
         var result=super.mappingDocument(path,credentials,capability,lotState);
         if(lifecycle!=null && capability.endsWith(".ingestion-decision.read"))
           return lifecycle.decision((ObjectNode)result);
@@ -1146,25 +1150,38 @@ class CsvDispatchTest {
     assertEquals(2*rows+2,csv.lifecycle.effects.size());
     System.out.println("rows="+rows+" calls="+csv.calls);
     // Two activations, the initial verification, two outcomes. Each block of RAW
-    // or of handoffs adds one pair, which also rechecks its receipts.
+    // or of handoffs adds one pair, which also rechecks its receipts. Before each block of RAW
+    // Onboarding resolves the publication again. The proofs are asked once by each process.
     int size=LotBlock.STANDARD.effects(),deliveries=(rows+size-1)/size,writes=restart?2:deliveries;
     assertEquals(6,csv.calls.size());
     csv.calls.forEach((path,count)->{
       if(path.endsWith("ingestion-decision"))assertEquals(writes+deliveries+5+(restart?1:0),count,path);
-      else if(path.endsWith("/active") || path.contains("/mapping-evidence/"))assertEquals(writes+3,count,path);
+      else if(path.endsWith("/active"))assertEquals(writes+3,count,path);
       else assertEquals(restart?2:1,count,path);
     });
   }
 
-  @Test void changedUdpAttestationAtSameExpiryInvalidatesWarmEvidence(){
+  // The archive that holds the proofs is immutable. A process that has already bound them does not ask again:
+  // it relies on the live owners, which also read the installation at UDP. A new process asks and refuses.
+  @Test void changedUdpAttestationIsRefusedByTheNextProcess(){
     lifecycle=new Lifecycle();
     var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),4,30000,LotBlock.SINGLE);
     worker.poll();
     assertEquals(1,lifecycle.effects.size());
     owners.evidence.withObject("/attestations/1").put("compatible",false);
-    worker.poll();
+    worker(0).poll();
     assertEquals(1,lifecycle.effects.size());
     assertEquals("INVALID",lifecycle.state().at("/jobs/prepare/reason").asText());
+  }
+  @Test void udpInstallationNoLongerValidStopsAWarmProcess(){
+    lifecycle=new Lifecycle();
+    var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),3,30000,LotBlock.SINGLE);
+    worker.poll(); // Verify, read, first RAW. Its recheck asks both owners.
+    assertEquals(1,lifecycle.effects.size());
+    lifecycle.veto="AUTHORIZATION";
+    worker.poll();
+    assertEquals(1,lifecycle.effects.size());
+    assertTrue(lifecycle.state().path("revoked").asBoolean());
   }
 
   @Test void restartBetweenRowsRevalidatesThePublicationAndDetectsDrift(){

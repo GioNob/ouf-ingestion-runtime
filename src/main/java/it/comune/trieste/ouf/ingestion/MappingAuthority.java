@@ -392,6 +392,12 @@ final class MappingAuthority {
       this.until=until;
     }
   }
+  /** The proofs last until the first attestation expires, or as long as the live owners have extended them. */
+  static Instant until(JsonNode grant,JsonNode evidence){
+    if(grant instanceof Reissued proof)return proof.until;
+    return evidence.required("attestations").valueStream().map(a->Instant.parse(str(a,"expiresAt")))
+        .min(Comparator.naturalOrder()).orElseThrow();
+  }
   boolean expired(Instant until){return !clock.instant().isBefore(until);}
   private void live(JsonNode grant){
     if(grant instanceof Reissued proof){

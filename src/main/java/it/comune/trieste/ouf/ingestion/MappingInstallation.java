@@ -40,6 +40,15 @@ class MappingInstallation implements MappingWorker.Installation {
   private final Map<String,CompletableFuture<Documents>> documents=Collections.synchronizedMap(new LinkedHashMap<>(8,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<String,CompletableFuture<Documents>> entry){return size()>8;}
   });
+  /**
+   * The proofs of a CSV run, asked once for each approved version and until their attestation expires.
+   * They are no permission: before every block the owners confirm again, and Onboarding resolves again the
+   * publication that a withdrawal, a disabled source or a revoked reader takes away. A refusal drops them.
+   */
+  private record Proofs(String document,Instant until){}
+  private final Map<String,Proofs> proofs=Collections.synchronizedMap(new LinkedHashMap<>(8,.75f,true){
+    protected boolean removeEldestEntry(Map.Entry<String,Proofs> entry){return size()>8;}
+  });
   private final ExecutionGatewayClient gateway;
   final LotJournal journal;
   final MappingAuthority authority;
@@ -418,7 +427,7 @@ class MappingInstallation implements MappingWorker.Installation {
   private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications/";
   private <T> T verifiedDocuments(String identity,JsonNode scope,LotCredentials selected,Function<Documents,T> verify){
     // evidenceHash excludes CHECK attestations. Read and bind the complete
-    // document on every verification, including changes within one period.
+    // document, including changes within one period.
     String ref=escape(str(scope,"bundleRef"));
     JsonNode doc=publications.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef="+ref,
         selected,MappingAuthority.EVIDENCE).deepCopy();
@@ -449,6 +458,23 @@ class MappingInstallation implements MappingWorker.Installation {
       throw failure;
     }
   }
+  private <T> T heldDocuments(String identity,Function<Documents,Instant> until,JsonNode scope,LotCredentials selected,
+      Function<Documents,T> verify){
+    var held=proofs.get(identity);
+    var known=held==null || authority.expired(held.until)?null:documents.get(held.document);
+    if(known!=null && known.isDone() && !known.isCompletedExceptionally()){
+      try{return verify.apply(known.join());}
+      catch(RuntimeException | Error refused){
+        proofs.remove(identity,held);
+        throw refused;
+      }
+    }
+    return verifiedDocuments(identity,scope,selected,inputs->{
+      var result=verify.apply(inputs);
+      proofs.put(identity,new Proofs(identity+":"+h(inputs.evidence),until.apply(inputs)));
+      return result;
+    });
+  }
   private Documents fetch(String ref,LotCredentials selected,JsonNode doc){
     var publication=runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected);
     var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
@@ -475,7 +501,9 @@ class MappingInstallation implements MappingWorker.Installation {
     var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
     MappingAuthority.capability(grant,LotRuntime.READ);
     String key=identity(grant,str(grant,"publicationId"));
-    return verifiedDocuments(key,scope,selected,inputs->resolve(lot,grant,periodic,selected,inputs));
+    Function<Documents,MappingPlan> verify=inputs->resolve(lot,grant,periodic,selected,inputs);
+    if(selected!=csvCredentials)return verifiedDocuments(key,scope,selected,verify);
+    return heldDocuments(key,inputs->MappingAuthority.until(grant,inputs.evidence),scope,selected,verify);
   }
   private MappingPlan resolve(JsonNode lot,JsonNode grant,PeriodicPreflight periodic,LotCredentials selected,Documents inputs){
     var scope=lot.required("scope");

@@ -19,6 +19,7 @@ import org.mockito.stubbing.Answer;
 /** The work of a loading follows the rows, not the rows times the jobs. Counted on the real worker, disk and wire. */
 class LotOnceTest {
   static final int PAGE=512;
+  private static final String EVIDENCE="/api/internal/v1/onboarding/mapping-evidence/resolve";
   @TempDir Path dir;
 
   /** The frozen V1 case with a technical key, extended to as many rows as asked. */
@@ -99,6 +100,12 @@ class LotOnceTest {
       assertTrue(calls.of("stageRow")<=2*rows,"rows converted: "+calls.of("stageRow"));
       assertTrue(calls.of("reconstruct")<=2*rows,"handoffs rebuilt: "+calls.of("reconstruct"));
       assertEquals(1,csv.downloads);
+      assertEquals(1,csv.calls.get(EVIDENCE));
+      // The publication is resolved again at admission, to verify, to read and before every block of RAW.
+      int expected=2;
+      for(int left=rows;left>0;left-=PAGE)expected+=1+(Math.min(left,PAGE)+LotBlock.STANDARD.effects()-1)/LotBlock.STANDARD.effects();
+      assertEquals(expected,csv.calls.entrySet().stream()
+          .filter(e->e.getKey().endsWith("/active")).mapToInt(Map.Entry::getValue).sum());
       // The approved version is compiled once to work and once, on its own, to prove the journal.
       assertEquals(2,calls.of("validatePlan"));
     }
@@ -277,5 +284,48 @@ class LotOnceTest {
     // Another option of the process is another compilation.
     csv.installation.linksChoice=true;
     assertNotSame(plan,csv.installation.verify(lot));
+  }
+
+  // Between the recheck of a block and the next one the owners are not asked again for a few seconds.
+  // There only Onboarding, resolving the publication, tells of the withdrawal.
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void withdrawalBetweenTwoBlocksStopsBeforeTheNextRaw(boolean afterRecheck)throws Exception{
+    var csv=file(dir,250);
+    var worker=prepared(csv,100);
+    if(afterRecheck)worker.pollWithTimer(()->0L);
+    assertEquals(!afterRecheck,csv.lifecycle.state().path("jobs").has("recheck"));
+    assertEquals(100,csv.lifecycle.effects.size());
+    int decisions=csv.calls.get("/api/internal/v1/onboarding/ingestion-decision");
+    csv.withdrawn=true;
+    csv.lifecycle.veto="ONBOARDING";
+    worker.pollWithTimer(()->0L);
+    if(afterRecheck){
+      assertEquals(decisions,csv.calls.get("/api/internal/v1/onboarding/ingestion-decision"));
+      assertTrue(csv.lifecycle.state().at("/jobs/prepare").has("reason"));
+    }
+    for(int i=0;i<6;i++)worker.pollWithTimer(()->0L);
+    assertEquals(100,csv.lifecycle.effects.size());
+    assertEquals(100,csv.lifecycle.state().path("handoffs").size());
+  }
+
+  @Test void proofsAreAskedAgainAfterARefusal()throws Exception{
+    var csv=file(dir,10);
+    var plan=admitted(csv);
+    var lot=csv.owners.grant.required("lot");
+    assertSame(plan,csv.installation.verify(lot));
+    assertEquals(1,csv.calls.get(EVIDENCE));
+    csv.withdrawn=true;
+    assertThrows(RuntimePorts.GatewayFailure.class,()->csv.installation.verify(lot));
+    assertEquals(1,csv.calls.get(EVIDENCE));
+    csv.withdrawn=false;
+    csv.installation.verify(lot);
+    assertEquals(2,csv.calls.get(EVIDENCE));
+  }
+
+  @Test void proofsLastUntilTheFirstAttestationExpires(){
+    var evidence=obj();
+    evidence.putArray("attestations").add(obj().put("expiresAt","2030-01-02T00:00:00Z"))
+        .add(obj().put("expiresAt","2030-01-01T00:00:00Z"));
+    assertEquals(Instant.parse("2030-01-01T00:00:00Z"),MappingAuthority.until(obj(),evidence));
   }
 }
