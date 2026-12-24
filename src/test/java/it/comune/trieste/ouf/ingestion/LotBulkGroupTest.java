@@ -148,6 +148,57 @@ class LotBulkGroupTest {
     var outcome=measured.finish(items.size(),items.hash(),new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj());
     assertEquals(expected.required("handoffsHash"),outcome.required("handoffsHash"));
     assertEquals(new String(canonical(expected)),new String(canonical(outcome)));
+    // The bulk delivery sends the same counts without the list of the values, for the columns that have no codelist.
+    var counted=new LotQuality.Rows(a.source.plan().bundle,a.source.lot(),true);
+    for(var row:rows(a,0,true,null))counted.add(row.trace());
+    var brief=counted.finish(items.size(),items.hash(),new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj());
+    long listed=0;
+    for(var measure:outcome.required("measures")){
+      if(!a.source.plan().fields.get(str(measure,"field")).has("codelist"))((ObjectNode)measure).putArray("distribution");
+      listed+=measure.required("distribution").size();
+    }
+    assertEquals(listed,counted.listed());
+    assertEquals(without(outcome,"outcomeHash"),without(brief,"outcomeHash"));
+  }
+
+  static java.util.stream.Stream<String> files()throws Exception{return CsvAgreementV3Test.cases();}
+  /** UDP counts again the cells of the rows: empty, only spaces, unreadable, with a codelist or without. */
+  @ParameterizedTest @MethodSource("files")
+  void countsAreThoseOfTheSingleDeliveryAndOfTheCells(String name)throws Exception{
+    var fixture=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve(name+".json")));
+    var single=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve("lots/"+name+".json")));
+    var plan=CsvAgreementV3Test.plan(fixture);
+    var lot=single.required("lot");
+    var position=MappingInput.position(lot,plan,plan.execution,"2026-01-02T00:01:00Z");
+    var a=new Approved(new LotBulkFile.Source(lot,plan,position,fixture.at("/candidate/asset"),
+        MappingInput.listChanges(fixture.at("/grant/grant")),"lake://"+new UUID(1,1)),
+        str(fixture,"csv").getBytes(StandardCharsets.UTF_8),null);
+    var measured=new LotQuality.Rows(plan.bundle,lot,true);
+    int elements=0;
+    for(var row:rows(a,0,true,null)){
+      measured.add(row.trace());
+      elements+=row.elements().size();
+    }
+    assertEquals(single.required("handoffs").size(),elements);
+    ObjectNode expected=single.required("outcome").deepCopy();
+    var outcome=measured.finish(elements,str(expected,"handoffsHash"),
+        new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj());
+    for(var measure:expected.required("measures")){
+      var field=str(measure,"field");
+      if(plan.fields.get(field).has("codelist"))continue;
+      // What UDP verified in the list: every value once, all the observations.
+      var listed=measure.required("distribution");
+      assertEquals(listed.size(),measure.required("distinct").intValue(),field);
+      if(expected.required("excluded").isEmpty()){
+        var cells=single.required("rows").valueStream().map(r->r.path(field)).filter(c->c.isTextual()
+            && !CellWhitespace.trim(c.textValue()).isEmpty()).toList();
+        assertEquals(cells.size(),measure.required("observations").intValue(),field);
+        assertEquals(single.required("rows").size()-cells.size(),measure.required("missing").intValue(),field);
+      }
+      ((ObjectNode)measure).putArray("distribution");
+    }
+    // Everything else, counts and anomalies included, is the same.
+    assertEquals(new String(canonical(without(expected,"outcomeHash"))),new String(canonical(without(outcome,"outcomeHash"))));
   }
 
   @Test void itemsAreHashedAsTheirJson(){

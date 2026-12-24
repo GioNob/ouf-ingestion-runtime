@@ -217,6 +217,7 @@ class CodelistExchangeTest {
   @org.junit.jupiter.params.provider.CsvSource({"507,7200","501,invalid","500,180","599,90001"})
   void candidateFailureDefersPreflightAndCheck(int status,String after)throws Exception{
     var installation=mock(MappingInstallation.class);
+    installation.bulk=LotBulkSettings.OFF;
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     var tenant=str(proof.scope(),"tenant");
     var identity=spy(new MappingServiceIdentity(null,str(proof.body(),"onboardingClient"),"authorization",

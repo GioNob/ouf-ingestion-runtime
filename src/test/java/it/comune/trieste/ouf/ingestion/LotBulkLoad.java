@@ -16,10 +16,13 @@ import org.junit.jupiter.api.io.TempDir;
 class LotBulkLoad {
   @TempDir Path dir;
 
-  @Test void tenThousandRows()throws Exception{wholeFile(10_000);}
-  @Test void oneHundredThousandRows()throws Exception{wholeFile(100_000);}
-  private void wholeFile(int rows)throws Exception{
-    var csv=LotBulkRuntimeTest.file(dir,rows,LotBulkRuntimeTest.settings(1000));
+  /** The code and the name are different in every row, the other three columns have 100, 200 and 300 values. */
+  @Test void tenThousandRows()throws Exception{wholeFile(10_000,2);}
+  @Test void oneHundredThousandRows()throws Exception{wholeFile(100_000,2);}
+  /** The most that the measure can keep in memory. */
+  @Test void oneHundredThousandRowsWithoutTwoEqualValues()throws Exception{wholeFile(100_000,5);}
+  private void wholeFile(int rows,int unique)throws Exception{
+    var csv=LotBulkRuntimeTest.file(dir,rows,LotBulkRuntimeTest.settings(1000),LotBulkRuntimeTest.Shape.unique(unique));
     var udp=new LotBulkRuntimeTest.Services(csv);
     udp.keep=false;
     udp.light=true;
@@ -53,9 +56,9 @@ class LotBulkLoad {
     watch.join();
     long live=ManagementFactory.getMemoryPoolMXBeans().stream().filter(p->p.getType()==MemoryType.HEAP && p.getCollectionUsage()!=null)
         .mapToLong(p->p.getCollectionUsage().getUsed()).sum();
-    System.out.println("XX rows="+rows+" elements="+udp.count+" ms="+millis+" receiverMs="+udp.nanos/1_000_000+" polls="+polls
+    System.out.println("XX rows="+rows+" unique="+unique+" elements="+udp.count+" ms="+millis+" receiverMs="+udp.nanos/1_000_000+" polls="+polls
         +" requests="+udp.calls.size()+" maxHeapMB="+(Runtime.getRuntime().maxMemory()>>20)+" baseMB="+(base>>20)
-        +" peakMB="+(peak.get()>>20)+" afterGcMB="+(live>>20)+" outcomeMB="+(udp.outcomeBytes>>20)+phases);
+        +" peakMB="+(peak.get()>>20)+" afterGcMB="+(live>>20)+" outcomeBytes="+udp.outcomeBytes+phases);
     assertTrue(csv.lifecycle.state().has("finished"),()->csv.lifecycle.state().path("jobs").toString());
     assertEquals(rows*4,udp.count);
   }

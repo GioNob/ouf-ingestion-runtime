@@ -198,6 +198,7 @@ class MappingWorkerPacingTest {
   }
   private MappingWorker twoPartitions(LotJournal store,int ticks,long millis,Clock clock)throws Exception{
     instance=mock(MappingInstallation.class);
+    instance.bulk=LotBulkSettings.OFF;
     setField(instance,"journal",store);
     setField(instance,"authority",mock(MappingAuthority.class));
     var plan=LotVectors.plan("liste");

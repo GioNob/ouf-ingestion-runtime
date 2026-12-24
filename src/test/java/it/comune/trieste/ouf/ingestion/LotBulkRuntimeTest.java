@@ -30,14 +30,19 @@ class LotBulkRuntimeTest {
   @TempDir Path dir;
 
   static LotBulkSettings settings(int elements){
-    return new LotBulkSettings(true,1_000_000,10_485_760,elements,2_097_152,4,4,2,67_108_864,67_108_864,40);
+    return new LotBulkSettings(true,1_000_000,10_485_760,elements,2_097_152,4,4,2,2_097_152,67_108_864,40);
   }
 
   /** The approved V1 file with other linked objects: an element for the record and one for each of them. */
-  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings)throws Exception{return file(dir,rows,settings,-1,-1);}
+  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings)throws Exception{return file(dir,rows,settings,Shape.PLAIN);}
   /** @param unnamed the row without its key, or -1
-   *  @param different the row that Onboarding read in another way, or -1 */
-  private static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,int unnamed,int different)throws Exception{
+   *  @param misread the row that Onboarding read in another way, or -1
+   *  @param unique how many columns, from the first, have a different value in every row */
+  record Shape(int unnamed,int misread,int unique){
+    static final Shape PLAIN=new Shape(-1,-1,1);
+    static Shape unique(int columns){return new Shape(-1,-1,columns);}
+  }
+  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape)throws Exception{
     var c=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector("V1").required("revision2"));
     var publication=c.withObject("/publication");
     var model=c.withObject("/evidence/model");
@@ -93,12 +98,12 @@ class LotBulkRuntimeTest {
     var hashes=arr();
     var groups=arr();
     for(int i=0;i<rows;i++){
-      var row=obj().put("id_sede",i==unnamed?"":"S"+i).put("titolo","Modulo "+i%1000);
-      for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+i%(100*n));
+      var row=obj().put("id_sede",i==shape.unnamed?"":"S"+i).put("titolo","Modulo "+(shape.unique>1?i:i%1000));
+      for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?i:i%(100*n)));
       input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
       // An empty cell is no value.
-      if(i==unnamed)row.putNull("id_sede");
-      hashes.add(i==different?h(obj()):h(row));
+      if(i==shape.unnamed)row.putNull("id_sede");
+      hashes.add(i==shape.misread?h(obj()):h(row));
       groups.add("all");
     }
     byte[] bytes=input.toString().getBytes(StandardCharsets.UTF_8);
@@ -358,6 +363,11 @@ class LotBulkRuntimeTest {
       for(String k:List.of("canonicalPayload","lotOccurrence","objectType","sourceAssertions","operation","changeRepresentation"))
         assertEquals(expected.path(k),element.path(k),k);
       assertEquals(names(expected),names(element));
+    }
+    // No column has a codelist: the outcome counts the different values and does not list them.
+    for(var measure:single.lifecycle.outcome.required("measures")){
+      assertEquals(measure.required("distinct").intValue(),measure.required("distribution").size());
+      ((ObjectNode)measure).putArray("distribution");
     }
     for(String k:List.of("measures","anomalies","blocks","status","represented","rows","handoffCount")){
       var a=outcome.required(k).toString().replaceAll("ingestion:[0-9a-f]{64}","").replaceAll("sha256:[0-9a-f]{64}","");
@@ -659,7 +669,7 @@ class LotBulkRuntimeTest {
     assertTrue(Files.notExists(source(csv)) || !csv.lifecycle.state().has("original"));
   }
   @Test void aRowReadInAnotherWayStopsTheLot()throws Exception{
-    var csv=file(dir,120,settings(60),-1,100);
+    var csv=file(dir,120,settings(60),new Shape(-1,100,1));
     var udp=new Services(csv);
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,4);
@@ -708,7 +718,7 @@ class LotBulkRuntimeTest {
 
   /** A row has no key. Both owners know it, and no element leaves. */
   @Test void aBlockedRowIsDeclaredAndNothingElseLeaves()throws Exception{
-    var csv=file(dir,120,settings(60),100,-1);
+    var csv=file(dir,120,settings(60),new Shape(100,-1,1));
     var udp=new Services(csv);
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,4);
@@ -770,23 +780,24 @@ class LotBulkRuntimeTest {
     complete(csv,udp,10_001);
   }
 
-  /** Every different value of a column is listed in the outcome: twenty thousand keys do not fit in 2 MiB. */
-  @Test void anOutcomeTooLargeWaitsForTheServices()throws Exception{
-    var small=new LotBulkSettings(true,100_000,10_485_760,1000,2_097_152,4,4,2,2_097_152,67_108_864,40);
-    var csv=file(dir,22_000,small);
+  /** A code and a name different in every row. Listed one by one they would take 4.7 MB: the services admit 2 MiB. */
+  @Test void columnsWithoutTwoEqualValuesFitInTheOutcome()throws Exception{
+    var csv=file(dir,22_000,settings(1000),Shape.unique(2));
     var udp=new Services(csv);
     udp.keep=false;
-    var time=new Time(csv.now);
-    var worker=worker(csv,time,16);
-    run(csv,()->worker,3);
-    var state=csv.lifecycle.state();
-    assertEquals("ING_LOT_OUTCOME_TOO_LARGE",state.at("/jobs/measure/errorCode").textValue());
-    assertEquals("CONFIGURATION",state.at("/jobs/measure/reason").textValue());
-    assertEquals(List.of("original"),udp.calls);
-    csv.bulk=settings(1000);
-    time.now=time.now.plusSeconds(120);
-    var raised=worker(csv,time,16);
-    run(csv,()->raised,10);
+    var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
+    run(csv,()->worker,20);
     complete(csv,udp,22_000);
+    for(var measure:udp.outcome.required("measures")){
+      assertTrue(measure.required("distribution").isEmpty());
+      assertEquals(22_000,measure.required("observations").intValue());
+      assertEquals(switch(str(measure,"field")){
+        case "id_sede","titolo" -> 22_000;
+        case "nome1" -> 100;
+        case "nome2" -> 200;
+        default -> 300;
+      },measure.required("distinct").intValue());
+    }
+    assertTrue(udp.outcomeBytes<10_000,()->"outcome "+udp.outcomeBytes);
   }
 }

@@ -127,7 +127,7 @@ final class LotBulkRuntime {
     final LotBulkItems items=new LotBulkItems();
     final ArrayNode groups=arr();
     LotBulkGroup open=new LotBulkGroup();
-    Measure(LotBulkFile.Source source){rows=new LotQuality.Rows(source.plan().bundle,source.lot());}
+    Measure(LotBulkFile.Source source){rows=new LotQuality.Rows(source.plan().bundle,source.lot(),true);}
     void add(LotBulkFile.Row row){
       rows.add(row.trace());
       if(row.elements().isEmpty())return;
@@ -206,8 +206,7 @@ final class LotBulkRuntime {
   private LotJournal.Change<Tick> settle(String id,Claim c,Step step,boolean exchange){
     var failure=step.failure;
     var lot=c.snapshot.required("lot");
-    var verdict=failure==null?null:failure instanceof Refused r?new LotFailure(r.reason(),r.after)
-        :LotFailure.of(failure,()->owner.closure(lot));
+    var verdict=failure==null?null:LotFailure.of(failure,()->owner.closure(lot));
     return store.transition(id,s->{
       var jobs=s.withObject("/jobs");
       // A replaced token cannot write. A withdrawal never erases what UDP has already acknowledged.
@@ -457,8 +456,8 @@ final class LotBulkRuntime {
       if(n%CLOCK_ROWS==0 && clock.millis()>=end)return null;
     }
     m.close();
-    // Each different value is listed in the outcome, in about a hundred bytes. Check before building it.
-    if(m.rows.distinct()*100>settings.maxOutcomeBytes())throw outcomeTooLarge();
+    // Each value of a column with a codelist is listed, in about a hundred bytes. Check before building the outcome.
+    if(m.rows.listed()*100>settings.maxOutcomeBytes())throw outcomeTooLarge();
     var refs=owner.evidence(lot);
     var proof=obj();
     var outcome=m.rows.finish(m.items.size(),m.items.hash(),refs,proof);
@@ -568,8 +567,7 @@ final class LotBulkRuntime {
     }catch(RuntimeException unresolved){return new Step(receipts,Step.NONE,unresolved);}
   }
   private static int rank(RuntimeException failure){
-    if(LotFailure.of(failure).definitive())return 0;
-    if(!(failure instanceof Refused r))return 4;
+    if(!(failure instanceof Refused r))return LotFailure.of(failure).definitive()?0:4;
     return switch(r.action){
       case STOP -> 0;
       case AS_SINGLE -> 1;
@@ -579,7 +577,7 @@ final class LotBulkRuntime {
     };
   }
   private static long after(RuntimeException failure){
-    var after=failure instanceof Refused r?r.after:LotFailure.of(failure).after();
+    var after=LotFailure.of(failure).after();
     return after==null?0:after.toSeconds();
   }
   private static LotBulkGroup compose(LotBulkFile rows,JsonNode declared){

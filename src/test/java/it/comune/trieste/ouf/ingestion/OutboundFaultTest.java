@@ -81,7 +81,7 @@ class OutboundFaultTest {
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
     var pacing=new GatewayPacing(k->null);
-    for(String lane:List.of("lake","handoff","references","rowHandoff","checks"))
+    for(String lane:List.of("lake","handoff","references","rowHandoff","checks","lotGroups"))
       ReflectionTestUtils.setField(pacing,lane,mock(GatewayPacing.Lane.class,withSettings().stubOnly()));
     var proof=PeriodicPreflight.of(CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body"));
     var scope=proof.scope();
@@ -109,6 +109,7 @@ class OutboundFaultTest {
       routes.put(target,()->p.mappingDocument("/api/internal/v1/"+target+"/ingestion-decision?scopeHash="+"1".repeat(64),
           credentials,"ouf."+target+".ingestion-decision.read"));
     var installation=mock(MappingInstallation.class,withSettings().stubOnly());
+    installation.bulk=LotBulkSettings.OFF;
     var activation=mock(PublishedActivation.class,withSettings().stubOnly());
     when(activation.tenantId()).thenReturn(tenant);
     when(installation.exchange(proof.body())).thenReturn(true);
@@ -127,6 +128,12 @@ class OutboundFaultTest {
     doc.putObject("payload").put("handoffId",id).put("apiObservation",true);
     for(String path:List.of(LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING))
       routes.put(path,()->e.postLot(path,doc,id,credentials,null));
+    var group=lot.deepCopy().put("lotId",run.toString());
+    for(var request:List.of(LotBulkContract.original(group,new byte[]{'a'}),LotBulkContract.group(group,"sha256:"+hash,new byte[]{'{'}),
+        LotBulkContract.manifest(group,obj(),obj().put("ref","lake://"+run).put("contentHash","sha256:"+hash).put("bytes",1),arr(),"sha256:"+hash),
+        LotBulkContract.outcome(LotBulkContract.Route.UDP,new byte[]{'{'},"sha256:"+hash),
+        LotBulkContract.outcome(LotBulkContract.Route.ONBOARDING,new byte[]{'{'},"sha256:"+hash)))
+      routes.put(BULK+request.route(),()->e.startBulk(request,credentials,Duration.ofSeconds(1)).get());
     routes.put("lotOutcomes",()->e.lotOutcomes(lot,"0",credentials));
     routes.put("lotConclusions",()->e.lotConclusions(id,credentials));
     routes.put("lotRaw",()->e.lotRaw(lot,"type","obj",canonical(q),"raw:"+hash,credentials,"datalake.write"));
@@ -141,6 +148,7 @@ class OutboundFaultTest {
     routes.put("schemaNoticeV4",()->e.schemaNoticeV4("src",Map.of("incidentKey","i")));
   }
 
+  private static final String BULK="bulk ";
   private static final Set<String> TRANSPORT=Set.of("exchange","exchangeResponse","start","periodicWrite","get","getConfiguration");
   // The lot effects start in a block and wait later. Their waiting form is the route tested here.
   private static final Map<String,String> STARTED=Map.of("startLot","postLot","startRaw","lotRaw");
@@ -187,11 +195,11 @@ class OutboundFaultTest {
       }
     }
     assertEquals(List.of("CodelistGateway.post","ExecutionGatewayClient.start",
-        "HttpGatewaySourceClient.fetch","PublicationGatewayClient.exchange"),builders.stream().sorted().toList());
+        "ExecutionGatewayClient.startBulk","HttpGatewaySourceClient.fetch","PublicationGatewayClient.exchange"),builders.stream().sorted().toList());
     // Count each transport call as well as the wrapper that supplies the credentials.
     var expectedSends=new ArrayList<>(builders);
-    expectedSends.addAll(List.of("ExecutionGatewayClient.start","PublicationGatewayClient.exchange",
-        "LotRuntime.perform"));
+    expectedSends.addAll(List.of("ExecutionGatewayClient.start","ExecutionGatewayClient.startBulk","PublicationGatewayClient.exchange",
+        "LotRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.outcome","LotBulkRuntime.groups"));
     assertEquals(expectedSends.stream().sorted().toList(),sends.stream().sorted().toList());
     assertEquals(List.of("MappingDecisions.gateway","MappingInstallation.fetch","MappingInstallation.fetch",
         "MappingInstallation.resolve","MappingInstallation.runtimeEnvelope","MappingInstallation.runtimeEnvelope",
@@ -203,6 +211,7 @@ class OutboundFaultTest {
     for(String other:List.of("read","fetch","persist","deliver","deliver"))assertTrue(names.remove(other),other);
     assertTrue(names.remove("postLot"));
     names.addAll(List.of(LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING));
+    for(var route:LotBulkContract.Route.values())names.add(BULK+route);
     assertTrue(names.remove("mappingDocument"));
     names.addAll(List.of("mapping-evidence","mapping-bundles","src/active","resolve?bundleRef=ref",
         "onboarding","authorization","verifySlot","sourceFallback"));
@@ -273,7 +282,9 @@ class OutboundFaultTest {
             assertInstanceOf(ReferenceBatch.EndpointUnavailable.class,error);
             continue;
           }
-          boolean refusal=status>=400 && status<500 && !Set.of(401,408,425,429).contains(status);
+          // Without a code of ouf.lot-bulk.v1 only a different outcome already recorded is a verdict on the content.
+          boolean refusal=route.startsWith(BULK)?status==409 && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
+              :status>=400 && status<500 && !Set.of(401,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);
           if(route.equals("fetchPage") || route.equals("status") || route.equals("reportConflict")){

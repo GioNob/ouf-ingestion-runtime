@@ -81,10 +81,11 @@ Restano sulla consegna singola i dati delle interfacce, i file oltre
 10.000 righe richiede la consegna massiva: senza, il lotto aspetta con motivo
 `CONFIGURATION`.
 
-L'esito elenca ogni valore diverso di ogni colonna, circa 107 byte l'uno. Con il limite
-di 2 MiB passano circa 19.000 valori diversi in tutto il file. Oltre, il lotto aspetta
-con `ING_LOT_OUTCOME_TOO_LARGE`: il limite va alzato insieme in Ingestion, Gateway, UDP
-e Onboarding.
+L'esito conta i valori diversi di ogni colonna. In questo percorso li elenca
+(`distribution`) solo per le colonne con un elenco di codici: per le altre l'array è vuoto,
+mentre `distinct`, `observations`, `missing` e `coverage` restano esatti. UDP e Onboarding
+devono accettare l'array vuoto. Oltre `max-outcome-bytes` il lotto aspetta con
+`ING_LOT_OUTCOME_TOO_LARGE`. L'esito della consegna singola non cambia.
 
 ## Ritmo del worker
 

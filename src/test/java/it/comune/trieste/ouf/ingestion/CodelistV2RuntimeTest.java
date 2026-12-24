@@ -124,6 +124,7 @@ class CodelistV2RuntimeTest {
       candidate.withObject(path).setAll((ObjectNode)fixture.get("published"));
     for(var path:List.of("/publication","/evidence"))candidate.withObject(path).putArray("extensions").add(CodelistV2.PROFILE);
     var installation=mock(MappingInstallation.class);
+    installation.bulk=LotBulkSettings.OFF;
     var api=new MappingApi(installation,null);
     var http=CodelistExchangeTest.http("CHECK_I");
     http.setContent(canonical(candidate));

@@ -38,13 +38,15 @@ final class LotQuality {
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
     final String description;
-    final boolean controlled,v2,third;
+    final boolean controlled,v2,third,listed;
     final CodelistV3.Counts rows=new CodelistV3.Counts(),distinct=new CodelistV3.Counts();
     final Set<Bucket> seen=new HashSet<>();
     final Map<Bucket,Set<String>> pairs=new HashMap<>();
-    Metric(JsonNode leaf){
+    /** @param brief count the values of a column without codelist, and do not list them */
+    Metric(JsonNode leaf,boolean brief){
       description=leaf.at("/codelist/descriptionField").textValue();
       controlled=leaf.at("/codelist/rule").isObject();
+      listed=!controlled && !(brief && !leaf.has("codelist"));
       v2=CodelistV2Exchange.published(leaf.path("codelist"));
       third=CodelistV2.third(leaf.path("codelist"));
     }
@@ -141,7 +143,7 @@ final class LotQuality {
             .put("explanation","Esiti negativi: "+rows.negative+". Dubbi: "+rows.doubt+". Mancanti: "+rows.missing+".");
       }
       var dist=measure.putArray("distribution");
-      if(!controlled)histogram.entrySet().stream().sorted(Map.Entry.comparingByKey())
+      if(listed)histogram.entrySet().stream().sorted(Map.Entry.comparingByKey())
           .forEach(e->dist.addObject().put("bucketHash",e.getKey().toString()).put("count",e.getValue()));
       int ambiguous=collisions.size(),ambiguousRows=collisionRows;
       for(var pair:pairs.entrySet())if(pair.getValue().size()>1){
@@ -208,14 +210,16 @@ final class LotQuality {
     private int rows,duplicates,represented;
     private boolean cardinality=true;
 
-    Rows(JsonNode bundle,JsonNode lot){
+    Rows(JsonNode bundle,JsonNode lot){this(bundle,lot,false);}
+    /** @param brief for the bulk delivery of a file: UDP compares the counts with the rows, and needs no list */
+    Rows(JsonNode bundle,JsonNode lot,boolean brief){
       this.bundle=bundle;
       this.lot=lot;
       require(lot.required("scope").equals(bundle.required("scope"))
           && lot.required("revision").equals(bundle.at("/model/revision"))
           && lot.required("bundleHash").equals(bundle.required("bundleHash")));
-      for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
       csv="CSV".equals(bundle.at("/source/mode").asText());
+      for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l,brief && csv));
       local=csv && CsvLocalKey.present(bundle.path("include"));
       if(csv)for(var group:bundle.required("groups")){
         groups.put(str(group,"id"),group);
@@ -223,7 +227,7 @@ final class LotQuality {
       }
     }
     /** Different values that the outcome lists one by one, over all the columns. */
-    long distinct(){return fields.values().stream().filter(m->!m.controlled).mapToLong(m->m.histogram.size()).sum();}
+    long listed(){return fields.values().stream().filter(m->m.listed).mapToLong(m->m.histogram.size()).sum();}
 
     void add(JsonNode row){
       rows++;
