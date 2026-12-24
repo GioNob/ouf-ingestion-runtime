@@ -20,9 +20,10 @@ final class MappingApi {
   MappingApi(MappingInstallation installation,MappingServiceIdentity identity){
     this.installation=installation;this.identity=identity;
   }
-  private static JsonNode body(HttpServletRequest request)throws IOException{
-    var bytes=request.getInputStream().readNBytes(2097153);
-    require(bytes.length<=2097152 && request.getQueryString()==null);
+  private static JsonNode body(HttpServletRequest request)throws IOException{return body(request,LotBulkSettings.SINGLE_BYTES);}
+  private static JsonNode body(HttpServletRequest request,int limit)throws IOException{
+    var bytes=request.getInputStream().readNBytes(limit+1);
+    require(bytes.length<=limit && request.getQueryString()==null);
     return parse(bytes);
   }
   private JsonNode authorize(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attributes){
@@ -70,11 +71,12 @@ final class MappingApi {
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
     require(!request.getHeaders("Idempotency-Key").hasMoreElements());
-    var candidate=body(request);
+    // The candidate lists the hash and the group of every row of its file.
+    var candidate=body(request,installation.bulk.checkBytes());
     boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled(),installation.v3Enabled());
     if(v2){
       request.setAttribute("codelistExchange",true);
-      CodelistV2Exchange.request("CHECK_I",candidate,List.of());
+      CodelistV2Exchange.request("CHECK_I",candidate,List.of(),installation.bulk.checkBytes());
     }else if(installation.exchange(candidate.path("evidence"))){
       request.setAttribute("codelistExchange",true);
       CodelistExchange.request("CHECK_I",candidate,Collections.list(request.getHeaders("Idempotency-Key")));

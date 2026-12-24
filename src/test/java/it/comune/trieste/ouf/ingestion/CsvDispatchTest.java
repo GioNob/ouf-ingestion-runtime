@@ -26,7 +26,7 @@ class CsvDispatchTest {
   @TempDir Path dir;
   final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
   private final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
-  private final HttpClient http=mock(HttpClient.class);
+  final HttpClient http=mock(HttpClient.class);
   private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
   private final AtomicInteger sends=new AtomicInteger();
   private final AtomicInteger checks=new AtomicInteger();
@@ -47,7 +47,7 @@ class CsvDispatchTest {
   private boolean delivering;
   LotBlock size=LotBlock.SINGLE;
   private byte[] original;
-  private SSLSession session;
+  SSLSession session;
   Lifecycle lifecycle;
   private String staging="object://test/file";
   int downloads;
@@ -55,7 +55,7 @@ class CsvDispatchTest {
   /** Onboarding no longer resolves the version: withdrawn, source disabled or reader revoked. */
   boolean withdrawn;
   final Map<String,Integer> calls=new ConcurrentHashMap<>();
-  private final Set<String> fresh=ConcurrentHashMap.newKeySet();
+  final Set<String> fresh=ConcurrentHashMap.newKeySet();
   private String denied,downloadScope;
   private Runnable beforeDenial=()->{};
   private String deniedRoute;
@@ -149,8 +149,15 @@ class CsvDispatchTest {
         downloads++;
         downloadScope=capability;
         if(lifecycle!=null){
-          assertNull(lifecycle.outcome);
+          assertTrue(lifecycle.rereads || lifecycle.outcome==null);
+          // Onboarding stops serving the file as soon as it has the outcome.
+          if(lifecycle.rereads && lifecycle.promoting)throw new RuntimePorts.GatewayFailure("ING_EXECUTION_ACCESS_DENIED",AdapterSpi.ErrorClass.AUTH_ROUTE);
           lifecycle.reads++;
+        }
+        if(altered){
+          byte[] other=bytes.clone();
+          other[other.length-3]^=1;
+          return other;
         }
         verifyCsv(bytes,bytes.length,str(owners.grant.required("fileProof"),"fileHash"));
         return bytes;
@@ -208,6 +215,8 @@ class CsvDispatchTest {
     MappingExchange.project(installation.authority,template,owners.evidence);
   }
 
+  LotBulkSettings bulk=LotBulkSettings.OFF;
+  boolean altered;
   MappingInstallation replica(){
     var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
@@ -216,6 +225,7 @@ class CsvDispatchTest {
         null,"",false,true,true);
     i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     i.csvLocalKeyEnabled=localKeyEnabled;
+    i.bulk=bulk;
     return i;
   }
 
@@ -878,8 +888,8 @@ class CsvDispatchTest {
         && "GET".equals(r.method()) && r.headers().firstValue("Idempotency-Key").isEmpty()),any());
   }
 
-  private static byte[] requestBody(HttpRequest http){
-    assertEquals("POST",http.method());
+  static byte[] requestBody(HttpRequest http){
+    assertTrue(Set.of("POST","PUT").contains(http.method()));
     var body=HttpResponse.BodySubscribers.ofByteArray();
     http.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<java.nio.ByteBuffer>(){
           public void onSubscribe(Flow.Subscription s){body.onSubscribe(s);}
@@ -948,7 +958,9 @@ class CsvDispatchTest {
   }
 
   // The two decision producers observe UDP independently. WAITING has no promoted head.
-  final class Lifecycle {
+  class Lifecycle {
+    // A lot in groups reads its file again after a restart, also once the outcome is known.
+    boolean rereads;
     final Map<String,JsonNode> effects=new LinkedHashMap<>();
     final Map<String,Integer> attempts=new HashMap<>();
     final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();

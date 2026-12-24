@@ -94,10 +94,11 @@ final class CodelistV2Exchange {
     if(selected(body))validate("preflight",body);
     else CodelistExchange.validate("preflight",body);
   }
-  static void request(String name,JsonNode body,List<String> keys){
+  static void request(String name,JsonNode body,List<String> keys){request(name,body,keys,MAX_BYTES);}
+  static void request(String name,JsonNode body,List<String> keys,int limit){
     var route=CodelistExchange.ROUTES.required(name);
     require(keys.equals("H(body)".equals(str(route,"idempotencyKey"))?List.of(h(body)):List.of())
-        && canonical(body).length<=MAX_BYTES);
+        && canonical(body).length<=limit);
     validate(str(route,"request"),body);
   }
 }

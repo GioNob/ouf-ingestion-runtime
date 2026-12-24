@@ -17,6 +17,7 @@ record LotBulkSettings(
     @Value("${ouf.ingestion.lot-bulk.max-outcome-bytes:2097152}") int maxOutcomeBytes,
     @Value("${ouf.ingestion.lot-bulk.max-check-bytes:16777216}") int maxCheckBytes,
     @Value("${ouf.ingestion.lot-bulk.request-seconds:40}") int requestSeconds) {
+  static final int MAX_ROWS=1_000_000;
   /** Rows of a file delivered one element at a time. */
   static final int SINGLE_ROWS=10_000;
   static final int SINGLE_BYTES=2_097_152;
@@ -24,7 +25,7 @@ record LotBulkSettings(
 
   LotBulkSettings{
     // Longer than the lease of a job minus one slice of work, a late answer would find another worker on the lot.
-    if(maxRows<1 || maxRows>1_000_000 || maxOriginalBytes<1 || maxOriginalBytes>LotBulkContract.Route.ORIGINAL.maxBytes
+    if(maxRows<1 || maxRows>MAX_ROWS || maxOriginalBytes<1 || maxOriginalBytes>LotBulkContract.Route.ORIGINAL.maxBytes
         || groupElements<1 || groupElements>LotBulkGroup.MAX_ELEMENTS
         || groupBytes<1 || groupBytes>LotBulkContract.Route.GROUP.maxBytes || inFlight<1 || inFlight>8
         || workers<0 || workers>64 || maxOpen<1 || maxOpen>16 || maxOutcomeBytes<SINGLE_BYTES || maxOutcomeBytes>268_435_456

@@ -7,7 +7,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.*;
 
-/** The three requests of ouf.lot-bulk.v1, their answers, and what each error asks the sender to do. */
+/** The requests of ouf.lot-bulk.v1, their answers, and what each error asks the sender to do. */
 final class LotBulkContract {
   private static final String BASE="/contracts/ouf.lot-bulk.v1/";
   private static final JsonNode ROUTES=read("routes.json"),RESPONSES=read("responses.schema.json");
@@ -20,9 +20,19 @@ final class LotBulkContract {
   }
 
   enum Route {
-    ORIGINAL("original"), MANIFEST("manifest"), GROUP("group");
+    ORIGINAL("original"), MANIFEST("manifest"), GROUP("group"),
+    // The outcome keeps the routes and the document of the single delivery.
+    UDP(LotRuntime.UDP,LotRuntime.UDP_WRITE), ONBOARDING(LotRuntime.ONBOARDING,LotRuntime.ONBOARDING_WRITE);
     final String response,method,path,scope;
     final int maxBytes;
+    boolean outcome(){return response==null;}
+    Route(String path,String scope){
+      response=null;
+      method="POST";
+      this.path=path;
+      this.scope=scope;
+      maxBytes=Integer.MAX_VALUE;
+    }
     Route(String response){
       this.response=response;
       var route=ROUTES.required("routes").required(name());
@@ -36,7 +46,10 @@ final class LotBulkContract {
   enum Action { STOP, PERMISSION, WAIT_RELEASE, SEND_OUTCOME, SEND_ORIGINAL, SEND_MANIFEST, READ_STATE, AS_SINGLE, SPLIT, RETRY_SAME }
 
   /** A repetition is this same object: same key, same bytes. */
-  record Request(Route route,String path,byte[] body,Map<String,String> headers){}
+  record Request(Route route,String path,byte[] body,Map<String,String> headers){
+    String key(){return headers.get("Idempotency-Key");}
+    String hash(){return headers.get("X-OUF-Content-Hash");}
+  }
 
   /** The answer is an action, never which element is wrong. */
   static final class Refused extends RuntimeException {
@@ -57,6 +70,8 @@ final class LotBulkContract {
         case PERMISSION -> status==401?LotFailure.Reason.TOKEN:LotFailure.Reason.ACCESS;
         case WAIT_RELEASE -> LotFailure.Reason.CONFIGURATION;
         case RETRY_SAME,READ_STATE -> LotFailure.Reason.SERVICE;
+        // The previous lot is still closing. The other codes say, as in the single delivery, that this one lost its place.
+        case AS_SINGLE -> "UDP_LOT_PREDECESSOR_PENDING".equals(code)?LotFailure.Reason.PENDING:LotFailure.Reason.INVALID;
         default -> LotFailure.Reason.PENDING;
       };
     }
@@ -78,6 +93,10 @@ final class LotBulkContract {
   }
   static Request group(JsonNode lot,String itemsHash,byte[] body){
     return request(Route.GROUP,Route.GROUP.path,lot,body,"group:"+itemsHash,Map.of("Content-Type","application/json"));
+  }
+  static Request outcome(Route route,byte[] canonical,String outcomeHash){
+    require(route.outcome());
+    return new Request(route,route.path,canonical,Map.of("Content-Type","application/json","Idempotency-Key",outcomeHash));
   }
   /** Built from the journal alone, so that it is the same after a restart. */
   static Request manifest(JsonNode lot,ObjectNode common,JsonNode original,JsonNode groups,String outcomeHash){
@@ -109,12 +128,14 @@ final class LotBulkContract {
     boolean ours;
     try{
       answer=parse(body);
-      CONTRACTS.document(RESPONSES,sent.route.response,answer);
+      if(!sent.route.outcome())CONTRACTS.document(RESPONSES,sent.route.response,answer);
       ours=switch(sent.route){
         case ORIGINAL -> answer.path("part").intValue()==1 && answer.path("bytes").longValue()==sent.body.length
-            && sent.headers.get("X-OUF-Content-Hash").equals(str(answer,"contentHash"));
-        case MANIFEST -> sent.headers.get("X-OUF-Content-Hash").equals(str(answer,"manifestHash"));
-        case GROUP -> sent.headers.get("Idempotency-Key").equals("group:"+str(answer,"itemsHash"));
+            && sent.hash().equals(str(answer,"contentHash"));
+        case MANIFEST -> sent.hash().equals(str(answer,"manifestHash"));
+        case GROUP -> sent.key().equals("group:"+str(answer,"itemsHash"));
+        case UDP,ONBOARDING -> answer.size()==3 && answer.path("duplicate").isBoolean()
+            && !str(answer,"receiptRef").isBlank() && sent.key().equals(str(answer,"outcomeHash"));
       };
     }catch(RuntimeException malformed){ours=false;answer=null;}
     if(!ours)throw new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -129,6 +150,11 @@ final class LotBulkContract {
   }
   static Action action(Route route,int status,String code){
     if(status>=500 || status==408 || status==425 || status==429)return Action.RETRY_SAME;
+    if(route.outcome()){
+      if(status==401 || status==403)return Action.PERMISSION;
+      // Only 409 says that a different outcome is recorded.
+      return status==409?Action.STOP:Action.WAIT_RELEASE;
+    }
     for(var e:ROUTES.required("errors")){
       if(e.required("status").isTextual() || e.required("status").intValue()!=status
           || !has(e.required("routes"),JSON.getNodeFactory().textNode(route.name())))continue;

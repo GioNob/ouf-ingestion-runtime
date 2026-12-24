@@ -22,7 +22,7 @@ import org.springframework.stereotype.Component;
 /** Private integration point. Discovery is never an activation. Missing owner evidence denies admission. */
 @Component
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
-final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
+final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer {
   interface Installation {
     /** Check current SERVICE client, mTLS, capability, source, run, fresh authority and revocations. */
     void authorize(JsonNode lot,String capability);
@@ -40,6 +40,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   private final ExecutionGatewayClient gateway;
   private final LotJournal journal;
   private final LotRuntime runtime;
+  private final LotBulkRuntime bulk;
   private final LotRest rest=new LotRest();
   private final LotProofs proofs=new LotProofs(16);
   private int next,command,sourceIndex;
@@ -76,6 +77,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     this.installation=installation;this.gateway=gateway;
     journal=installation.journal;
     runtime=new LotRuntime(journal,this,clock,true,vertical,block);
+    bulk=new LotBulkRuntime(journal,this,clock,installation.bulk);
   }
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
@@ -141,6 +143,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     // every claim, including the last one before a time or tick boundary.
     long started=nanos.getAsLong();
     installation.releaseIdle();
+    bulk.releaseIdle();
     try{
       var ids=journal.partitions();
       var ready=new ArrayDeque<Integer>();
@@ -166,7 +169,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           // A late worker must not advance its successor's job in this poll.
           if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
           if(state.path("finished").asBoolean()){
-            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id);
+            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id,state);
             continue;
           }
           if(state.has("csvGrantHash")){
@@ -184,14 +187,15 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
             return;
           }
           LotRuntime.Tick result;
-          try{result=runtime.step(id);}
+          boolean groups=LotBulkRuntime.TRANSPORT.equals(state.path("transport").textValue());
+          try{result=groups?bulk.step(id):runtime.step(id);}
           catch(RuntimeException unsaved){
             ticks++; // The claim may have run even if its result could not be saved.
             throw unsaved;
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
           else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
-              clock.instant().getEpochSecond()))release(id);
+              clock.instant().getEpochSecond()))release(id,state);
           // A definitive failure yields. Send its due notice after the partition lock is released.
           if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
@@ -206,10 +210,11 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
   }
   // Only a new commit can move this lot again: keep nothing of it in memory.
-  private void release(String id){
+  private void release(String id,JsonNode state){
     journal.forget(id);
     proofs.forget(id);
     installation.release(id);
+    bulk.closed(id,state);
   }
   private static boolean pendingCheckpoint(JsonNode state){
     var job=state.at("/jobs/checkpoint");
@@ -310,9 +315,10 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     require(plan.csv && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan)));
     authority.installed(lot,grant);
     require(grant.equals(authority.run(lot,LotRuntime.READ)));
+    boolean groups=bulk.chosen(plan);
     fence.commit(check->{
       require(csv.equals(installation.csv(scope)));
-      authority.commit(grant,()->runtime.activateCsv(csv,grant,check));
+      authority.commit(grant,()->runtime.activateCsv(csv,grant,groups,check));
     });
     round.consumed();
     completeCsv(csv,request,fence);
@@ -529,12 +535,9 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
       require(installation.csvScope(scope)==state.has("csvGrantHash"));
       if(state.has("csvGrantHash")){
         var csv=installation.csv(scope);
-        var request=journal.control(CsvPublication.commandKey(scope),s->s.required("request"));
-        require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());
-        var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
-        var grant=installation.authority.resume(csv,request,pair,clock.instant());
-        require(h(grant).equals(str(state,"csvGrantHash")));
-        installation.authority.installed(lot,grant);
+        var grant=csvGrant(csv,state);
+        // A lot in groups has no rows here to prove: its own runtime compares them with the declared hashes.
+        if(state.has("transport"))return;
         boolean local=csv.binding().has("localKeyLabels");
         if(local && !state.has("bundle")){
           // Only the initial verify job may run without the frozen bundle.
@@ -563,6 +566,42 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     PeriodicAssent.bind(slot.preflight(),slot.request(),grant,Clock.systemUTC().instant());
     installation.authority.installed(lot,grant);
   }
+
+  private JsonNode csvGrant(CsvPublication csv,JsonNode state){
+    var lot=state.required("lot");
+    var request=journal.control(CsvPublication.commandKey(lot.required("scope")),s->s.required("request"));
+    require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());
+    var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
+    var grant=installation.authority.resume(csv,request,pair,clock.instant());
+    require(h(grant).equals(str(state,"csvGrantHash")));
+    installation.authority.installed(lot,grant);
+    return grant;
+  }
+  @Override public JsonNode grant(JsonNode state){
+    var scope=state.at("/lot/scope");
+    require(state.has("csvGrantHash") && installation.csvScope(scope) && !installation.periodicScope(scope));
+    return csvGrant(installation.csv(scope),state);
+  }
+  @Override public JsonNode asset(JsonNode grant){return installation.authority.checkedAsset(str(grant,"candidateHash"));}
+  @Override public Object stamp(JsonNode grant){return installation.authority.assetStamp(grant);}
+  @Override public byte[] file(JsonNode state,MappingPlan plan,LotRuntime.Dispatch dispatch){
+    return call(()->installation.file(state,plan,dispatch));
+  }
+  @Override public Supplier<JsonNode> send(JsonNode lot,LotBulkContract.Request request,LotRuntime.Dispatch dispatch){
+    var grant=call(()->installation.authority.run(lot,request.route().scope));
+    installation.authority.installed(lot,grant);
+    var credentials=installation.executionCredentials(grant,dispatch);
+    var reply=call(()->gateway.startBulk(request,credentials,java.time.Duration.ofSeconds(installation.bulk.requestSeconds())));
+    return ()->call(reply);
+  }
+  @Override public boolean promoted(JsonNode state){
+    var grant=grant(state);
+    var head=call(()->installation.csvHead(installation.csv(state.at("/lot/scope"))));
+    if(grant.required("base").equals(head))return false;
+    PeriodicAssent.promoted(grant,state.required("outcome"),head);
+    return true;
+  }
+  @Override public int availableGroups(){return gateway==null?Integer.MAX_VALUE:gateway.availableGroups();}
 
   // Check UDP on replay and before closure, even if both decision producers still see the base.
   private void verifyCsvHead(CsvPublication csv,JsonNode grant,JsonNode state){

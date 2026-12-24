@@ -74,6 +74,7 @@ class MappingInstallation implements MappingWorker.Installation {
   @Value("${ouf.ingestion.mapping-bundle.links-choice:false}")
   boolean linksChoice;
   @Autowired(required=false) CodelistIndexCache codelists;
+  @Autowired(required=false) LotBulkSettings bulk=LotBulkSettings.OFF;
   private CsvFiles files=new CsvFiles(CSV_BUFFER,System::nanoTime);
   private static final long CSV_BUFFER=67108864;
 
@@ -364,6 +365,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
     if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
+    require(candidate.at("/asset/rowHashes").size()<=bulk.rows());
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
@@ -698,10 +700,10 @@ class MappingInstallation implements MappingWorker.Installation {
   }
   // Resolve all inputs locally before even querying the live owners. A second
   // valid lot can have identical file bytes but a different staging reference.
-  private JsonNode original(CsvPublication csv,JsonNode lot,MappingPlan plan){
+  private JsonNode original(CsvPublication csv,JsonNode lot,MappingPlan plan,boolean acquired){
     var scope=csv.proof().scope();
     var state=journal.read(LotJournal.partition(lot));
-    require(lot.equals(state.required("lot")) && !state.has("revoked") && !state.has("outcome")
+    require(lot.equals(state.required("lot")) && !state.has("revoked") && state.has("outcome")==acquired
         && plan.bundle.equals(state.required("bundle")) && plan.csv);
     var request=journal.control(CsvPublication.commandKey(scope),s->{
       require("ACTIVE".equals(str(s,"stage")) && h(s.required("request")).equals(str(s,"requestHash"))
@@ -727,7 +729,7 @@ class MappingInstallation implements MappingWorker.Installation {
   @Override public LotRuntime.Page page(JsonNode lot,MappingPlan plan,String cursor,LotRuntime.Dispatch dispatch){
     require(plan.execution!=null);
     var scope=lot.required("scope");
-    var pinned=csvScope(scope)?original(csv(scope),lot,plan):null;
+    var pinned=csvScope(scope)?original(csv(scope),lot,plan,false):null;
     var grant=authority.run(lot,LotRuntime.READ);
     require((pinned!=null)==(grant.has("base") && grant.has("fileProof")));
     if(pinned!=null)require(pinned.equals(grant) && dispatch!=LotRuntime.Dispatch.DIRECT);
@@ -738,6 +740,23 @@ class MappingInstallation implements MappingWorker.Installation {
     MappingAuthority.capability(grant,str(grant,"sourceCapability"));
     if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
     return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,executionCredentials(grant,dispatch),files);
+  }
+  /** The whole approved file, for a lot delivered in groups. It is read again after a restart, also once the outcome is known. */
+  byte[] file(JsonNode state,MappingPlan plan,LotRuntime.Dispatch dispatch){
+    var lot=state.required("lot");
+    var csv=csv(lot.required("scope"));
+    require(plan.execution!=null && dispatch!=LotRuntime.Dispatch.DIRECT);
+    var pinned=original(csv,lot,plan,state.has("outcome"));
+    var grant=authority.run(lot,LotRuntime.READ);
+    require(pinned.equals(grant));
+    authority.installed(lot,grant);
+    var head=csvHead(csv);
+    if(!grant.required("base").equals(head)){
+      require(state.has("outcome"));
+      PeriodicAssent.promoted(grant,state.required("outcome"),head);
+    }
+    MappingAuthority.capability(grant,str(grant,"sourceCapability"));
+    return gateway.lotCsv(plan.execution,executionCredentials(grant,dispatch),CsvPublication.CONTENT_SCOPE);
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch){
     return raw(lot).start(ordinal,row,contribution,dispatch).get();

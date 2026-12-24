@@ -201,6 +201,47 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
     return ()->reply(response.get().body());
   }
+  /** Requests of the bulk delivery that can start now within the quota of their route. */
+  int availableGroups(){return pacing.lotGroups.available();}
+  /** Sends a body already written, inside the fence of its credentials. Whatever happens, the same request can be sent again. */
+  Supplier<JsonNode> startBulk(LotBulkContract.Request sent,LotCredentials credentials,Duration timeout){
+    var lane=sent.route()==LotBulkContract.Route.GROUP?pacing.lotGroups:null;
+    HttpRequest request;
+    try{
+      var builder=HttpRequest.newBuilder(gateway.resolve(sent.path())).timeout(timeout)
+          .header("X-Correlation-ID",UUID.randomUUID().toString())
+          .method(sent.route().method,HttpRequest.BodyPublishers.ofByteArray(sent.body()));
+      sent.headers().forEach(builder::header);
+      if(lane!=null)lane.acquire();
+      request=builder.header("Authorization","Bearer "+credentials.read(gateway,sent.route().scope)).build();
+    }catch(RuntimePorts.GatewayFailure classified){throw classified;}
+    catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
+    var pending=LotCredentials.send(credentials,()->http.sendAsync(request,
+        info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536)));
+    return ()->{
+      HttpResponse<byte[]> response;
+      try{response=pending.get(timeout.toMillis()+2000,TimeUnit.MILLISECONDS);}
+      catch(InterruptedException interrupted){
+        pending.cancel(true);
+        Thread.currentThread().interrupt();
+        throw new LotRuntime.Transient(null);
+      }catch(TimeoutException|ExecutionException lost){
+        // The effect may have happened: only the same request, with its key, can tell.
+        pending.cancel(true);
+        for(Throwable cause=lost;cause!=null;cause=cause.getCause())
+          if(cause instanceof javax.net.ssl.SSLHandshakeException)
+            throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
+        throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+      }
+      credentials.verify(response);
+      int status=response.statusCode();
+      if(lane!=null)lane.observeQuota(response.headers());
+      if(status==200 || status==201)return LotBulkContract.reply(sent,response.body());
+      // A malformed Retry-After is no wait at all: the local ladder decides.
+      throw LotBulkContract.refused(sent.route(),status,response.body(),
+          CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
+    };
+  }
   // A truncated or foreign reply does not prove a failure of the effect, nor invalid data of the lot.
   private static JsonNode reply(byte[] body){
     try{return LotJson.parse(body);}

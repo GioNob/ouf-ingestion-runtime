@@ -52,8 +52,19 @@ final class VerticalCanonicalJson {
   }
   static void string(String value,StringBuilder out){
     out.append('"');
-    for(int i=0;i<value.length();i++){
+    // Almost every text has nothing to escape: copy the runs, not the characters.
+    int copied=0,length=value.length();
+    for(int i=0;i<length;i++){
       char c=value.charAt(i);
+      if(c>=32 && c!='"' && c!='\\' && !Character.isSurrogate(c))continue;
+      if(Character.isSurrogate(c)){
+        if(!Character.isHighSurrogate(c) || i+1==length || !Character.isLowSurrogate(value.charAt(i+1)))
+          throw VerticalSourceAdapter.badPage();
+        i++;
+        continue;
+      }
+      out.append(value,copied,i);
+      copied=i+1;
       switch(c){
         case '"' -> out.append("\\\"");
         case '\\' -> out.append("\\\\");
@@ -62,15 +73,9 @@ final class VerticalCanonicalJson {
         case '\t' -> out.append("\\t");
         case '\b' -> out.append("\\b");
         case '\f' -> out.append("\\f");
-        default -> {
-          if(c<32)out.append("\\u").append(HexFormat.of().toHexDigits(c));
-          else if(Character.isHighSurrogate(c) && i+1<value.length() && Character.isLowSurrogate(value.charAt(i+1)))
-            out.append(c).append(value.charAt(++i));
-          else if(Character.isSurrogate(c))throw VerticalSourceAdapter.badPage();
-          else out.append(c);
-        }
+        default -> out.append("\\u").append(HexFormat.of().toHexDigits(c));
       }
     }
-    out.append('"');
+    out.append(value,copied,length).append('"');
   }
 }

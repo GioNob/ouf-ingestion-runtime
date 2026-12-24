@@ -34,6 +34,58 @@ I registra prima la pagina autorizzata. CSV conserva una riga proiettata con i v
 
 I calcola l'esito alla chiusura e mantiene due consegne indipendenti. Il feed parte da 0. I verifica posizioni e identità, consulta separatamente le conclusioni dei conflitti e persiste prima la pagina, poi le decisioni, infine il cursore. Solo il prefisso contiguo con ACK e definitivi aggiorna il checkpoint di pagina `ouf.delta-position.v1` nel journal v2. Per il solo snapshot iniziale il job checkpoint riconcilia la ricevuta SQL e aggiorna la posizione nativa in transazione. Il profilo di retry usa RetryPolicy, con finestre di 128 tentativi e 24 ore. Una finestra esaurita lascia un avviso e le prove continuano ogni 15 minuti al massimo (vedi [attesa e chiusura](CSV_ADMISSION.md)). Il file di stato contiene RAW e identificativi protetti e non va pubblicato o registrato nei log.
 
+## Consegna massiva dei file
+
+Con `OUF_INGESTION_LOT_BULK_ENABLED=true` un file si consegna a UDP con il contratto
+`ouf.lot-bulk.v1`: un originale, un esito, un annuncio e gruppi di elementi. Per
+difetto è spenta. Si accende per ultima, dopo le rotte di UDP e del Gateway, e si
+spegne per prima. La scelta si fa all'attivazione e resta scritta nel lotto
+(`transport: BULK`): un lotto già cominciato finisce come è nato.
+
+| Fase | Che cosa fa | Fatto che resta nel giornale |
+|---|---|---|
+| `VERIFY` | permessi, pubblicazione, versione approvata | versione, istante di acquisizione, prova del file |
+| `ORIGINAL` | invia il file intero a UDP | riferimento e impronta |
+| `MEASURE` | converte tutte le righe, misura la qualità, compone i gruppi | riassunto dell'esito, impronta e righe di ogni gruppo |
+| `UDP`, `ONBOARDING` | consegnano lo stesso esito ai due titolari | due ricevute |
+| `MANIFEST` | annuncia originale, esito e gruppi | impronta dell'annuncio |
+| `GROUPS` | invia i gruppi, alcuni insieme | una ricevuta per gruppo |
+| `CLOSE` | rilegge autorizzazioni e testa di UDP | lotto concluso |
+
+La fase seguente è sempre il primo fatto che manca. Tornare indietro vuol dire
+togliere un fatto:
+
+* gruppo o annuncio sconosciuto a UDP: si rimanda l'annuncio, poi i gruppi mancanti;
+* 413 su un gruppo: lo si divide in due per righe intere e si riannuncia;
+* originale o esito sconosciuto a UDP: si rimanda quello, poi l'annuncio;
+* lotto già chiuso in UDP: decide la testa. Se è questo lotto, è concluso.
+
+Il giornale non contiene righe né elementi. Accanto resta una copia del file approvato
+(`<partizione>.source`), perché Onboarding non lo consegna più dopo aver ricevuto l'esito.
+La copia si usa solo se ha l'impronta approvata e si cancella quando il lotto è concluso
+o ritirato. Dopo un arresto i gruppi mancanti si ricompongono da lì: devono avere
+l'impronta annunciata, altrimenti il lotto aspetta con motivo `INTERNAL`. Ogni ripetizione
+ha la stessa chiave e gli stessi byte.
+
+Prima dell'annuncio e di ogni gruppo si interrogano i titolari, con una coppia di
+decisioni valida al massimo 5 secondi, e ogni invio attraversa il lucchetto che vede
+le revoche. Un ritiro fra due gruppi ferma i seguenti, e UDP non promuove un lotto
+incompleto. Le ricevute dei gruppi già partiti si registrano comunque.
+
+Errori 408, 425, 429, 5xx, risposte perse o illeggibili, 401 e 403 di servizio e rotte
+spente sono attese con ripresa automatica. Ferma il lotto solo un rifiuto del contenuto.
+Il campo `errorCode` del giornale porta il codice, mai un valore del file.
+
+Restano sulla consegna singola i dati delle interfacce, i file oltre
+`max-original-bytes` e quelli con un elenco locale da decidere in THS. Un file con più di
+10.000 righe richiede la consegna massiva: senza, il lotto aspetta con motivo
+`CONFIGURATION`.
+
+L'esito elenca ogni valore diverso di ogni colonna, circa 107 byte l'uno. Con il limite
+di 2 MiB passano circa 19.000 valori diversi in tutto il file. Oltre, il lotto aspetta
+con `ING_LOT_OUTCOME_TOO_LARGE`: il limite va alzato insieme in Ingestion, Gateway, UDP
+e Onboarding.
+
 ## Ritmo del worker
 
 Ogni passaggio serve una volta l'ammissione CSV, il lavoro periodico e i comandi.

@@ -17,7 +17,7 @@ import org.springframework.stereotype.Component;
 final class GatewayPacing {
   final int batchBytes, batchItems;
   final Duration fallbackTtl;
-  final Lane lake, handoff, rowHandoff, references, checks;
+  final Lane lake, handoff, rowHandoff, references, checks, lotGroups;
   private final long capNanos, otherInterval;
   private final LongSupplier nanos;
   private final Sleeper sleeper;
@@ -43,9 +43,12 @@ final class GatewayPacing {
     references = lane(properties, "references-per-minute");
     // An owner waits for this answer inside a request that the loading itself may have caused.
     checks = lane(properties, "references-per-minute");
+    // A group carries many elements. The quota declared by the Gateway replaces this default.
+    lotGroups = lane(properties, "lot-groups-per-minute", 600);
   }
-  private Lane lane(Function<String,String> properties, String name) {
-    return new Lane(positive(properties, name, 60), properties.apply("ouf.ingestion.gateway." + name) != null);
+  private Lane lane(Function<String,String> properties, String name) { return lane(properties, name, 60); }
+  private Lane lane(Function<String,String> properties, String name, int developmentDefault) {
+    return new Lane(positive(properties, name, developmentDefault), properties.apply("ouf.ingestion.gateway." + name) != null);
   }
   private static int positive(Function<String,String> properties, String name, int developmentDefault) {
     String value = properties.apply("ouf.ingestion.gateway." + name);
