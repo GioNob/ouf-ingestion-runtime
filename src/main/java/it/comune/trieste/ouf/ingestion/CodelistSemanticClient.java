@@ -5,7 +5,9 @@ import static it.comune.trieste.ouf.ingestion.CodelistExchange.same;
 import static it.comune.trieste.ouf.ingestion.CodelistV2Index.integrity;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +27,16 @@ final class CodelistSemanticClient {
       @Value("${ouf.ingestion.codelist-cache-bytes:536870912}") long limit){
     this.db=db;this.tx=tx;this.gateway=gateway;this.tenant=tenant;this.limit=limit;
   }
+  private int together;
+  private Semaphore slots;
+  // Pages held in memory at once by the whole process, whatever the number of CHECKs.
+  @org.springframework.beans.factory.annotation.Autowired
+  void parallel(@Value("${ouf.ingestion.codelist-page-reads:4}") int limit){
+    if(limit<1)throw new IllegalArgumentException("ING_CODELIST_PAGE_READS_INVALID");
+    together=limit;
+    slots=new Semaphore(limit,true);
+  }
+  {parallel(4);}
   // The authenticated CHECK pins the scope before any read is reserved.
   void stageV2(JsonNode mapping){
     var scope=mapping.required("scope");
@@ -37,34 +49,109 @@ final class CodelistSemanticClient {
       if(!pub.has("rule"))continue;
       var rule=CodelistV2.publication(without(pub,"approval"));
       same(mapping,rule,"generation");
-      var receipt=artifactV2(mapping,source,generation,profile,"receipt",str(pub.get("verification"),"receiptHash"));
-      same(pub,receipt,"ruleHash");
-      same(rule,receipt,"indexHash","field");
-      var evidence=artifactV2(mapping,source,generation,profile,"evidence",str(receipt,"evidenceHash"));
-      evidence.get("context").fieldNames().forEachRemaining(k->same(receipt,evidence.get("context"),k));
       String hash=str(rule,"indexHash");
-      if(!staged.add(hash))continue;
-      var request=obj().put("indexRef",str(rule,"indexRef")).put("indexHash",hash);
-      request.putArray("extensions").add(profile);
-      var stored=cachedV2(source,hash).orElseGet(()->readV2(mapping,"MANIFEST_I",request.put("ordinal",-1).deepCopy(),hash,null));
-      var manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
-      require(CodelistV2.third(manifest)==CodelistV3.PROFILE.equals(profile));
-      CodelistV2Index.checkManifest(manifest);
-      same(rule,manifest,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
-      same(rule.get("target"),manifest,"schemeIri");
-      for(var ref:manifest.get("pages")){
-        int n=ref.get("number").intValue();
-        String digest=str(ref,"pageHash");
-        if(cachedV2(source,digest).isEmpty())readV2(mapping,"PAGE_I",request.put("ordinal",n).deepCopy(),digest,manifest);
+      try(var reading=new CodelistIndexReading(db,tenant,hash)){
+        var receipt=artifactV2(mapping,source,generation,profile,"receipt",str(pub.get("verification"),"receiptHash"),reading);
+        same(pub,receipt,"ruleHash");
+        same(rule,receipt,"indexHash","field");
+        var evidence=artifactV2(mapping,source,generation,profile,"evidence",str(receipt,"evidenceHash"),reading);
+        evidence.get("context").fieldNames().forEachRemaining(k->same(receipt,evidence.get("context"),k));
+        if(staged.add(hash))indexV2(mapping,source,profile,rule,reading);
       }
     }
   }
 
-  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String profile,String kind,String digest){
+  private void indexV2(JsonNode mapping,String source,String profile,JsonNode rule,CodelistIndexReading reading){
+    String hash=str(rule,"indexHash");
+    var request=obj().put("indexRef",str(rule,"indexRef")).put("indexHash",hash);
+    request.putArray("extensions").add(profile);
+    // The manifest is what this source may read: never taken from another one.
+    var stored=obtain(source,hash,reading,()->
+        readV2(mapping,"MANIFEST_I",request.deepCopy().put("ordinal",-1),hash,null));
+    var manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
+    require(CodelistV2.third(manifest)==CodelistV3.PROFILE.equals(profile));
+    CodelistV2Index.checkManifest(manifest);
+    same(rule,manifest,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
+    same(rule.get("target"),manifest,"schemeIri");
+    var missing=missing(source,manifest);
+    if(!missing.isEmpty() && reading.open())missing=missing(source,manifest);
+    if(missing.isEmpty())return;
+    reading.pages(missing.size());
+    eachPage(missing,ref->{
+      int n=ref.get("number").intValue();
+      String digest=str(ref,"pageHash");
+      var copy=shared(source,digest,page->CodelistV2Index.checkPage(manifest,n,page));
+      if(copy.isPresent())install(source,digest,copy.get(),true);
+      else readV2(mapping,"PAGE_I",request.deepCopy().put("ordinal",n),digest,manifest);
+      reading.arrived();
+    });
+  }
+  // Look again once the reservation is ours: another reader may have finished meanwhile.
+  private JsonNode obtain(String source,String digest,CodelistIndexReading reading,java.util.function.Supplier<JsonNode> read){
+    return cachedV2(source,digest).or(()->reading.open()?cachedV2(source,digest):Optional.empty()).orElseGet(read);
+  }
+  private List<JsonNode> missing(String source,JsonNode manifest){
+    return manifest.get("pages").valueStream().filter(ref->cachedV2(source,str(ref,"pageHash")).isEmpty()).toList();
+  }
+
+  // The first failure stops new pages. Those already asked are kept, then the caller waits for the latest deadline.
+  private void eachPage(List<JsonNode> pages,Consumer<JsonNode> obtain){
+    if(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+      throw new IllegalStateException("ING_CODELIST_TRANSACTION_ACTIVE");
+    var queue=new ConcurrentLinkedQueue<>(pages);
+    var failures=new ConcurrentLinkedQueue<RuntimeException>();
+    var readers=new ArrayList<Future<?>>();
+    try(var pool=Executors.newFixedThreadPool(Math.min(together,pages.size()))){
+      for(int i=0;i<Math.min(together,pages.size());i++)readers.add(pool.submit(()->{
+        while(failures.isEmpty()){
+          var page=queue.poll();
+          if(page==null)return;
+          try{
+            slots.acquire();
+            try{obtain.accept(page);}finally{slots.release();}
+          }catch(InterruptedException stopped){
+            Thread.currentThread().interrupt();
+            failures.add(new LotRuntime.Transient(null));
+          }catch(RuntimeException failure){failures.add(failure);}
+        }
+      }));
+    }
+    for(var reader:readers){
+      try{reader.get();}
+      catch(ExecutionException | InterruptedException | CancellationException broken){
+        if(broken.getCause() instanceof Error error)throw error;
+        failures.add(new LotRuntime.Transient(null));
+      }
+    }
+    if(failures.isEmpty())return;
+    for(var failure:failures)if(LotFailure.of(failure).definitive())throw failure;
+    throw failures.stream().max(Comparator.comparing(f->Objects.requireNonNullElse(LotFailure.of(f).after(),
+        java.time.Duration.ZERO))).get();
+  }
+
+  // Only a page named by the manifest of this source, only inside the Ente. The bytes prove themselves again.
+  private Optional<JsonNode> shared(String source,String digest,Consumer<JsonNode> check){
+    for(String other:db.queryForList("""
+        select source_id from ouf_ingestion.codelist_artifact
+        where tenant=? and digest=? and source_id<>? and available order by source_id
+        """,String.class,tenant,digest,source)){
+      try{
+        var copy=cached(other,digest);
+        copy.ifPresent(check);
+        if(copy.isPresent())return copy;
+      }catch(IllegalArgumentException | LotRuntime.Transient unusable){
+        // Damaged or withdrawn meanwhile: try the next one, then Semantic.
+      }
+    }
+    return Optional.empty();
+  }
+
+  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String profile,String kind,String digest,
+      CodelistIndexReading reading){
     var request=obj().put("tenant",tenant).put("sourceId",source).put("generation",generation)
         .put("kind",kind).put("digest",digest);
     request.putArray("extensions").add(profile);
-    var value=cachedV2(source,digest).orElseGet(()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
+    var value=obtain(source,digest,reading,()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
     CodelistV2.schema(kind,value,CodelistV3.PROFILE.equals(profile));
     same(request,"receipt".equals(kind)?value:value.get("context"),"tenant","sourceId","generation");
     return value;

@@ -288,6 +288,8 @@ class CodelistV2ExchangeTest {
     doAnswer(i->List.of(i.<RowMapper<?>>getArgument(1).mapRow(rs,0))).when(db)
         .query(contains("returning fence"),any(RowMapper.class),any(Object[].class));
     when(db.update(contains("set refused"),any(Object[].class))).thenReturn(1);
+    // The reservation of the index renews its deadline at every page.
+    when(db.update(contains("set retry_v2=?,due="),any(Object[].class))).thenReturn(1);
     return db;
   }
   private static JsonNode mapping(JsonNode f){

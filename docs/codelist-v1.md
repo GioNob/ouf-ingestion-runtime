@@ -10,6 +10,10 @@ La cache in memoria condivide l’indice tra regole della stessa fonte e dello s
 
 V38 consente di riprendere una lettura sospesa dopo un riavvio. Il worker ricontrolla il mandato e la generazione prima e dopo la chiamata. Il contatore e la scadenza in `codelist_read` sopravvivono ai tentativi del chiamante. Dopo 128 tentativi o 24 ore `incident_open` resta attivo fino alla ripresa, con intervallo di 900 secondi salvo Retry-After maggiore. L’attestazione rimane riservata a CHECK autenticato.
 
+Per le versioni 2 e 3 le pagine di un indice già conservate da un’altra fonte dello stesso Ente si copiano dal proprio archivio, dopo aver verificato di nuovo impronta e contratto. La copia segue sempre il manifesto che Semantic ha dato a questa fonte. Ricevute, evidenze e manifesto non si copiano mai. Ogni fonte conserva le proprie righe, che contano per intero in `codelist-cache-bytes`: la cancellazione di una fonte non tocca le altre. Una copia danneggiata o non disponibile si richiede a Semantic.
+
+Un solo lettore per Ente e per indice scarica ciò che manca (`CodelistIndexReading`, prenotazione di 30 secondi rinnovata a ogni pagina). Le pagine si chiedono fino a `ouf.ingestion.codelist-page-reads` insieme (default 4, tetto dell’intero processo). Chi arriva durante la lettura riceve 503 con Retry-After calcolato sul ritmo delle pagine già arrivate, mai oltre 30 secondi. Dopo un’interruzione si chiedono solo le pagine mancanti. La quota `gateway.rateLimits.rowModel` deve ammettere un indice intero nella finestra: 256 voci per pagina, più il manifesto.
+
 Le prove `codeResolutions` e gli originali sono riservati. UDP riceve l’esito intero anche se la proprietà è assente dal contenuto canonico. Un eventuale riferimento stabile richiede la decisione governata e l’abilitazione esplicita della regola esatta in `ouf.ingestion.codelist-v2-identity-rule-hashes`, vuota per default. L’oggetto della relazione resta il periodo.
 
 ## Profilo v1
