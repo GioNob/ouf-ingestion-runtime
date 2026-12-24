@@ -59,7 +59,7 @@ final class CodelistV2Exchange {
   private static final class Wire {
     static final JsonNode SCHEMA=compose(false);
     static JsonNode compose(boolean third){
-      ObjectNode schema=CodelistExchange.load("exchange.schema.json").deepCopy();
+      ObjectNode schema=CodelistExchange.SCHEMA.deepCopy();
       var defs=schema.withObject("/$defs");
       for(String name:List.of("nativeCsv","nativeApi","proof","preflight","checkINGESTION_RUNTIME",
           "manifestRequest","pageRequest","artifact"))

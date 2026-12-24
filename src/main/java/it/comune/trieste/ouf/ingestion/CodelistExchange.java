@@ -16,7 +16,20 @@ final class CodelistExchange {
       return JSON.readTree(input);
     }catch(IOException failure){throw new IllegalStateException("ING_CODELIST_SCHEMA");}
   }
-  private static final JsonNode SCHEMA=load("exchange.schema.json");
+  static final JsonNode SCHEMA=manyRows(load("exchange.schema.json"));
+  /**
+   * The frozen document describes files of 10000 rows. Larger ones differ only in the two lists of rows and in the
+   * limit declared by Onboarding, up to the physical bound. The limit of the installation is checked by the caller.
+   */
+  private static JsonNode manyRows(JsonNode document){
+    var defs=document.required("$defs");
+    for(String list:List.of("rowHashes","rowGroups"))
+      ((ObjectNode)defs.at("/asset/properties/"+list)).put("maxItems",LotBulkSettings.MAX_ROWS);
+    var declared=(ObjectNode)defs.at("/nativeCsv/properties/extractionProfile/properties/runtime/properties/execution/properties/maxRows");
+    int usual=declared.remove("const").intValue();
+    declared.put("type","integer").put("minimum",usual).put("maximum",LotBulkSettings.MAX_ROWS);
+    return document;
+  }
   static final JsonNode ROUTES=load("routes.json").required("routes");
   static void validate(String definition,JsonNode value){
     CONTRACTS.exchange(SCHEMA,definition,"check".equals(definition)?withoutLinks(value):value);

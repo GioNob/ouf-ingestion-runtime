@@ -365,7 +365,9 @@ class MappingInstallation implements MappingWorker.Installation {
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
     if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
-    require(candidate.at("/asset/rowHashes").size()<=bulk.rows());
+    int rows=candidate.at("/asset/rowHashes").size();
+    var declared=candidate.at("/publication/extractionProfile/runtime/execution/maxRows");
+    require(rows<=bulk.rows() && (rows==0 || declared.isMissingNode() || rows<=declared.intValue()));
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
