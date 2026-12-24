@@ -59,17 +59,12 @@ final class CodelistV2Index {
   }
 
   static void checkPage(JsonNode manifest,int number,JsonNode page){
-    shape(manifest,page);
-    integrity(h(page).equals(str(manifest.get("pages").get(number),"pageHash")),"CODELIST_PAGE_HASH");
-    place(manifest,number,page);
-  }
-  private static void shape(JsonNode manifest,JsonNode page){
     check(page!=null && page.isObject(),"CODELIST_INCOMPLETE");
     schema("page",page,third(manifest));
-  }
-  private static void place(JsonNode manifest,int number,JsonNode page){
-    check(page.get("number").longValue()==number
-        && page.get("concepts").size()==manifest.get("pages").get(number).get("conceptCount").intValue(),"CODELIST_INCOMPLETE");
+    var ref=manifest.get("pages").get(number);
+    integrity(h(page).equals(str(ref,"pageHash")),"CODELIST_PAGE_HASH");
+    check(page.get("number").longValue()==number && page.get("concepts").size()==ref.get("conceptCount").intValue(),
+        "CODELIST_INCOMPLETE");
     same(manifest,page,"indexRef","revisionId","generation");
   }
   boolean bind(JsonNode rule){
@@ -98,7 +93,6 @@ final class CodelistV2Index {
     <T> List<T> list(List<T> values){return one(values,HeapWeight.list(values.size()));}
   }
 
-  /** fetch answers with the content of that digest. The hash of the snapshot covers again every concept of every page. */
   CodelistV2Index(JsonNode doc,BiFunction<Integer,String,JsonNode> fetch,CodelistMemory.Charge charge){
     checkManifest(doc);
     third=CodelistV2.third(doc);
@@ -119,8 +113,7 @@ final class CodelistV2Index {
     int number=0;
     for(var ref:manifest.get("pages")){
       var page=fetch.apply(number,str(ref,"pageHash"));
-      shape(manifest,page);
-      place(manifest,number++,page);
+      checkPage(manifest,number++,page);
       for(var c:page.get("concepts")){
         String iri=str(c,"iri");
         if(previous!=null){
