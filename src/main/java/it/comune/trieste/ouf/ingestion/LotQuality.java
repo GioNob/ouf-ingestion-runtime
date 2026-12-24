@@ -9,20 +9,39 @@ import java.util.*;
 final class LotQuality {
   private LotQuality(){}
   record Evidence(String trace,String measure,String duplicate,String original,String distinct){}
+  /** A digest in a third of the memory of its text: a file can have a hundred thousand different values in a column. */
+  private record Bucket(long a,long b,long c,long d) implements Comparable<Bucket> {
+    static Bucket of(JsonNode value){
+      String hash=h(value);
+      return new Bucket(part(hash,0),part(hash,1),part(hash,2),part(hash,3));
+    }
+    private static long part(String hash,int n){return Long.parseUnsignedLong(hash,7+16*n,23+16*n,16);}
+    @Override public int compareTo(Bucket o){
+      int cmp=Long.compareUnsigned(a,o.a);
+      if(cmp==0)cmp=Long.compareUnsigned(b,o.b);
+      if(cmp==0)cmp=Long.compareUnsigned(c,o.c);
+      return cmp==0?Long.compareUnsigned(d,o.d):cmp;
+    }
+    @Override public String toString(){
+      var hex=HexFormat.of();
+      return "sha256:"+hex.toHexDigits(a)+hex.toHexDigits(b)+hex.toHexDigits(c)+hex.toHexDigits(d);
+    }
+  }
   private static final class Metric {
-    final TreeMap<String,Integer> histogram=new TreeMap<>(),warnings=new TreeMap<>();
+    final Map<Bucket,Integer> histogram=new HashMap<>();
+    final TreeMap<String,Integer> warnings=new TreeMap<>();
     final TreeSet<String> residuals=new TreeSet<>();
     final TreeSet<String> changed=new TreeSet<>();
-    final Set<String> unmatched=new HashSet<>(), collisions=new HashSet<>(), pending=new HashSet<>();
-    final Map<String,String> concepts=new HashMap<>();
+    final Set<Bucket> unmatched=new HashSet<>(), collisions=new HashSet<>(), pending=new HashSet<>();
+    final Map<Bucket,String> concepts=new HashMap<>();
     int collisionRows;
     int missing, observations, unmatchedRows, sentinels;
     String reason,lineage,notice,noticeLineage;
     final String description;
     final boolean controlled,v2,third;
     final CodelistV3.Counts rows=new CodelistV3.Counts(),distinct=new CodelistV3.Counts();
-    final Set<String> seen=new HashSet<>();
-    final Map<String,Set<String>> pairs=new HashMap<>();
+    final Set<Bucket> seen=new HashSet<>();
+    final Map<Bucket,Set<String>> pairs=new HashMap<>();
     Metric(JsonNode leaf){
       description=leaf.at("/codelist/descriptionField").textValue();
       controlled=leaf.at("/codelist/rule").isObject();
@@ -38,7 +57,7 @@ final class LotQuality {
         for(var dep:proof.required("dependsOn"))if(!tuple.has(dep.asText()))tuple.putNull(dep.asText());
         String field=str(cell,"field");
         if(!tuple.has(field))tuple.putNull(field);
-        String key=h(tuple);
+        var key=Bucket.of(tuple);
         rows.add(proof,1);
         if(seen.add(key))distinct.add(proof,1);
         if("FIELD_MISSING".equals(str(proof,"reason"))){missing++;return;}
@@ -61,13 +80,13 @@ final class LotQuality {
       var value=cell.path("comparison");
       // In v2 the same spelling can identify different periods or depend on another field.
       var originals=cell.at("/resolution/originals");
-      String bucket;
+      Bucket bucket;
       if(v2){
         require(originals.isArray());
         var tuple=obj();
         for(var pair:originals)require(tuple.replace(str(pair,"field"),pair.required("original"))==null);
-        bucket=h(tuple);
-      }else bucket=h(value);
+        bucket=Bucket.of(tuple);
+      }else bucket=Bucket.of(value);
       histogram.merge(bucket,1,Integer::sum);
       observations++;
       if(cell.has("resolution")){
@@ -122,7 +141,8 @@ final class LotQuality {
             .put("explanation","Esiti negativi: "+rows.negative+". Dubbi: "+rows.doubt+". Mancanti: "+rows.missing+".");
       }
       var dist=measure.putArray("distribution");
-      if(!controlled)histogram.forEach((key,count)->dist.addObject().put("bucketHash",key).put("count",count));
+      if(!controlled)histogram.entrySet().stream().sorted(Map.Entry.comparingByKey())
+          .forEach(e->dist.addObject().put("bucketHash",e.getKey().toString()).put("count",e.getValue()));
       int ambiguous=collisions.size(),ambiguousRows=collisionRows;
       for(var pair:pairs.entrySet())if(pair.getValue().size()>1){
         ambiguous++;
@@ -161,39 +181,53 @@ final class LotQuality {
   }
 
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence){
-    require(lot.required("scope").equals(bundle.required("scope"))
-        && lot.required("revision").equals(bundle.at("/model/revision"))
-        && lot.required("bundleHash").equals(bundle.required("bundleHash")));
+    var measured=new Rows(bundle,lot);
     var manifest=new TreeMap<String,JsonNode>();
     for(var msg:handoffs){
       var item=msg.required("item");
       require(lot.equals(msg.required("lot")) && h(msg.required("payload")).equals(str(item,"payloadHash"))
           && manifest.put(str(item,"handoffId"),item)==null);
     }
-    var out=obj().put("contract",MappingPlan.PROFILE.get(2)).put("rows",rows.size())
-        .put("handoffCount",manifest.size()).put("handoffsHash",h(JSON.valueToTree(manifest.values())));
-    out.set("lot",lot);
-    for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
-    var fields=new LinkedHashMap<String,Metric>();
-    for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
-    var excluded=new TreeMap<String,Integer>();
-    var keys=new HashSet<String>();
-    boolean csv="CSV".equals(bundle.at("/source/mode").asText());
-    boolean local=csv && CsvLocalKey.present(bundle.path("include"));
-    var groups=new HashMap<String,JsonNode>();
-    var localKeys=new HashMap<String,Map<String,ArrayNode>>();
-    var keyIssues=new HashMap<String,String>();
-    var identities=new HashMap<String,Set<String>>();
-    var csvKeys=new HashMap<String,Set<ArrayNode>>();
-    if(csv)for(var group:bundle.required("groups")){
-      groups.put(str(group,"id"),group);
-      identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
+    for(var row:rows)measured.add(row);
+    return measured.finish(manifest.size(),h(JSON.valueToTree(manifest.values())),refs,evidence);
+  }
+
+  /** The measure of the rows, one at a time and in their order. A row is not kept once added. */
+  static final class Rows {
+    private final JsonNode bundle,lot;
+    private final Map<String,Metric> fields=new LinkedHashMap<>();
+    private final Map<String,Integer> excluded=new TreeMap<>();
+    private final Set<String> keys=new HashSet<>();
+    private final boolean csv,local;
+    private final Map<String,JsonNode> groups=new HashMap<>();
+    private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
+    private final Map<String,String> keyIssues=new HashMap<>();
+    private final Map<String,Set<String>> identities=new HashMap<>();
+    private final Map<String,Set<ArrayNode>> csvKeys=new HashMap<>();
+    private final Set<String> blocks=new TreeSet<>();
+    private int rows,duplicates,represented;
+    private boolean cardinality=true;
+
+    Rows(JsonNode bundle,JsonNode lot){
+      this.bundle=bundle;
+      this.lot=lot;
+      require(lot.required("scope").equals(bundle.required("scope"))
+          && lot.required("revision").equals(bundle.at("/model/revision"))
+          && lot.required("bundleHash").equals(bundle.required("bundleHash")));
+      for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l));
+      csv="CSV".equals(bundle.at("/source/mode").asText());
+      local=csv && CsvLocalKey.present(bundle.path("include"));
+      if(csv)for(var group:bundle.required("groups")){
+        groups.put(str(group,"id"),group);
+        identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
+      }
     }
-    var blocks=new TreeSet<String>();
-    int duplicates=0,represented=0;
-    boolean cardinality=true;
-    for(var row:rows){
-      if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);continue;}
+    /** Different values that the outcome lists one by one, over all the columns. */
+    long distinct(){return fields.values().stream().filter(m->!m.controlled).mapToLong(m->m.histogram.size()).sum();}
+
+    void add(JsonNode row){
+      rows++;
+      if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);return;}
       represented++;
       if(row.has("block"))blocks.add(str(row,"block"));
       if(!csv){
@@ -232,61 +266,68 @@ final class LotQuality {
       cardinality &= row.path("cardinality").asBoolean(true);
       for(var cell:row.path("cells"))fields.get(str(cell,"field")).add(cell,row);
     }
-    if(local){
-      if(represented==0)blocks.add("QUALITY_FAILED");
-      localKeys.forEach((group,tuples)->csvKeys.put(group,new HashSet<>(tuples.values())));
-    }
-    if(duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
-      if(!minimal(entry.getValue())){
-        blocks.add("QUALITY_FAILED");
-        if(local)keyIssues.put(entry.getKey(),"KEY_NOT_MINIMAL");
+
+    ObjectNode finish(int handoffs,String handoffsHash,Evidence refs,ObjectNode evidence){
+      var out=obj().put("contract",MappingPlan.PROFILE.get(2)).put("rows",rows)
+          .put("handoffCount",handoffs).put("handoffsHash",handoffsHash);
+      out.set("lot",lot);
+      for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
+      if(local){
+        if(represented==0)blocks.add("QUALITY_FAILED");
+        localKeys.forEach((group,tuples)->csvKeys.put(group,new HashSet<>(tuples.values())));
       }
-    }
-    out.put("represented",represented).put("duplicateRows",duplicates);
-    excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));
-    boolean coverage=blocks.isEmpty();
-    for(var entry:fields.entrySet()){
-      var m=entry.getValue();
-      if(m.reason==null && m.notice!=null){
-        m.reason=m.notice;
-        m.lineage=m.noticeLineage;
-        m.residuals.addAll(m.changed);
+      if(duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
+        if(!minimal(entry.getValue())){
+          blocks.add("QUALITY_FAILED");
+          if(local)keyIssues.put(entry.getKey(),"KEY_NOT_MINIMAL");
+        }
       }
-      if(m.reason!=null && m.lineage==null){coverage=false;blocks.add("QUALITY_FAILED");continue;}
-      m.render(entry.getKey(),out,refs,evidence);
-    }
-    // Keep diagnostics under the existing protected evidence, outside the wire outcome.
-    keyIssues.forEach((id,reason)->{
-      for(var name:groups.get(id).required("key")){
-        var proof=evidence.has(name.asText())?(ObjectNode)evidence.get(name.asText()):evidence.putObject(name.asText());
-        proof.withObject("/keyIssues").put(id,reason);
+      out.put("represented",represented).put("duplicateRows",duplicates);
+      excluded.forEach((reason,count)->out.withArray("excluded").addObject().put("reason",reason).put("count",count));
+      boolean coverage=blocks.isEmpty();
+      for(var entry:fields.entrySet()){
+        var m=entry.getValue();
+        if(m.reason==null && m.notice!=null){
+          m.reason=m.notice;
+          m.lineage=m.noticeLineage;
+          m.residuals.addAll(m.changed);
+        }
+        if(m.reason!=null && m.lineage==null){coverage=false;blocks.add("QUALITY_FAILED");continue;}
+        m.render(entry.getKey(),out,refs,evidence);
       }
-    });
-    var rules=new TreeMap<String,String>();
-    for(var rule:bundle.path("obligations"))if("INGESTION".equals(str(rule,"owner"))){
-      boolean ok=switch(str(rule,"code")){
-        case "KEY_COMPLETENESS_UNIQUENESS" -> duplicates==0 && !blocks.contains("UNUSABLE_IDENTITY");
-        case "INSTANCE_CARDINALITY" -> cardinality;
-        case "VALUE_COVERAGE" -> coverage;
-        default -> false;
-      };
-      if(!ok)blocks.add("OBLIGATION_FAILED");
-      rules.put(h(rule),ok?"PASS":"FAIL");
+      // Keep diagnostics under the existing protected evidence, outside the wire outcome.
+      keyIssues.forEach((id,reason)->{
+        for(var name:groups.get(id).required("key")){
+          var proof=evidence.has(name.asText())?(ObjectNode)evidence.get(name.asText()):evidence.putObject(name.asText());
+          proof.withObject("/keyIssues").put(id,reason);
+        }
+      });
+      var rules=new TreeMap<String,String>();
+      for(var rule:bundle.path("obligations"))if("INGESTION".equals(str(rule,"owner"))){
+        boolean ok=switch(str(rule,"code")){
+          case "KEY_COMPLETENESS_UNIQUENESS" -> duplicates==0 && !blocks.contains("UNUSABLE_IDENTITY");
+          case "INSTANCE_CARDINALITY" -> cardinality;
+          case "VALUE_COVERAGE" -> coverage;
+          default -> false;
+        };
+        if(!ok)blocks.add("OBLIGATION_FAILED");
+        rules.put(h(rule),ok?"PASS":"FAIL");
+      }
+      if((duplicates>0 || !cardinality) && !rules.containsValue("FAIL"))blocks.add("QUALITY_FAILED");
+      rules.forEach((hash,status)->out.withArray("results").addObject().put("ruleHash",hash)
+          .put("status",status).put("evidenceRef",refs.measure));
+      blocks.forEach(code->out.withArray("blocks").addObject().put("code",code)
+          .put("evidenceRef",code.equals("OBLIGATION_FAILED") && out.path("duplicateRows").asInt()>0?refs.duplicate:refs.trace));
+      out.put("status",blocks.isEmpty()?"COMPLETE":"BLOCKED");
+      boolean controlled=CodelistIndexCache.present(bundle.path("include"));
+      if(controlled)out.putObject("pendingSummary")
+          .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
+          .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.third?m.rows.doubt:m.unmatchedRows).sum());
+      out.put("outcomeHash",h(out));
+      if(fields.values().stream().anyMatch(m->m.third))CodelistV3.validateOutcome(out);
+      else CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
+          "/ondata2/ouf.lot-outcome.v1.schema.json",out);
+      return out;
     }
-    if((duplicates>0 || !cardinality) && !rules.containsValue("FAIL"))blocks.add("QUALITY_FAILED");
-    rules.forEach((hash,status)->out.withArray("results").addObject().put("ruleHash",hash)
-        .put("status",status).put("evidenceRef",refs.measure));
-    blocks.forEach(code->out.withArray("blocks").addObject().put("code",code)
-        .put("evidenceRef",code.equals("OBLIGATION_FAILED") && out.path("duplicateRows").asInt()>0?refs.duplicate:refs.trace));
-    out.put("status",blocks.isEmpty()?"COMPLETE":"BLOCKED");
-    boolean controlled=CodelistIndexCache.present(bundle.path("include"));
-    if(controlled)out.putObject("pendingSummary")
-        .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
-        .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.third?m.rows.doubt:m.unmatchedRows).sum());
-    out.put("outcomeHash",h(out));
-    if(fields.values().stream().anyMatch(m->m.third))CodelistV3.validateOutcome(out);
-    else CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
-        "/ondata2/ouf.lot-outcome.v1.schema.json",out);
-    return out;
   }
 }

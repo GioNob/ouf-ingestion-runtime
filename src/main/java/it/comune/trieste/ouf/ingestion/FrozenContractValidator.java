@@ -15,6 +15,18 @@ public final class FrozenContractValidator {
   // The patterns come only from the packaged schemas, never from data. A national list applies them to 35,000 entries.
   private static final Map<String,java.util.regex.Pattern> PATTERNS=new java.util.concurrent.ConcurrentHashMap<>();
   private static final Map<String,com.fasterxml.jackson.core.JsonPointer> POINTERS=new java.util.concurrent.ConcurrentHashMap<>();
+  // A packaged schema never changes and the validator never modifies it. A lot validates hundreds of thousands of elements.
+  private static final Map<String,JsonNode> SCHEMAS=new java.util.concurrent.ConcurrentHashMap<>();
+  private JsonNode schema(String resource)throws IOException{
+    var known=SCHEMAS.get(resource);
+    if(known!=null)return known;
+    try(InputStream in=getClass().getResourceAsStream(resource)){
+      if(in==null)throw new IOException("missing");
+      var read=json.readTree(in);
+      SCHEMAS.put(resource,read);
+      return read;
+    }
+  }
   private static java.util.regex.Pattern pattern(String text){
     return PATTERNS.computeIfAbsent(text,java.util.regex.Pattern::compile);
   }
@@ -39,14 +51,17 @@ public final class FrozenContractValidator {
   void exchange(JsonNode schema,String name,JsonNode value){
     verify(schema.required("$defs").required(name),value,new SchemaDocument(schema,null,"/contracts/ouf.codelist-exchange.v1/"));
   }
+  /** A definition of a schema that refers only to itself. */
+  void document(JsonNode schema,String name,JsonNode value){
+    verify(schema.required("$defs").required(name),value,new SchemaDocument(schema,null,"/contracts/ouf.lot-bulk.v1/"));
+  }
   private static boolean codelist(SchemaDocument document){
     return "/contracts/ouf.codelist.v1/".equals(document.resourceBase())
         || "/contracts/ouf.codelist-exchange.v1/".equals(document.resourceBase());
   }
   void validateDefinition(String resource,String name,JsonNode value){
-    try(InputStream in=getClass().getResourceAsStream(resource)){
-      if(in==null)throw new IOException();
-      JsonNode schema=json.readTree(in);
+    try{
+      JsonNode schema=schema(resource);
       verify(schema.required("$defs").required(name),value,
           new SchemaDocument(schema,null,resource.substring(0,resource.lastIndexOf('/')+1)));
     }catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
@@ -60,9 +75,8 @@ public final class FrozenContractValidator {
     catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
   public void validate(String classpathResource,Object value){
-    try(InputStream in=getClass().getResourceAsStream(classpathResource)){
-      if(in==null)throw new IOException("missing");
-      JsonNode schema=json.readTree(in);
+    try{
+      JsonNode schema=schema(classpathResource);
       verify(schema,json.valueToTree(value),new SchemaDocument(schema,null,classpathResource.substring(0,classpathResource.lastIndexOf('/')+1)));
     }catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
@@ -127,9 +141,7 @@ public final class FrozenContractValidator {
         return new SchemaDocument(json.readTree(ref.toFile()),ref.getParent(),null);
       }
       String ref=normalizeResource(document.resourceBase()+reference);
-      try(InputStream in=getClass().getResourceAsStream(ref)){
-        if(in!=null)return new SchemaDocument(json.readTree(in),null,ref.substring(0,ref.lastIndexOf('/')+1));
-      }
+      return new SchemaDocument(schema(ref),null,ref.substring(0,ref.lastIndexOf('/')+1));
     }catch(IOException ignored){ /* La posizione riportata contiene solo il percorso previsto dallo schema. */ }
     throw new ContractViolation("ING_CONTRACT_REF_UNAVAILABLE",List.of(path));
   }

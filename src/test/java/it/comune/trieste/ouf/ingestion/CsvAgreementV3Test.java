@@ -52,9 +52,7 @@ class CsvAgreementV3Test {
     }
   }
 
-  @ParameterizedTest @MethodSource("cases")
-  void everyCandidateRunsAWholeLot(String name)throws Exception{
-    var fixture=parse(Files.readAllBytes(ROOT.resolve(name+".json")));
+  static MappingPlan plan(JsonNode fixture)throws Exception{
     var candidate=(ObjectNode)fixture.required("candidate");
     var grant=fixture.at("/grant/grant");
     assertEquals(h(candidate),str(grant,"candidateHash"));
@@ -69,7 +67,15 @@ class CsvAgreementV3Test {
     var execution=PublishedExecutionMapper.map(gateway.mappingPublication(gateway.active).execution());
     var plan=new MappingPlan(candidate.required("mapping"),archive,execution,true,cache,true);
     MappingInstallation.checkNative(candidate.required("publication"),plan);
+    return plan;
+  }
 
+  @ParameterizedTest @MethodSource("cases")
+  void everyCandidateRunsAWholeLot(String name)throws Exception{
+    var fixture=parse(Files.readAllBytes(ROOT.resolve(name+".json")));
+    var candidate=fixture.required("candidate");
+    var grant=fixture.at("/grant/grant");
+    var plan=plan(fixture);
     var lot=grant.required("lot");
     var client=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String scope){

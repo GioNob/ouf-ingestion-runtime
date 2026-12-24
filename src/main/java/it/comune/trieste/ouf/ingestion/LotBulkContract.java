@@ -1,0 +1,142 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.*;
+
+/** The three requests of ouf.lot-bulk.v1, their answers, and what each error asks the sender to do. */
+final class LotBulkContract {
+  private static final String BASE="/contracts/ouf.lot-bulk.v1/";
+  private static final JsonNode ROUTES=read("routes.json"),RESPONSES=read("responses.schema.json");
+  private LotBulkContract(){}
+
+  private static JsonNode read(String name){
+    try(var in=LotBulkContract.class.getResourceAsStream(BASE+name)){
+      return JSON.readTree(Objects.requireNonNull(in));
+    }catch(IOException missing){throw new IllegalStateException("ING_CONTRACT_SCHEMA_UNAVAILABLE",missing);}
+  }
+
+  enum Route {
+    ORIGINAL("original"), MANIFEST("manifest"), GROUP("group");
+    final String response,method,path,scope;
+    final int maxBytes;
+    Route(String response){
+      this.response=response;
+      var route=ROUTES.required("routes").required(name());
+      method=str(route,"method");
+      path=str(route,"path");
+      scope=str(route,"scope");
+      maxBytes=route.required("maxBytes").intValue();
+    }
+  }
+  /** The actions of routes.json. */
+  enum Action { STOP, PERMISSION, WAIT_RELEASE, SEND_OUTCOME, SEND_ORIGINAL, SEND_MANIFEST, READ_STATE, AS_SINGLE, SPLIT, RETRY_SAME }
+
+  /** A repetition is this same object: same key, same bytes. */
+  record Request(Route route,String path,byte[] body,Map<String,String> headers){}
+
+  /** The answer is an action, never which element is wrong. */
+  static final class Refused extends RuntimeException {
+    final Action action;
+    final int status;
+    final String code;
+    final Duration after;
+    Refused(Action action,int status,String code,Duration after){
+      super("ING_LOT_BULK_"+action,null,false,false);
+      this.action=action;
+      this.status=status;
+      this.code=code;
+      this.after=after;
+    }
+    LotFailure.Reason reason(){
+      return switch(action){
+        case STOP -> LotFailure.Reason.INVALID;
+        case PERMISSION -> status==401?LotFailure.Reason.TOKEN:LotFailure.Reason.ACCESS;
+        case WAIT_RELEASE -> LotFailure.Reason.CONFIGURATION;
+        case RETRY_SAME,READ_STATE -> LotFailure.Reason.SERVICE;
+        default -> LotFailure.Reason.PENDING;
+      };
+    }
+  }
+
+  private static Request request(Route route,String path,JsonNode lot,byte[] body,String key,Map<String,String> more){
+    if(body.length>route.maxBytes)throw new Refused(Action.STOP,413,"UDP_LOT_TOO_LARGE",null);
+    var headers=new LinkedHashMap<>(more);
+    headers.put("X-OUF-Source-Id",str(lot.required("scope"),"sourceId"));
+    headers.put("X-OUF-Run-Id",str(lot,"ingestionRunId"));
+    headers.put("X-OUF-Content-Hash",digest(body));
+    headers.put("Idempotency-Key",key==null?"manifest:"+headers.get("X-OUF-Content-Hash"):key);
+    return new Request(route,path,body,Map.copyOf(headers));
+  }
+  static Request original(JsonNode lot,byte[] csv){
+    String run=str(lot,"ingestionRunId");
+    return request(Route.ORIGINAL,Route.ORIGINAL.path.replace("{runId}",run).replace("{n}","1"),lot,csv,"original:"+run+":1",
+        Map.of("Content-Type","application/octet-stream","X-OUF-Media-Type","text/csv"));
+  }
+  static Request group(JsonNode lot,String itemsHash,byte[] body){
+    return request(Route.GROUP,Route.GROUP.path,lot,body,"group:"+itemsHash,Map.of("Content-Type","application/json"));
+  }
+  /** Built from the journal alone, so that it is the same after a restart. */
+  static Request manifest(JsonNode lot,ObjectNode common,JsonNode original,JsonNode groups,String outcomeHash){
+    var m=obj().put("contract","ouf.lot-manifest.v1").put("final",true).put("outcomeHash",outcomeHash)
+        .put("fileHash",str(original,"contentHash"));
+    m.set("lot",lot);
+    m.set("common",common);
+    m.putArray("originals").addObject().put("part",1).put("ref",str(original,"ref"))
+        .put("contentHash",str(original,"contentHash")).set("bytes",original.required("bytes"));
+    var declared=m.putArray("groups");
+    for(var g:groups){
+      var d=declared.addObject().put("mode","SHARED");
+      for(String k:List.of("itemsHash","elements","firstRow","lastRow"))d.set(k,g.required(k));
+    }
+    return request(Route.MANIFEST,Route.MANIFEST.path,lot,canonical(m),null,Map.of("Content-Type","application/json"));
+  }
+  /** What does not change from one element to the next. The announcement says it once. */
+  static ObjectNode common(JsonNode lot,JsonNode position){
+    var common=obj().put("ingestionRunId",str(lot,"ingestionRunId")).put("publicationRef",str(lot.required("scope"),"bundleRef"))
+        .put("acquiredAt",str(position,"acquiredAt"));
+    common.set("contractRefs",position.required("contractRefs"));
+    common.set("dataAccessLabels",position.required("labels"));
+    return common;
+  }
+
+  /** An answer that is not of this contract proves nothing: the same request is sent again. */
+  static JsonNode reply(Request sent,byte[] body){
+    JsonNode answer;
+    boolean ours;
+    try{
+      answer=parse(body);
+      CONTRACTS.document(RESPONSES,sent.route.response,answer);
+      ours=switch(sent.route){
+        case ORIGINAL -> answer.path("part").intValue()==1 && answer.path("bytes").longValue()==sent.body.length
+            && sent.headers.get("X-OUF-Content-Hash").equals(str(answer,"contentHash"));
+        case MANIFEST -> sent.headers.get("X-OUF-Content-Hash").equals(str(answer,"manifestHash"));
+        case GROUP -> sent.headers.get("Idempotency-Key").equals("group:"+str(answer,"itemsHash"));
+      };
+    }catch(RuntimeException malformed){ours=false;answer=null;}
+    if(!ours)throw new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    return answer;
+  }
+
+  static Refused refused(Route route,int status,byte[] body,Duration after){
+    String code=null;
+    try{code=JSON.readTree(body).path("code").textValue();}
+    catch(IOException | RuntimeException none){/* The Gateway and the proxies answer without a code. */}
+    return new Refused(action(route,status,code),status,code,after);
+  }
+  static Action action(Route route,int status,String code){
+    if(status>=500 || status==408 || status==425 || status==429)return Action.RETRY_SAME;
+    for(var e:ROUTES.required("errors")){
+      if(e.required("status").isTextual() || e.required("status").intValue()!=status
+          || !has(e.required("routes"),JSON.getNodeFactory().textNode(route.name())))continue;
+      if(e.required("code").isNull() || e.required("code").textValue().equals(code))return Action.valueOf(str(e,"action"));
+    }
+    // A proxy on the way has a lower limit than the contract: a smaller group can pass.
+    if(status==413 && route==Route.GROUP)return Action.SPLIT;
+    // Any other refusal is a disagreement between services. Nobody can correct it in the file.
+    return Action.WAIT_RELEASE;
+  }
+}
