@@ -211,7 +211,8 @@ final class CodelistIndexCache {
         (rs,i)->rs.getBytes(1),scope.tenant,scope.source,hash);
     if(rows.isEmpty())throw new LotRuntime.Transient(null);
     var result=parse(rows.getFirst());
-    require(hash.equals(h(result)));
+    // The stored bytes are the canonical ones. Others are the same content only if they give the same digest once rewritten.
+    require(hash.equals(digest(rows.getFirst())) || hash.equals(h(result)));
     return result;
   }
   private JsonNode receipt(String tenant,String source,JsonNode publication){

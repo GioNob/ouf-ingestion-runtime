@@ -196,6 +196,67 @@ class CodelistIndexReuseTest {
     assertEquals(List.of(),stage(owned(index,tenant,"third")).pages());
   }
 
+  /** Counts the statements, and every content that leaves the database. */
+  private static final class Counting extends JdbcTemplate {
+    final AtomicInteger statements=new AtomicInteger(),contents=new AtomicInteger();
+    Counting(javax.sql.DataSource source){super(source);}
+    private void count(String sql){
+      statements.incrementAndGet();
+      if(sql.replaceAll("\\s+"," ").matches(" ?select (c[.])?content.*"))contents.incrementAndGet();
+    }
+    @Override public <T> List<T> query(String sql,org.springframework.jdbc.core.RowMapper<T> mapper,Object... args){
+      count(sql);
+      return super.query(sql,mapper,args);
+    }
+    @Override public void query(String sql,org.springframework.jdbc.core.RowCallbackHandler rows,Object... args){
+      count(sql);
+      super.query(sql,rows,args);
+    }
+    @Override public int update(String sql,Object... args){
+      count(sql);
+      return super.update(sql,args);
+    }
+  }
+  /** The pages are checked where they are compiled. To approve them for another source the database is enough. */
+  @Test void theCostOfAKnownIndexDoesNotGrowWithItsPages()throws Exception{
+    var counts=new ArrayList<List<Integer>>();
+    for(int concepts:List.of(300,2600)){
+      var index=index(concepts,true);
+      String tenant=ente();
+      stage(owned(index,tenant,"first"));
+      var second=owned(index,tenant,"second");
+      for(int check=0;check<2;check++){
+        var counting=new Counting(db.getDataSource());
+        var semantic=new Semantic(second);
+        new CodelistSemanticClient(counting,tx,semantic.gateway,tenant,LIMIT).stageV2(mapping(second));
+        assertEquals(List.of(),semantic.pages());
+        counts.add(List.of(counting.statements.get(),counting.contents.get()));
+      }
+      resolves(second,true);
+    }
+    // Two pages or eleven: the first CHECK, and the same CHECK again.
+    assertEquals(counts.subList(0,2),counts.subList(2,4));
+  }
+  /** Damage found after the approval stops the use, and the next CHECK of any source repairs it for all. */
+  @Test void aPageDamagedAfterTheCheckStopsItsUseUntilItIsReadAgain()throws Exception{
+    var index=index(600,true);
+    String tenant=ente();
+    var first=owned(index,tenant,"first");
+    stage(first);
+    String page=digests(index).get(1);
+    var sound=db.queryForObject("select content from ouf_ingestion.codelist_content where tenant=? and digest=?",byte[].class,tenant,page);
+    // Still a valid page: only the digest tells it from the approved one.
+    var other=(ObjectNode)index.at("/pages/1").deepCopy();
+    other.withObject("/concepts/0/labels/0").put("value","altered");
+    for(byte[] bytes:List.of(canonical(other),new byte[]{1,2,3})){
+      db.update("update ouf_ingestion.codelist_content set content=? where tenant=? and digest=?",bytes,tenant,page);
+      assertThrows(IllegalArgumentException.class,()->resolves(first,true));
+      assertEquals(List.of("PAGE_I 1"),stage(first).pages());
+      assertArrayEquals(sound,db.queryForObject("select content from ouf_ingestion.codelist_content where tenant=? and digest=?",
+          byte[].class,tenant,page));
+      resolves(first,true);
+    }
+  }
   @Test void proofsOfAnotherSourceAreNeverCopied()throws Exception{
     var index=index(300,true);
     String tenant=ente();

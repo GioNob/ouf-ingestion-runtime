@@ -109,6 +109,44 @@ final class CodelistStorage {
           """,p.name,tenant,p.source,String.join(",",digests));
     });
   }
+  /**
+   * The contents named by a manifest that this source has obtained: what the Ente already has of them is also of this
+   * practice. Returns those to ask for, missing or damaged. Here nobody reads a content: its digest is that of the
+   * stored bytes and the database compares them. Who compiles an index checks everything else, once.
+   */
+  Set<String> adopt(Practice p,Collection<String> digests){
+    String all=String.join(",",digests);
+    tx.executeWithoutResult(status->{
+      lock();
+      enter(p);
+      db.update("""
+          insert into ouf_ingestion.codelist_reference(tenant,source_id,practice,digest,available,installed_at)
+          select c.tenant,?,?,c.digest,coalesce(bool_and(r.available) filter(where r.source_id=?),true),
+            coalesce(min(r.installed_at) filter(where r.source_id=?),clock_timestamp())
+          from ouf_ingestion.codelist_content c
+          join ouf_ingestion.codelist_reference r on r.tenant=c.tenant and r.digest=c.digest
+          where c.tenant=? and c.digest=any(string_to_array(?,','))
+          group by c.tenant,c.digest having bool_or(r.available or r.source_id=?) on conflict do nothing
+          """,p.source,p.name,p.source,p.source,tenant,all,p.source);
+    });
+    var missing=new LinkedHashSet<>(digests);
+    db.query("""
+        select r.digest,r.available,r.digest='sha256:'||encode(sha256(c.content),'hex') from ouf_ingestion.codelist_reference r
+        join ouf_ingestion.codelist_content c on c.tenant=r.tenant and c.digest=r.digest
+        where r.tenant=? and r.source_id=? and r.practice=? and r.digest=any(string_to_array(?,','))
+        """,rs->{
+          if(!rs.getBoolean(2))throw new LotRuntime.Transient(null);
+          if(rs.getBoolean(3))missing.remove(rs.getString(1));
+        },tenant,p.source,p.name,all);
+    return missing;
+  }
+  // The practice may have been released since its CHECK began.
+  private void enter(Practice p){
+    db.update("""
+        insert into ouf_ingestion.codelist_practice(tenant,source_id,practice,scope) values(?,?,?,cast(? as jsonb))
+        on conflict do nothing
+        """,tenant,p.source,p.name,p.scope.toString());
+  }
   Optional<JsonNode> cached(Practice p,String digest){
     return db.query("""
         select c.content,r.available from ouf_ingestion.codelist_reference r
@@ -123,26 +161,14 @@ final class CodelistStorage {
     try{return cached(p,digest);}
     catch(IllegalArgumentException corrupt){return Optional.empty();}
   }
-  /** A content of the Ente, only for a digest named by the manifest of the asking source. */
-  Optional<JsonNode> shared(String digest,Consumer<JsonNode> check){
-    try{
-      var content=db.query("""
-          select c.content from ouf_ingestion.codelist_content c where c.tenant=? and c.digest=?
-            and exists(select 1 from ouf_ingestion.codelist_reference r
-              where r.tenant=c.tenant and r.digest=c.digest and r.available)
-          """,(rs,i)->intact(rs.getBytes(1),digest),tenant,digest).stream().findFirst();
-      content.ifPresent(check);
-      return content;
-    }catch(IllegalArgumentException damaged){return Optional.empty();}
-  }
   private static JsonNode intact(byte[] bytes,String digest){
     var content=parse(bytes);
     require(digest.equals(h(content)));
     return content;
   }
 
-  void install(Practice p,String digest,JsonNode content,boolean repair){
-    try{tx.executeWithoutResult(status->put(p,digest,content,repair));}
+  void install(Practice p,String digest,JsonNode content){
+    try{tx.executeWithoutResult(status->put(p,digest,content,false));}
     catch(Full full){throw waiting(p,full);}
   }
   /** Inside the transaction of the caller, which must record Full after its rollback. */
@@ -150,7 +176,7 @@ final class CodelistStorage {
     require(digest.equals(h(content)));
     var bytes=canonical(content);
     lock();
-    if((repair?sound(p,digest):cached(p,digest)).isPresent())return;
+    if(!repair && cached(p,digest).isPresent())return;
     var same=db.query("select content=? from ouf_ingestion.codelist_content where tenant=? and digest=?",
         (rs,i)->rs.getBoolean(1),bytes,tenant,digest);
     if(!same.contains(true)){
@@ -161,11 +187,7 @@ final class CodelistStorage {
           on conflict(tenant,digest) do update set content=excluded.content
           """,tenant,digest,bytes);
     }
-    // The practice may have been released since its CHECK began.
-    db.update("""
-        insert into ouf_ingestion.codelist_practice(tenant,source_id,practice,scope) values(?,?,?,cast(? as jsonb))
-        on conflict do nothing
-        """,tenant,p.source,p.name,p.scope.toString());
+    enter(p);
     db.update("""
         insert into ouf_ingestion.codelist_reference(tenant,source_id,practice,digest,available) values(?,?,?,?,true)
         on conflict do nothing

@@ -82,11 +82,7 @@ final class CodelistSemanticClient {
     if(missing.isEmpty())return;
     reading.pages(missing.size());
     eachPage(missing,ref->{
-      int n=ref.get("number").intValue();
-      String digest=str(ref,"pageHash");
-      var copy=storage.shared(digest,page->CodelistV2Index.checkPage(manifest,n,page));
-      if(copy.isPresent())storage.install(practice,digest,copy.get(),true);
-      else readV2(mapping,"PAGE_I",request.deepCopy().put("ordinal",n),digest,manifest);
+      readV2(mapping,"PAGE_I",request.deepCopy().put("ordinal",ref.get("number").intValue()),str(ref,"pageHash"),manifest);
       reading.arrived();
     });
   }
@@ -97,8 +93,8 @@ final class CodelistSemanticClient {
     return storage.sound(practice,digest).or(()->reading.open()?storage.sound(practice,digest):Optional.empty()).orElseGet(read);
   }
   private List<JsonNode> missing(CodelistStorage.Practice practice,JsonNode manifest){
-    storage.hold(practice,manifest.get("pages").valueStream().map(ref->str(ref,"pageHash")).toList());
-    return manifest.get("pages").valueStream().filter(ref->storage.sound(practice,str(ref,"pageHash")).isEmpty()).toList();
+    var digests=storage.adopt(practice,manifest.get("pages").valueStream().map(ref->str(ref,"pageHash")).toList());
+    return manifest.get("pages").valueStream().filter(ref->digests.contains(str(ref,"pageHash"))).toList();
   }
 
   // The first failure stops new pages. Those already asked are kept, then the caller waits for the latest deadline.
@@ -360,7 +356,7 @@ final class CodelistSemanticClient {
     storage.hold(practice,List.of(digest));
     var value=storage.cached(practice,digest).orElseGet(()->{
       var result=content(request,fetch(source,"ARTIFACT_I_"+kind,request));
-      storage.install(practice,digest,result,false);
+      storage.install(practice,digest,result);
       return result;
     });
     if(!"localMap".equals(kind))same(request,value,"tenant","sourceId","generation");
@@ -387,7 +383,7 @@ final class CodelistSemanticClient {
       var pin=rule.required("vocabulary");
       String hash=str(pin,"indexHash");
       storage.hold(practice,List.of(hash));
-      if(storage.cached(practice,hash).isEmpty())storage.install(practice,hash,read(practice,rule),false);
+      if(storage.cached(practice,hash).isEmpty())storage.install(practice,hash,read(practice,rule));
     }
     storage.ready(practice);
   }
@@ -402,7 +398,7 @@ final class CodelistSemanticClient {
     storage.hold(practice,manifest.required("pages").valueStream().map(page->str(page,"hash")).toList());
     return assemble(pin,manifest,(ordinal,digest)->storage.cached(practice,digest).orElseGet(()->{
       var items=fetch(source,"PAGE_I",request.put("ordinal",ordinal.intValue()).deepCopy()).required("concepts");
-      storage.install(practice,digest,items,false);
+      storage.install(practice,digest,items);
       return items;
     }));
   }
