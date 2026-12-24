@@ -9,7 +9,9 @@ import org.junit.jupiter.api.Test;
 
 class CodelistV2ScaleTest {
   private static String key(int index){return Integer.toString(100000+index);}
-  static ObjectNode synthetic(int size)throws Exception{
+  static ObjectNode synthetic(int size)throws Exception{return synthetic(size,"Synthetic");}
+  /** Another name gives another published index, with no page in common. */
+  static ObjectNode synthetic(int size,String label)throws Exception{
     var fixture=CodelistV2Test.read("vectors/01-lexical.json");
     var base=CodelistV2Test.read("index.json");
     var manifest=base.withObject("/manifest");
@@ -35,7 +37,7 @@ class CodelistV2ScaleTest {
         if(target.hasNonNull("branchIri"))c.withArray("branches").add(target.get("branchIri"));
         if(target.hasNonNull("level"))c.withArray("levels").add(target.get("level"));
         c.putArray("notations").add(key(i));
-        c.putArray("labels").addObject().put("kind","PREF").putNull("language").put("value","Synthetic "+key(i));
+        c.putArray("labels").addObject().put("kind","PREF").putNull("language").put("value",label+" "+key(i));
         c.putArray("identifiers");
         c.putArray("identities");
         c.putArray("intervals").addObject().putNull("from").putNull("until");

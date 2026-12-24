@@ -29,21 +29,21 @@ class CodelistIndexReuseTest {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
 
-  private static String ente(){return "synthetic-"+UUID.randomUUID();}
-  private static ObjectNode index(int size,boolean third)throws Exception{
+  static String ente(){return "synthetic-"+UUID.randomUUID();}
+  static ObjectNode index(int size,boolean third)throws Exception{
     var f=CodelistV2ScaleTest.synthetic(size);
     if(third)CodelistV3Test.upgrade(f);
     return f;
   }
   /** The same published index, seen by one source of one Ente. */
-  private static ObjectNode owned(ObjectNode index,String tenant,String source){
+  static ObjectNode owned(ObjectNode index,String tenant,String source){
     var f=index.deepCopy();
     f.withObject("/evidence/context").put("tenant",tenant).put("sourceId",source);
     f.withObject("/receipt").put("tenant",tenant).put("sourceId",source);
     CodelistV2ScaleTest.seal(f);
     return f;
   }
-  private static ObjectNode mapping(JsonNode f){
+  static ObjectNode mapping(JsonNode f){
     var context=f.at("/evidence/context");
     var mapping=obj().put("generation",str(context,"generation")).put("bundleHash",h(f));
     mapping.putObject("scope").put("tenant",str(context,"tenant")).put("sourceId",str(context,"sourceId"))
@@ -52,7 +52,7 @@ class CodelistIndexReuseTest {
     return mapping;
   }
   /** Semantic as it answers on the wire, with every request recorded. */
-  private static final class Semantic {
+  static final class Semantic {
     final CodelistGateway gateway=mock(CodelistGateway.class);
     final List<String> asked=Collections.synchronizedList(new ArrayList<>());
     interface Before {void page(int number)throws Exception;}
@@ -91,7 +91,7 @@ class CodelistIndexReuseTest {
     client(semantic,str(f.get("receipt"),"tenant")).stageV2(mapping(f));
     return semantic;
   }
-  private static List<String> digests(JsonNode f){
+  static List<String> digests(JsonNode f){
     return f.at("/manifest/pages").valueStream().map(p->str(p,"pageHash")).toList();
   }
   private int rows(String tenant,String source,Collection<String> digests){
@@ -123,7 +123,7 @@ class CodelistIndexReuseTest {
     assertEquals(1,semantic.count("ARTIFACT_I_receipt"));
     assertEquals(1,semantic.count("ARTIFACT_I_evidence"));
     assertEquals(3,rows(tenant,"second",digests(index)));
-    // The first source may lose its rows: the copy stands alone.
+    // The first source may lose its rows: its own reference is enough.
     db.update("delete from ouf_ingestion.codelist_artifact where tenant=? and source_id='first'",tenant);
     resolves(second,third);
   }
@@ -160,11 +160,11 @@ class CodelistIndexReuseTest {
     String tenant=ente();
     stage(owned(index,tenant,"first"));
     var digests=digests(index);
-    db.update("update ouf_ingestion.codelist_artifact set content=? where tenant=? and digest=?",
+    db.update("update ouf_ingestion.codelist_content set content=? where tenant=? and digest=?",
         canonical(obj().put("contract","damaged")),tenant,digests.get(0));
-    db.update("update ouf_ingestion.codelist_artifact set content=? where tenant=? and digest=?",
+    db.update("update ouf_ingestion.codelist_content set content=? where tenant=? and digest=?",
         new byte[]{1,2,3},tenant,digests.get(1));
-    db.update("update ouf_ingestion.codelist_artifact set available=false where tenant=? and digest=?",tenant,digests.get(2));
+    db.update("update ouf_ingestion.codelist_reference set available=false where tenant=? and digest=?",tenant,digests.get(2));
     var second=owned(index,tenant,"second");
     assertEquals(List.of("PAGE_I 0","PAGE_I 1","PAGE_I 2"),stage(second).pages());
     resolves(second,true);

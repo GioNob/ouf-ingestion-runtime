@@ -206,6 +206,15 @@ final class MappingWithdrawals {
       return false;
     });
   }
+  /** The withdrawn ones among many scopes, with one reading of the inbox. A withdrawal is never undone. */
+  Set<JsonNode> withdrawn(Collection<JsonNode> scopes){
+    return store.inbox(root->{
+      var found=new HashSet<JsonNode>();
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION"))for(var event:root.path(owner))for(var scope:scopes)
+        if(source(event).equals(source(scope)) && withdrawn(event,str(scope,"bundleRef")))found.add(scope);
+      return found;
+    });
+  }
   private void project(JsonNode grant,Map<String,TreeMap<Long,JsonNode>> streams){
     JsonNode revision=null,version=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){

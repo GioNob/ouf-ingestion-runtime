@@ -344,7 +344,8 @@ class CodelistV2ExchangeTest {
     var mapping=mapping(f);
     var db=leasedRead();
     var gateway=mock(CodelistGateway.class);
-    var client=new CodelistSemanticClient(db,null,gateway,str(receipt,"tenant"),Long.MAX_VALUE);
+    var client=new CodelistSemanticClient(db,mock(org.springframework.transaction.support.TransactionTemplate.class),
+        gateway,str(receipt,"tenant"),Long.MAX_VALUE);
     for(int code:List.of(400,409,410,422)){
       doThrow(new CodelistExchange.Refusal(code)).when(gateway).post(anyString(),any());
       assertEquals(code,assertThrows(CodelistExchange.Refusal.class,()->client.stageV2(mapping)).status);

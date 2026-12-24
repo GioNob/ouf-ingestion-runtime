@@ -21,11 +21,12 @@ final class CodelistSemanticClient {
   private final TransactionTemplate tx;
   private final CodelistGateway gateway;
   private final String tenant;
-  private final long limit;
+  final CodelistStorage storage;
   CodelistSemanticClient(JdbcTemplate db,TransactionTemplate tx,CodelistGateway gateway,
       @Value("${ouf.ingestion.activation.tenant-id:}") String tenant,
       @Value("${ouf.ingestion.codelist-cache-bytes:536870912}") long limit){
-    this.db=db;this.tx=tx;this.gateway=gateway;this.tenant=tenant;this.limit=limit;
+    this.db=db;this.tx=tx;this.gateway=gateway;this.tenant=tenant;
+    storage=new CodelistStorage(db,tx,tenant,limit);
   }
   private int together;
   private Semaphore slots;
@@ -40,8 +41,10 @@ final class CodelistSemanticClient {
   // The authenticated CHECK pins the scope before any read is reserved.
   void stageV2(JsonNode mapping){
     var scope=mapping.required("scope");
-    String source=str(scope,"sourceId"),generation=str(mapping,"generation");
+    String generation=str(mapping,"generation");
     require(tenant.equals(str(scope,"tenant")));
+    var practice=CodelistStorage.Practice.of(mapping);
+    storage.open(practice);
     String profile=CodelistV2Exchange.profile(mapping.required("include"));
     var staged=new HashSet<String>();
     for(var leaf:mapping.required("include")){
@@ -51,47 +54,51 @@ final class CodelistSemanticClient {
       same(mapping,rule,"generation");
       String hash=str(rule,"indexHash");
       try(var reading=new CodelistIndexReading(db,tenant,hash)){
-        var receipt=artifactV2(mapping,source,generation,profile,"receipt",str(pub.get("verification"),"receiptHash"),reading);
+        var receipt=artifactV2(mapping,practice,generation,profile,"receipt",str(pub.get("verification"),"receiptHash"),reading);
         same(pub,receipt,"ruleHash");
         same(rule,receipt,"indexHash","field");
-        var evidence=artifactV2(mapping,source,generation,profile,"evidence",str(receipt,"evidenceHash"),reading);
+        var evidence=artifactV2(mapping,practice,generation,profile,"evidence",str(receipt,"evidenceHash"),reading);
         evidence.get("context").fieldNames().forEachRemaining(k->same(receipt,evidence.get("context"),k));
-        if(staged.add(hash))indexV2(mapping,source,profile,rule,reading);
+        if(staged.add(hash))indexV2(mapping,practice,profile,rule,reading);
       }
     }
+    storage.ready(practice);
   }
 
-  private void indexV2(JsonNode mapping,String source,String profile,JsonNode rule,CodelistIndexReading reading){
+  private void indexV2(JsonNode mapping,CodelistStorage.Practice practice,String profile,JsonNode rule,CodelistIndexReading reading){
     String hash=str(rule,"indexHash");
     var request=obj().put("indexRef",str(rule,"indexRef")).put("indexHash",hash);
     request.putArray("extensions").add(profile);
     // The manifest is what this source may read: never taken from another one.
-    var stored=obtain(source,hash,reading,()->
+    var stored=obtain(practice,hash,reading,()->
         readV2(mapping,"MANIFEST_I",request.deepCopy().put("ordinal",-1),hash,null));
     var manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
     require(CodelistV2.third(manifest)==CodelistV3.PROFILE.equals(profile));
     CodelistV2Index.checkManifest(manifest);
     same(rule,manifest,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
     same(rule.get("target"),manifest,"schemeIri");
-    var missing=missing(source,manifest);
-    if(!missing.isEmpty() && reading.open())missing=missing(source,manifest);
+    var missing=missing(practice,manifest);
+    if(!missing.isEmpty() && reading.open())missing=missing(practice,manifest);
     if(missing.isEmpty())return;
     reading.pages(missing.size());
     eachPage(missing,ref->{
       int n=ref.get("number").intValue();
       String digest=str(ref,"pageHash");
-      var copy=shared(source,digest,page->CodelistV2Index.checkPage(manifest,n,page));
-      if(copy.isPresent())install(source,digest,copy.get(),true);
+      var copy=storage.shared(digest,page->CodelistV2Index.checkPage(manifest,n,page));
+      if(copy.isPresent())storage.install(practice,digest,copy.get(),true);
       else readV2(mapping,"PAGE_I",request.deepCopy().put("ordinal",n),digest,manifest);
       reading.arrived();
     });
   }
   // Look again once the reservation is ours: another reader may have finished meanwhile.
-  private JsonNode obtain(String source,String digest,CodelistIndexReading reading,java.util.function.Supplier<JsonNode> read){
-    return cachedV2(source,digest).or(()->reading.open()?cachedV2(source,digest):Optional.empty()).orElseGet(read);
+  private JsonNode obtain(CodelistStorage.Practice practice,String digest,CodelistIndexReading reading,
+      java.util.function.Supplier<JsonNode> read){
+    storage.hold(practice,List.of(digest));
+    return storage.sound(practice,digest).or(()->reading.open()?storage.sound(practice,digest):Optional.empty()).orElseGet(read);
   }
-  private List<JsonNode> missing(String source,JsonNode manifest){
-    return manifest.get("pages").valueStream().filter(ref->cachedV2(source,str(ref,"pageHash")).isEmpty()).toList();
+  private List<JsonNode> missing(CodelistStorage.Practice practice,JsonNode manifest){
+    storage.hold(practice,manifest.get("pages").valueStream().map(ref->str(ref,"pageHash")).toList());
+    return manifest.get("pages").valueStream().filter(ref->storage.sound(practice,str(ref,"pageHash")).isEmpty()).toList();
   }
 
   // The first failure stops new pages. Those already asked are kept, then the caller waits for the latest deadline.
@@ -129,29 +136,12 @@ final class CodelistSemanticClient {
         java.time.Duration.ZERO))).get();
   }
 
-  // Only a page named by the manifest of this source, only inside the Ente. The bytes prove themselves again.
-  private Optional<JsonNode> shared(String source,String digest,Consumer<JsonNode> check){
-    for(String other:db.queryForList("""
-        select source_id from ouf_ingestion.codelist_artifact
-        where tenant=? and digest=? and source_id<>? and available order by source_id
-        """,String.class,tenant,digest,source)){
-      try{
-        var copy=cached(other,digest);
-        copy.ifPresent(check);
-        if(copy.isPresent())return copy;
-      }catch(IllegalArgumentException | LotRuntime.Transient unusable){
-        // Damaged or withdrawn meanwhile: try the next one, then Semantic.
-      }
-    }
-    return Optional.empty();
-  }
-
-  private JsonNode artifactV2(JsonNode mapping,String source,String generation,String profile,String kind,String digest,
+  private JsonNode artifactV2(JsonNode mapping,CodelistStorage.Practice practice,String generation,String profile,String kind,String digest,
       CodelistIndexReading reading){
-    var request=obj().put("tenant",tenant).put("sourceId",source).put("generation",generation)
+    var request=obj().put("tenant",tenant).put("sourceId",practice.source()).put("generation",generation)
         .put("kind",kind).put("digest",digest);
     request.putArray("extensions").add(profile);
-    var value=obtain(source,digest,reading,()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
+    var value=obtain(practice,digest,reading,()->readV2(mapping,"ARTIFACT_I_"+kind,request,digest,null));
     CodelistV2.schema(kind,value,CodelistV3.PROFILE.equals(profile));
     same(request,"receipt".equals(kind)?value:value.get("context"),"tenant","sourceId","generation");
     return value;
@@ -239,6 +229,7 @@ final class CodelistSemanticClient {
   private JsonNode fetch(String source,String name,JsonNode request,String digest,JsonNode manifest,
       JsonNode pin,Long fence,java.util.function.Consumer<JsonNode> authorize){
     boolean v2=digest!=null;
+    var practice=v2?CodelistStorage.Practice.of(pin):null;
     String key=h(arr().add(tenant).add(source).add(name).add(request));
     var ticket=v2?claimV2(key,pin,fence):db.query("""
         insert into ouf_ingestion.codelist_read as r(read_key,fence,started_at,attempts,cumulative,due)
@@ -266,7 +257,7 @@ final class CodelistSemanticClient {
         authorize.accept(pin);
         if("PAGE_I".equals(name)){
           String hash=str(request,"indexHash");
-          var stored=cached(source,hash).orElseThrow(()->new LotRuntime.Transient(null));
+          var stored=storage.cached(practice,hash).orElseThrow(()->new LotRuntime.Transient(null));
           manifest=((com.fasterxml.jackson.databind.node.ObjectNode)stored).put("indexHash",hash);
         }
       }
@@ -279,7 +270,7 @@ final class CodelistSemanticClient {
               update ouf_ingestion.codelist_read set retry_v2=null,retry_tenant=null
               where read_key=? and fence=? and due>clock_timestamp()
               """,key,lease.fence)!=1)throw new LotRuntime.Transient(null);
-          install(source,digest,verified,true);
+          storage.put(practice,digest,verified,true);
           complete(key,lease);
         });
         return verified;
@@ -295,7 +286,7 @@ final class CodelistSemanticClient {
         require(count==reply.required("conceptCount").intValue());
       }
     }catch(RuntimeException failure){
-      if(v2)throw failedV2(key,lease,pin,failure);
+      if(v2)throw failedV2(key,lease,pin,failure instanceof CodelistStorage.Full full?storage.waiting(practice,full):failure);
       var verdict=LotFailure.of(failure);
       if(verdict.definitive()){
         db.update("update ouf_ingestion.codelist_read set refused=? where read_key=? and fence=?",
@@ -341,7 +332,7 @@ final class CodelistSemanticClient {
         returning incident_open
         """,(rs,n)->rs.getBoolean(1),integrity,delay,integrity,key,lease.fence);
     if(integrity || incident.contains(true))delay=Math.max(delay,900);
-    return new LotRuntime.Transient(java.time.Duration.ofSeconds(delay));
+    return new LotRuntime.Transient(java.time.Duration.ofSeconds(delay),failure.getCause() instanceof CodelistStorage.Full full?full:null);
   }
   private void complete(String key,Lease lease){
       db.update("""
@@ -354,45 +345,6 @@ final class CodelistSemanticClient {
           where read_key=? and fence=?
           """,key,lease.fence)!=1)throw new LotRuntime.Transient(null);
   }
-  private Optional<JsonNode> cached(String source,String digest){
-    return db.query("""
-        select content,available from ouf_ingestion.codelist_artifact where tenant=? and source_id=? and digest=?
-        """,(rs,i)->{
-          if(!rs.getBoolean(2))throw new LotRuntime.Transient(null);
-          var content=parse(rs.getBytes(1));
-          require(digest.equals(h(content)));
-          return content;
-        },tenant,source,digest).stream().findFirst();
-  }
-  private Optional<JsonNode> cachedV2(String source,String digest){
-    try{return cached(source,digest);}
-    catch(IllegalArgumentException corrupt){return Optional.empty();}
-  }
-  private void install(String source,String digest,JsonNode content){
-    install(source,digest,content,false);
-  }
-  private void install(String source,String digest,JsonNode content,boolean repair){
-    require(digest.equals(h(content)));
-    var bytes=canonical(content);
-    tx.executeWithoutResult(status->{
-      db.queryForList("select pg_advisory_xact_lock(hashtextextended(?,0))",h(arr().add(tenant).add("artifact")));
-      if((repair?cachedV2(source,digest):cached(source,digest)).isPresent())return;
-      // Replace damaged bytes atomically only with the verified bytes of that same digest.
-      // An unavailable artifact is outside this repair path.
-      if(repair)db.update("""
-          delete from ouf_ingestion.codelist_artifact
-          where tenant=? and source_id=? and digest=? and available
-          """,tenant,source,digest);
-      long used=db.queryForObject("""
-          select coalesce(sum(octet_length(content)),0) from ouf_ingestion.codelist_artifact where tenant=?
-          """,Long.class,tenant);
-      if(!CodelistRecoveryRepository.admits(used,bytes.length,limit))throw new LotRuntime.Transient(null);
-      db.update("""
-          insert into ouf_ingestion.codelist_artifact(tenant,source_id,digest,content,available)
-          values(?,?,?,?,true)
-          """,tenant,source,digest,bytes);
-    });
-  }
   static JsonNode content(JsonNode request,JsonNode reply){
     same(request,reply,"kind","digest");
     var content=reply.required("content");
@@ -400,13 +352,15 @@ final class CodelistSemanticClient {
     if(!"localMap".equals(str(request,"kind")))same(request,content,"tenant","sourceId","generation");
     return content;
   }
-  private JsonNode artifact(String source,String generation,String kind,String digest){
+  private JsonNode artifact(CodelistStorage.Practice practice,String generation,String kind,String digest){
+    String source=practice.source();
     var request=obj().put("tenant",tenant).put("sourceId",source).put("generation",generation)
         .put("kind",kind).put("digest",digest);
     request.putArray("extensions").add(CodelistResolver.PROFILE);
-    var value=cached(source,digest).orElseGet(()->{
+    storage.hold(practice,List.of(digest));
+    var value=storage.cached(practice,digest).orElseGet(()->{
       var result=content(request,fetch(source,"ARTIFACT_I_"+kind,request));
-      install(source,digest,result);
+      storage.install(practice,digest,result,false);
       return result;
     });
     if(!"localMap".equals(kind))same(request,value,"tenant","sourceId","generation");
@@ -414,35 +368,41 @@ final class CodelistSemanticClient {
   }
   void stage(JsonNode mapping){
     var scope=mapping.required("scope");
-    String source=str(scope,"sourceId"),generation=str(mapping,"generation");
+    String generation=str(mapping,"generation");
     require(tenant.equals(str(scope,"tenant")));
+    var practice=CodelistStorage.Practice.of(mapping);
+    storage.open(practice);
     for(var leaf:mapping.required("include")){
       var pub=leaf.path("codelist");
       if(!pub.has("rule"))continue;
       var rule=pub.required("rule");
       require(h(rule).equals(str(pub,"ruleHash")));
-      var receipt=artifact(source,generation,"receipt",str(pub.required("verification"),"receiptHash"));
+      var receipt=artifact(practice,generation,"receipt",str(pub.required("verification"),"receiptHash"));
       same(pub,receipt,"ruleHash");
-      var evidence=artifact(source,generation,"evidence",str(receipt,"evidenceHash"));
+      var evidence=artifact(practice,generation,"evidence",str(receipt,"evidenceHash"));
       same(receipt,evidence,"practiceRef","analysisId","revision","field","basis","profileHash","pinVersion",
           "catalogHash","evidenceRef");
       var match=rule.required("match");
-      if(match.has("localMapHash"))artifact(source,generation,"localMap",str(match,"localMapHash"));
+      if(match.has("localMapHash"))artifact(practice,generation,"localMap",str(match,"localMapHash"));
       var pin=rule.required("vocabulary");
       String hash=str(pin,"indexHash");
-      if(cached(source,hash).isEmpty())install(source,hash,read(source,rule));
+      storage.hold(practice,List.of(hash));
+      if(storage.cached(practice,hash).isEmpty())storage.install(practice,hash,read(practice,rule),false);
     }
+    storage.ready(practice);
   }
-  private JsonNode read(String source,JsonNode rule){
+  private JsonNode read(CodelistStorage.Practice practice,JsonNode rule){
+    String source=practice.source();
     var pin=rule.required("vocabulary");
     var request=obj().put("indexRef",str(pin,"indexRef")).put("indexHash",str(pin,"indexHash"));
     request.putArray("extensions").add(CodelistResolver.PROFILE);
     var manifest=fetch(source,"MANIFEST_I",request.put("ordinal",-1).deepCopy());
     same(rule,manifest,"publicationSetId");
     same(pin,manifest,"schemeIri","edition","revisionId");
-    return assemble(pin,manifest,(ordinal,digest)->cached(source,digest).orElseGet(()->{
+    storage.hold(practice,manifest.required("pages").valueStream().map(page->str(page,"hash")).toList());
+    return assemble(pin,manifest,(ordinal,digest)->storage.cached(practice,digest).orElseGet(()->{
       var items=fetch(source,"PAGE_I",request.put("ordinal",ordinal.intValue()).deepCopy()).required("concepts");
-      install(source,digest,items);
+      storage.install(practice,digest,items,false);
       return items;
     }));
   }
