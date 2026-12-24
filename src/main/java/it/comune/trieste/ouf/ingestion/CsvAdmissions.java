@@ -118,6 +118,7 @@ final class CsvAdmissions {
     for(var entry:due){
       if(published.contains(entry.scope))enqueue(entry);
       else synchronized(this){
+        if(taken(entry))continue; // Its lot has asked meanwhile.
         entry.state=State.SILENT;
         entry.inbox=inbox;
       }
@@ -134,6 +135,7 @@ final class CsvAdmissions {
       case QUEUED,RUNNING -> false;
     };
   }
+  private static boolean taken(Entry entry){return entry.state==State.QUEUED || entry.state==State.RUNNING;}
   private void enqueue(Entry entry){
     CsvAdmission.Turn turn;
     try{turn=owner.turn(entry.scope);}
@@ -142,6 +144,7 @@ final class CsvAdmissions {
       return; // Still due at the next pass.
     }
     synchronized(this){
+      if(taken(entry))return;
       entry.failing=turn.failing();
       if(turn.at()>now()){
         rest(entry,turn.at());
@@ -174,7 +177,7 @@ final class CsvAdmissions {
   synchronized boolean busy(JsonNode scope){
     String name=PeriodicPreflight.name(scope);
     var entry=entries.get(name);
-    return failed.contains(name) || entry!=null && (entry.state==State.RUNNING || entry.state==State.QUEUED);
+    return failed.contains(name) || entry!=null && taken(entry);
   }
   /** What is running ends, nothing else begins. */
   synchronized void close(){closed=true;}

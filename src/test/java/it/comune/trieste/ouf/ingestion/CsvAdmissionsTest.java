@@ -34,7 +34,7 @@ class CsvAdmissionsTest {
   }
 
   /** The states of the journal, and what each admission does. Everything asked of the owners is counted. */
-  private final class Peers implements CsvAdmissions.Owner {
+  private class Peers implements CsvAdmissions.Owner {
     final ConcurrentSkipListMap<String,JsonNode> listed=new ConcurrentSkipListMap<>();
     final Set<JsonNode> decided=ConcurrentHashMap.newKeySet();
     final Map<JsonNode,CsvAdmission.Turn> turns=new ConcurrentHashMap<>();
@@ -82,6 +82,36 @@ class CsvAdmissionsTest {
       assertTrue(System.nanoTime()<end,"never happened");
   }
   private interface BooleanSupplier {boolean getAsBoolean();}
+
+  /** The pass of the lots may meet a reservation while the list is being examined. */
+  @Test void anAdmissionQueuedMeanwhileByItsLotIsTriedOnce()throws Exception{
+    var slow=new CountDownLatch(1);
+    var met=new AtomicReference<Runnable>(()->{});
+    var owner=new Peers(){
+      @Override public Set<JsonNode> published(Collection<JsonNode> scopes){
+        met.getAndSet(()->{}).run();
+        return super.published(scopes);
+      }
+    };
+    owner.work.put("slow",()->{
+      try{slow.await();}catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+    });
+    var admissions=new CsvAdmissions(owner,clock,1,pool);
+    owner.add(scope("slow"),true);
+    admissions.pass();
+    var one=owner.add(scope("one"),true);
+    var two=owner.add(scope("two"),false);
+    met.set(()->{
+      assertFalse(admissions.resume(one));
+      assertFalse(admissions.resume(two));
+    });
+    admissions.pass();
+    assertTrue(admissions.busy(one));
+    assertTrue(admissions.busy(two));
+    slow.countDown();
+    await(()->owner.order.size()>=3 && !admissions.busy(one) && !admissions.busy(two));
+    assertEquals(List.of("b-slow","b-one","b-two"),owner.order);
+  }
 
   /** Everything is published. The mocks are the reservations and the owners. */
   private static MappingInstallation installation(LotJournal journal,NavigableMap<String,JsonNode> listed){
