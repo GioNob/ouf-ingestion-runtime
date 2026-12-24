@@ -59,7 +59,7 @@ final class CodelistExchange {
   static RuntimeException failure(int code,List<String> after,String reason){
     if(code>=400 && code<500 && !Set.of(401,408,425,429).contains(code))
       return new Refusal(code,reason,retryAfter(after));
-    return new LotRuntime.Transient(retryAfter(after));
+    return new LotRuntime.Transient(retryAfter(after),null,code);
   }
   static Duration retryAfter(List<String> values){
     if(values.size()!=1)return null;

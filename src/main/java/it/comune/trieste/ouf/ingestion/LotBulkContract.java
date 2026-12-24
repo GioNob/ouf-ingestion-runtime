@@ -53,6 +53,7 @@ final class LotBulkContract {
 
   /** The answer is an action, never which element is wrong. */
   static final class Refused extends RuntimeException {
+    private static final String PREDECESSOR="UDP_LOT_PREDECESSOR_PENDING";
     final Action action;
     final int status;
     final String code;
@@ -64,6 +65,7 @@ final class LotBulkContract {
       this.code=code;
       this.after=after;
     }
+    boolean soon(){return LotFailure.soon(status) || PREDECESSOR.equals(code);}
     LotFailure.Reason reason(){
       return switch(action){
         case STOP -> LotFailure.Reason.INVALID;
@@ -71,7 +73,7 @@ final class LotBulkContract {
         case WAIT_RELEASE -> LotFailure.Reason.CONFIGURATION;
         case RETRY_SAME,READ_STATE -> LotFailure.Reason.SERVICE;
         // The previous lot is still closing. The other codes say, as in the single delivery, that this one lost its place.
-        case AS_SINGLE -> "UDP_LOT_PREDECESSOR_PENDING".equals(code)?LotFailure.Reason.PENDING:LotFailure.Reason.INVALID;
+        case AS_SINGLE -> PREDECESSOR.equals(code)?LotFailure.Reason.PENDING:LotFailure.Reason.INVALID;
         default -> LotFailure.Reason.PENDING;
       };
     }

@@ -10,7 +10,7 @@ import java.util.function.Supplier;
 
 /** One journal control per scope, including the first SQL read. See docs/CSV_ADMISSION.md. */
 record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) {
-  enum Event { FOUND, READ, ABSENT, PUBLISHED, ACTIVE, CONFIRMED, COMPLETE, FAILURE }
+  enum Event { FOUND, READ, ABSENT, PUBLISHED, REQUESTED, ACTIVE, CONFIRMED, COMPLETE, FAILURE }
   private enum State { FOUND, READ, ACTIVE, SQL_CONFIRMED, PAUSED, INTERVENTION_REQUIRED, COMPLETED }
 
   CsvAdmission(LotJournal journal,JsonNode scope,Clock clock){
@@ -104,6 +104,12 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
           require(!s.has("intent") || evidence.equals(s.required("intent")));
           if(!s.has("intent"))LotRetry.progress(s);
           s.set("intent",evidence);
+          yield State.READ;
+        }
+        case REQUESTED -> {
+          // The command is durable: what follows is another operation, with another owner.
+          require(State.READ.name().equals(str(s,"state")) && s.has("intent"));
+          LotRetry.progress(s);
           yield State.READ;
         }
         case ACTIVE -> {

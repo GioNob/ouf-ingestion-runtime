@@ -225,8 +225,8 @@ final class MappingDecisions {
     var first=LotFailure.of(failure);
     if(first.definitive() || longest==null || first.after()!=null && first.after().compareTo(longest)>=0)return failure;
     if(failure instanceof RuntimePorts.GatewayFailure)return new LotRuntime.Transient(longest,failure);
-    if(failure instanceof LotRuntime.Transient)
-      return new LotRuntime.Transient(longest,failure.getCause() instanceof RuntimeException cause?cause:null);
+    if(failure instanceof LotRuntime.Transient wait)
+      return new LotRuntime.Transient(longest,wait.getCause() instanceof RuntimeException cause?cause:null,wait.status);
     return failure;
   }
 

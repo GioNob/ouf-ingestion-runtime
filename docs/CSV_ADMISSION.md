@@ -11,6 +11,7 @@ abilita un job. La tabella si applica sotto il lock del controllo, per token.
 | Riserva trovata | Lettura valida | Riserva letta. Si controllano identità e prova del titolare. |
 | Riserva letta | Pubblicazione ancora assente | Si libera la presa senza addebitare la normale attesa. Si conservano gli eventuali guasti precedenti. Una pubblicazione già associata non può sparire. |
 | Riserva letta | PUBLISH presente | Si fissa l'intento. Si crea una sola richiesta o si riconcilia la precedente. Dopo proiezione, registrazione del lotto e ACTIVE si passa a comando attivo. |
+| Riserva letta | Richiesta salvata la prima volta | Il comando è durevole. Le attese già fatte per il passo precedente non pesano su quello che segue. |
 | Comando attivo | Aggiornamento SQL confermato | Attivazione SQL confermata per la stessa riserva, impronta, partizione e binding. |
 | Comando attivo | Commit riuscito con risposta persa | Pausa se il guasto è temporaneo. Anche se la selezione SQL ora esclude la riserva, il lotto la identifica. Alla ripresa si riconcilia con lo stesso aggiornamento idempotente che conserva la prima data. |
 | Attivazione SQL confermata | Token valido entro il termine | Completata. Si registra la prova legata a intento, richiesta e lotto. |
@@ -42,6 +43,22 @@ a stati: pronta, in corso, in attesa, chiusa, conclusa.
   non validi (`INVALID`). Un 401 o un 403 non prova mai una revoca.
 
 Il controllo conserva `reason`, `since` (secondi) e `due`, il prossimo tentativo.
+### Prime attese brevi
+
+Chi risponde «non ancora» di solito è pronto in pochi secondi. Dopo il primo guasto
+di questo tipo le attese sono 1, 2, 4 e 8 secondi, con una parte casuale fino alla
+metà, al posto del primo gradino da 5. Poi la scala riprende da 15, 60, 300 e 900.
+
+- Vale per ogni operazione di `LotRetry`: ammissione, lotto, consegna, comando.
+- «Non ancora» è una risposta 5xx o 425, o il lotto precedente ancora in chiusura.
+  Non lo sono 429, 504 e le richieste senza risposta: tengono occupato il servizio
+  o chi aspetta, e restano sulla scala normale.
+- `Retry-After` è sempre un minimo. Se supera 8 secondi decide solo la fonte.
+- Le attese brevi non consumano i tentativi della finestra. Il contatore non scende
+  sotto 1, così la ripetizione rilegge sempre prima la testa di UDP.
+- Si concedono una volta sola (`earlyWaits`) e tornano solo dopo un progresso. In un
+  guasto lungo ogni lotto fa al massimo tre o quattro richieste in più, nel primo minuto.
+
 La ripetizione usa sempre la stessa chiave e, dal secondo tentativo, rilegge
 prima la testa di UDP.
 

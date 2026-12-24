@@ -79,7 +79,14 @@ final class LotRuntime {
   static final class Transient extends RuntimeException {
     final Duration after;
     Transient(Duration after){this(after,null);}
-    Transient(Duration after,RuntimeException cause){super("ING_LOT_TRANSIENT",cause);this.after=after;}
+    Transient(Duration after,RuntimeException cause){this(after,cause,0);}
+    /** The HTTP status of the answer, or zero. */
+    final int status;
+    Transient(Duration after,RuntimeException cause,int status){
+      super("ING_LOT_TRANSIENT",cause);
+      this.after=after;
+      this.status=status;
+    }
   }
   // A verified CSV handoff 202 has no receipt body. Keep it out of the gateway failure path.
   static final class Announced extends RuntimeException {

@@ -287,6 +287,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         s.set("request",request);
         return null;
       }));
+      fence.apply(Event.REQUESTED);
     }
     var lot=request.required("lot");
     var prior=journal.read(LotJournal.partition(lot));

@@ -9,7 +9,13 @@ import java.util.function.Supplier;
  * The only classification of a failure in lots, admissions and commands.
  * A failure closes the work only when it proves a refusal or invalid data. Anything else waits.
  */
-record LotFailure(Reason reason,Duration after) {
+record LotFailure(Reason reason,Duration after,boolean soon) {
+  LotFailure(Reason reason,Duration after){this(reason,after,false);}
+  /**
+   * The source answered, and may be ready in a few seconds. Not 429, which asks for fewer requests, nor a silence:
+   * the timeout of a request, or the one a Gateway reports with 504, holds the worker for seconds at every attempt.
+   */
+  static boolean soon(int status){return status==425 || status>=500 && status!=504;}
   enum Reason {
     TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
     DATABASE(false), CONFIGURATION(false), INTERNAL(false),
@@ -61,17 +67,18 @@ record LotFailure(Reason reason,Duration after) {
     return switch(failure){
       case null -> new LotFailure(Reason.PENDING,null);
       case CodelistExchange.Refusal refused -> new LotFailure(Reason.INVALID,null);
-      case LotBulkContract.Refused refused -> new LotFailure(refused.reason(),refused.after);
+      case LotBulkContract.Refused refused -> 
+          new LotFailure(refused.reason(),refused.after,refused.soon());
       case FrozenContractValidator.ContractViolation invalid -> new LotFailure(Reason.INVALID,null);
       case java.time.DateTimeException invalid -> new LotFailure(Reason.INVALID,null);
       case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);
       case MappingDecisions.ConsentExpired expired -> new LotFailure(Reason.EXPIRED,null);
       case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->
-          new LotFailure(gateway(cause),wait.after);
+          new LotFailure(gateway(cause),wait.after,soon(cause.httpStatus()));
       // Approved work resumes by itself when the installation gives more memory. A new CHECK is refused with the reason.
       case LotRuntime.Transient wait when CodelistMemory.tooLarge(wait) -> new LotFailure(Reason.CONFIGURATION,wait.after);
-      case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after);
-      case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null));
+      case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after,soon(wait.status));
+      case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null),soon(f.httpStatus()));
       case RuntimeException f when DatabaseFailure.classify(f)!=DatabaseFailure.Kind.OTHER ->
           new LotFailure(Reason.DATABASE,null);
       case AdapterSpi.AdapterException f -> new LotFailure(switch(f.errorClass()){

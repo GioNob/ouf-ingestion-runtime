@@ -26,6 +26,91 @@ class LotRetryTest {
     assertEquals(step,job.required("consecutiveFailures").asInt());
   }
 
+  private static final LotFailure NOT_YET=LotFailure.of(CodelistExchange.failure(503,java.util.List.of(),"test"));
+  private static ObjectNode job(){
+    var job=obj();
+    LotRetry.initialize(job);
+    return job;
+  }
+  /** One attempt that ends with this failure. Returns the time of the next one. */
+  private static long fail(ObjectNode job,LotFailure failure,long at){
+    assertEquals(LotRetry.State.READY,LotRetry.state(job,at));
+    LotRetry.claim(job,"token",at,90);
+    LotRetry.pause(job,failure,at);
+    assertEquals(LotRetry.State.WAITING,LotRetry.state(job,at));
+    return Math.max(job.path("due").asLong(),job.path("notBefore").asLong());
+  }
+
+  @Test void aSourceThatIsNotReadyYetIsAskedAgainSoon(){
+    var job=job();
+    long at=1000;
+    int[][] waits={{1,2},{2,3},{4,6},{8,12},{15,18},{60,72},{300,360},{720,900}};
+    for(int i=0;i<waits.length;i++){
+      long next=fail(job,NOT_YET,at);
+      assertTrue(next-at>=waits[i][0] && next-at<=waits[i][1],"wait "+i+" "+(next-at));
+      // The short waits leave the attempts of the window, but the next one stays a replay.
+      assertEquals(Math.max(1,i-2),job.path("attempts").asInt());
+      at=next;
+    }
+    assertFalse(job.has("stop"));
+    // Only progress gives the short waits back.
+    LotRetry.progress(job);
+    assertTrue(fail(job,NOT_YET,at)-at<=2);
+  }
+
+  @Test void onlyAnAnswerOfNotYetShortensTheWait(){
+    long at=1000;
+    for(int status:new int[]{429,504,408,401})
+      assertTrue(fail(job(),LotFailure.of(CodelistExchange.failure(status,java.util.List.of(),"test")),at)-at>=5,"status "+status);
+    for(var silent:java.util.List.<RuntimeException>of(new LotRuntime.Transient(null),
+        new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE)))
+      assertTrue(fail(job(),LotFailure.of(silent),at)-at>=5);
+    // The same answer outside the exchanges, where the client always adds its own second.
+    var plain=RuntimePorts.GatewayFailure.http("HTTP_",503,Duration.ofMillis(1100),null);
+    for(var failure:java.util.List.of(plain,new LotRuntime.Transient(plain.retryAfter().orElseThrow(),plain)))
+      assertTrue(fail(job(),LotFailure.of(failure),at)-at<=3);
+    // An operation already on the ladder stays there.
+    var old=job().put("attempts",2).put("consecutiveFailures",2);
+    assertTrue(fail(old,NOT_YET,at)-at>=60);
+  }
+
+  @Test void theTimeAskedByTheSourceIsAlwaysRespected(){
+    for(int seconds:new int[]{3,8,9,180}){
+      var wait=LotFailure.of(CodelistExchange.failure(503,java.util.List.of(Integer.toString(seconds)),"test"));
+      var job=job();
+      long at=1000;
+      for(int i=0;i<6;i++){
+        long next=fail(job,wait,at);
+        assertTrue(next-at>=seconds,"asked "+seconds+" waited "+(next-at));
+        at=next;
+      }
+    }
+  }
+
+  @Test void aSpentWindowDoesNotStartTheShortWaits(){
+    var job=job().put("attempts",RetryPolicy.ATTEMPTS-1).put("start",1000);
+    assertTrue(fail(job,NOT_YET,1000)-1000>=5);
+    assertEquals(RetryPolicy.ATTEMPTS,job.path("attempts").asInt());
+  }
+
+  /** A thousand lots and six hours without an answer: three requests more for each lot, all in the first minute. */
+  @Test void aLongOutageDoesNotBecomeAStorm(){
+    int lots=1000,hours=6*3600;
+    var silent=LotFailure.of(new LotRuntime.Transient(null));
+    long[][] asked=new long[2][hours];
+    for(int kind=0;kind<2;kind++)for(int i=0;i<lots;i++){
+      var job=job();
+      for(long at=0;at<hours;at=fail(job,kind==0?silent:NOT_YET,at))asked[kind][(int)at]++;
+      assertFalse(job.has("stop"));
+    }
+    long ladder=java.util.Arrays.stream(asked[0]).sum(),soon=java.util.Arrays.stream(asked[1]).sum();
+    assertTrue(soon<=ladder+4*lots,"requests "+soon+" instead of "+ladder);
+    long before=java.util.Arrays.stream(asked[0],60,hours).sum(),after=java.util.Arrays.stream(asked[1],60,hours).sum();
+    assertTrue(after<=before+lots,"after the first minute "+after+" instead of "+before);
+    // The random part spreads the lots that began in the same second.
+    for(int second=1;second<hours;second++)assertTrue(asked[1][second]<=lots*3/5,"second "+second+" "+asked[1][second]);
+  }
+
   @Test void checkedItemsResetBackoffWithoutResettingTheFeedBudget(){
     var peer=spy(new LotRecovery.Peer());
     var lot=LotVectors.fixture("esempi/esito").required("lot");

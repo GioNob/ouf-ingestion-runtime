@@ -6,7 +6,7 @@ import com.fasterxml.jackson.databind.node.*;
 import java.lang.ref.SoftReference;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.function.Function;
+import java.util.function.*;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -428,7 +428,12 @@ class MappingInstallation implements MappingWorker.Installation {
         .add(grant.required("evidenceHash")).add(grant.required("bundleHash")).add(grant.required("attestationExpiresAt")));
   }
   private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications/";
-  private <T> T verifiedDocuments(String identity,JsonNode scope,LotCredentials selected,Function<Documents,T> verify){
+  /**
+   * The current publication is read at every check. A check that must also fetch the documents reads them together:
+   * neither answer is needed to ask for the other, and both follow the evidence.
+   */
+  private <T> T verifiedDocuments(String identity,JsonNode scope,LotCredentials selected,Supplier<JsonNode> current,
+      BiFunction<Documents,JsonNode,T> verify){
     // evidenceHash excludes CHECK attestations. Read and bind the complete
     // document, including changes within one period.
     String ref=escape(str(scope,"bundleRef"));
@@ -449,39 +454,59 @@ class MappingInstallation implements MappingWorker.Installation {
         if(failed.getCause() instanceof RuntimeException error)throw error;
         throw new LotRuntime.Transient(null);
       }
-      return verify.apply(inputs);
+      return verify.apply(inputs,current.get());
     }
     try{
+      var active=beside(current);
       var inputs=fetch(ref,selected,doc);
+      // Whoever waits for the documents reads its own current publication, not this one.
       pending.complete(inputs);
-      return verify.apply(inputs);
+      return verify.apply(inputs,active.get());
     }catch(RuntimeException | Error failure){
       documents.remove(key,pending);
       pending.completeExceptionally(failure);
       throw failure;
     }
   }
+  /** Starts a read beside those of the caller. Its failure belongs to whoever asks for the answer. */
+  private <T> Supplier<T> beside(Supplier<T> read){
+    if(publications.renewing()){
+      var answer=read.get();
+      return ()->answer;
+    }
+    boolean exchange=ExchangeScope.active();
+    var pending=CompletableFuture.supplyAsync(()->ExchangeScope.run(exchange,read),Thread::startVirtualThread);
+    return ()->{
+      try{return pending.join();}
+      catch(CompletionException failed){
+        if(failed.getCause() instanceof RuntimeException error)throw error;
+        if(failed.getCause() instanceof Error error)throw error;
+        throw failed;
+      }
+    };
+  }
   private <T> T heldDocuments(String identity,Function<Documents,Instant> until,JsonNode scope,LotCredentials selected,
-      Function<Documents,T> verify){
+      Supplier<JsonNode> current,BiFunction<Documents,JsonNode,T> verify){
     var held=proofs.get(identity);
     var known=held==null || authority.expired(held.until)?null:documents.get(held.document);
     if(known!=null && known.isDone() && !known.isCompletedExceptionally()){
-      try{return verify.apply(known.join());}
+      try{return verify.apply(known.join(),current.get());}
       catch(RuntimeException | Error refused){
         proofs.remove(identity,held);
         throw refused;
       }
     }
-    return verifiedDocuments(identity,scope,selected,inputs->{
-      var result=verify.apply(inputs);
+    return verifiedDocuments(identity,scope,selected,current,(inputs,active)->{
+      var result=verify.apply(inputs,active);
       proofs.put(identity,new Proofs(identity+":"+h(inputs.evidence),until.apply(inputs)));
       return result;
     });
   }
   private Documents fetch(String ref,LotCredentials selected,JsonNode doc){
-    var publication=runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected);
+    var resolved=beside(()->runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+ref,selected));
     var mapping=publications.mappingDocument("/api/internal/v1/onboarding/mapping-bundles/resolve?bundleRef="+ref,
         selected,LotRuntime.READ);
+    var publication=resolved.get();
     return new Documents(doc,publication.deepCopy(),mapping.deepCopy(),publications.mappingPublication(publication));
   }
   private MappingPlan resolve(JsonNode lot){
@@ -504,11 +529,12 @@ class MappingInstallation implements MappingWorker.Installation {
     var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
     MappingAuthority.capability(grant,LotRuntime.READ);
     String key=identity(grant,str(grant,"publicationId"));
-    Function<Documents,MappingPlan> verify=inputs->resolve(lot,grant,periodic,selected,inputs);
-    if(selected!=csvCredentials)return verifiedDocuments(key,scope,selected,verify);
-    return heldDocuments(key,inputs->MappingAuthority.until(grant,inputs.evidence),scope,selected,verify);
+    Supplier<JsonNode> current=()->runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected);
+    BiFunction<Documents,JsonNode,MappingPlan> verify=(inputs,active)->resolve(lot,grant,periodic,inputs,active);
+    if(selected!=csvCredentials)return verifiedDocuments(key,scope,selected,current,verify);
+    return heldDocuments(key,inputs->MappingAuthority.until(grant,inputs.evidence),scope,selected,current,verify);
   }
-  private MappingPlan resolve(JsonNode lot,JsonNode grant,PeriodicPreflight periodic,LotCredentials selected,Documents inputs){
+  private MappingPlan resolve(JsonNode lot,JsonNode grant,PeriodicPreflight periodic,Documents inputs,JsonNode current){
     var scope=lot.required("scope");
     var doc=inputs.evidence;
     String approval=approval(grant);
@@ -517,7 +543,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var asset=csv?authority.assetStamp(grant):null;
     var plan=compiled!=null && compiled.approval.equals(approval) && Objects.equals(asset,compiled.asset)?compiled.plan.get():null;
     var archive=plan!=null?compiled.archive:MappingAuthority.archive(doc,grant);
-    var active=publications.mappingPublication(runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected));
+    var active=publications.mappingPublication(current);
     var publication=inputs.publication;
     var published=inputs.frozen;
     require(active.enabled() && active.equals(published)
@@ -577,7 +603,7 @@ class MappingInstallation implements MappingWorker.Installation {
     var scope=proof.scope();
     String key=identity(proof.body(),discovery.publicationId().toString());
     var active=runtimeEnvelope(PUBLICATIONS+escape(discovery.sourceId())+"/active");
-    return verifiedDocuments(key,scope,credentials,inputs->verifyPeriodic(discovery,proof,active,inputs));
+    return verifiedDocuments(key,scope,credentials,()->active,(inputs,current)->verifyPeriodic(discovery,proof,current,inputs));
   }
   private Instant verifyPeriodic(PublishedActivation discovery,PeriodicPreflight proof,JsonNode active,Documents inputs){
     var scope=proof.scope();

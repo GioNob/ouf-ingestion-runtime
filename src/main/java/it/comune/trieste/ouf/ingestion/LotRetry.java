@@ -3,17 +3,25 @@ package it.comune.trieste.ouf.ingestion;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Journal-only life cycle of one operation. Call under the same lock as the claim or its fenced result.
  * READY -> RUNNING -> DONE | WAITING | CLOSED, WAITING -> READY when due, CLOSED is final.
  * A budget spent without an answer never closes: it opens a new window and leaves an alert.
+ *
+ * WAITING has two paces. When the source answers that it is not ready yet, the first step of the ladder is divided into
+ * EARLY.length short ones: WAITING(1) -> ... -> WAITING(4) -> second step. They are given once, and again only after
+ * progress: in a long outage every operation soon returns to the ladder, with three requests more than without them.
+ * They leave the attempts of the window as they are.
  */
 final class LotRetry {
   enum State { READY, RUNNING, WAITING, CLOSED, DONE }
   static final String EXHAUSTED="EXHAUSTED";
   private static final String STREAK="consecutiveFailures",STOP="INTERVENTION_REQUIRED";
   private static final long MAX_WAIT=900;
+  private static final long[] EARLY={1,2,4,8};
+  private static final String SOON="earlyWaits";
   private LotRetry(){}
 
   static State state(ObjectNode job,long now){
@@ -39,8 +47,7 @@ final class LotRetry {
     initialize(job);
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
-    boolean spent=attempts>=job.path("maxAttempts").asInt(RetryPolicy.ATTEMPTS)
-        || now-start>=job.path("seconds").asInt(RetryPolicy.SECONDS);
+    boolean spent=spent(job,now);
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
@@ -60,9 +67,14 @@ final class LotRetry {
     return spent;
   }
 
+  private static boolean spent(ObjectNode job,long now){
+    return job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
+        || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS);
+  }
+
   static void progress(ObjectNode job){
     job.put(STREAK,0);
-    job.remove(List.of("reason","since","alert","probeAfter"));
+    job.remove(List.of("reason","since","alert","probeAfter",SOON));
   }
 
   /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
@@ -85,17 +97,32 @@ final class LotRetry {
     pause(job,failure,now,true);
   }
   static void pause(ObjectNode job,LotFailure failure,long now,boolean hourly){
+    if(early(job,failure,now)){
+      int step=job.path(SOON).asInt();
+      long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
+      // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
+      job.put(SOON,step+1).put(STREAK,1).put("attempts",Math.max(1,job.path("attempts").asInt()-1));
+      if(failure.after()!=null)delay=Math.max(delay,seconds(failure.after()));
+      pause(job,failure.reason(),now,delay,failure.after(),hourly);
+      return;
+    }
     int streak=Math.incrementExact(job.required(STREAK).intValue());
     job.put(STREAK,streak);
     pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after(),hourly);
+  }
+
+  // Only from the first failure, one after the other. A source that asks for more time has its own pace.
+  private static boolean early(ObjectNode job,LotFailure failure,long now){
+    int step=job.path(SOON).asInt(),streak=job.required(STREAK).intValue();
+    return failure.soon() && step<EARLY.length && (streak==0 || streak==1 && step>0) && !spent(job,now)
+        && (failure.after()==null || seconds(failure.after())<=EARLY[EARLY.length-1]);
   }
 
   static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after,boolean hourly){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     if(job.path("codelistV1").asBoolean()){
-      if(job.path("attempts").asLong()>=job.path("maxAttempts").asLong(RetryPolicy.ATTEMPTS)
-          || now-job.path("start").asLong(now)>=job.path("seconds").asLong(RetryPolicy.SECONDS)){
+      if(spent(job,now)){
         job.put("alert",EXHAUSTED);
         delay=Math.max(hourly && !job.path("codelistV2").asBoolean()?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
       }

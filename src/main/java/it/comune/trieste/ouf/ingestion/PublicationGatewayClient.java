@@ -34,6 +34,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   answering.set(true);
   try{return check.get();}finally{answering.remove();}
  }
+ /** The reads of this thread renew a fence one after the other: they cannot leave it. */
+ boolean renewing(){return periodicReads.get()!=null;}
  private static final class PeriodicReads {
    final Runnable renew;
    long revision;

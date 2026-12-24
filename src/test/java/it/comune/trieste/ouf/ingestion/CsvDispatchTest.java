@@ -14,6 +14,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.Consumer;
 import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,7 +41,9 @@ class CsvDispatchTest {
   private String tenant;
   private int headStatus=200,grantStatus=200,heads,posts;
   private IOException lost;
-  private boolean bodyFailure;
+  private boolean bodyFailure,grantPending;
+  private Map<String,List<String>> waitHeaders=Map.of("Retry-After",List.of("180"));
+  private Consumer<String> beforeRead=path->{};
   private CompletableFuture<HttpResponse<byte[]>> pendingGrant;
   private Runnable beforeGrant=()->{};
   private Runnable beforeActive=()->{};
@@ -117,6 +120,7 @@ class CsvDispatchTest {
           }
         }
         calls.merge(path.split("[?]")[0],1,Integer::sum);
+        beforeRead.accept(path);
         if(path.endsWith("/active"))beforeActive.run();
         if(withdrawn && (path.contains("/active") || path.contains("/mapping-evidence/")))
           throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
@@ -911,7 +915,7 @@ class CsvDispatchTest {
       assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
       assertEquals(obj().put("partitionKey",partition).set("scope",scope),request);
       when(response.statusCode()).thenReturn(headStatus);
-      when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("180")),(k,v)->true));
+      when(response.headers()).thenReturn(HttpHeaders.of(waitHeaders,(k,v)->true));
       when(response.body()).thenReturn(canonical(lifecycle==null?base:lifecycle.head()));
     }else{
       assertEquals("/api/internal/v1/onboarding/lot-grants",http.uri().getPath());
@@ -922,6 +926,11 @@ class CsvDispatchTest {
       assertEquals(8,request.required("lot").size());
       CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",request.required("lot"));
       posts++;
+      if(grantPending){
+        when(response.statusCode()).thenReturn(503);
+        when(response.headers()).thenReturn(HttpHeaders.of(waitHeaders,(k,v)->true));
+        return CompletableFuture.completedFuture(response);
+      }
       if(committed==null){
         original=bytes;
         committed=CsvGrantVectors.response(template.deepCopy(),request,
@@ -1664,6 +1673,52 @@ class CsvDispatchTest {
     assertEquals(2,heads);
     assertEquals(2,admission().path("attempts").asInt());
     assertEquals("ACTIVE",command().path("stage").textValue());
+  }
+
+  /** The two owners finish the installation 6 and 7 seconds after the approval, as measured. */
+  @Test void anInstallationReadyInAFewSecondsStartsTheLotInAFewSeconds(){
+    waitHeaders=Map.of();
+    int second=0;
+    for(;second<60 && !admission().has("done");second++){
+      headStatus=second<6?503:200;
+      grantPending=second<7;
+      worker(second).poll();
+      assertFalse(admission().has("stop"));
+    }
+    assertTrue(admission().has("done"));
+    // Before: at least 5+15 seconds, with the second owner paying for the wait of the first.
+    assertTrue(second<=14,"started after "+second+" s");
+    assertTrue(admission().path("attempts").asInt()<=3);
+  }
+
+  @Test void aNewCommandDoesNotInheritTheWaitsOfThePreviousStep(){
+    waitHeaders=Map.of();
+    grantPending=true;
+    installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",5).put("consecutiveFailures",5)
+        .put("start",now.getEpochSecond()).put("due",now.getEpochSecond()));
+    worker(0).poll();
+    assertEquals("REQUESTED",command().path("stage").textValue());
+    assertTrue(admission().path("due").asLong()<=now.getEpochSecond()+3);
+  }
+
+  @Test void theDocumentsAndTheCurrentPublicationAreReadTogether(){
+    var evidence=new AtomicBoolean();
+    var together=new CountDownLatch(3);
+    var met=new AtomicInteger();
+    beforeRead=path->{
+      if(path.contains("ingestion-decision"))return;
+      if(path.contains("/mapping-evidence/")){
+        evidence.set(true);
+        return;
+      }
+      if(!evidence.get() || together.getCount()==0)return;
+      together.countDown();
+      try{if(together.await(3,TimeUnit.SECONDS))met.incrementAndGet();}
+      catch(InterruptedException stopped){throw new AssertionError(stopped);}
+    };
+    worker(0).poll();
+    assertEquals(3,met.get());
+    assertTrue(admission().has("done"));
   }
 
   @Test void absentWorkloadTokenResumesAfterProjection()throws Exception{
