@@ -19,17 +19,19 @@ final class CodelistExchange {
   private static final JsonNode SCHEMA=load("exchange.schema.json");
   static final JsonNode ROUTES=load("routes.json").required("routes");
   static void validate(String definition,JsonNode value){
-    if("check".equals(definition) && value.path("mapping").has("openLinksV1")){
-      // Check the extension as a pair. Size, identity and attestations use the original bytes.
-      require("CSV".equals(value.at("/mapping/source/mode").textValue())
-          && value.at("/mapping/openLinksV1").booleanValue()
-          && value.at("/evidence/thsApproval/openLinksV1").booleanValue());
-      ObjectNode base=value.deepCopy();
-      base.withObject("/mapping").remove("openLinksV1");
-      base.withObject("/evidence/thsApproval").remove("openLinksV1");
-      value=base;
-    }
-    CONTRACTS.exchange(SCHEMA,definition,value);
+    CONTRACTS.exchange(SCHEMA,definition,"check".equals(definition)?withoutLinks(value):value);
+  }
+  /** The exchange packages, whatever their profile, describe a candidate without the consent to public links. */
+  static JsonNode withoutLinks(JsonNode candidate){
+    if(!candidate.path("mapping").has("openLinksV1"))return candidate;
+    // Check the extension as a pair. Size, identity and attestations use the original bytes.
+    require("CSV".equals(candidate.at("/mapping/source/mode").textValue())
+        && candidate.at("/mapping/openLinksV1").booleanValue()
+        && candidate.at("/evidence/thsApproval/openLinksV1").booleanValue());
+    ObjectNode base=candidate.deepCopy();
+    base.withObject("/mapping").remove("openLinksV1");
+    base.withObject("/evidence/thsApproval").remove("openLinksV1");
+    return base;
   }
   static final class Refusal extends RuntimeException {
     final int status;

@@ -88,7 +88,7 @@ final class CodelistV2Exchange {
       case "check" -> third(value.path("evidence"));
       default -> third(value);
     };
-    CONTRACTS.exchange(v3?ThirdWire.SCHEMA:Wire.SCHEMA,name,value);
+    CONTRACTS.exchange(v3?ThirdWire.SCHEMA:Wire.SCHEMA,name,"check".equals(name)?CodelistExchange.withoutLinks(value):value);
   }
   static void preflight(JsonNode body){
     if(selected(body))validate("preflight",body);

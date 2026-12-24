@@ -49,6 +49,9 @@ class CsvAgreementV3Test {
     var candidate=(ObjectNode)fixture.required("candidate");
     var grant=fixture.at("/grant/grant");
     assertEquals(h(candidate),str(grant,"candidateHash"));
+    // The same door the candidate comes through, before anything reads it.
+    if(CodelistV2Exchange.selected(candidate.required("evidence")))
+      CodelistV2Exchange.request("CHECK_I",candidate,List.of());
     var cache=new CodelistIndexCache(new Artifacts(parse(Files.readAllBytes(ROOT.resolve("index.json"))),
         fixture.required("artifacts")),true);
     cache.v3=true;
