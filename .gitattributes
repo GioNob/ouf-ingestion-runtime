@@ -8,3 +8,4 @@ contracts/ouf.codelist.v2/** text eol=lf
 contracts/ouf.codelist.v3/** text eol=lf
 src/main/java/ouf/codelist/v3/*.java text eol=lf
 src/main/java/ouf/codelist/bounds/*.java text eol=lf
+contracts/ouf.lot-bulk.v1/** text eol=lf

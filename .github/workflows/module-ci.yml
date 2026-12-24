@@ -92,6 +92,11 @@ jobs:
           echo 'da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03  manifest.json' | sha256sum -c -
           node verify.mjs
           test "$(sha256sum ../ouf.codelist.v1/manifest.json | cut -d ' ' -f1)" = "$(node -p "require('./routes.json').profileManifest.slice(7)")"
+      - name: Verify the bulk lot transport and its vectors
+        working-directory: contracts/ouf.lot-bulk.v1
+        run: |
+          echo '7049fa144927dcf643d063e0495cb421a3268920960e6259ea397828e21d84a6  manifest.json' | sha256sum -c -
+          node verify.mjs
       - name: Read the current Onboarding value transform contract
         uses: actions/checkout@v4
         with:
