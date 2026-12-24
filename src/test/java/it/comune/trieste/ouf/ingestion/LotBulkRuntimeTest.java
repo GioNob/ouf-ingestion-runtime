@@ -34,9 +34,10 @@ class LotBulkRuntimeTest {
   }
 
   /** The approved V1 file with other linked objects: an element for the record and one for each of them. */
-  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings)throws Exception{return file(dir,rows,settings,-1);}
-  /** @param unnamed the row without its key, or -1 */
-  private static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,int unnamed)throws Exception{
+  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings)throws Exception{return file(dir,rows,settings,-1,-1);}
+  /** @param unnamed the row without its key, or -1
+   *  @param different the row that Onboarding read in another way, or -1 */
+  private static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,int unnamed,int different)throws Exception{
     var c=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector("V1").required("revision2"));
     var publication=c.withObject("/publication");
     var model=c.withObject("/evidence/model");
@@ -97,7 +98,7 @@ class LotBulkRuntimeTest {
       input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
       // An empty cell is no value.
       if(i==unnamed)row.putNull("id_sede");
-      hashes.add(h(row));
+      hashes.add(i==different?h(obj()):h(row));
       groups.add("all");
     }
     byte[] bytes=input.toString().getBytes(StandardCharsets.UTF_8);
@@ -435,6 +436,9 @@ class LotBulkRuntimeTest {
     assertTrue(job.has("reason") && !job.has("stop"),job::toString);
     long due=job.required("due").asLong()-csv.now.getEpochSecond();
     assertTrue("600".equals(after)?due>=600:due>0 && due<=120,job::toString);
+    // Nothing that depends on the missing answer has left.
+    if(!call.equals("group"))assertEquals(0,udp.times("group"));
+    if(!Set.of("group","manifest").contains(call))assertEquals(0,udp.times("manifest"));
     int calls=udp.times(call);
     worker.pollWithTimer(()->0L);
     assertEquals(calls,udp.times(call));
@@ -654,6 +658,14 @@ class LotBulkRuntimeTest {
     assertEquals(List.of(),udp.calls);
     assertTrue(Files.notExists(source(csv)) || !csv.lifecycle.state().has("original"));
   }
+  @Test void aRowReadInAnotherWayStopsTheLot()throws Exception{
+    var csv=file(dir,120,settings(60),-1,100);
+    var udp=new Services(csv);
+    var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
+    run(csv,()->worker,4);
+    assertEquals(List.of("original"),udp.calls);
+    assertEquals("INVALID",csv.lifecycle.state().at("/hold/reason").textValue());
+  }
   private static Path source(CsvDispatchTest csv){
     return csv.dir.resolve(LotJournal.partition(csv.owners.grant.required("lot"))+".source");
   }
@@ -696,7 +708,7 @@ class LotBulkRuntimeTest {
 
   /** A row has no key. Both owners know it, and no element leaves. */
   @Test void aBlockedRowIsDeclaredAndNothingElseLeaves()throws Exception{
-    var csv=file(dir,120,settings(60),100);
+    var csv=file(dir,120,settings(60),100,-1);
     var udp=new Services(csv);
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,4);
