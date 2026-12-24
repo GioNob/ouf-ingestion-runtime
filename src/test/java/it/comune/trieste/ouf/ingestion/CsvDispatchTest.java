@@ -24,16 +24,16 @@ import org.springframework.test.util.ReflectionTestUtils;
 /** Real admission, journal and HTTP clients. Only SQL and the network are replaced. */
 class CsvDispatchTest {
   @TempDir Path dir;
-  private final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
+  final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
   private final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
   private final HttpClient http=mock(HttpClient.class);
   private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
   private final AtomicInteger sends=new AtomicInteger();
   private final AtomicInteger checks=new AtomicInteger();
   private final CountDownLatch lastCheck=new CountDownLatch(1),resume=new CountDownLatch(1);
-  private MappingActivation.Gateway owners;
-  private ExecutionGatewayClient execution;
-  private MappingInstallation installation;
+  MappingActivation.Gateway owners;
+  ExecutionGatewayClient execution;
+  MappingInstallation installation;
   private JsonNode scope,base,committed;
   private ObjectNode template;
   private JsonNode checkedCandidate;
@@ -45,12 +45,12 @@ class CsvDispatchTest {
   private Runnable beforeGrant=()->{};
   private Runnable beforeActive=()->{};
   private boolean delivering;
-  private LotBlock size=LotBlock.SINGLE;
+  LotBlock size=LotBlock.SINGLE;
   private byte[] original;
   private SSLSession session;
-  private Lifecycle lifecycle;
+  Lifecycle lifecycle;
   private String staging="object://test/file";
-  private int downloads;
+  int downloads;
   private final AtomicInteger decisions=new AtomicInteger();
   private final Map<String,Integer> calls=new ConcurrentHashMap<>();
   private final Set<String> fresh=ConcurrentHashMap.newKeySet();
@@ -61,7 +61,7 @@ class CsvDispatchTest {
   private int routeStatus=403;
   private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
-  private boolean localKeyEnabled;
+  boolean localKeyEnabled;
   private final List<String> notices=new ArrayList<>();
 
   private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
@@ -77,7 +77,7 @@ class CsvDispatchTest {
 
   private void setupCandidate(ObjectNode classified)throws Exception{setupCandidate(classified,null);}
 
-  private void setupCandidate(ObjectNode classified,byte[] generated)throws Exception{
+  void setupCandidate(ObjectNode classified,byte[] generated)throws Exception{
     byte[] bytes=generated!=null?generated:vector==null?CsvWorkersPostgresTest.csvBytes():
         str(vector,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     var c=classified!=null?classified:vector==null?CsvWorkersPostgresTest.candidate(bytes,staging):
@@ -204,7 +204,7 @@ class CsvDispatchTest {
     MappingExchange.project(installation.authority,template,owners.evidence);
   }
 
-  private MappingInstallation replica(){
+  MappingInstallation replica(){
     var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
@@ -215,7 +215,7 @@ class CsvDispatchTest {
     return i;
   }
 
-  private MappingWorker worker(long seconds){
+  MappingWorker worker(long seconds){
     var instance=replica();
     var clock=Clock.fixed(now.plusSeconds(seconds),ZoneOffset.UTC);
     if(lifecycle!=null && lifecycle.longOutage){
@@ -357,7 +357,7 @@ class CsvDispatchTest {
     }
   }
 
-  private static CsvDispatchTest local(Path dir,String id)throws Exception{
+  static CsvDispatchTest local(Path dir,String id)throws Exception{
     var csv=new CsvDispatchTest();
     csv.dir=dir;
     csv.vector=CsvLocalKeyTest.vector(id);
@@ -944,7 +944,7 @@ class CsvDispatchTest {
   }
 
   // The two decision producers observe UDP independently. WAITING has no promoted head.
-  private final class Lifecycle {
+  final class Lifecycle {
     final Map<String,JsonNode> effects=new LinkedHashMap<>();
     final Map<String,Integer> attempts=new HashMap<>();
     final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();
