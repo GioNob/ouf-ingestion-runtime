@@ -23,6 +23,14 @@ import org.springframework.jdbc.core.RowMapper;
 class CsvAgreementV3Test {
   static final Path ROOT=Path.of("src/test/resources/csv-agreement-v3");
 
+  // As written by Onboarding in dated-partial: the unreadable cells of each typed column, by row.
+  private static final Map<String,Map<Integer,String>> UNREADABLE=Map.of(
+      "posti",Map.of(20,"n.d.",150,"da verificare"),
+      "giorno",Map.of(21,"2024-02-30",150,"n.d."),
+      "scadenza",Map.of(22,"31/02/2026",150,"da definire"),
+      "chiusura",Map.of(23,"00-00-0000",150,"-"),
+      "avvio",Map.of(24,"00/00/0000",150,"n.d."));
+
   static Stream<String> cases()throws Exception{
     try(var files=Files.list(ROOT)){
       return files.map(p->p.getFileName().toString()).filter(p->p.endsWith(".json") && !p.equals("index.json"))
@@ -133,6 +141,48 @@ class CsvAgreementV3Test {
     assertTrue(dates.stream().allMatch(d->d.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")),dates::toString);
     assertEquals("22/10/1999",lot.at("/rows/0/scadenza").textValue());
     assertEquals(" 12-11-2025 ",lot.at("/rows/4/chiusura").textValue());
+  }
+
+  /** D-191: an unreadable cell loses its value and nothing else. The row, its other values and the original stay. */
+  @Test
+  void unreadableCellsStayEmptyAndKeepTheirOriginal()throws Exception{
+    var lot=parse(Files.readAllBytes(ROOT.resolve("lots/dated-partial.json")));
+    var outcome=lot.required("outcome");
+    assertEquals("COMPLETE",str(outcome,"status"));
+    assertEquals(300,outcome.required("rows").intValue());
+    assertEquals(300,outcome.required("represented").intValue());
+    for(String none:List.of("blocks","excluded","reviews"))assertTrue(outcome.required(none).isEmpty(),none);
+    var warnings=new TreeMap<String,Integer>();
+    for(var anomaly:outcome.required("anomalies"))if("FORMAT".equals(str(anomaly,"code")))
+      warnings.put(str(anomaly,"field"),anomaly.required("count").intValue());
+    // Two for each column, ten in all: a cell already empty in the file gives none.
+    assertEquals(Map.of("posti",2,"giorno",2,"scadenza",2,"chiusura",2,"avvio",2),warnings);
+
+    var records=new TreeMap<Integer,JsonNode>();
+    var linked=new TreeMap<Integer,JsonNode>();
+    for(var message:lot.required("handoffs")){
+      var at=message.at("/payload/lotOccurrence");
+      assertNull(("record".equals(str(at,"node"))?records:linked)
+          .put(at.required("ordinal").intValue(),message.at("/payload/canonicalPayload")));
+    }
+    assertEquals(300,records.size());
+    for(int n=0;n<300;n++){
+      var row=lot.required("rows").get(n);
+      for(var column:UNREADABLE.entrySet()){
+        String field=column.getKey(),original=row.required(field).textValue();
+        String unreadable=column.getValue().get(n);
+        if(unreadable!=null)assertEquals(unreadable,original);
+        boolean empty=original==null || original.isBlank();
+        var values=("avvio".equals(field)?linked:records).get(n);
+        // The date is the only property of the linked object: unreadable leaves it without values,
+        // empty in the file means that it does not exist.
+        if("avvio".equals(field))assertEquals(!empty,values!=null,"linked object of row "+n);
+        if(values!=null)assertEquals(unreadable==null && !empty,values.has("urn:fixture:prisma:"+field),field+" of row "+n);
+      }
+      assertEquals(str(row,"id_sede"),str(records.get(n),"urn:fixture:prisma:sigla"));
+    }
+    assertEquals(297,linked.size());
+    assertEquals(List.of(24,150),linked.entrySet().stream().filter(e->e.getValue().isEmpty()).map(Map.Entry::getKey).toList());
   }
 
   @ParameterizedTest @ValueSource(strings={"/target/schemeIri","/target/level","/indexHash","/unmatchedPolicy"})
