@@ -28,6 +28,34 @@ non chiude: dopo di essa si riprova ogni 15 minuti al massimo.
 Le attese avvengono senza lock e senza transazioni aperte. Se manca la
 conferma della scrittura nel journal non si autorizza il lotto.
 
+## Quale ammissione parte, e quando
+
+`CsvAdmissions` sceglie, `CsvAdmission` decide. La scelta sta solo in memoria: dopo
+un riavvio si ricostruisce dal database e dal journal.
+
+| Stato in memoria | Evento | Stato seguente |
+|---|---|---|
+| Nuova | Nessuna decisione dei titolari nell'inbox | Silenziosa, finché l'inbox non cambia |
+| Nuova | Pausa, o presa di un'altra replica | A riposo fino alla sua ora |
+| Nuova | Pronta | In coda |
+| Silenziosa, a riposo | Inbox cambiata, ora arrivata | Riesaminata come nuova |
+| In coda | Un posto libero | In corso, poi a riposo o silenziosa |
+| Silenziosa, a riposo, in coda | Non più riservata | Dimenticata |
+
+- Ogni passata (`poll-ms`) legge l'elenco di tutte le riserve non ancora attivate, a
+  pagine di 1000. Chi è silenziosa o a riposo non costa letture né chiamate: il numero di
+  file in attesa non decide quanto aspetta un file pronto.
+- Le ammissioni hanno thread propri (`csv-admissions`, per difetto 4). Un passo lungo di un
+  lotto grande non le ferma, e un'ammissione lenta non ferma i lotti.
+- La coda è in ordine di arrivo. Una fonte occupa un solo posto. Le ammissioni che hanno
+  fallito l'ultima volta occupano al massimo metà dei posti.
+- Se l'elenco non si può leggere non parte nessuna ammissione in coda: una riserva scaduta
+  nel frattempo verrebbe chiusa invece di uscire dall'elenco. Fa eccezione quella di un lotto
+  già nel journal, che non dipende dall'elenco.
+- I thread dello stesso processo fanno la fila per un controllo del journal, al massimo 10
+  secondi. Un'altra replica riceve come prima un guasto temporaneo.
+- Allo spegnimento non ne partono altre. Quelle in corso hanno 10 secondi per finire.
+
 ## Attesa e chiusura di ammissioni, lotti e comandi
 
 `LotFailure` è l'unica classificazione degli errori, `LotRetry` l'unica macchina

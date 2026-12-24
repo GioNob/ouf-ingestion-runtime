@@ -35,6 +35,16 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
     });
   }
 
+  /** When this admission has something to do, and whether its last attempt failed. */
+  record Turn(long at,boolean failing){}
+  static Turn turn(LotJournal journal,JsonNode scope,long now){
+    return journal.control(key(scope),s->{
+      long at=LotRetry.stoppedByPredecessor(s)?now:LotRetry.wake(s,now);
+      // A closed one still repeats its state.
+      return new Turn(at==Long.MAX_VALUE?LotNotice.repeats(journal,scope):at,LotRetry.failing(s));
+    });
+  }
+
   private void report(ObjectNode s,LotRetry.State state){
     LotNotice.save(journal,scope,null,LotNotice.notice(state,s),now());
   }

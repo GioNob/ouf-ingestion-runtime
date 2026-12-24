@@ -6,8 +6,11 @@ import it.comune.trieste.ouf.ingestion.CsvAdmission.Event;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import jakarta.annotation.PreDestroy;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -44,7 +47,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   private final LotRest rest=new LotRest();
   private final LotProofs proofs=new LotProofs(16);
   private int next,command,sourceIndex;
-  private String csvAfter="";
+  private CsvAdmissions admissions;
   private final String worker=UUID.randomUUID().toString();
   private final Map<String,VerticalCursorRepository.Lease> leases=new HashMap<>();
   private final VerticalCursorRepository cursors;
@@ -57,6 +60,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       @Value("${ouf.ingestion.mapping-bundle.max-ticks-per-poll:16}") int maxTicks,
       @Value("${ouf.ingestion.mapping-bundle.max-work-ms:5000}") long maxWorkMs){
     this(installation,gateway,cursors,vertical,Clock.systemUTC(),maxTicks,maxWorkMs);
+    beside=true;
   }
   // Single-step entry point for callers that inspect each durable transition.
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
@@ -78,6 +82,16 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     journal=installation.journal;
     runtime=new LotRuntime(journal,this,clock,true,vertical,block);
     bulk=new LotBulkRuntime(journal,this,clock,installation.bulk);
+    admissions=admissions(1,Runnable::run);
+  }
+  private CsvAdmissions admissions(int places,Executor executor){
+    return new CsvAdmissions(new CsvAdmissions.Owner(){
+      @Override public List<JsonNode> page(String after,int size){return installation.waitingCsv(after,size);}
+      @Override public Object inbox(){return journal.inboxStamp();}
+      @Override public Set<JsonNode> published(Collection<JsonNode> scopes){return installation.authority.withdrawals.decided(scopes);}
+      @Override public CsvAdmission.Turn turn(JsonNode scope){return CsvAdmission.turn(journal,scope,clock.instant().getEpochSecond());}
+      @Override public boolean admit(JsonNode scope){return csv(scope);}
+    },clock,places,executor);
   }
   void activate(JsonNode lot){runtime.activate(lot);}
   void revoke(JsonNode lot){runtime.revoke(lot);}
@@ -86,31 +100,58 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
 
   @Value("${ouf.ingestion.mapping-bundle.poll-ms:1000}") private long pollMs=1000;
-  private boolean more;
+  /** Admissions side by side. Each one asks the owners and may read whole national lists. */
+  @Value("${ouf.ingestion.mapping-bundle.csv-admissions:4}") private int places=4;
+  /** While admissions run, the pass that begins their lots does not wait for the whole interval. */
+  private static final long ADMITTED_MS=200;
+  private static final Duration STOP=Duration.ofSeconds(10);
+  private boolean more,beside;
+  private ExecutorService admitting;
+  private ScheduledExecutorService listing;
   @Override public void configureTasks(ScheduledTaskRegistrar registrar){
     require(pollMs>0);
+    if(beside)admitBeside();
     // Resubmit through Spring after each bounded pass so other scheduled work can run.
-    registrar.addTriggerTask(this::poll,context->{
+    registrar.addTriggerTask(()->pass(System::nanoTime,!beside),context->{
       var end=context.lastCompletion();
-      return end==null?context.getClock().instant():end.plusMillis(more?0:pollMs);
+      return end==null?context.getClock().instant():end.plusMillis(more?0:beside && admissions.moving()?Math.min(pollMs,ADMITTED_MS):pollMs);
     });
   }
+  // A step of a large lot lasts seconds and an admission waits for its owners: neither waits for the other.
+  void admitBeside(int places,ExecutorService threads){
+    admitting=threads;
+    admissions=admissions(places,threads);
+  }
+  private void admitBeside(){
+    require(places>0 && places<=32);
+    admitBeside(places,Executors.newFixedThreadPool(places,Thread.ofPlatform().daemon().name("csv-admission-",0).factory()));
+    listing=Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("csv-admissions").factory());
+    listing.scheduleWithFixedDelay(()->{
+      // A task that throws is never run again.
+      try{admit();}
+      catch(Error failure){LOG.error("ING_CSV_PUBLICATION_UNAVAILABLE",failure);}
+    },0,pollMs,TimeUnit.MILLISECONDS);
+  }
+  @PreDestroy void stop()throws InterruptedException{
+    if(listing==null)return;
+    listing.shutdownNow();
+    admissions.close();
+    // What is running ends by itself. Interrupted, it would keep its claim until the lease expires.
+    admitting.shutdown();
+    if(!admitting.awaitTermination(STOP.toMillis(),TimeUnit.MILLISECONDS))admitting.shutdownNow();
+  }
+  private void admit(){
+    try{admissions.pass();}
+    catch(RuntimeException refused){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
+  }
+  /** Admissions and lots, one after the other on this thread. */
   void poll(){pollWithTimer(System::nanoTime);}
+  void pollWithTimer(LongSupplier nanos){pass(nanos,true);}
 
-  void pollWithTimer(LongSupplier nanos){
+  private void pass(LongSupplier nanos,boolean admit){
     more=false;
     if(Thread.currentThread().isInterrupted())return;
-    JsonNode failedAdmission=null;
-    try{
-      var selected=installation.nextCsv(csvAfter);
-      if(selected.isEmpty() && !csvAfter.isEmpty())selected=installation.nextCsv("");
-      csvAfter=selected.map(PeriodicPreflight::name).orElse("");
-      if(selected.isPresent()){
-        failedAdmission=selected.get();
-        csv(failedAdmission);
-        failedAdmission=null;
-      }
-    }catch(RuntimeException refused){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
+    if(admit)admit();
     if(Thread.currentThread().isInterrupted())return;
     try{
       var sources=installation.periodicSources();
@@ -167,18 +208,19 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         try{
           var state=journal.read(id);
           // A late worker must not advance its successor's job in this poll.
-          if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
+          boolean csv=state.has("csvGrantHash");
+          if(csv && admissions.busy(state.at("/lot/scope")))continue;
           if(state.path("finished").asBoolean()){
             if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id,state);
             continue;
           }
-          if(state.has("csvGrantHash")){
+          if(csv){
             if(!installation.csvEnabled())continue;
             if(!installation.csvLocalKeyEnabled && CsvLocalKey.present(state.at("/bundle/include")))continue;
             if(!installation.linksChoice && state.path("bundle").has("openLinksV1"))continue;
-            // A committed UPDATE disappears from nextCsv even if its response was lost.
-            if(!state.has("revoked") && !state.path("finished").asBoolean()
-                && !CsvAdmission.completed(journal,state.required("lot")))csv(state.at("/lot/scope"));
+            // A committed UPDATE disappears from the list even if its response was lost.
+            if(!state.has("revoked") && !CsvAdmission.completed(journal,state.required("lot"))
+                && !admissions.resume(state.at("/lot/scope")))continue;
           }
           if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
           if(Thread.currentThread().isInterrupted() || !guaranteed && nanos.getAsLong()-started>=passNanos){
@@ -223,19 +265,17 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
 
   // CHECKED -> REQUESTED -> PROJECTED -> ACTIVE. The request, not the directory scan,
   // owns both UUIDs. A lost POST reply is reconciled with exactly the same H(body).
-  private void csv(JsonNode scope){
+  // False when the publication has not arrived.
+  private boolean csv(JsonNode scope){
     var admission=new CsvAdmission(journal,scope,clock);
     if(!admission.apply(Event.FOUND)){
       repeat(scope);
-      return;
+      return true;
     }
     try(var round=installation.authority.begin(null)){
-      call(()->{
+      return call(()->{
         var csv=installation.csv(scope);
-        return ExchangeScope.run(installation.exchange(csv.proof().body()),()->{
-          admit(scope,admission,round,csv);
-          return null;
-        });
+        return ExchangeScope.run(installation.exchange(csv.proof().body()),()->admit(scope,admission,round,csv));
       });
     }catch(RuntimeException failure){
       admission.failed(failure,()->installation.authority.admissionClosure(scope,clock.instant()));
@@ -255,13 +295,13 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
   }
 
-  private void admit(JsonNode scope,CsvAdmission fence,MappingDecisions.Round round,CsvPublication csv){
+  private boolean admit(JsonNode scope,CsvAdmission fence,MappingDecisions.Round round,CsvPublication csv){
     fence.apply(Event.READ,arr().add(csv.proof().hash()).add(csv.partition()).add(csv.binding()));
     var authority=installation.authority;
     var publication=authority.withdrawals.publication(csv);
     if(publication.isEmpty()){
       fence.apply(Event.ABSENT);
-      return;
+      return false;
     }
     var intent=obj().put("publicationId",publication.get().toString()).put("preflightHash",csv.proof().hash());
     fence.apply(Event.PUBLISHED,intent);
@@ -295,7 +335,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       require(!prior.has("revoked") && prior.has("csvGrantHash"));
       verifyJournal(prior,null);
       completeCsv(csv,request,fence);
-      return;
+      return true;
     }
     csv.predecessor(request,prior);
     require(csv.equals(installation.csv(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
@@ -323,6 +363,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     });
     round.consumed();
     completeCsv(csv,request,fence);
+    return true;
   }
 
   private void advanceCsv(JsonNode request,Stage stage,Runnable check){

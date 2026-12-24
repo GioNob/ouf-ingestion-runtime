@@ -142,7 +142,7 @@ class CsvDispatchTest {
     when(reservations.csvReserved(scope)).thenReturn(true);
     when(reservations.confirmed(scope)).thenReturn(true);
     when(reservations.read(scope,false)).thenReturn(proof);
-    when(reservations.nextCsv(tenant,"")).thenReturn(Optional.of(scope));
+    when(reservations.waitingCsv(eq(tenant),eq(""),anyInt())).thenReturn(List.of(scope));
     doAnswer(call->{
       CsvPublication csv=call.getArgument(0);
       if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
@@ -296,7 +296,7 @@ class CsvDispatchTest {
   @Test void spentActivationBudgetKeepsRetryingWhenDiscoveryNoLongerReturnsTheScope(){
     doThrow(database("57P03")).doNothing().when(reservations).activated(any());
     worker(0).poll();
-    doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+    doReturn(List.of()).when(reservations).waitingCsv(anyString(),anyString(),anyInt());
     installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",128));
     worker(240).poll();
     assertTrue(admission().has("done"));
@@ -330,7 +330,7 @@ class CsvDispatchTest {
   void activeCommandAloneNeverAdmitsALot(String fault){
     boolean committed=fault.equals("lost") || fault.equals("crash");
     doAnswer(call->{
-      if(committed)doReturn(Optional.empty()).when(reservations).nextCsv(anyString(),anyString());
+      if(committed)doReturn(List.of()).when(reservations).waitingCsv(anyString(),anyString(),anyInt());
       if(fault.equals("crash"))throw new PeriodicPeers.Crash();
       throw database(committed?"57P03":fault);
     }).doNothing().when(reservations).activated(any());
@@ -1193,6 +1193,22 @@ class CsvDispatchTest {
     worker(0).poll();
     assertEquals(1,lifecycle.effects.size());
     assertEquals("INVALID",lifecycle.state().at("/jobs/prepare/reason").asText());
+  }
+  /** As in the service: the lot of this file goes on while its admission ends on another thread. */
+  @Test void admissionsBesideTheLotsDeliverEveryEffectOnce()throws Exception{
+    lifecycle=new Lifecycle();
+    try(var pool=Executors.newFixedThreadPool(4)){
+      var worker=new MappingWorker(installation,execution,null,false,Clock.fixed(now,ZoneOffset.UTC),16,30000,LotBlock.SINGLE);
+      worker.admitBeside(4,pool);
+      for(int i=0;i<400 && (owners.grant==null || !lifecycle.state().has("finished"));i++){
+        worker.poll();
+        Thread.sleep(5);
+      }
+    }
+    assertTrue(admission().has("done"));
+    assertEquals(1,admission().path("attempts").asInt());
+    assertTrue(lifecycle.state().has("finished"),()->lifecycle.state().path("jobs").toString());
+    assertTrue(lifecycle.attempts.values().stream().allMatch(n->n==1),()->lifecycle.attempts.toString());
   }
   @Test void udpInstallationNoLongerValidStopsAWarmProcess(){
     lifecycle=new Lifecycle();

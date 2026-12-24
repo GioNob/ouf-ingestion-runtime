@@ -304,14 +304,15 @@ class PeriodicReservationRepository {
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).param("until",validUntil).update()==1);
   }
 
-  Optional<JsonNode> nextCsv(String tenant,String after){
+  /** The CSV reservations not yet activated, by name. */
+  List<JsonNode> waitingCsv(String tenant,String after,int size){
     return db.sql("""
         select (preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
         where tenant_id=:tenant and preflight_name>:after and csv_binding is not null
           and csv_owner_hash=preflight_hash and csv_activated_at is null and conflict_hash is null and verification_block_code is null
-          and expires_at>clock_timestamp() order by preflight_name limit 1
-        """).param("tenant",tenant).param("after",after)
-        .query((rs,n)->parse(rs.getString(1).getBytes(StandardCharsets.UTF_8))).optional();
+          and expires_at>clock_timestamp() order by preflight_name limit :size
+        """).param("tenant",tenant).param("after",after).param("size",size)
+        .query((rs,n)->parse(rs.getString(1).getBytes(StandardCharsets.UTF_8))).list();
   }
 
   CsvPublication csv(JsonNode scope,String partition){

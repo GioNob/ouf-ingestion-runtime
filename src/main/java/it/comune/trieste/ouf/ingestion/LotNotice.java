@@ -67,6 +67,11 @@ final class LotNotice {
         ?Optional.of(new String(canonical(s.get("notice")),java.nio.charset.StandardCharsets.US_ASCII)):Optional.empty());
   }
 
+  /** When the notice of a closed lot is due again. Long.MAX_VALUE: never. */
+  static long repeats(LotJournal journal,JsonNode scope){
+    return journal.control(key(scope),s->s.get("repeat") instanceof ObjectNode repeat?repeat.path("due").asLong():Long.MAX_VALUE);
+  }
+
   /** Charge the repetition before sending it, so that a restart keeps the cadence. */
   static boolean repeat(LotJournal journal,JsonNode scope,long now){
     return journal.control(key(scope),s->{

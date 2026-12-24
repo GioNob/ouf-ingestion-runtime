@@ -43,9 +43,17 @@ class LotBulkLoad {
     long started=System.nanoTime(),before=started;
     String phase="";
     int polls=0;
+    long longest=0;
+    String during="";
     while(!LotBulkRuntimeTest.finished(csv) && polls++<200){
+      long from=System.nanoTime();
       worker.poll();
+      long pass=(System.nanoTime()-from)/1_000_000;
       String now=udp.calls.isEmpty()?"activation":udp.calls.getLast();
+      if(pass>longest){
+        longest=pass;
+        during=now;
+      }
       if(!now.equals(phase)){
         phases.append(' ').append(now).append('@').append((System.nanoTime()-started)/1_000_000);
         phase=now;
@@ -57,6 +65,7 @@ class LotBulkLoad {
     long live=ManagementFactory.getMemoryPoolMXBeans().stream().filter(p->p.getType()==MemoryType.HEAP && p.getCollectionUsage()!=null)
         .mapToLong(p->p.getCollectionUsage().getUsed()).sum();
     System.out.println("XX rows="+rows+" unique="+unique+" elements="+udp.count+" ms="+millis+" receiverMs="+udp.nanos/1_000_000+" polls="+polls
+        +" longestPassMs="+longest+"("+during+")"
         +" requests="+udp.calls.size()+" maxHeapMB="+(Runtime.getRuntime().maxMemory()>>20)+" baseMB="+(base>>20)
         +" peakMB="+(peak.get()>>20)+" afterGcMB="+(live>>20)+" outcomeBytes="+udp.outcomeBytes+phases);
     assertTrue(csv.lifecycle.state().has("finished"),()->csv.lifecycle.state().path("jobs").toString());

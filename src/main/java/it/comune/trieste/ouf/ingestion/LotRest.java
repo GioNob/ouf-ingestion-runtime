@@ -42,13 +42,7 @@ final class LotRest {
   // The nearest time at which an operation can move. A ready one waits for something outside the journal.
   private static long wake(JsonNode state,long now){
     long wake=CLOSED;
-    for(var job:state.path("jobs"))switch(LotRetry.state((ObjectNode)job,now)){
-      case READY -> {return now;}
-      case RUNNING -> wake=Math.min(wake,job.path("due").asLong());
-      case WAITING -> wake=Math.min(wake,Math.max(job.path("due").asLong(),
-          Math.max(job.path("probeAfter").asLong(),job.path("notBefore").asLong())));
-      case CLOSED,DONE -> {}
-    }
+    for(var job:state.path("jobs"))wake=Math.min(wake,LotRetry.wake((ObjectNode)job,now));
     return wake;
   }
 }

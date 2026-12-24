@@ -119,6 +119,20 @@ final class MappingWithdrawals {
     return reply;
   }
   void check(JsonNode scope,long expected){check(scope,expected,null);}
+  /** Those with a decision for this reader, with one reading of the inbox. publication() then judges each of them. */
+  Set<JsonNode> decided(Collection<JsonNode> scopes){
+    return store.inbox(root->{
+      var known=new HashSet<JsonNode>();
+      for(String owner:List.of("ONBOARDING","AUTHORIZATION"))for(var event:root.path(owner))
+        if(event.has("producer") && reader.equals(readerOf(event)))known.add(bundle(event));
+      var found=new HashSet<JsonNode>();
+      for(var scope:scopes)if(known.contains(bundle(scope)))found.add(scope);
+      return found;
+    });
+  }
+  private static JsonNode bundle(JsonNode e){
+    return arr().add(e.required("tenant")).add(e.required("sourceId")).add(e.required("bundleRef"));
+  }
   // The first PUBLISH triggers preparation. Reader consent is required at projection.
   Optional<UUID> publication(CsvPublication csv){
     var scope=csv.proof().scope();

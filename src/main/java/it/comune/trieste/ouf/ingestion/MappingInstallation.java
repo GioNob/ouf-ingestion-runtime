@@ -106,8 +106,8 @@ class MappingInstallation implements MappingWorker.Installation {
     return periodicProfile.contains(str(scope,"tenant"),str(scope,"sourceId"));
   }
 
-  Optional<JsonNode> nextCsv(String after){
-    return csvEnabled()?reservations.nextCsv(periodicIdentity.tenant,after):Optional.empty();
+  List<JsonNode> waitingCsv(String after,int size){
+    return csvEnabled()?reservations.waitingCsv(periodicIdentity.tenant,after,size):List.of();
   }
 
   boolean csvScope(JsonNode scope){return reservations!=null && reservations.csvReserved(scope);}

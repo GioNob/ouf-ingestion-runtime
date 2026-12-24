@@ -8,6 +8,8 @@ import java.nio.ByteBuffer;
 import java.nio.channels.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
@@ -116,8 +118,11 @@ final class LotJournal {
   // The deduplication index and the veto are one atomic replacement. A crash before the rename leaves
   // a write that nobody was told about. Complete, it is the next state: finish it, the sender repeats
   // and finds its command. Torn, it never took effect: drop it, the sender repeats and it is applied once.
+  private static JsonNode inbox(){return arr().add("INGESTION_RUNTIME").add("row-model");}
+  /** It changes with every event received. Null before the first one. */
+  LotLog.Stamp inboxStamp(){return stamp(inbox());}
   <T> T inbox(Function<ObjectNode,T> action){
-    String id=h(arr().add("INGESTION_RUNTIME").add("row-model")).substring(7);
+    String id=h(inbox()).substring(7);
     return change(id,true,s->{
       recover(id,s);
       if(!s.has("indexed")){
@@ -171,8 +176,31 @@ final class LotJournal {
       }
     }catch(IOException failure){throw unavailable();}
   }
+  /** Threads of this process take turns. The wait is bounded, so that two in opposite order both go on. */
+  private static final class Turn extends ReentrantLock {int users;}
+  private static final long TURN_SECONDS=10;
+  private final ConcurrentHashMap<String,Turn> turns=new ConcurrentHashMap<>();
   private <T> Change<T> change(String id,boolean control,Function<ObjectNode,T> action){
     require(id.matches("[0-9a-f]{64}"));
+    var turn=turns.compute(id,(k,known)->{
+      if(known==null)known=new Turn();
+      known.users++;
+      return known;
+    });
+    boolean mine=false;
+    try{
+      mine=turn.tryLock(TURN_SECONDS,TimeUnit.SECONDS);
+      if(!mine)throw new LotRuntime.Transient(null);
+      return changeAlone(id,control,action);
+    }catch(InterruptedException stopped){
+      Thread.currentThread().interrupt();
+      throw new LotRuntime.Transient(null);
+    }finally{
+      if(mine)turn.unlock();
+      turns.compute(id,(k,known)->--known.users==0?null:known);
+    }
+  }
+  private <T> Change<T> changeAlone(String id,boolean control,Function<ObjectNode,T> action){
     var target=directory.resolve(id+(control?".control":".lot"));
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
         var lock=channel.tryLock()){

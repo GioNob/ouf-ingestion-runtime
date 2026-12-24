@@ -267,7 +267,7 @@ class CsvWorkersPostgresTest {
     }
     new Replica(1).worker.poll();
     assertTrue(lostActivation.get());
-    assertNotEquals(Optional.of(scope),reservations.nextCsv(tenant,""));
+    assertFalse(reservations.waitingCsv(tenant,"",1000).contains(scope));
     var key=arr().add("csv-admission").add(scope);
     var journal=first.installation.journal;
     var paused=journal.control(key,ObjectNode::deepCopy);

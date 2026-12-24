@@ -32,6 +32,17 @@ final class LotRetry {
     return job.path("notBefore").asLong()>now?State.WAITING:State.READY;
   }
 
+  /** The time at which this operation can move by itself. Long.MAX_VALUE: never. */
+  static long wake(ObjectNode job,long now){
+    return switch(state(job,now)){
+      case READY -> now;
+      case RUNNING -> job.path("due").asLong();
+      case WAITING -> Math.max(job.path("due").asLong(),
+          Math.max(job.path("probeAfter").asLong(),job.path("notBefore").asLong()));
+      case CLOSED,DONE -> Long.MAX_VALUE;
+    };
+  }
+
   // Before incrementing attempts (or renewing a session), preserve the old ladder.
   // Old command controls retained the token even while paused. Without a streak
   // we cannot distinguish those failures from other claims, so migrate conservatively.
