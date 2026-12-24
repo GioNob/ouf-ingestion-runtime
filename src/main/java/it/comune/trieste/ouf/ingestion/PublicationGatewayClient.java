@@ -264,9 +264,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   else if(lane!=null)lane.acquireForRead();
   var reads=periodicReads.get();
   if(reads!=null)reads.renew.run();
+  // Onboarding answers after both peers have checked the mapping again. After a restart they first read whole national lists.
+  int patience=MappingAuthority.EVIDENCE.equals(scope)?15:4;
   try{String token=credentials==null?WorkloadTokenFile.read(tokenFile):credentials.read(gateway,scope);
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
-   var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(4)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
+   var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(patience)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
    boolean writing=GRANT.equals(scope)||RECEIPT.equals(scope);
    boolean periodic=writing || HEAD_SCOPE.equals(scope) || reads!=null
        || scope!=null && scope.endsWith(".ingestion-decision.read");
@@ -280,7 +282,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
-   try{response=pending.get(5,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
+   try{response=pending.get(patience+1,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw credentials==null?new PublicationResponseTooLarge()
            :new RuntimePorts.GatewayFailure(RESPONSE_TOO_LARGE,AdapterSpi.ErrorClass.CONFIGURATION);

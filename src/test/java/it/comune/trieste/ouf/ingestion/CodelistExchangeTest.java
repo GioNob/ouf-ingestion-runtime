@@ -23,6 +23,25 @@ class CodelistExchangeTest {
     c.withObject("/evidence/thsApproval").put("openLinksV1",false);
     assertThrows(IllegalArgumentException.class,()->validate("check",c));
   }
+  /** Both peers check the mapping again before Onboarding answers. Nobody waits in front of the worker that asks. */
+  @Test void theMappingEvidenceHasTimeForANationalList(){
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,"tenant","client"));
+    doReturn("synthetic").when(credentials).read(any(),any());
+    doNothing().when(credentials).verify(any());
+    var allowed=new java.util.HashMap<String,Long>();
+    var client=new PublicationGatewayClient(JSON,"https://gateway","unused","tenant",(request,handler)->{
+      allowed.put(request.uri().getPath(),request.timeout().orElseThrow().toSeconds());
+      java.net.http.HttpResponse<byte[]> reply=mock(java.net.http.HttpResponse.class);
+      when(reply.statusCode()).thenReturn(200);
+      when(reply.body()).thenReturn("{}".getBytes());
+      when(reply.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of(),(k,v)->true));
+      return java.util.concurrent.CompletableFuture.completedFuture(reply);
+    });
+    client.mappingDocument("/evidence",credentials,MappingAuthority.EVIDENCE);
+    client.mappingDocument("/other",credentials,LotRuntime.READ);
+    assertEquals(Map.of("/evidence",15L,"/other",4L),allowed);
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints={401,408,425,429,507,400,403,404,409,418,422,451,499})
   void slotPublicationVerdict(int status){
