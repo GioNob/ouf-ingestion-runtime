@@ -10,6 +10,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -49,6 +50,18 @@ class MappingInstallation implements MappingWorker.Installation {
   @Value("${ouf.ingestion.mapping-bundle.links-choice:false}")
   boolean linksChoice;
   @Autowired(required=false) CodelistIndexCache codelists;
+  private CsvFiles files=new CsvFiles(CSV_BUFFER,System::nanoTime);
+  private static final long CSV_BUFFER=67108864;
+
+  @Autowired
+  void configureCsvBuffer(@Value("${ouf.ingestion.mapping-bundle.csv-buffer-bytes:"+CSV_BUFFER+"}") long bytes){
+    files.close();
+    files=new CsvFiles(bytes,System::nanoTime);
+  }
+  /** Only a new commit can move this lot again. */
+  void release(String partition){files.close(partition);}
+  void releaseIdle(){files.expire();}
+  @PreDestroy void releaseAll(){files.close();}
 
   @Autowired
   void configureCsv(@Value("${ouf.ingestion.mapping-bundle.csv-partition-key:part-0}") String partition,
@@ -669,7 +682,7 @@ class MappingInstallation implements MappingWorker.Installation {
     else if(grant.has("base"))require(grant.required("base").equals(csvHead(csv(lot.required("scope")))));
     MappingAuthority.capability(grant,str(grant,"sourceCapability"));
     if(periodicScope(lot.required("scope")))periodicGrant(lot,grant,false);
-    return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,executionCredentials(grant,dispatch));
+    return MappingInput.page(lot,plan,plan.execution,grant,cursor,gateway,executionCredentials(grant,dispatch),files);
   }
   @Override public LotHandoff.Native metadata(JsonNode lot,int ordinal,ObjectNode row,JsonNode contribution,LotRuntime.Dispatch dispatch){
     return raw(lot).start(ordinal,row,contribution,dispatch).get();

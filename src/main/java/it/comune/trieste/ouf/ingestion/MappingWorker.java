@@ -140,6 +140,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
     // Run discovery, periodic work and commands once per pass. Rotate after
     // every claim, including the last one before a time or tick boundary.
     long started=nanos.getAsLong();
+    installation.releaseIdle();
     try{
       var ids=journal.partitions();
       var ready=new ArrayDeque<Integer>();
@@ -208,6 +209,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   private void release(String id){
     journal.forget(id);
     proofs.forget(id);
+    installation.release(id);
   }
   private static boolean pendingCheckpoint(JsonNode state){
     var job=state.at("/jobs/checkpoint");

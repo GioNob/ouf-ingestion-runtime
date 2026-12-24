@@ -97,6 +97,7 @@ class LotOnceTest {
       // Once to acquire or to build, once to prove what has just been saved.
       assertTrue(calls.of("stageRow")<=2*rows,"rows converted: "+calls.of("stageRow"));
       assertTrue(calls.of("reconstruct")<=2*rows,"handoffs rebuilt: "+calls.of("reconstruct"));
+      assertEquals(1,csv.downloads);
     }
   }
 
@@ -150,5 +151,113 @@ class LotOnceTest {
     run(csv,()->worker(csv,csv.replica(),1));
     assertEquals(130,csv.lifecycle.state().path("prefix").asInt());
     assertEquals(2*130+2,csv.lifecycle.effects.size());
+  }
+
+  /** The pages of the worker, one after the other, without the writes between them. */
+  private static List<LotRuntime.Page> pages(CsvDispatchTest csv,MappingPlan plan,CsvFiles files){
+    var grant=csv.owners.grant;
+    var pages=new ArrayList<LotRuntime.Page>();
+    String cursor=null;
+    do{
+      pages.add(MappingInput.page(grant.required("lot"),plan,plan.execution,grant,cursor,csv.execution,null,files));
+      cursor=pages.getLast().next();
+    }while(cursor!=null);
+    return pages;
+  }
+  private static MappingPlan admitted(CsvDispatchTest csv){
+    worker(csv,csv.installation,1).pollWithTimer(()->0L);
+    return csv.installation.verify(csv.owners.grant.required("lot"));
+  }
+
+  @ParameterizedTest @ValueSource(ints={2,4,8})
+  void fileIsDownloadedAndValidatedOnce(int pages)throws Exception{
+    int rows=pages*PAGE;
+    var csv=file(dir,rows);
+    var plan=admitted(csv);
+    try(var calls=new Calls(ManagedIdentity.class);var files=new CsvFiles(50_000_000,()->0L)){
+      // A reader that is never kept is the previous behaviour.
+      var expected=pages(csv,plan,CsvFiles.none());
+      int downloads=csv.downloads,read=calls.of("sourceObjectId");
+      assertEquals(pages,downloads);
+      assertEquals((pages+1)*rows,read);
+      var actual=pages(csv,plan,files);
+      System.out.println("pages="+pages+" rows="+rows+" downloads="+downloads+"->"+(csv.downloads-downloads)
+          +" read="+read+"->"+(calls.of("sourceObjectId")-read));
+      assertEquals(1,csv.downloads-downloads);
+      // Once to validate the whole file, once to deliver it.
+      assertEquals(2*rows,calls.of("sourceObjectId")-read);
+      assertEquals(0,files.size());
+      assertEquals(pages,actual.size());
+      for(int i=0;i<pages;i++){
+        assertEquals(expected.get(i).next(),actual.get(i).next());
+        assertEquals(expected.get(i).closed(),actual.get(i).closed());
+        assertEquals(without(expected.get(i).position(),"acquiredAt"),without(actual.get(i).position(),"acquiredAt"));
+        assertEquals(PAGE,actual.get(i).records().size());
+        for(int n=0;n<PAGE;n++)
+          assertArrayEquals(expected.get(i).records().get(n).original(),actual.get(i).records().get(n).original());
+      }
+    }
+  }
+
+  @Test void openFileResumesOnlyWhereItStoppedAndBehindTheSameFence()throws Exception{
+    var csv=file(dir,3*PAGE);
+    var plan=admitted(csv);
+    var grant=csv.owners.grant;
+    var lot=grant.required("lot");
+    try(var files=new CsvFiles(50_000_000,()->0L)){
+      var first=MappingInput.page(lot,plan,plan.execution,grant,null,csv.execution,null,files);
+      var second=MappingInput.page(lot,plan,plan.execution,grant,first.next(),csv.execution,null,files);
+      assertEquals(1,csv.downloads);
+      // The second page was read but its commit was lost: the journal still asks for it.
+      var again=MappingInput.page(lot,plan,plan.execution,grant,first.next(),csv.execution,null,files);
+      assertEquals(2,csv.downloads);
+      assertArrayEquals(second.records().getFirst().original(),again.records().getFirst().original());
+      // A withdrawal between two pages: nothing is read and the file is closed.
+      var refused=new LotCredentials(dir,"sha256:"+"0".repeat(64)).fenced(submit->{throw invalid();});
+      assertThrows(IllegalArgumentException.class,
+          ()->MappingInput.page(lot,plan,plan.execution,grant,again.next(),csv.execution,refused,files));
+      assertEquals(0,files.size());
+      assertEquals(2,csv.downloads);
+    }
+  }
+
+  private static final class Reader implements AdapterSpi.RecordCursor {
+    boolean closed;
+    @Override public Optional<AdapterSpi.SourceRecord> next(){return Optional.empty();}
+    @Override public AdapterSpi.Checkpoint checkpoint(){return new AdapterSpi.Checkpoint(Map.of());}
+    @Override public void close(){closed=true;}
+  }
+  @Test void openFilesStayWithinTheirBudgetAndAreAlwaysClosed(){
+    var clock=new java.util.concurrent.atomic.AtomicLong();
+    var files=new CsvFiles(100,clock::get);
+    var bundle=new ExecutionBundle("b","1","hash","src","INTERNAL_MANAGED_CSV","object://a",Map.of("expectedSize",60));
+    var lots=new ArrayList<ObjectNode>();
+    for(String key:List.of("a","b","c")){
+      var lot=obj().put("partitionKey",key);
+      lot.putObject("scope").put("tenant","t").put("sourceId","s").put("typeCode","T");
+      lots.add(lot);
+    }
+    var readers=List.of(new Reader(),new Reader(),new Reader(),new Reader());
+    assertFalse(new CsvFiles(59,clock::get).keep(lots.get(0),bundle,readers.get(0),5));
+    assertFalse(readers.get(0).closed);
+    assertTrue(files.keep(lots.get(0),bundle,readers.get(0),5));
+    assertTrue(files.keep(lots.get(1),bundle,readers.get(1),5));
+    assertTrue(readers.get(0).closed);
+    assertEquals(1,files.size());
+    assertTrue(files.take(lots.get(1),bundle,6).isEmpty());
+    assertTrue(readers.get(1).closed);
+    assertTrue(files.keep(lots.get(2),bundle,readers.get(2),7));
+    assertSame(readers.get(2),files.take(lots.get(2),bundle,7).orElseThrow());
+    assertTrue(files.keep(lots.get(2),bundle,readers.get(2),8));
+    clock.set(CsvFiles.IDLE.toNanos()-1);
+    files.expire();
+    assertFalse(readers.get(2).closed);
+    clock.incrementAndGet();
+    files.expire();
+    assertTrue(readers.get(2).closed);
+    assertTrue(files.keep(lots.get(0),bundle,readers.get(3),1));
+    files.close();
+    assertTrue(readers.get(3).closed);
+    assertEquals(0,files.size());
   }
 }
