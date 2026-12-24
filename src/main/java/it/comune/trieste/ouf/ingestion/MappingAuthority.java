@@ -537,6 +537,8 @@ final class MappingAuthority {
   JsonNode checkedAsset(String hash){
     return journal.control(assetKey(hash),state->state.required("asset"));
   }
+  /** What was derived from the local CHECK copy holds only while nobody writes that copy again. */
+  LotLog.Stamp assetStamp(JsonNode grant){return journal.stamp(assetKey(str(grant,"candidateHash")));}
   // Reassemble the exact CHECK locally. Resuming a delivery must not fetch a new plan.
   JsonNode checkedLocalCsv(JsonNode grant,JsonNode bundle){
     String hash=str(grant,"candidateHash");

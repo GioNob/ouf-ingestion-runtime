@@ -31,9 +31,10 @@ class MappingInstallation implements MappingWorker.Installation {
       this.evidence=evidence;this.publication=publication;this.mapping=mapping;this.frozen=frozen;
     }
   }
-  // The approved version is immutable: its candidate is digested and compiled once for each approval and option.
+  // The approved version is immutable: its candidate is digested and compiled once for each approval and option,
+  // and again if the local CHECK copy of a CSV is written again.
   // A plan holds the resolvers of its codelists: it leaves when memory is needed, and is compiled again.
-  private record Compiled(String approval,MappingPlan.Archive archive,SoftReference<MappingPlan> plan){}
+  private record Compiled(String approval,LotLog.Stamp asset,MappingPlan.Archive archive,SoftReference<MappingPlan> plan){}
   private String approval(JsonNode grant){
     return h(arr().add(h(grant)).add(csvLocalKeyEnabled).add(linksChoice));
   }
@@ -510,7 +511,9 @@ class MappingInstallation implements MappingWorker.Installation {
     var doc=inputs.evidence;
     String approval=approval(grant);
     var compiled=inputs.compiled;
-    var plan=compiled!=null && compiled.approval.equals(approval)?compiled.plan.get():null;
+    boolean csv="CSV".equals(inputs.mapping.at("/source/mode").textValue());
+    var asset=csv?authority.assetStamp(grant):null;
+    var plan=compiled!=null && compiled.approval.equals(approval) && Objects.equals(asset,compiled.asset)?compiled.plan.get():null;
     var archive=plan!=null?compiled.archive:MappingAuthority.archive(doc,grant);
     var active=publications.mappingPublication(runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected));
     var publication=inputs.publication;
@@ -524,8 +527,7 @@ class MappingInstallation implements MappingWorker.Installation {
       candidate.set("publication",publication.required("bundle"));
       candidate.set("mapping",mapping);
       candidate.set("evidence",without(doc,"attestations"));
-      if("CSV".equals(mapping.at("/source/mode").textValue()))
-        candidate.set("asset",authority.checkedAsset(str(grant,"candidateHash")));
+      if(csv)candidate.set("asset",authority.checkedAsset(str(grant,"candidateHash")));
       require(h(candidate).equals(str(grant,"candidateHash")));
     }
     require("datalake.write".equals(str(grant,"lakeCapability")));
@@ -557,7 +559,7 @@ class MappingInstallation implements MappingWorker.Installation {
     }
     if(grant.has("base") && grant.has("fileProof"))requireCsvGrant(csv(scope),grant);
     authority.verify(doc,grant,published.publicationId());
-    if(plan==null)inputs.compiled=new Compiled(approval,archive,new SoftReference<>(verified));
+    if(plan==null)inputs.compiled=new Compiled(approval,asset,archive,new SoftReference<>(verified));
     return verified;
   }
   static JsonNode fileProof(MappingPlan plan,JsonNode grant){

@@ -546,7 +546,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
           if(local){
             var bundle=state.required("bundle");
-            proofs.prove(LotJournal.partition(lot),head,state,csv.binding(),grant,()->new CsvLocalKey.Replay(bundle,csv.binding(),
+            proofs.prove(LotJournal.partition(lot),head,installation.authority.assetStamp(grant),state,csv.binding(),grant,()->new CsvLocalKey.Replay(bundle,csv.binding(),
                 grant,installation.authority.checkedLocalCsv(grant,bundle),installation.codelists));
           }
         }

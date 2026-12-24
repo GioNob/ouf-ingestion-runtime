@@ -84,6 +84,12 @@ final class LotJournal {
   <T> T control(JsonNode scope,Function<ObjectNode,T> action){
     return change(h(scope).substring(7),true,action).value();
   }
+  /** Without reading it: the control file is still the one that was read at that stamp. Null when it is missing. */
+  LotLog.Stamp stamp(JsonNode scope){
+    try{return LotLog.stamp(directory.resolve(h(scope).substring(7)+".control"));}
+    catch(NoSuchFileException missing){return null;}
+    catch(IOException e){throw unavailable();}
+  }
   // The deduplication index and the veto are one atomic replacement. A crash before the rename leaves
   // a write that nobody was told about. Complete, it is the next state: finish it, the sender repeats
   // and finds its command. Torn, it never took effect: drop it, the sender repeats and it is applied once.

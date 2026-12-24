@@ -142,6 +142,22 @@ class LotOnceTest {
     assertEquals(effects,csv.lifecycle.effects.size());
   }
 
+  /** The local copy of the CHECK is not in the journal. The running process refuses it as soon as it changes. */
+  @Test void checkCopyAlteredBetweenTwoJobsIsStillRefused()throws Exception{
+    var csv=file(dir,250);
+    var worker=prepared(csv,100);
+    int effects=csv.lifecycle.effects.size();
+    csv.installation.journal.control(arr().add("csv-asset").add(csv.owners.grant.required("candidateHash")),state->{
+      var hashes=state.withArray("/asset/rowHashes");
+      hashes.add(hashes.remove(0));
+      return null;
+    });
+    worker.pollWithTimer(()->0L);
+    worker.pollWithTimer(()->0L);
+    assertTrue(csv.lifecycle.state().path("reconciliationRequired").asBoolean());
+    assertEquals(effects,csv.lifecycle.effects.size());
+  }
+
   @Test void journalWrittenByAnotherProcessIsProvedFromTheBeginning()throws Exception{
     var csv=file(dir,250);
     var worker=prepared(csv,100);
