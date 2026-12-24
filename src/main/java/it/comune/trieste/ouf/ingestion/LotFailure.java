@@ -61,6 +61,7 @@ record LotFailure(Reason reason,Duration after) {
     return switch(failure){
       case null -> new LotFailure(Reason.PENDING,null);
       case CodelistExchange.Refusal refused -> new LotFailure(Reason.INVALID,null);
+      case LotBulkContract.Refused refused -> new LotFailure(refused.reason(),refused.after);
       case FrozenContractValidator.ContractViolation invalid -> new LotFailure(Reason.INVALID,null);
       case java.time.DateTimeException invalid -> new LotFailure(Reason.INVALID,null);
       case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);

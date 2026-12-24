@@ -48,6 +48,29 @@ final class LotJournal {
     try{return Files.size(target)<=512?Files.readString(target):null;}
     catch(IOException missing){return null;}
   }
+  /** The approved file of the current lot. Onboarding serves it only until it has the outcome. */
+  void keep(String id,byte[] file){
+    require(id.matches("[0-9a-f]{64}"));
+    try{publish(directory.resolve(id+".source"),file);}
+    catch(IOException e){throw unavailable();}
+  }
+  /** Null when there is no copy with exactly this content: another lot, or a damaged file. */
+  byte[] kept(String id,String hash){
+    require(id.matches("[0-9a-f]{64}"));
+    try{
+      byte[] file=Files.readAllBytes(directory.resolve(id+".source"));
+      return digest(file).equals(hash)?file:null;
+    }catch(NoSuchFileException missing){return null;}
+    catch(IOException e){throw unavailable();}
+  }
+  void drop(String id){
+    require(id.matches("[0-9a-f]{64}"));
+    var file=directory.resolve(id+".source");
+    try{
+      Files.deleteIfExists(file);
+      Files.deleteIfExists(pending(file));
+    }catch(IOException e){throw unavailable();}
+  }
   /** A closed lot stays on disk only. */
   void forget(String id){
     require(id.matches("[0-9a-f]{64}"));

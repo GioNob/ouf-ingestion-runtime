@@ -19,10 +19,10 @@ final class MappingInput {
                               ExecutionGatewayClient gateway,LotCredentials credentials){
     return page(lot,plan,bundle,grant,cursor,gateway,credentials,CsvFiles.none());
   }
-  static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
-                              ExecutionGatewayClient gateway,LotCredentials credentials,CsvFiles files){
+  /** What every element of a page has in common. */
+  static ObjectNode position(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,String acquiredAt){
     var config=bundle.configuration();
-    var position=obj().put("acquiredAt",Instant.now().toString());
+    var position=obj().put("acquiredAt",acquiredAt);
     position.set("unitProfileRef",plan.source.required("unitProfileRef"));
     var refs=position.putObject("contractRefs").put("bundleRef",str(lot.required("scope"),"bundleRef"));
     for(String k:List.of("sourceSchemaRef","authorityPolicyRef","adapterProfileRef","semanticPublicationSetRef"))
@@ -30,6 +30,23 @@ final class MappingInput {
     for(String k:List.of("mappingRefs","relationshipResolutionStrategyRefs"))
       if(config.containsKey(k))refs.set(k,JSON.valueToTree(config.get(k)));
     position.set("labels",plan.localKey?plan.access.labels():JSON.valueToTree(config.get("dataAccessLabels")));
+    return position;
+  }
+  /** The approved fields of a row of a file. An empty cell has no value. */
+  static byte[] selected(Collection<String> fields,Map<String,Object> payload){
+    var selected=obj();
+    for(String field:fields){
+      require(payload.containsKey(field));
+      var value=payload.get(field);
+      if("".equals(value))selected.putNull(field);
+      else selected.set(field,JSON.valueToTree(value));
+    }
+    return canonical(selected);
+  }
+  static LotRuntime.Page page(JsonNode lot,MappingPlan plan,ExecutionBundle bundle,JsonNode grant,String cursor,
+                              ExecutionGatewayClient gateway,LotCredentials credentials,CsvFiles files){
+    var config=bundle.configuration();
+    var position=position(lot,plan,bundle,Instant.now().toString());
     var changes=listChanges(grant);
     var fields=List.copyOf(plan.fields.keySet());
     var records=new ArrayList<LotRuntime.Input>();
@@ -55,14 +72,7 @@ final class MappingInput {
         while(records.size()<512 && next<count){
           var record=rows.next().orElseThrow();
           require(record.ordinal()==++next);
-          var selected=obj();
-          for(String field:fields){
-            require(record.payload().containsKey(field));
-            var value=record.payload().get(field);
-            if("".equals(value))selected.putNull(field);
-            else selected.set(field,JSON.valueToTree(value));
-          }
-          records.add(new LotRuntime.Input(canonical(selected),str(plan.source,"schemaHash"),true,changes));
+          records.add(new LotRuntime.Input(selected(fields,record.payload()),str(plan.source,"schemaHash"),true,changes));
         }
         if(next==count)require(rows.next().isEmpty());
         else kept=files.keep(lot,bundle,rows,next);

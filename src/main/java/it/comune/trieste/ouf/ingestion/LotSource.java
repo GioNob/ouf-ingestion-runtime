@@ -80,6 +80,16 @@ final class LotSource {
       return ()->receipt;
     }).get();
   }
+  /** An element of a file kept whole in the lake: the same identities as one element at a time, with the reference of the file. */
+  static LotHandoff.Native inFile(JsonNode lot,JsonNode position,JsonNode row,JsonNode c,String reference){
+    String key=LotHandoff.key(lot,position.required("unitProfileRef"),LotHandoff.occurrence(row,c));
+    return file(key,position,str(row,"rawHash"),reference,null);
+  }
+  private static LotHandoff.Native file(String key,JsonNode position,String hash,String reference,JsonNode receipt){
+    return new LotHandoff.Native("handoff:"+key.substring(7),uuid(key,"handoff").toString(),uuid(key,"lineage"),
+        uuid(key,"ingestion").toString(),key,reference,hash,str(position,"acquiredAt"),"UPSERT",position.required("contractRefs"),
+        obj().put("mode","FULL_SNAPSHOT"),null,position.required("labels"),obj(),null,receipt);
+  }
   /** Starts the RAW write. The supplier waits for its receipt and proves it. */
   static Supplier<LotHandoff.Native> start(JsonNode lot,ObjectNode row,JsonNode c,Writes lake){
     var pos=row.required("position");
@@ -130,7 +140,8 @@ final class LotSource {
       var receipt=write.get();
       require(expected.equals(digest(raw)));
       String rawRef=verifiedRaw(receipt,type,expected);
-      return new LotHandoff.Native(api?handoff:"handoff:"+key.substring(7),handoff,uuid(key,"lineage"),
+      if(!api)return file(key,pos,expected,rawRef,receipt);
+      return new LotHandoff.Native(handoff,handoff,uuid(key,"lineage"),
           uuid(key,"ingestion").toString(),sourceObject,rawRef,expected,str(pos,"acquiredAt"),op,pos.required("contractRefs"),
           change,observed,pos.required("labels"),identity,ref,receipt);
     };

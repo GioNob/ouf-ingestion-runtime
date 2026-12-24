@@ -519,7 +519,8 @@ final class MappingAuthority {
     var hashes=asset.required("rowHashes");
     var groups=asset.required("rowGroups");
     var count=source.at("/observed/rowCount");
-    require("CSV".equals(str(source,"mode")) && hashes.isArray() && hashes.size()<=10000
+    // The number admitted here is a setting, applied by the CHECK. This is the end of what a lot can carry.
+    require("CSV".equals(str(source,"mode")) && hashes.isArray() && hashes.size()<=LotBulkSettings.MAX_ROWS
         && count.isIntegralNumber() && hashes.size()==count.longValue()
         && groups.isArray() && groups.size()==hashes.size()
         && asset.required("unitProfileRef").equals(source.required("unitProfileRef"))

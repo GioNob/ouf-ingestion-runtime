@@ -104,15 +104,17 @@ final class LotRuntime {
     require(enabled);
     CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
     owner.authorize(lot,READ);
-    activateAuthorized(lot,null,null,()->{});
+    activateAuthorized(lot,null,null,false,()->{});
   }
   void activatePeriodic(JsonNode grant,Runnable consume){
-    activateAuthorized(grant.required("lot"),grant,null,consume);
+    activateAuthorized(grant.required("lot"),grant,null,false,consume);
   }
-  void activateCsv(CsvPublication csv,JsonNode grant,Runnable consume){
-    activateAuthorized(grant.required("lot"),grant,csv,consume);
+  void activateCsv(CsvPublication csv,JsonNode grant,Runnable consume){activateCsv(csv,grant,false,consume);}
+  /** A bulk lot has no rows and no handoffs in its journal. LotBulkRuntime carries it on. */
+  void activateCsv(CsvPublication csv,JsonNode grant,boolean bulk,Runnable consume){
+    activateAuthorized(grant.required("lot"),grant,csv,bulk,consume);
   }
-  private void activateAuthorized(JsonNode lot,JsonNode grant,CsvPublication csv,Runnable consume){
+  private void activateAuthorized(JsonNode lot,JsonNode grant,CsvPublication csv,boolean bulk,Runnable consume){
     boolean periodic=grant!=null && csv==null;
     require(enabled && (!periodic || vertical));
     String id=LotJournal.partition(lot);
@@ -145,6 +147,10 @@ final class LotRuntime {
       if(grant!=null && grant.has("extensions")){
         verify.put("codelistV1",true);
         if(CodelistV2Exchange.selected(grant))s.put("codelistV2",true);
+      }
+      if(bulk){
+        s.put("transport",LotBulkRuntime.TRANSPORT);
+        return null;
       }
       s.putArray("rows");
       s.putArray("handoffs");
@@ -472,7 +478,7 @@ final class LotRuntime {
         && (cause instanceof RuntimePorts.GatewayFailure gateway && gateway.safeCode().startsWith("ING_EXECUTION_")
             || cause instanceof CodelistExchange.Refusal refusal && refusal.getMessage().startsWith("ING_EXECUTION_"));
   }
-  private static void hold(ObjectNode state,String reason,long at){
+  static void hold(ObjectNode state,String reason,long at){
     if(state.has("hold"))return;
     state.putObject("hold").put("state","HELD").put("reason",reason).put("since",at)
         .put("alert","Richiesta nuova conferma in THS");
