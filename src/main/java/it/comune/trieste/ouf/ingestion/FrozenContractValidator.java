@@ -12,6 +12,13 @@ import org.springframework.stereotype.Component;
 /** Small fail-closed validator for the JSON-Schema keywords used by the frozen rc3 contracts. */
 @Component
 public final class FrozenContractValidator {
+  // The patterns come only from the packaged schemas, never from data. A national list applies them to 35,000 entries.
+  private static final Map<String,java.util.regex.Pattern> PATTERNS=new java.util.concurrent.ConcurrentHashMap<>();
+  private static final Map<String,com.fasterxml.jackson.core.JsonPointer> POINTERS=new java.util.concurrent.ConcurrentHashMap<>();
+  private static java.util.regex.Pattern pattern(String text){
+    return PATTERNS.computeIfAbsent(text,java.util.regex.Pattern::compile);
+  }
+
   private final ObjectMapper json;
   public FrozenContractValidator(ObjectMapper json){this.json=json;}
 
@@ -30,7 +37,7 @@ public final class FrozenContractValidator {
   private record SchemaDocument(JsonNode root,Path base,String resourceBase){}
 
   void exchange(JsonNode schema,String name,JsonNode value){
-    validateNode(schema.required("$defs").required(name),value,"$",new SchemaDocument(schema,null,"/contracts/ouf.codelist-exchange.v1/"));
+    verify(schema.required("$defs").required(name),value,new SchemaDocument(schema,null,"/contracts/ouf.codelist-exchange.v1/"));
   }
   private static boolean codelist(SchemaDocument document){
     return "/contracts/ouf.codelist.v1/".equals(document.resourceBase())
@@ -40,7 +47,7 @@ public final class FrozenContractValidator {
     try(InputStream in=getClass().getResourceAsStream(resource)){
       if(in==null)throw new IOException();
       JsonNode schema=json.readTree(in);
-      validateNode(schema.required("$defs").required(name),value,"$",
+      verify(schema.required("$defs").required(name),value,
           new SchemaDocument(schema,null,resource.substring(0,resource.lastIndexOf('/')+1)));
     }catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
@@ -48,7 +55,7 @@ public final class FrozenContractValidator {
   public void validate(Path schemaPath,Object value){
     try{
       JsonNode schema=json.readTree(schemaPath.toFile());
-      validateNode(schema,json.valueToTree(value),"$",new SchemaDocument(schema,schemaPath.getParent(),null));
+      verify(schema,json.valueToTree(value),new SchemaDocument(schema,schemaPath.getParent(),null));
     }
     catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
   }
@@ -56,8 +63,13 @@ public final class FrozenContractValidator {
     try(InputStream in=getClass().getResourceAsStream(classpathResource)){
       if(in==null)throw new IOException("missing");
       JsonNode schema=json.readTree(in);
-      validateNode(schema,json.valueToTree(value),"$",new SchemaDocument(schema,null,classpathResource.substring(0,classpathResource.lastIndexOf('/')+1)));
+      verify(schema,json.valueToTree(value),new SchemaDocument(schema,null,classpathResource.substring(0,classpathResource.lastIndexOf('/')+1)));
     }catch(IOException e){throw new ContractViolation("ING_CONTRACT_SCHEMA_UNAVAILABLE",List.of("$"));}
+  }
+
+  private void verify(JsonNode schema,JsonNode value,SchemaDocument document){
+    try{validateNode(schema,value,"$",document);}
+    catch(ContractViolation e){throw e.traced();}
   }
 
   private void validateNode(JsonNode schema,JsonNode value,String path,SchemaDocument document){
@@ -68,7 +80,7 @@ public final class FrozenContractValidator {
     if(schema.has("$ref")){
       String reference=schema.get("$ref").asText();
       if(reference.startsWith("#/")){
-        JsonNode target=document.root().at(reference.substring(1));
+        JsonNode target=document.root().at(POINTERS.computeIfAbsent(reference,p->com.fasterxml.jackson.core.JsonPointer.compile(p.substring(1))));
         if(target.isMissingNode())throw new ContractViolation("ING_CONTRACT_REF_UNAVAILABLE",List.of(path));
         validateNode(target,value,path,document);
         return;
@@ -90,7 +102,7 @@ public final class FrozenContractValidator {
       int length=text.codePointCount(0,text.length());
       if(schema.has("minLength")&&length<schema.get("minLength").intValue())fail(path);
       if(schema.has("maxLength")&&length>schema.get("maxLength").intValue())fail(path);
-      if(schema.has("pattern")&&!java.util.regex.Pattern.compile(schema.get("pattern").asText()).matcher(text).find())fail(path);
+      if(schema.has("pattern")&&!pattern(schema.get("pattern").asText()).matcher(text).find())fail(path);
       switch(schema.path("format").asText()){
         case "date-time" -> {try{OffsetDateTime.parse(text);}catch(java.time.format.DateTimeParseException e){fail(path);}}
         case "date" -> {if(!RowProvenance.validDate(text))fail(path);}
@@ -136,7 +148,7 @@ public final class FrozenContractValidator {
         var patterns=schema.path("patternProperties").fields();
         while(patterns.hasNext()){
           var pattern=patterns.next();
-          if(java.util.regex.Pattern.compile(pattern.getKey()).matcher(e.getKey()).find()){
+          if(pattern(pattern.getKey()).matcher(e.getKey()).find()){
             known=true;
             validateNode(pattern.getValue(),e.getValue(),path+".*",document);
           }
@@ -163,9 +175,12 @@ public final class FrozenContractValidator {
   private static String normalizeResource(String resource){Deque<String> parts=new ArrayDeque<>();for(String part:resource.split("/")){if(part.isEmpty()||".".equals(part))continue;if("..".equals(part)){if(!parts.isEmpty())parts.removeLast();}else parts.addLast(part);}return "/"+String.join("/",parts);}
   private boolean matchesType(JsonNode type,JsonNode v){if(type.isArray()){for(JsonNode t:type)if(matches(t.asText(),v))return true;return false;}return matches(type.asText(),v);}
   private boolean matches(String t,JsonNode v){return switch(t){case "object"->v.isObject();case "array"->v.isArray();case "string"->v.isTextual();case "number"->v.isNumber();case "integer"->v.isIntegralNumber();case "boolean"->v.isBoolean();case "null"->v.isNull();default->false;};}
-  private static void fail(String path){throw new ContractViolation("ING_CONTRACT_INVALID",List.of(path));}
+  // Most violations only answer no to one alternative of a schema. The trace, the costly part, belongs to those that leave.
+  private static void fail(String path){throw new ContractViolation(List.of(path));}
   public static final class ContractViolation extends RuntimeException {
-    private final String safeCode;private final List<String> paths;
+    private final String safeCode;private final List<String> paths;private boolean silent;
+    private ContractViolation(List<String> paths){super("ING_CONTRACT_INVALID",null,false,false);safeCode="ING_CONTRACT_INVALID";this.paths=List.copyOf(paths);silent=true;}
+    private ContractViolation traced(){return silent?new ContractViolation(safeCode,paths):this;}
     public ContractViolation(String safeCode,List<String> paths){super(safeCode);this.safeCode=safeCode;this.paths=List.copyOf(paths);}
     public String safeCode(){return safeCode;}public List<String> paths(){return paths;}
   }
