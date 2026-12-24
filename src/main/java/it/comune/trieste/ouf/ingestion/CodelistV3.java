@@ -23,7 +23,7 @@ final class CodelistV3 {
   static synchronized void verify(JsonNode rule){
     if(tables!=null)return; // The schema pins both constants on every publication.
     var engine=parse(resource("manifest.json")).required("engine");
-    require(engine.size()==4 && h(engine).equals(str(rule,"engineHash")));
+    require(engine.size()==4 && h(engine).equals(SCHEMA.at("/$defs/rule/properties/engineHash/enum/0").textValue()));
     for(String name:List.of("G14.java","Neighbors.java","Projection.java","RowIndex.java"))
       require(digest(resource("engine/"+name)).equals(str(engine,name)));
     lists=resource("g14.txt");

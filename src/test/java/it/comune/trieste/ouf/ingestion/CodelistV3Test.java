@@ -33,8 +33,8 @@ class CodelistV3Test {
         }
       }
     }
-    assertEquals(53,cases);
-    assertEquals(48,rejections);
+    assertEquals(64,cases);
+    assertEquals(52,rejections);
   }
 
   @Test void negotiation()throws Exception{
