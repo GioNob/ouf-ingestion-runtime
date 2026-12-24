@@ -473,6 +473,21 @@ final class LotRuntime {
     LOG.atWarn().addKeyValue("event","CSV_HELD").addKeyValue("reason",reason)
         .log("Lotto CSV sospeso. Richiesta nuova conferma in THS");
   }
+  /**
+   * The outcome is written and checked here, from data already accepted. Only 409 says that a different one is
+   * recorded. Any other refusal is a disagreement between services: nobody can correct it in the file, and the
+   * same outcome is delivered once the services agree again.
+   */
+  private static JsonNode deliver(Supplier<JsonNode> send){
+    try{return send.get();}
+    catch(CodelistExchange.Refusal|RuntimePorts.GatewayFailure refused){
+      int status=refused instanceof CodelistExchange.Refusal r?r.status:((RuntimePorts.GatewayFailure)refused).httpStatus();
+      if(!Set.of(400,404,405,413,415,422).contains(status))throw refused;
+      LOG.atError().addKeyValue("event","LOT_OUTCOME_REFUSED").addKeyValue("status",status)
+          .log("Esito del lotto rifiutato da un servizio ouf. Il lotto resta in attesa e la consegna riprende da sola");
+      throw new RuntimePorts.GatewayFailure("ING_OUTCOME_REFUSED",AdapterSpi.ErrorClass.CONFIGURATION);
+    }
+  }
   private static boolean waited(Claim c){
     return c.snapshot.path("jobs").path(c.name).has("reason");
   }
@@ -584,7 +599,7 @@ final class LotRuntime {
         boolean udp=name.equals("udp");
         owner.authorize(lot,udp?UDP_WRITE:ONBOARDING_WRITE);
         var out=s.required("outcome");
-        var ack=owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c));
+        var ack=deliver(()->owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c)));
         acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("receiptRef").isTextual()
             && !ack.path("receiptRef").asText().isBlank()
             && str(out,"outcomeHash").equals(ack.path("outcomeHash").textValue()));

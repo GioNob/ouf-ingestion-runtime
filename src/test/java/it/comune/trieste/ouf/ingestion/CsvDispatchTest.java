@@ -949,6 +949,7 @@ class CsvDispatchTest {
     final Map<String,Integer> attempts=new HashMap<>();
     final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();
     JsonNode outcome,promoted;
+    int refusal;
     boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
     int reads,handoffs,promotions,covered=1,block=size.effects();
     String veto,expectedReceipt;
@@ -1039,6 +1040,14 @@ class CsvDispatchTest {
         assertTrue(Set.of(LotRuntime.UDP,LotRuntime.ONBOARDING).contains(route));
         assertEquals(0,handoffs);
         assertEquals(h(without(doc,"outcomeHash")),key);
+        if(refusal>0){
+          var refused=(HttpResponse<byte[]>)mock(HttpResponse.class);
+          when(refused.sslSession()).thenReturn(Optional.of(session));
+          when(refused.statusCode()).thenReturn(refusal);
+          when(refused.headers()).thenReturn(GatewayPacing.NO_HEADERS);
+          when(refused.body()).thenReturn(new byte[0]);
+          return CompletableFuture.completedFuture(refused);
+        }
         // The two deliveries are independent: either may be the first.
         if(outcome==null)outcome=doc;
         assertEquals(outcome,doc);
@@ -1379,6 +1388,23 @@ class CsvDispatchTest {
     assertTrue(lifecycle.state().path("finished").asBoolean());
     assertEquals(2,lifecycle.state().path("prefix").asInt());
     assertEquals(6,lifecycle.effects.size());
+  }
+
+  /** 400 is a disagreement between services: once it is repaired the lot goes on by itself. 409 records another outcome. */
+  @ParameterizedTest @ValueSource(ints={400,413,422,409})
+  void aRefusedOutcomeWaitsUnlessAnotherOneIsRecorded(int status){
+    lifecycle=new Lifecycle();
+    worker(0).poll();
+    for(int i=0;i<16 && !lifecycle.state().has("outcome");i++)worker(0).poll();
+    lifecycle.refusal=status;
+    worker(0).poll();
+    lifecycle.refusal=0;
+    var refused=lifecycle.state();
+    assertEquals(status==409,refused.has("hold"));
+    assertEquals(status==409,refused.at("/jobs/udp").has("stop"));
+    for(int step=1;step<20;step++)worker(step*20L).poll();
+    assertEquals(status!=409,lifecycle.state().path("finished").asBoolean());
+    if(status!=409)assertEquals(2,lifecycle.state().path("prefix").asInt());
   }
 
   @Test void onboardingReceiptAloneCannotReleaseHandoffsWhileUdpIsRetrying(){
