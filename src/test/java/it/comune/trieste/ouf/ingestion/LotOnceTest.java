@@ -87,17 +87,20 @@ class LotOnceTest {
   void journalIsProvedOnceWhileThisProcessWritesIt(int blocks)throws Exception{
     int rows=blocks*LotBlock.STANDARD.effects();
     var csv=file(dir,rows);
-    try(var calls=new Calls(LotRuntime.class,LotHandoff.class)){
+    try(var calls=new Calls(LotRuntime.class,LotHandoff.class,CsvLocalKey.class)){
       var worker=worker(csv,csv.installation,16);
       worker.pollWithTimer(()->0L);
       for(int i=0;i<rows && !csv.lifecycle.state().has("finished");i++)worker.pollWithTimer(()->0L);
       assertTrue(csv.lifecycle.state().has("finished"));
       assertEquals(rows,csv.lifecycle.state().path("prefix").asInt());
-      System.out.println("blocks="+blocks+" pages= rows="+rows+" staged="+calls.of("stageRow")+" handoffs="+calls.of("reconstruct"));
+      System.out.println("blocks="+blocks+" pages= rows="+rows+" staged="+calls.of("stageRow")+" handoffs="+calls.of("reconstruct")
+          +" plans="+calls.of("validatePlan"));
       // Once to acquire or to build, once to prove what has just been saved.
       assertTrue(calls.of("stageRow")<=2*rows,"rows converted: "+calls.of("stageRow"));
       assertTrue(calls.of("reconstruct")<=2*rows,"handoffs rebuilt: "+calls.of("reconstruct"));
       assertEquals(1,csv.downloads);
+      // The approved version is compiled once to work and once, on its own, to prove the journal.
+      assertEquals(2,calls.of("validatePlan"));
     }
   }
 
@@ -259,5 +262,20 @@ class LotOnceTest {
     files.close();
     assertTrue(readers.get(3).closed);
     assertEquals(0,files.size());
+  }
+
+  @Test void compiledPlanIsReusedAndNeverModified()throws Exception{
+    var csv=file(dir,130);
+    var plan=admitted(csv);
+    var lot=csv.owners.grant.required("lot");
+    String before=h(plan.bundle)+h(plan.source)+h(JSON.valueToTree(plan.fields))+h(JSON.valueToTree(plan.maps));
+    assertSame(plan,csv.installation.verify(lot));
+    var worker=worker(csv,csv.installation,16);
+    for(int i=0;i<200 && !csv.lifecycle.state().has("finished");i++)worker.pollWithTimer(()->0L);
+    assertTrue(csv.lifecycle.state().has("finished"));
+    assertEquals(before,h(plan.bundle)+h(plan.source)+h(JSON.valueToTree(plan.fields))+h(JSON.valueToTree(plan.maps)));
+    // Another option of the process is another compilation.
+    csv.installation.linksChoice=true;
+    assertNotSame(plan,csv.installation.verify(lot));
   }
 }

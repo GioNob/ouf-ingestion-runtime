@@ -3,7 +3,9 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.lang.ref.SoftReference;
 import java.util.*;
+import java.util.function.Supplier;
 
 /** Invariants specific to an explicitly chosen technical component in a managed CSV. */
 final class CsvLocalKey {
@@ -154,8 +156,11 @@ final class CsvLocalKey {
   static final class Replay {
     private final JsonNode bundle,binding,asset,hashes,labels;
     private final String candidateHash;
-    private final MappingPlan plan;
     private final Map<String,String> changes;
+    // The plan holds the resolvers of its codelists: between two proofs it leaves when memory is needed.
+    private final Supplier<MappingPlan> compile;
+    private SoftReference<MappingPlan> compiled;
+    private MappingPlan plan;
     // Rows of the last page as recomputed here, waiting for their handoffs.
     private final List<ObjectNode> open=new ArrayList<>();
     private final Set<String> handoffIds=new HashSet<>();
@@ -166,8 +171,11 @@ final class CsvLocalKey {
       this.bundle=bundle;
       this.binding=binding;
       candidateHash=grant.path("candidateHash").textValue();
-      plan=new MappingPlan(bundle,MappingAuthority.candidateArchive(candidate,grant),null,true,cache,
-          binding.path("openLinksV1").booleanValue());
+      var archive=MappingAuthority.candidateArchive(candidate,grant);
+      boolean links=binding.path("openLinksV1").booleanValue();
+      compile=()->new MappingPlan(bundle,archive,null,true,cache,links);
+      var plan=compile.get();
+      compiled=new SoftReference<>(plan);
       MappingInstallation.checkNative(candidate.required("publication"),plan);
       changes=MappingInput.listChanges(grant);
       asset=candidate.required("asset");
@@ -180,6 +188,12 @@ final class CsvLocalKey {
     }
 
     void advance(JsonNode state){
+      plan=compiled.get();
+      if(plan==null)compiled=new SoftReference<>(plan=compile.get());
+      try{replay(state);}
+      finally{plan=null;}
+    }
+    private void replay(JsonNode state){
       var lot=state.required("lot");
       var pages=state.required("pages");
       var rows=state.required("rows");

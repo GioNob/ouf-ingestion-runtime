@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
+import java.lang.ref.SoftReference;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Function;
@@ -21,8 +22,21 @@ import org.springframework.stereotype.Component;
 class MappingInstallation implements MappingWorker.Installation {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
-  // Share the fetch, never the caller's validation or its mutable MappingPlan.
-  private record Documents(JsonNode evidence,JsonNode publication,JsonNode mapping,PublishedActivation frozen){}
+  // Share the fetch and what derives from its content alone, never the caller's validation.
+  private static final class Documents {
+    final JsonNode evidence,publication,mapping;
+    final PublishedActivation frozen;
+    private volatile Compiled compiled;
+    Documents(JsonNode evidence,JsonNode publication,JsonNode mapping,PublishedActivation frozen){
+      this.evidence=evidence;this.publication=publication;this.mapping=mapping;this.frozen=frozen;
+    }
+  }
+  // The approved version is immutable: its candidate is digested and compiled once for each approval and option.
+  // A plan holds the resolvers of its codelists: it leaves when memory is needed, and is compiled again.
+  private record Compiled(String approval,MappingPlan.Archive archive,SoftReference<MappingPlan> plan){}
+  private String approval(JsonNode grant){
+    return h(arr().add(h(grant)).add(csvLocalKeyEnabled).add(linksChoice));
+  }
   private final Map<String,CompletableFuture<Documents>> documents=Collections.synchronizedMap(new LinkedHashMap<>(8,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<String,CompletableFuture<Documents>> entry){return size()>8;}
   });
@@ -466,7 +480,10 @@ class MappingInstallation implements MappingWorker.Installation {
   private MappingPlan resolve(JsonNode lot,JsonNode grant,PeriodicPreflight periodic,LotCredentials selected,Documents inputs){
     var scope=lot.required("scope");
     var doc=inputs.evidence;
-    var archive=MappingAuthority.archive(doc,grant);
+    String approval=approval(grant);
+    var compiled=inputs.compiled;
+    var plan=compiled!=null && compiled.approval.equals(approval)?compiled.plan.get():null;
+    var archive=plan!=null?compiled.archive:MappingAuthority.archive(doc,grant);
     var active=publications.mappingPublication(runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected));
     var publication=inputs.publication;
     var published=inputs.frozen;
@@ -474,13 +491,15 @@ class MappingInstallation implements MappingWorker.Installation {
         && published.publicationId().toString().equals(str(publication,"publicationId"))
         && !UNPUBLISHED.equals(published.publicationId()));
     var mapping=inputs.mapping;
-    var candidate=obj();
-    candidate.set("publication",publication.required("bundle"));
-    candidate.set("mapping",mapping);
-    candidate.set("evidence",without(doc,"attestations"));
-    if("CSV".equals(mapping.at("/source/mode").textValue()))
-      candidate.set("asset",authority.checkedAsset(str(grant,"candidateHash")));
-    require(h(candidate).equals(str(grant,"candidateHash")));
+    if(plan==null){
+      var candidate=obj();
+      candidate.set("publication",publication.required("bundle"));
+      candidate.set("mapping",mapping);
+      candidate.set("evidence",without(doc,"attestations"));
+      if("CSV".equals(mapping.at("/source/mode").textValue()))
+        candidate.set("asset",authority.checkedAsset(str(grant,"candidateHash")));
+      require(h(candidate).equals(str(grant,"candidateHash")));
+    }
     require("datalake.write".equals(str(grant,"lakeCapability")));
     authority.withdrawals.binding(scope,doc);
     if(periodic!=null){
@@ -488,7 +507,7 @@ class MappingInstallation implements MappingWorker.Installation {
           && fetchScope.equals(str(grant,"sourceCapability")) && "ENABLED".equals(str(publication,"sourceStatus")));
       require(!Instant.parse(str(grant,"expiresAt")).isAfter(authority.verifyPeriodicAttestations(doc,periodic)));
     }
-    var verified=check(published,mapping,archive,periodic);
+    var verified=check(published,mapping,archive,periodic,plan);
     if(periodic!=null)grant.required("listChanges").fieldNames().forEachRemaining(k->require(verified.fields.containsKey(k)));
     MappingAuthority.capability(grant,str(grant,"sourceCapability"));
     MappingAuthority.capability(grant,str(grant,"lakeCapability"));
@@ -510,6 +529,7 @@ class MappingInstallation implements MappingWorker.Installation {
     }
     if(grant.has("base") && grant.has("fileProof"))requireCsvGrant(csv(scope),grant);
     authority.verify(doc,grant,published.publicationId());
+    if(plan==null)inputs.compiled=new Compiled(approval,archive,new SoftReference<>(verified));
     return verified;
   }
   static JsonNode fileProof(MappingPlan plan,JsonNode grant){
@@ -551,8 +571,14 @@ class MappingInstallation implements MappingWorker.Installation {
 
   private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
       PeriodicPreflight periodic){
-    var bundle=PublishedExecutionMapper.map(activation.execution());
-    var plan=new MappingPlan(mapping,archive,bundle,csvLocalKeyEnabled,codelists,linksChoice);
+    return check(activation,mapping,archive,periodic,null);
+  }
+  // A plan already compiled from the same content skips only what depends on that content.
+  private MappingPlan check(PublishedActivation activation,JsonNode mapping,MappingPlan.Archive archive,
+      PeriodicPreflight periodic,MappingPlan compiled){
+    var plan=compiled!=null?compiled:new MappingPlan(mapping,archive,PublishedExecutionMapper.map(activation.execution()),
+        csvLocalKeyEnabled,codelists,linksChoice);
+    var bundle=plan.execution;
     var scope=archive.scope();
     var nativeBundle=activation.execution();
     boolean dynamic=periodic==null && csvScope(scope);
@@ -565,8 +591,7 @@ class MappingInstallation implements MappingWorker.Installation {
                 && periodic.checksum().equals(nativeBundle.checksum()))
         && CanonicalRecordPipeline.bundleRef(nativeBundle).equals(str(scope,"bundleRef"))
         && nativeBundle.bundleVersion().equals(str(scope,"bundleVersion")));
-    var published=JSON.<JsonNode>valueToTree(nativeBundle.configuration().get("publishedBundle"));
-    checkNative(published,plan);
+    if(compiled==null)checkNative(JSON.valueToTree(nativeBundle.configuration().get("publishedBundle")),plan);
     if(plan.csv){
       require(bundle.configuration().get("identityFields") instanceof List<?> keys && plan.fields.keySet().containsAll(keys)
           && "INTERNAL_MANAGED_CSV".equals(bundle.acquisitionMode())
