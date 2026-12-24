@@ -89,6 +89,11 @@ class CodelistV2ScaleTest {
       var value=stored.get(args[2]);
       return value==null?List.of():List.of((T)value);
     }
+    @Override @SuppressWarnings("unchecked")
+    public <T> T queryForObject(String sql,Class<T> type,Object... args){
+      assertTrue(sql.contains("count(distinct digest) from ouf_ingestion.codelist_artifact"));
+      return (T)Integer.valueOf((int)java.util.Arrays.stream(((String)args[2]).split(",")).filter(stored::containsKey).count());
+    }
   }
 
   @Test void tenThousandDeliveriesReverifyNoObservationsOnCacheHit()throws Exception{
@@ -134,18 +139,15 @@ class CodelistV2ScaleTest {
     var manifest=fixture.get("manifest");
     var pages=fixture.get("pages");
     assertEquals(140,pages.size());
-    var cache=new CodelistV2Cache();
     long baseline=heap(),start=System.nanoTime();
     long limit=64L*1024*1024;
-    String hash=str(manifest,"indexHash");
-    var index=cache.get("tenant","source",hash,limit,()->new CodelistV2Index(manifest,(i,d)->pages.get(i),limit));
+    var weight=new long[1];
+    var index=VocabularyMemory.held(new CodelistV2Index(manifest,(i,d)->pages.get(i),bytes->weight[0]=bytes));
     long built=System.nanoTime(),retained=heap()-baseline;
     var first=new CodelistV2(fixture.get("published"),fixture.get("receipt"),fixture.get("evidence"),index,false);
     fixture.withObject("/published/rule").put("ruleVersion",2);
     seal(fixture);
-    var reused=cache.get("tenant","source",hash,limit,()->fail("duplicate index"));
-    assertSame(index,reused);
-    var second=new CodelistV2(fixture.get("published"),fixture.get("receipt"),fixture.get("evidence"),reused,false);
+    var second=new CodelistV2(fixture.get("published"),fixture.get("receipt"),fixture.get("evidence"),index,false);
     var input=arr();
     var cell=input.addObject().put("field",fixture.at("/published/rule/field").textValue());
     long begin=System.nanoTime();
@@ -160,10 +162,10 @@ class CodelistV2ScaleTest {
     }
     long elapsed=System.nanoTime()-begin;
     assertEquals(200000,matched);
-    assertTrue(cache.bytes()<=limit);
-    System.out.printf("V2 entries=35700 pages=140 rows=100000 rules=2 matched=%d cacheBytes=%d heapDeltaBytes=%d buildMs=%d resolveMs=%d%n",
-        matched,cache.bytes(),retained,(built-start)/1000000,elapsed/1000000);
+    assertTrue(weight[0]<=limit);
+    System.out.printf("V2 entries=35700 pages=140 rows=100000 rules=2 matched=%d weightBytes=%d heapDeltaBytes=%d buildMs=%d resolveMs=%d%n",
+        matched,weight[0],retained,(built-start)/1000000,elapsed/1000000);
     java.lang.ref.Reference.reachabilityFence(fixture);
-    java.lang.ref.Reference.reachabilityFence(cache);
+    java.lang.ref.Reference.reachabilityFence(index);
   }
 }

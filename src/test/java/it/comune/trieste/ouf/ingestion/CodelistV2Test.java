@@ -20,8 +20,8 @@ class CodelistV2Test {
     CodelistV2Index.checkManifest(manifest);
     var pages=vector.required("pages");
     CodelistV2.check(pages.size()==manifest.get("pages").size(),"CODELIST_INCOMPLETE");
-    var index=new CodelistV2Index(manifest,(i,d)->pages.get(i),Long.MAX_VALUE);
-    return new CodelistV2(published,vector.get("receipt"),vector.get("evidence"),index,true);
+    return new CodelistV2(published,vector.get("receipt"),vector.get("evidence"),
+        VocabularyMemory.held(VocabularyMemory.index(vector)),true);
   }
 
   @Test void allCasesAndIndependentRejections()throws Exception{

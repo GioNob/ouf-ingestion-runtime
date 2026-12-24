@@ -48,7 +48,7 @@ public class VerticalPollWorker {
         result=Slice.MORE;
       }
       catch(LotRuntime.Transient unavailable){
-        cursors.transientFailure(l,"ING_CODELIST_DEPENDENCY",unavailable.after);
+        cursors.transientFailure(l,CodelistMemory.tooLarge(unavailable)?CodelistMemory.TOO_LARGE:"ING_CODELIST_DEPENDENCY",unavailable.after);
         result=Slice.MORE;
       }
       if("WATERMARK".equals(profile.mode()))cursors.finishWatermarkSlice(l);

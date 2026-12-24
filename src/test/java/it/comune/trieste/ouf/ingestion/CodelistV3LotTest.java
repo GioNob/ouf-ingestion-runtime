@@ -163,9 +163,8 @@ class CodelistV3LotTest {
   }
 
   static CodelistV2 reader(JsonNode f){
-    var pages=f.required("pages");
     return new CodelistV2(f.get("published"),f.get("receipt"),f.get("evidence"),
-        new CodelistV2Index(f.get("manifest"),(i,d)->pages.get(i),Long.MAX_VALUE),true);
+        VocabularyMemory.held(VocabularyMemory.index(f)),true);
   }
 
   /** Evidence whose reference date comes from a column, in the order of the source and not of the dates. */
@@ -198,19 +197,20 @@ class CodelistV3LotTest {
     return f;
   }
 
+  private static int builds(CodelistV2 reader){return reader.engine.search(s->s.index.builds());}
   @Test void evidenceVisitsAdjacentDatesTogether()throws Exception{
     var f=dated(40,60,300);
     long positive=f.at("/receipt/rows/positive").longValue(),negative=f.at("/receipt/rows/negative").longValue();
     assertTrue(positive>50 && negative>50);
     var reader=reader(f);
-    assertTrue(reader.engine.index.builds()<=60,"builds "+reader.engine.index.builds());
+    assertTrue(builds(reader)<=60,"builds "+builds(reader));
   }
 
   /** Rows come in the order of the source: the same few intervals return again and again. */
   @Test void rowsWithScatteredDatesShareTheirInterval()throws Exception{
     var f=dated(40,60,300);
     var reader=reader(f);
-    int before=reader.engine.index.builds(),row=0;
+    int before=builds(reader),row=0;
     var days=List.of("2001-01-02","2001-05-02","2001-01-12","2001-06-02","2001-03-02","2001-07-02");
     for(var o:f.at("/evidence/observations")){
       var input=o.required("input").deepCopy();
@@ -219,6 +219,6 @@ class CodelistV3LotTest {
       reader.resolve(input);
     }
     assertEquals(300,row);
-    assertTrue(reader.engine.index.builds()-before<=6,"builds "+(reader.engine.index.builds()-before));
+    assertTrue(builds(reader)-before<=6,"builds "+(builds(reader)-before));
   }
 }

@@ -3,22 +3,27 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.lang.ref.WeakReference;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
-/** Immutable, owner-staged artifacts. Only pinned bytes enter the cache. */
+/** Immutable, owner-staged artifacts. Only pinned bytes enter the memory. */
 @Component
 final class CodelistIndexCache {
   private record Key(String tenant,String source,String hash){}
-  private final Map<Key,CodelistResolver> compiled=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
-    protected boolean removeEldestEntry(Map.Entry<Key,CodelistResolver> entry){return size()>64;}
-  });
-  private final Map<Key,JsonNode> receipts=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
-    protected boolean removeEldestEntry(Map.Entry<Key,JsonNode> entry){return size()>64;}
-  });
+  // The same vocabulary, and the same search in it, serve every source of the Ente. Each source proves its right first.
+  private record IndexKey(String tenant,String hash){}
+  private record SearchKey(IndexKey index,String request){}
+  // Receipts, proofs and decisions always belong to one source.
+  private record RuleKey(Key index,String binding){}
+  private record CompiledKey(Key key){}
+  private record ReceiptKey(Key key){}
+  private final Set<RuleKey> compiling=ConcurrentHashMap.newKeySet();
   private final Map<Key,Boolean> verifiedEvidence=Collections.synchronizedMap(new LinkedHashMap<>(16,.75f,true){
     protected boolean removeEldestEntry(Map.Entry<Key,Boolean> entry){return size()>64;}
   });
@@ -38,8 +43,15 @@ final class CodelistIndexCache {
   @Value("${ouf.ingestion.codelist-v2-enabled:false}") boolean v2;
   @Value("${ouf.ingestion.codelist-v3-enabled:false}") boolean v3;
   @Value("${ouf.ingestion.codelist-cache-bytes:536870912}") long byteLimit=536870912;
+  // The rest of the heap is for lots, files, proofs being read and requests.
+  @Value("${ouf.ingestion.codelist-heap-fraction:0.4}") double heapFraction=.4;
   @Value("${ouf.ingestion.codelist-v2-identity-rule-hashes:}") Set<String> approvedIdentity=Set.of();
-  private final CodelistV2Cache indexes=new CodelistV2Cache();
+  final CodelistMemory memory=new CodelistMemory(this::limit,CodelistMemory.TURN);
+  /** What the heap can give, never more than what the installation allows. */
+  long limit(){return Math.min(byteLimit,(long)(Runtime.getRuntime().maxMemory()*heapFraction));}
+  @jakarta.annotation.PostConstruct void check(){
+    if(!(heapFraction>0 && heapFraction<1) || byteLimit<1)throw new IllegalStateException("ING_CODELIST_MEMORY_INVALID");
+  }
 
   CodelistV2 compileV2(String tenant,String source,JsonNode publication,JsonNode pin,JsonNode model,JsonNode bundle){
     CodelistV2Exchange.supported(enabled && (CodelistV2.third(publication)?v3:v2));
@@ -49,7 +61,7 @@ final class CodelistIndexCache {
     // The verified receipt hash commits to evidenceHash. Never reuse a grant or a model decision.
     boolean identity=approvedIdentity.contains(str(published,"ruleHash"));
     var binding=h(arr().add(published).add(pin).add(identity));
-    var verified=indexes.verified(tenant,source,key.hash,binding,byteLimit,()->{
+    var resolver=resolver(new RuleKey(key,binding),()->{
       CodelistV2.publication(published);
       CONTRACTS.validateDefinition(CodelistResolver.BASE+"mapping-bundle.v1.codelist-v1.schema.json","valueMap",pin);
       var def=pin.required("definition");
@@ -62,17 +74,10 @@ final class CodelistIndexCache {
       CodelistV2.schema("receipt",receipt,CodelistV2.third(publication));
       require(tenant.equals(str(receipt,"tenant")) && source.equals(str(receipt,"sourceId")));
       var evidence=artifact(key,str(receipt,"evidenceHash"));
-      var index=indexes.get(tenant,source,key.hash,byteLimit,()->{
-        var manifest=(ObjectNode)artifact(key,key.hash);
-        manifest.put("indexHash",key.hash);
-        return new CodelistV2Index(manifest,(i,digest)->artifact(key,digest),byteLimit);
-      });
-      var resolver=new CodelistV2(published,receipt,evidence,index,identity);
-      long weight=(long)canonical(published).length+canonical(pin).length+canonical(receipt).length+canonical(evidence).length;
-      return new CodelistV2Cache.Verified(resolver,receipt,weight);
-    });
+      return new CodelistV2(published,receipt,evidence,vocabulary(key),identity);
+    },published,pin);
     if(model!=null){
-      var receipt=verified.receipt();
+      var receipt=resolver.receipt;
       CodelistV2.same(receipt,model,"analysisId","revision");
       CodelistV2.same(receipt,bundle,"generation");
       CodelistV2.same(rule,model.get("catalog"),"publicationSetId");
@@ -82,7 +87,79 @@ final class CodelistIndexCache {
       var leaf=model.at("/plan/leaves").valueStream().filter(l->rule.get("field").equals(l.get("field"))).findFirst().orElseThrow();
       CodelistV2.same(receipt,leaf.get("codelist"),"evidenceRef");
     }
-    return verified.resolver();
+    return resolver;
+  }
+  private CodelistV2 resolver(RuleKey key,Supplier<CodelistV2> load,JsonNode... documents){
+    CodelistV2 hit=memory.get(key);
+    if(hit!=null)return hit;
+    if(!compiling.add(key))throw new LotRuntime.Transient(null);
+    try{
+      var resolver=load.get();
+      long weight=2*HeapWeight.tree(resolver.receipt);
+      for(var document:documents)weight+=2*HeapWeight.tree(document);
+      memory.keep(key,resolver,weight);
+      return resolver;
+    }catch(LotRuntime.Transient wait){
+      // Damaged artifacts are a refusal while the rule is being verified, as for any other proof.
+      if(wait.getCause() instanceof IllegalArgumentException damaged)throw damaged;
+      throw wait;
+    }finally{compiling.remove(key);}
+  }
+
+  /**
+   * The vocabulary as this source may use it. The compiled content is common to the Ente, the right to it is not:
+   * for every copy that comes into memory, whoever loaded it, this source proves that its own artifacts are available.
+   */
+  private CodelistV2.Vocabulary vocabulary(Key scope){
+    var key=new IndexKey(scope.tenant,scope.hash);
+    return new CodelistV2.Vocabulary(){
+      // The copies already proven. They do not keep them in memory.
+      private volatile WeakReference<Object> index=new WeakReference<>(null),search=index;
+      private CodelistV2Index load(CodelistMemory.Charge charge){
+        var loaded=sound(()->{
+          var manifest=(ObjectNode)artifact(scope,scope.hash);
+          manifest.put("indexHash",scope.hash);
+          return new CodelistV2Index(manifest,(i,digest)->artifact(scope,digest),charge);
+        });
+        // Its own artifacts, read one by one.
+        index=new WeakReference<>(loaded);
+        return loaded;
+      }
+      public <R> R index(Function<CodelistV2Index,R> call){
+        return memory.use(key,this::load,copy->{
+          if(!index.refersTo(copy)){
+            own(scope,copy.digests);
+            index=new WeakReference<>(copy);
+          }
+          return call.apply(copy);
+        });
+      }
+      public <R> R search(String hash,JsonNode request,Function<CodelistV3.Search,R> call){
+        return memory.use(new SearchKey(key,hash),charge->index(vocabulary->{
+          var made=sound(()->new CodelistV3.Search(request,vocabulary,charge));
+          search=new WeakReference<>(made);
+          return made;
+        }),copy->{
+          if(!search.refersTo(copy)){
+            own(scope,copy.digests);
+            search=new WeakReference<>(copy);
+          }
+          return call.apply(copy);
+        });
+      }
+    };
+  }
+  // A cell being read is not wrong because the vocabulary cannot be read again now.
+  private static <T> T sound(Supplier<T> load){
+    try{return load.get();}
+    catch(IllegalArgumentException damaged){throw new LotRuntime.Transient(null,damaged);}
+  }
+  private void own(Key scope,Set<String> digests){
+    int available=db.queryForObject("""
+        select count(distinct digest) from ouf_ingestion.codelist_artifact
+        where tenant=? and source_id=? and available and digest=any(string_to_array(?,','))
+        """,Integer.class,scope.tenant,scope.source,String.join(",",digests));
+    if(available!=digests.size())throw new LotRuntime.Transient(null);
   }
 
   void stage(JsonNode mapping){
@@ -139,11 +216,11 @@ final class CodelistIndexCache {
   }
   private JsonNode receipt(String tenant,String source,JsonNode publication){
     var key=new Key(tenant,source,str(publication.required("verification"),"receiptHash"));
-    var hit=receipts.get(key);
+    JsonNode hit=memory.get(new ReceiptKey(key));
     if(hit!=null)return hit;
     var receipt=artifact(key,key.hash());
     CONTRACTS.validate(CodelistResolver.BASE+"codelist.receipt.v1.schema.json",receipt);
-    receipts.put(key,receipt);
+    memory.keep(new ReceiptKey(key),receipt,HeapWeight.tree(receipt));
     return receipt;
   }
   void verifyRecoveryGeneration(String tenant,String source,JsonNode publication,JsonNode target){
@@ -171,7 +248,7 @@ final class CodelistIndexCache {
   }
   CodelistResolver compile(String tenant,String source,JsonNode published,JsonNode pin){
     var key=new Key(tenant,source,h(arr().add(published).add(pin)));
-    var hit=compiled.get(key);
+    CodelistResolver hit=memory.get(new CompiledKey(key));
     if(hit!=null)return hit;
     var rule=published.required("rule");
     var receipt=receipt(tenant,source,published);
@@ -190,7 +267,8 @@ final class CodelistIndexCache {
     var match=rule.required("match");
     var resolver=new CodelistResolver(published,pin,index,
         match.has("localMapHash")?artifact(key,str(match,"localMapHash")):null);
-    compiled.put(key,resolver);
+    // The resolver keeps the concepts of the index and one entry for each notation.
+    memory.keep(new CompiledKey(key),resolver,2*HeapWeight.tree(index)+HeapWeight.tree(published));
     return resolver;
   }
 }

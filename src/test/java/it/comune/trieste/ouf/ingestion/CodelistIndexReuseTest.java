@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.VocabularyMemory.compile;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -99,6 +100,29 @@ class CodelistIndexReuseTest {
         select count(*) from ouf_ingestion.codelist_artifact
         where tenant=? and source_id=? and available and digest=any(string_to_array(?,','))
         """,Integer.class,tenant,source,String.join(",",digests));
+  }
+  /** The copy in memory is common to the Ente. The right to read it is of each source, and never crosses an Ente. */
+  @Test void theCopyInMemoryDoesNotGiveARightToAnotherSource()throws Exception{
+    var index=index(300,true);
+    String tenant=ente();
+    var first=owned(index,tenant,"first");
+    var second=owned(index,tenant,"second");
+    var stranger=owned(index,ente(),"first");
+    for(var f:List.of(first,second,stranger))stage(f);
+    var cache=VocabularyMemory.cache(db);
+    compile(cache,first);
+    long one=cache.memory.bytes();
+    compile(cache,second);
+    assertTrue(cache.memory.bytes()-one<one/4,"one "+one+" two "+cache.memory.bytes());
+    compile(cache,stranger);
+    assertTrue(cache.memory.bytes()>=2*one);
+    String page=digests(index).get(1);
+    assertEquals(1,db.update("update ouf_ingestion.codelist_reference set available=false where tenant=? and source_id=? and digest=?",
+        tenant,"second",page));
+    var again=VocabularyMemory.cache(db);
+    compile(again,first);
+    assertThrows(LotRuntime.Transient.class,()->compile(again,second));
+    compile(again,first);
   }
   private void resolves(JsonNode f,boolean third){
     var cache=new CodelistIndexCache(db,true);

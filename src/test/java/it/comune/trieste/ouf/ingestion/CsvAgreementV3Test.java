@@ -50,6 +50,11 @@ class CsvAgreementV3Test {
       var value=stored.get(args[2]);
       return value==null?List.of():List.of((T)value);
     }
+    @Override @SuppressWarnings("unchecked")
+    public <T> T queryForObject(String sql,Class<T> type,Object... args){
+      assertTrue(sql.contains("count(distinct digest) from ouf_ingestion.codelist_artifact"));
+      return (T)Integer.valueOf((int)Arrays.stream(((String)args[2]).split(",")).filter(stored::containsKey).count());
+    }
   }
 
   @ParameterizedTest @MethodSource("cases")
