@@ -90,7 +90,8 @@ final class LotSource {
     boolean root="record".equals(str(occurrence,"node")) && occurrence.path("step").asInt()==0;
     boolean api=pos.has("snapshot");
     byte[] raw=api?Base64.getDecoder().decode(str(row,"raw")):canonical(row.required("original"));
-    require(digest(raw).equals(str(row,"rawHash")));
+    String expected=digest(raw);
+    require(expected.equals(str(row,"rawHash")));
     String object=key,wire=uuid(key,"handoff").toString(),reference=null,action="UPSERT";
     var change=obj().put("mode","FULL_SNAPSHOT");
     var identity=obj();
@@ -122,7 +123,6 @@ final class LotSource {
       long page=PeriodicGeneration.page(base,LotFeed.position(row.required("page")));
       reference="api-page:"+UUID.fromString(str(snapshot,"scopeId"))+"/"+page+"/"+LotFeed.position(row.required("offset"));
     }
-    String expected=digest(raw);
     String sourceObject=object,handoff=wire,ref=reference,op=action;
     var observed=observation;
     var write=lake.start(type,object,raw,"raw:"+key.substring(7));
@@ -131,7 +131,7 @@ final class LotSource {
       require(expected.equals(digest(raw)));
       String rawRef=verifiedRaw(receipt,type,expected);
       return new LotHandoff.Native(api?handoff:"handoff:"+key.substring(7),handoff,uuid(key,"lineage"),
-          uuid(key,"ingestion").toString(),sourceObject,rawRef,digest(raw),str(pos,"acquiredAt"),op,pos.required("contractRefs"),
+          uuid(key,"ingestion").toString(),sourceObject,rawRef,expected,str(pos,"acquiredAt"),op,pos.required("contractRefs"),
           change,observed,pos.required("labels"),identity,ref,receipt);
     };
   }

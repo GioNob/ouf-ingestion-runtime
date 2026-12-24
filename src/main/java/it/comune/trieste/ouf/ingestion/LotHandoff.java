@@ -30,8 +30,11 @@ final class LotHandoff {
     CodelistValue.validate(CONTRACTS,"/contracts/rc3/handoff-payload-v1.json",entry.message.required("payload"));
     // The v2 proofs were validated above. Validate the unchanged lot envelope independently.
     if(plan.v2){
-      var envelope=entry.message.deepCopy();
-      envelope.withObject("/payload").remove("codeResolutions");
+      // Only the two objects on the path are new. Nothing below them is modified.
+      var envelope=shallow(entry.message);
+      var payload=shallow(entry.message.required("payload"));
+      payload.remove("codeResolutions");
+      envelope.set("payload",payload);
       CONTRACTS.validateDefinition(CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json","lotHandoff",envelope);
     }else CONTRACTS.validateDefinition(plan.controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
         "/ondata2/ouf.lot-outcome.v1.schema.json","lotHandoff",entry.message);

@@ -856,10 +856,10 @@ final class LotRuntime {
     Long basePage=base;
     var results=block.run(parts.size(),clock::millis,n->{
       var part=parts.get(n);
-      var work=(ObjectNode)s.path("rows").get(part.row).deepCopy();
+      var work=shallow(s.path("rows").get(part.row));
       work.set("position",page.required("position"));
       if(basePage!=null)work.put("basePage",basePage);
-      return writes.start(part.row,work,work.path("contributions").required(part.contribution).deepCopy(),fence(claim,claim.name));
+      return writes.start(part.row,work,work.path("contributions").required(part.contribution),fence(claim,claim.name));
     },failure->true);
     var keys=new HashSet<String>();
     var ids=new HashSet<String>();
@@ -875,7 +875,7 @@ final class LotRuntime {
       try{
         var written=results.get(n).value();
         // A copy: a refused contribution leaves no trace in the row of the previous ones.
-        var row=rows.getOrDefault(part.row,(ObjectNode)s.path("rows").get(part.row)).deepCopy();
+        var row=working(rows.getOrDefault(part.row,(ObjectNode)s.path("rows").get(part.row)));
         var entry=LotHandoff.build(plan,lot,row,row.path("contributions").required(part.contribution),written);
         require(keys.add(entry.idempotencyKey()) && ids.add(written.handoffId()));
         rows.put(part.row,row);
@@ -905,6 +905,16 @@ final class LotRuntime {
       if(state.path("codelistV2").asBoolean())next.put("codelistV2",true);
       LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
     };
+  }
+  /** Copies only what a handoff writes: the lineage of the cells and the list of the items. */
+  private static ObjectNode working(ObjectNode row){
+    var copy=shallow(row);
+    if(row.has("cells")){
+      var cells=copy.putArray("cells");
+      for(var cell:row.path("cells"))cells.add(shallow(cell));
+    }
+    copy.putArray("items").addAll((ArrayNode)row.required("items"));
+    return copy;
   }
   private static void pageComplete(ObjectNode state){
     var pages=state.withArray("pages");

@@ -27,6 +27,12 @@ final class LotJson {
   static void require(boolean valid){ if(!valid)throw invalid(); }
   static ObjectNode obj(){return JSON.createObjectNode();}
   static ArrayNode arr(){return JSON.createArrayNode();}
+  /** A new object with the same children, for content that is not modified below the first level. */
+  static ObjectNode shallow(JsonNode object){
+    var copy=obj();
+    copy.setAll((ObjectNode)object);
+    return copy;
+  }
   static String str(JsonNode n,String key) {
     String value=n.path(key).textValue();
     require(value!=null && !value.isBlank());

@@ -344,4 +344,31 @@ class LotOnceTest {
         .add(obj().put("expiresAt","2030-01-01T00:00:00Z"));
     assertEquals(Instant.parse("2030-01-01T00:00:00Z"),MappingAuthority.until(obj(),evidence));
   }
+
+  // Once against the row and once after the write, because the array has been lent to the lake.
+  @Test void originalOfAnObjectIsDigestedTwiceAndTheRowIsLeftUntouched()throws Exception{
+    var csv=file(dir,1);
+    var plan=admitted(csv);
+    var grant=csv.owners.grant;
+    var lot=grant.required("lot");
+    var page=MappingInput.page(lot,plan,plan.execution,grant,null,csv.execution,null,CsvFiles.none());
+    var row=LotRuntime.stageRow(lot,new LotCells(plan,Map.of()).read(page.records().getFirst().original()),0,0,0);
+    row.set("position",page.position());
+    var raw=canonical(row.required("original"));
+    var before=row.deepCopy();
+    var digests=new java.util.concurrent.atomic.AtomicInteger();
+    Answer<Object> count=call->{
+      if("digest".equals(call.getMethod().getName()) && Arrays.equals(raw,(byte[])call.getArgument(0)))digests.incrementAndGet();
+      return call.callRealMethod();
+    };
+    String hash=digest(raw);
+    try(var json=mockStatic(LotJson.class,withSettings().stubOnly().defaultAnswer(count))){
+      var written=LotSource.metadata(lot,row,row.at("/contributions/0"),(type,object,bytes,key)->
+          obj().put("objectRef","lake://"+new UUID(1,1)).put("contentHash",hash)
+              .put("state","VERIFIED").put("durable",true).put("typeCode",type));
+      assertEquals(hash,written.rawHash());
+    }
+    assertEquals(2,digests.get());
+    assertEquals(before,row);
+  }
 }
