@@ -79,7 +79,14 @@ final class CodelistV2 {
   private final boolean requireInterval;
   private final String dateField,fixed;
   private final ObjectNode template;
-  private final CodelistV2Index index;
+  /** The compiled vocabulary, lent for one call. Whoever is called must not keep it. */
+  interface Vocabulary {
+    <R> R index(Function<CodelistV2Index,R> call);
+    <R> R search(String key,JsonNode request,Function<CodelistV3.Search,R> call);
+  }
+  private final Vocabulary vocabulary;
+  private final boolean third;
+  final JsonNode receipt;
   final CodelistV3 engine;
   private final List<String> inputFields=new ArrayList<>();
 
@@ -91,12 +98,13 @@ final class CodelistV2 {
     require(str(rule,"valueMapRef").endsWith("@"+str(rule,"publicationSetId")));
     return rule;
   }
-  CodelistV2(JsonNode published,JsonNode receipt,JsonNode evidence,CodelistV2Index index,boolean identityAuthorized){
+  CodelistV2(JsonNode published,JsonNode receipt,JsonNode evidence,Vocabulary vocabulary,boolean identityAuthorized){
     var rule=publication(published).deepCopy();
-    this.index=index;
-    index.bind(rule);
-    schema("receipt",receipt,index.third);
-    schema("evidence",evidence,index.third);
+    this.vocabulary=vocabulary;
+    this.receipt=receipt;
+    third=vocabulary.index(index->index.bind(rule));
+    schema("receipt",receipt,third);
+    schema("evidence",evidence,third);
     check(h(receipt).equals(published.at("/verification/receiptHash").textValue()),"CODELIST_RECEIPT_HASH");
     check(h(evidence).equals(str(receipt,"evidenceHash")),"CODELIST_EVIDENCE");
     same(receipt,published.get("verification"),"assessmentRef");
@@ -139,8 +147,9 @@ final class CodelistV2 {
       inputFields.add(dep.textValue());
     }
     require(deps.isEmpty());
-    engine=index.third?new CodelistV3(rule,index.entries,validity,optional):null;
-    template=obj().put("contract",index.third?CodelistV3.VALUE:"ouf.codelist.value.v2").put("ruleHash",str(published,"ruleHash"));
+    engine=third?new CodelistV3(rule,vocabulary,validity,optional,dateField!=null?h(receipt):
+        vocabulary.index(index->index.interval(fixed))):null;
+    template=obj().put("contract",third?CodelistV3.VALUE:"ouf.codelist.value.v2").put("ruleHash",str(published,"ruleHash"));
     for(String k:List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))template.set(k,rule.get(k));
     verifyCounts(receipt,evidence);
   }
@@ -211,7 +220,6 @@ final class CodelistV2 {
     require(rows.matched>0 && (rows.unmatched==0?"VERIFIED":"VERIFIED_PARTIAL").equals(str(receipt,"status")));
   }
 
-  boolean uses(CodelistV2Index candidate){return index==candidate;}
   boolean third(){return engine!=null;}
   List<String> inputs(){return List.copyOf(inputFields);}
   JsonNode resolve(Function<String,JsonNode> get){
@@ -242,7 +250,7 @@ final class CodelistV2 {
       var shape=input.deepCopy();
       for(var pair:shape)if(CellBounds.oversize(pair.path("original").textValue()))((ObjectNode)pair).putNull("original");
       schema("input",shape,true);
-    }else schema("input",input,index.third);
+    }else schema("input",input,third);
     var values=tuple(input);
     require(inputFields.containsAll(values.keySet()));
     if(engine!=null)for(var field:inputFields)values.putIfAbsent(field,null);
@@ -255,7 +263,7 @@ final class CodelistV2 {
   private JsonNode resolve(JsonNode input,Map<String,String> values){
     var result=template.deepCopy();
     result.set("originals",input.deepCopy());
-    var used=result.putArray("routesUsed");
+    result.putArray("routesUsed");
     String date=dateField==null?fixed:values.get(dateField);
     if(engine!=null)return engine.resolve(result,values,date);
     result.putNull("referenceDate");
@@ -263,6 +271,10 @@ final class CodelistV2 {
     if(!date(date))return failed(result,"REFERENCE_DATE_INVALID",dateField);
     result.put("referenceDate",date);
     if(!validity.covers(date))return failed(result,"RULE_OUT_OF_PERIOD",null);
+    return vocabulary.index(index->lexical(index,result,values,date));
+  }
+  private ObjectNode lexical(CodelistV2Index index,ObjectNode result,Map<String,String> values,String date){
+    var used=(com.fasterxml.jackson.databind.node.ArrayNode)result.get("routesUsed");
     Map<String,Concept> common=null;
     var proofs=new LinkedHashMap<String,Map<String,Route>>();
     for(var entry:fields.entrySet()){

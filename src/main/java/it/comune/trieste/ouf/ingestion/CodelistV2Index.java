@@ -7,7 +7,10 @@ import java.security.*;
 import java.util.*;
 import java.util.function.BiFunction;
 
-/** One private, immutable search space for all rules pinned to this index. */
+/**
+ * One immutable search space for all the rules of an Ente pinned to this index, whatever their source.
+ * It keeps what the rules read, not the pages: equal parts of the concepts are one object.
+ */
 final class CodelistV2Index {
   record Period(String from,String until){
     boolean covers(String date){
@@ -27,11 +30,14 @@ final class CodelistV2Index {
   record Hit(Concept concept,String language,String kind){}
   private final Map<Key,List<Hit>> keys=new HashMap<>();
   final Map<String,CodelistV3.Entry> entries=new LinkedHashMap<>();
+  // Where a period begins or ends. Between two of them the search gives the same concepts.
+  private final TreeSet<String> cuts=new TreeSet<>();
+  String interval(String date){return cuts.floor(date);}
   final boolean third;
   private final JsonNode manifest;
-  private long bytes;
   private int empty,invalidIntervals,multiple;
-  long bytes(){return bytes;}
+  /** The artifacts of codelist_artifact this index was read from. */
+  final Set<String> digests=new HashSet<>();
   List<Hit> lookup(Key key){return keys.getOrDefault(key,List.of());}
 
   static final class Integrity extends IllegalArgumentException {
@@ -61,17 +67,41 @@ final class CodelistV2Index {
         "CODELIST_INCOMPLETE");
     same(manifest,page,"indexRef","revisionId","generation");
   }
-  void bind(JsonNode rule){
+  boolean bind(JsonNode rule){
     require(third==rule.has("engineHash"));
     same(manifest,rule,"indexHash","snapshotHash","publicationSetId","generation","indexRef","revisionId","edition");
     same(manifest,rule.required("target"),"schemeIri");
+    return third;
   }
 
-  CodelistV2Index(JsonNode doc,BiFunction<Integer,String,JsonNode> fetch,long limit){
+  /** Equal values become one object. Counts the bytes of what is kept. */
+  static final class Pool {
+    private final Map<Object,Object> known=new HashMap<>();
+    long bytes;
+    @SuppressWarnings("unchecked")
+    <T> T one(T value,long weight){
+      var prior=known.putIfAbsent(value,value);
+      if(prior!=null)return (T)prior;
+      bytes+=weight;
+      return value;
+    }
+    String text(JsonNode value){
+      String s=value.textValue();
+      return s==null?null:one(s,HeapWeight.text(s));
+    }
+    List<String> texts(JsonNode values){return list(values.valueStream().map(this::text).toList());}
+    <T> List<T> list(List<T> values){return one(values,HeapWeight.list(values.size()));}
+  }
+
+  CodelistV2Index(JsonNode doc,BiFunction<Integer,String,JsonNode> fetch,CodelistMemory.Charge charge){
     checkManifest(doc);
     third=CodelistV2.third(doc);
     manifest=doc.deepCopy();
-    bytes=canonical(manifest).length;
+    var pool=new Pool();
+    digests.add(str(manifest,"indexHash"));
+    for(var ref:manifest.get("pages"))digests.add(str(ref,"pageHash"));
+    pool.bytes=HeapWeight.tree(manifest)+48L*digests.size();
+    long expected=0,done=0,total=manifest.get("conceptCount").longValue();
     // Feed the canonical projection incrementally. Never retain the page trees or concatenate a second index.
     var projection=obj();
     for(String k:List.of("schemeIri","edition","revisionId"))projection.set(k,manifest.get(k));
@@ -84,8 +114,6 @@ final class CodelistV2Index {
     for(var ref:manifest.get("pages")){
       var page=fetch.apply(number,str(ref,"pageHash"));
       checkPage(manifest,number++,page);
-      bytes+=canonical(page).length;
-      if(bytes>limit)throw new LotRuntime.Transient(null);
       for(var c:page.get("concepts")){
         String iri=str(c,"iri");
         if(previous!=null){
@@ -94,8 +122,11 @@ final class CodelistV2Index {
         }
         digest.update(canonical(c));
         previous=iri;
-        add(c,iri);
+        add(c,pool);
+        done++;
       }
+      if(pool.bytes>expected)charge.expect(expected=pool.bytes/done*total/20*21);
+      charge.upTo(pool.bytes);
     }
     digest.update((byte)']');
     digest.update((byte)',');
@@ -106,7 +137,6 @@ final class CodelistV2Index {
     check(anomalies.get("emptyIntervals").longValue()==empty && anomalies.get("invalidIntervals").longValue()==invalidIntervals
         && anomalies.get("multiplePositive").longValue()==multiple,"CODELIST_ANOMALIES");
     keys.replaceAll((key,hits)->List.copyOf(hits));
-    if(bytes>limit)throw new LotRuntime.Transient(null);
   }
 
   private Period period(JsonNode intervals){
@@ -128,20 +158,46 @@ final class CodelistV2Index {
     if(positives>1)multiple++;
     return invalid || positives!=1?null:single;
   }
-  private static List<String> strings(JsonNode items){return items.valueStream().map(JsonNode::textValue).toList();}
-  private void add(JsonNode c,String iri){
+  // Entries of the two maps, with their part of the table.
+  private static final long KEY=24+32+12,ENTRY=40+12;
+  private void add(JsonNode c,Pool pool){
+    String iri=pool.text(c.get("iri"));
+    var types=pool.texts(c.get("types"));
+    var branches=pool.texts(c.get("branches"));
+    var levels=pool.texts(c.get("levels"));
+    var period=period(c.get("intervals"));
+    boolean timeless=c.get("intervals").isEmpty();
     if(third){
-      entries.put(iri,new CodelistV3.Entry(iri,c.deepCopy(),period(c.get("intervals"))));
+      entries.put(iri,CodelistV3.entry(c,iri,types,branches,levels,period,timeless,pool));
+      pool.bytes+=ENTRY;
+      if(period!=null)for(String cut:Arrays.asList(period.from,period.until))if(cut!=null && cuts.add(cut))
+        pool.bytes+=40+HeapWeight.text(cut);
       return;
     }
-    var identities=c.get("identities").valueStream().map(i->new Identity(str(i,"predicate"),str(i,"source"),str(i,"iri"))).toList();
-    var value=new Concept(iri,strings(c.get("types")),strings(c.get("branches")),strings(c.get("levels")),
-        period(c.get("intervals")),c.get("intervals").isEmpty(),identities);
+    var identities=pool.list(c.get("identities").valueStream().map(i->pool.one(new Identity(pool.text(i.get("predicate")),
+        pool.text(i.get("source")),pool.text(i.get("iri"))),24)).toList());
+    var span=period==null?null:pool.one(period,24+HeapWeight.text(period.from)+HeapWeight.text(period.until));
+    var value=new Concept(iri,types,branches,levels,span,timeless,identities);
     var hit=new Hit(value,null,null);
-    for(var n:c.get("notations"))put(new Key("NOTATION",n.textValue(),null),hit);
-    for(var i:c.get("identifiers"))put(new Key("IDENTIFIER",i.get("value").textValue(),i.get("identifierType").deepCopy()),hit);
-    for(var l:c.get("labels"))put(new Key("LABEL",normalize(l.get("value").textValue()),null),
-        new Hit(value,l.get("language").textValue(),str(l,"kind")));
+    pool.bytes+=40+24;
+    for(var n:c.get("notations"))put(new Key("NOTATION",pool.text(n),null),hit,pool);
+    for(var i:c.get("identifiers")){
+      var type=i.get("identifierType").<JsonNode>deepCopy();
+      put(new Key("IDENTIFIER",pool.text(i.get("value")),pool.one(type,HeapWeight.tree(type))),hit,pool);
+    }
+    for(var l:c.get("labels")){
+      String text=normalize(l.get("value").textValue());
+      put(new Key("LABEL",pool.one(text,HeapWeight.text(text)),null),
+          new Hit(value,pool.text(l.get("language")),pool.text(l.get("kind"))),pool);
+      pool.bytes+=24;
+    }
   }
-  private void put(Key key,Hit hit){keys.computeIfAbsent(key,k->new ArrayList<>()).add(hit);}
+  private void put(Key key,Hit hit,Pool pool){
+    var hits=keys.computeIfAbsent(key,k->{
+      pool.bytes+=KEY+HeapWeight.list(1);
+      return new ArrayList<>(1);
+    });
+    hits.add(hit);
+    pool.bytes+=8;
+  }
 }

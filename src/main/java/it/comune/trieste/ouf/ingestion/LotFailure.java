@@ -38,6 +38,7 @@ record LotFailure(Reason reason,Duration after) {
     if(policyUnavailable(failure))return 503;
     if(failure instanceof SecurityException)return 403;
     if(failure instanceof CodelistExchange.Refusal refusal)return refusal.status;
+    if(CodelistMemory.tooLarge(failure))return 422;
     if(failure instanceof FrozenContractValidator.ContractViolation)return 422;
     return failure instanceof RuntimeException runtime && of(runtime).definitive()?invalid:503;
   }
@@ -66,6 +67,8 @@ record LotFailure(Reason reason,Duration after) {
       case MappingDecisions.ConsentExpired expired -> new LotFailure(Reason.EXPIRED,null);
       case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->
           new LotFailure(gateway(cause),wait.after);
+      // Approved work resumes by itself when the installation gives more memory. A new CHECK is refused with the reason.
+      case LotRuntime.Transient wait when CodelistMemory.tooLarge(wait) -> new LotFailure(Reason.CONFIGURATION,wait.after);
       case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after);
       case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null));
       case RuntimeException f when DatabaseFailure.classify(f)!=DatabaseFailure.Kind.OTHER ->

@@ -74,7 +74,7 @@ class CodelistV3Test {
   @Test void repeatedRowsReuseOneSearchPerTuple()throws Exception{
     var vector=read("index.json").setAll(read("vectors/04-label.json"));
     var resolver=CodelistV2Test.verify(vector);
-    var engine=org.springframework.test.util.ReflectionTestUtils.getField(resolver,"engine");
+    var engine=resolver.engine.search(search->search);
     var index=org.mockito.Mockito.spy((ouf.codelist.bounds.CellIndex)
         org.springframework.test.util.ReflectionTestUtils.getField(engine,"index"));
     org.springframework.test.util.ReflectionTestUtils.setField(engine,"index",index);

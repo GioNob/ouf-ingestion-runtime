@@ -193,7 +193,7 @@ class CodelistV2RuntimeTest {
 
   @Test void duplicateInputAndUnauthorizedStableIdentityFailClosed()throws Exception{
     var f=CodelistV2Test.read("index.json").setAll(CodelistV2Test.read("vectors/10-time.json"));
-    var index=new CodelistV2Index(f.get("manifest"),(i,d)->f.get("pages").get(i),Long.MAX_VALUE);
+    var index=VocabularyMemory.held(VocabularyMemory.index(f));
     assertThrows(IllegalArgumentException.class,()->new CodelistV2(f.get("published"),f.get("receipt"),f.get("evidence"),index,false));
     var resolver=CodelistV2Test.verify(f);
     var pair=f.at("/cases/0/input/0");
@@ -202,20 +202,11 @@ class CodelistV2RuntimeTest {
     assertThrows(IllegalArgumentException.class,()->resolver.resolve(arr().add(without(pair,"original").put("original",1))));
   }
 
-  @Test void indexIntegrityAndByteEviction()throws Exception{
+  @Test void indexIntegrity()throws Exception{
     var f=CodelistV2ScaleTest.synthetic(257);
     var m=f.withObject("/manifest");
     var pages=f.get("pages");
-    var cache=new CodelistV2Cache();
-    var index=new CodelistV2Index(m,(i,d)->pages.get(i),Long.MAX_VALUE);
-    long limit=index.bytes();
-    assertThrows(LotRuntime.Transient.class,()->cache.get("t","s",str(m,"indexHash"),limit-1,()->index));
-    assertEquals(0,cache.bytes());
-    cache.get("t","s",str(m,"indexHash"),limit,()->index);
-    var small=CodelistV2ScaleTest.synthetic(1);
-    var next=cache.get("t","s",str(small.get("manifest"),"indexHash"),limit,()->
-        new CodelistV2Index(small.get("manifest"),(i,d)->small.get("pages").get(i),limit));
-    assertEquals(next.bytes(),cache.bytes());
+    VocabularyMemory.index(f);
     var request=obj().put("ordinal",1);
     request.putArray("extensions").add(CodelistV2.PROFILE);
     for(String k:List.of("indexRef","indexHash"))request.set(k,m.get(k));
@@ -247,11 +238,11 @@ class CodelistV2RuntimeTest {
         case "anomalies" -> manifest.withObject("/anomalies").put("multiplePositive",1);
       }
       manifest.put("indexHash",h(without(manifest,"indexHash")));
-      assertThrows(IllegalArgumentException.class,()->new CodelistV2Index(manifest,(i,d)->changed.get("pages").get(i),limit*2));
+      assertThrows(IllegalArgumentException.class,()->new CodelistV2Index(manifest,(i,d)->changed.get("pages").get(i),bytes->{}));
     }
   }
 
-  @Test void verifiedResolversShareOneByteBudgetAndBindEvidence()throws Exception{
+  @Test void verifiedResolversBindTheirEvidence()throws Exception{
     var f=CodelistV2ScaleTest.synthetic(1);
     var pub=f.withObject("/published");
     var original=pub.deepCopy();
@@ -260,9 +251,6 @@ class CodelistV2RuntimeTest {
     var db=new CodelistV2ScaleTest.Artifacts(f);
     var cache=new CodelistIndexCache(db,true);
     cache.v2=true;
-    cache.byteLimit=0;
-    for(var doc:List.of(f.get("manifest"),f.at("/pages/0"),pub,pin,receipt,f.get("evidence")))
-      cache.byteLimit+=canonical(doc).length;
     java.util.function.Function<JsonNode,CodelistV2> compile=p->cache.compileV2(str(receipt,"tenant"),
         str(receipt,"sourceId"),p,pin,null,null);
     var first=compile.apply(original);
@@ -277,9 +265,10 @@ class CodelistV2RuntimeTest {
     var second=compile.apply(pub);
     assertNotSame(first,second);
     assertSame(second,compile.apply(pub));
+    // Two attempts read the new proofs. The vocabulary is the one already in memory.
     assertEquals(8,db.reads);
-    assertNotSame(first,compile.apply(original));
-    assertEquals(10,db.reads);
+    assertSame(first,compile.apply(original));
+    assertEquals(8,db.reads);
   }
 
   @Test void terminalNodeOnlyAndUnknownRemainsPrivate()throws Exception{
