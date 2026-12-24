@@ -41,6 +41,18 @@ final class LotJournal {
     require(id.matches("[0-9a-f]{64}"));
     return change(id,false,state->state).value();
   }
+  /** The committed head of a partition: it changes with every commit. Null when there is none to compare. */
+  String head(String id){
+    require(id.matches("[0-9a-f]{64}"));
+    var target=directory.resolve(id+".lot");
+    try{return Files.size(target)<=512?Files.readString(target):null;}
+    catch(IOException missing){return null;}
+  }
+  /** A closed lot stays on disk only. */
+  void forget(String id){
+    require(id.matches("[0-9a-f]{64}"));
+    log.forget(directory.resolve(id+".lot"));
+  }
   ObjectNode evidence(JsonNode lot){
     var current=read(partition(lot));
     if(lot.equals(current.path("lot")))return current;

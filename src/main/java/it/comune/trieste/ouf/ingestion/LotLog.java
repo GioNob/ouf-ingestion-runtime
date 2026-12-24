@@ -18,9 +18,8 @@ import java.util.function.*;
  */
 final class LotLog {
   private final long limit;
-  private final Map<Path,Cursor> cache=Collections.synchronizedMap(new LinkedHashMap<>(){
-    protected boolean removeEldestEntry(Map.Entry<Path,Cursor> e){return size()>8;}
-  });
+  // Bounded by content, not by number: together the cached lots weigh at most as much as the largest one.
+  private final Map<Path,Cursor> cache=new LinkedHashMap<>();
 
   private final IntConsumer written;
   LotLog(long limit,IntConsumer written){this.limit=limit;this.written=written;}
@@ -53,7 +52,7 @@ final class LotLog {
 
   <T> LotJournal.Change<T> change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
     Path log=target.resolveSibling(target.getFileName()+".log");
-    Cursor c=cache.remove(target);
+    Cursor c=release(target);
     State state=inspect(target,log);
     if(state==State.MISSING_HEAD)
       throw new IllegalStateException("ING_LOT_HEAD_MISSING_WITH_NONEMPTY_LOG");
@@ -85,8 +84,21 @@ final class LotLog {
     T result=detach(action.apply(delta.root()));
     var changes=delta.changes();
     if(!changes.isEmpty())append(target,log,id,c,changes);
-    if(c.number>0)cache.put(target,c);
+    if(c.number>0)keep(target,c);
     return new LotJournal.Change<>(before,c.hash,result);
+  }
+
+  private Cursor release(Path target){
+    synchronized(cache){return cache.remove(target);}
+  }
+  void forget(Path target){release(target);}
+  private void keep(Path target,Cursor c){
+    synchronized(cache){
+      cache.put(target,c);
+      long total=0;
+      for(var one:cache.values())total+=one.bytes;
+      for(var eldest=cache.values().iterator();total>limit && cache.size()>1;eldest.remove())total-=eldest.next().bytes;
+    }
   }
 
   @SuppressWarnings("unchecked")

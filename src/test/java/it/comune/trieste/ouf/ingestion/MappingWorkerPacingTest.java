@@ -140,6 +140,44 @@ class MappingWorkerPacingTest {
     assertTrue(store.read(ids.getLast()).at("/jobs/verify").has("receipt"));
   }
 
+  /** A published file leaves its partition here for ever: the cost of a pass must not grow with them. */
+  @Test void closedPartitionsAreNotReadAgainUntilTheyChange()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var worker=twoPartitions(store,16,30000);
+    var ids=store.partitions();
+    store.update(ids.getFirst(),s->s.put("finished",true));
+    store.update(ids.getLast(),s->s.put("revoked",true));
+    worker.poll();
+    clearInvocations(store);
+    for(int i=0;i<5;i++)worker.poll();
+    verify(store,never()).read(anyString());
+    verify(store,never()).transition(anyString(),any());
+    // The next lot of the same partition is served at once.
+    store.update(ids.getFirst(),s->{s.remove("finished");return null;});
+    worker.poll();
+    assertTrue(store.read(ids.getFirst()).at("/jobs/verify").has("receipt"));
+  }
+
+  @Test void waitingPartitionIsReadWhenItsTimeComes()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var time=new AtomicLong(Instant.now().getEpochSecond());
+    var worker=twoPartitions(store,16,30000,new Clock(){
+      public ZoneId getZone(){return ZoneOffset.UTC;}
+      public Clock withZone(ZoneId zone){return this;}
+      public Instant instant(){return Instant.ofEpochSecond(time.get());}
+    });
+    doThrow(new LotRuntime.Transient(Duration.ofSeconds(180))).when(instance).verify(any());
+    worker.poll();
+    worker.poll();
+    clearInvocations(store,instance);
+    time.addAndGet(179);
+    worker.poll();
+    verify(store,never()).read(anyString());
+    time.addAndGet(1);
+    worker.poll();
+    verify(instance,times(2)).verify(any());
+  }
+
   @Test void unsavedResultStillCountsAgainstThePass()throws Exception{
     var store=spy(new LotJournal(dir,2000000));
     var worker=twoPartitions(store,1,30000);
@@ -156,12 +194,15 @@ class MappingWorkerPacingTest {
 
   private MappingInstallation instance;
   private MappingWorker twoPartitions(LotJournal store,int ticks,long millis)throws Exception{
+    return twoPartitions(store,ticks,millis,Clock.systemUTC());
+  }
+  private MappingWorker twoPartitions(LotJournal store,int ticks,long millis,Clock clock)throws Exception{
     instance=mock(MappingInstallation.class);
     setField(instance,"journal",store);
     setField(instance,"authority",mock(MappingAuthority.class));
     var plan=LotVectors.plan("liste");
     when(instance.verify(any())).thenReturn(plan);
-    var worker=new MappingWorker(instance,null,null,false,Clock.systemUTC(),ticks,millis);
+    var worker=new MappingWorker(instance,null,null,false,clock,ticks,millis);
     for(String key:List.of("first","second")){
       var input=(ObjectNode)LotVectors.fixture("esempi/esito").required("lot");
       input.put("partitionKey",key);

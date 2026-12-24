@@ -40,6 +40,7 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
   private final ExecutionGatewayClient gateway;
   private final LotJournal journal;
   private final LotRuntime runtime;
+  private final LotRest rest=new LotRest();
   private int next,command,sourceIndex;
   private String csvAfter="";
   private final String worker=UUID.randomUUID().toString();
@@ -120,8 +121,8 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
       if(!commands.isEmpty()){
         var request=installation.authority.command(commands.get(Math.floorMod(command++,commands.size())));
         var lot=request.required("lot");
-        var state=journal.read(LotJournal.partition(lot));
         boolean legacy=!installation.periodicScope(lot.required("scope")) && !installation.csvScope(lot.required("scope"));
+        var state=legacy?journal.read(LotJournal.partition(lot)):obj();
         if(legacy && !lot.equals(state.path("lot")) && !request.has("renewal")){
           command(request,()->activate(lot));
         }
@@ -149,6 +150,12 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
         int index=ready.removeFirst();
         next=(index+1)%ids.size();
         var id=ids.get(index);
+        var head=journal.head(id);
+        if(rest.resting(id,head,clock.instant().getEpochSecond())){
+          try{rest.notice(id).ifPresent(this::repeat);}
+          catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
+          continue;
+        }
         // The first partition is always served: a slow one cannot reopen every pass unserved.
         boolean guaranteed=opening;
         opening=false;
@@ -156,6 +163,10 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
           var state=journal.read(id);
           // A late worker must not advance its successor's job in this poll.
           if(failedAdmission!=null && failedAdmission.equals(state.at("/lot/scope")))continue;
+          if(state.path("finished").asBoolean()){
+            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))journal.forget(id);
+            continue;
+          }
           if(state.has("csvGrantHash")){
             if(!installation.csvEnabled())continue;
             if(!installation.csvLocalKeyEnabled && CsvLocalKey.present(state.at("/bundle/include")))continue;
@@ -177,6 +188,8 @@ final class MappingWorker implements LotRuntime.Owner, SchedulingConfigurer {
             throw unsaved;
           }
           if(result!=LotRuntime.Tick.IDLE)ticks++;
+          else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
+              clock.instant().getEpochSecond()))journal.forget(id);
           // A definitive failure yields. Send its due notice after the partition lock is released.
           if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
