@@ -72,7 +72,7 @@ class CodelistExchangeTest {
     var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),tenant,"source",60,"worker");
     new PeriodicSlotRepository(db,null,JSON).failed(new PeriodicSlotRepository.Attempt(
         claim,null,1,null,null,null,proof.hash(),128,true),error);
-    boolean retry=Set.of(401,408,425,429,507).contains(status);
+    boolean retry=Set.of(401,403,408,425,429,507).contains(status);
     verify(update).param("retry",retry);
     verify(update).param("delay",retry?90001L:0L);
     if(!retry)verify(update).param("code","ING_ACTIVATION_GATEWAY_"+status);
@@ -81,7 +81,7 @@ class CodelistExchangeTest {
   @Test void exchangeClassifiesEveryClientStatus(){
     for(int code=400;code<500;code++){
       int status=code;
-      if(Set.of(401,408,425,429).contains(code))
+      if(Set.of(401,403,408,425,429).contains(code))
         assertThrows(LotRuntime.Transient.class,()->status(status,List.of()));
       else assertEquals(code,assertThrows(Refusal.class,()->status(status,List.of()),"HTTP "+code).status);
     }
@@ -171,6 +171,10 @@ class CodelistExchangeTest {
       assertEquals(900,LotFailure.of(failure).verificationDelay(128,900));
     }
     assertTrue(LotFailure.of(new Refusal(403)).definitive());
+    // Refused here, on the evidence of the owner. A 403 of a service on the way says less.
+    var service=LotFailure.of(CodelistExchange.failure(403,List.of("90"),"ING_ACTIVATION_GATEWAY_403"));
+    assertEquals(LotFailure.Reason.ACCESS,service.reason());
+    assertEquals(Duration.ofSeconds(90),service.after());
     assertTrue(LotFailure.of(new IllegalArgumentException("ING_CONTENT_DRIFT")).definitive());
     assertEquals(503,LotFailure.response(new IllegalStateException(),422));
   }
@@ -413,11 +417,11 @@ class CodelistExchangeTest {
     }
   }
   @Test void waitsRespectRetryAfter(){
-    for(int code:List.of(401,408,429,500,502,503,504,507,599,302)){
+    for(int code:List.of(401,403,408,429,500,502,503,504,507,599,302)){
       var wait=assertThrows(LotRuntime.Transient.class,()->status(code,List.of("7200")));
       assertEquals(Duration.ofHours(2),wait.after);
     }
-    for(int code:List.of(400,403,409,410,422))
+    for(int code:List.of(400,404,409,410,422))
       assertThrows(Refusal.class,()->status(code,List.of()));
   }
 

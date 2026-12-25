@@ -284,7 +284,7 @@ class OutboundFaultTest {
           }
           // Without a code of ouf.lot-bulk.v1 only a different outcome already recorded is a verdict on the content.
           boolean refusal=route.startsWith(BULK)?status==409 && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
-              :status>=400 && status<500 && !Set.of(401,408,425,429).contains(status);
+              :status>=400 && status<500 && !Set.of(401,403,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);
           if(route.equals("fetchPage") || route.equals("status") || route.equals("reportConflict")){

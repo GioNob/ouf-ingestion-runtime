@@ -71,7 +71,7 @@ Una scadenza del lease richiede la sonda dell'operazione interrotta. A 128 tenta
 
 **Errori transitori.** Ogni 5xx, compreso il 500 del contratto, e ogni esito di rete ignoto sono un'attesa sulle letture ripetibili. Una risposta con contenuto invalido resta un rifiuto.
 
-Negli scambi dei vocabolari e nella verifica della pubblicazione, un 4xx chiude l'operazione, compresi 403 e 422. Fanno eccezione 401 (credenziali da aggiornare), 408 (timeout), 425 (richiesta prematura) e 429 (limite di frequenza). Per le risposte temporanee vale anche un Retry-After superiore a un'ora. Il protocollo batch dei riferimenti Semantic conserva la lettura singola su 404/405 e la suddivisione del batch su 413 con codice SEM_REFERENCE_BATCH_TOO_LARGE.
+Negli scambi dei vocabolari e nella verifica della pubblicazione, un 4xx chiude l'operazione, compreso 422. Fanno eccezione 401 (credenziali da aggiornare), 403 (un servizio che ricarica permessi o identità: non prova una revoca, che ha una risposta o un evento propri), 408 (timeout), 425 (richiesta prematura) e 429 (limite di frequenza). Per le risposte temporanee vale anche un Retry-After superiore a un'ora. Il protocollo batch dei riferimenti Semantic conserva la lettura singola su 404/405 e la suddivisione del batch su 413 con codice SEM_REFERENCE_BATCH_TOO_LARGE.
 
 V37 rimuove una volta i blocchi ING_ACTIVATION_GATEWAY_408, ING_ACTIVATION_GATEWAY_429 e ING_ACTIVATION_GATEWAY_5xx. Il rinnovo autorizzato riconosce gli stessi codici se una replica precedente li registra ancora. Restano validi i vincoli sulla pubblicazione, i contatori e i rinvii pendenti. A vocabolari spenti la verifica periodica usa il calcolo del ramo `sprint-05/task-243-costo-riga` (63fe827), con tetto di 24 ore.
 

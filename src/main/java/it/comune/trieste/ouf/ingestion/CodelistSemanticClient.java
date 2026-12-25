@@ -230,17 +230,18 @@ final class CodelistSemanticClient {
     var ticket=v2?claimV2(key,pin,fence):db.query("""
         insert into ouf_ingestion.codelist_read as r(read_key,fence,started_at,attempts,cumulative,due)
         values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds')
-        on conflict(read_key) do update set fence=r.fence+1,
+        on conflict(read_key) do update set fence=r.fence+1,refused=null,
           started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
           incident_open=r.incident_open or r.attempts>=128 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
           due=clock_timestamp()+case when r.incident_open or r.attempts>=128 or r.started_at<=clock_timestamp()-interval '24 hours'
             then interval '1 hour' else interval '30 seconds' end
-        where r.refused is null and r.due<=clock_timestamp()
+        where (r.refused is null or r.refused=403) and r.due<=clock_timestamp()
         returning fence,attempts
         """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key).stream().findFirst();
     if(ticket.isEmpty()){
+      // The previous version closed a read for a service 403. Only HTTP wrote it here: it is a wait, also for the old rows.
       var wait=db.queryForObject("""
-          select case when refused is not null then -refused else greatest(1,ceil(extract(epoch from due-clock_timestamp()))) end
+          select case when refused<>403 then -refused else greatest(1,ceil(extract(epoch from due-clock_timestamp()))) end
           from ouf_ingestion.codelist_read where read_key=?
           """,Long.class,key);
       if(wait<0)throw new CodelistExchange.Refusal(Math.toIntExact(-wait));

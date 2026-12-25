@@ -305,7 +305,7 @@ class LotRetryTest {
     var saved=peer.store.control(key,ObjectNode::deepCopy);
     assertEquals(1,peer.grants);
     assertEquals(128,saved.path("attempts").asInt());
-    boolean closed=code==403 || code==422;
+    boolean closed=code==422; // A 403 of the service is a wait (D-155).
     assertEquals(closed,saved.has("stop"));
     if(!closed)assertTrue(saved.path("due").asLong()>=saved.path("start").asLong()+3600);
     peer.elapsed+=1800;
