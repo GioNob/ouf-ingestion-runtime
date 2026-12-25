@@ -89,6 +89,12 @@ final class CodelistIndexCache {
     }
     return resolver;
   }
+  /** The vocabularies of all the columns of a mapping, already compiled, fit in memory together. */
+  void together(Collection<CodelistV2> resolvers){
+    var used=new HashSet<Object>();
+    for(var resolver:resolvers)used.addAll(resolver.used());
+    memory.together(used);
+  }
   private CodelistV2 resolver(RuleKey key,Supplier<CodelistV2> load,JsonNode... documents){
     CodelistV2 hit=memory.get(key);
     if(hit!=null)return hit;
@@ -113,6 +119,8 @@ final class CodelistIndexCache {
   private CodelistV2.Vocabulary vocabulary(Key scope){
     var key=new IndexKey(scope.tenant,scope.hash);
     return new CodelistV2.Vocabulary(){
+      private final Set<Object> used=ConcurrentHashMap.newKeySet();
+      public Set<Object> used(){return used;}
       // The copies already proven. They do not keep them in memory.
       private volatile WeakReference<Object> index=new WeakReference<>(null),search=index;
       private CodelistV2Index load(CodelistMemory.Charge charge){
@@ -126,6 +134,7 @@ final class CodelistIndexCache {
         return loaded;
       }
       public <R> R index(Function<CodelistV2Index,R> call){
+        used.add(key);
         return memory.use(key,this::load,copy->{
           if(!index.refersTo(copy)){
             own(scope,copy.digests);
@@ -135,7 +144,9 @@ final class CodelistIndexCache {
         });
       }
       public <R> R search(String hash,JsonNode request,Function<CodelistV3.Search,R> call){
-        return memory.use(new SearchKey(key,hash),charge->index(vocabulary->{
+        var one=new SearchKey(key,hash);
+        used.add(one);
+        return memory.use(one,charge->index(vocabulary->{
           var made=sound(()->new CodelistV3.Search(request,vocabulary,charge));
           search=new WeakReference<>(made);
           return made;

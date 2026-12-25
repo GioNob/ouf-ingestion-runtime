@@ -408,6 +408,8 @@ class MappingInstallation implements MappingWorker.Installation {
       codelists.stage(candidate.required("mapping"));
     }
     var plan=publications.answering(()->check(activation,candidate.required("mapping"),archive,periodic));
+    // Before the approval is attested: afterwards nobody could correct it in the file.
+    if(controlled)codelists.together(plan.v2Resolvers.values());
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null){

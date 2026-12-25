@@ -57,6 +57,12 @@ class CsvAgreementV3Test {
     }
   }
 
+  static CodelistIndexCache cache(JsonNode fixture)throws Exception{
+    var cache=new CodelistIndexCache(new Artifacts(parse(Files.readAllBytes(ROOT.resolve("index.json"))),
+        fixture.required("artifacts")),true);
+    cache.v3=true;
+    return cache;
+  }
   static MappingPlan plan(JsonNode fixture)throws Exception{
     var candidate=(ObjectNode)fixture.required("candidate");
     var grant=fixture.at("/grant/grant");
@@ -64,9 +70,7 @@ class CsvAgreementV3Test {
     // The same door the candidate comes through, before anything reads it.
     if(CodelistV2Exchange.selected(candidate.required("evidence")))
       CodelistV2Exchange.request("CHECK_I",candidate,List.of(),16_777_216);
-    var cache=new CodelistIndexCache(new Artifacts(parse(Files.readAllBytes(ROOT.resolve("index.json"))),
-        fixture.required("artifacts")),true);
-    cache.v3=true;
+    var cache=cache(fixture);
     var archive=MappingAuthority.candidateArchive(candidate,grant);
     var gateway=new MappingActivation.Gateway(candidate,str(archive.scope(),"tenant"));
     var execution=PublishedExecutionMapper.map(gateway.mappingPublication(gateway.active).execution());
