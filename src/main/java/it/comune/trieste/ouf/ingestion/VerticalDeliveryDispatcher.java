@@ -112,9 +112,9 @@ public class VerticalDeliveryDispatcher {
             (select g.deadline_at from ouf_ingestion.run_recovery_session g where g.session_id=delivery_session_id),
             started_at+interval '24 hours')-clock_timestamp())
             or (delivery_session_id is null and attempts>=128) or exists(select 1 from ouf_ingestion.run_recovery_session g
-              where g.session_id=delivery_session_id and g.attempts>=g.max_attempts) then 'ING_HANDOFF_BUDGET_EXHAUSTED' end
+              where g.session_id=delivery_session_id and (g.attempts>=g.max_attempts or %s)) then 'ING_HANDOFF_BUDGET_EXHAUSTED' end
         where handoff_id=:h and lease_id=:f
-        """).param("h",d.wire).param("f",lease).param("d",delay).param("code",cause.code())
+        """.formatted(RunRecoveryBudget.UNPROVEN_PROBE)).param("h",d.wire).param("f",lease).param("d",delay).param("code",cause.code())
         .param("terminal",cause.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE).update();
       pauseStopped();
     }

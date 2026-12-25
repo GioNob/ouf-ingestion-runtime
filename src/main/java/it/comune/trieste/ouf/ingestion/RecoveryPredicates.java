@@ -88,12 +88,13 @@ final class RecoveryPredicates {
     """;
   /**
    * Called with r (run). A run stopped only by a spent budget, whose waits have all elapsed and whose publication is
-   * still the enabled one, just verified. A quarantine, an effect to dispose of, a cursor stopped by its own budget,
+   * still the enabled one, just verified. The budget can be the one of the run, of a delivery or of the reading of a
+   * source. A quarantine, an effect to dispose of, a delivery refused or a position stopped for another reason,
    * a replaced or withdrawn publication and a pause asked by a person are not the scheduler's to resume. Decisions
    * are ordered by the version of the run, never by comparing instants: the clock of a host can step back.
    */
   static final String PROBE_ELIGIBLE = """
-    r.state='PAUSED' and r.failure_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED')
+    r.state='PAUSED' and r.failure_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED','ING_RETRY_EXHAUSTED')
     and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
     and (r.publication_id is null or exists(select 1 from ouf_ingestion.ing_schedule s where %s and %s
       and (not r.admission_pending or s.next_run_at<=clock_timestamp())))
@@ -103,9 +104,13 @@ final class RecoveryPredicates {
       and p.retry_at>clock_timestamp())
     and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and %s)
     and not exists(select 1 from ouf_ingestion.lake_write_evidence e where e.run_id=r.run_id and %s)
-    and not exists(select 1 from ouf_ingestion.api_cursor c where c.exhausted_run=r.run_id)
+    and not exists(select 1 from ouf_ingestion.api_cursor c where c.exhausted_run=r.run_id
+      and (coalesce(c.block_code,'RETRY_EXHAUSTED')<>'RETRY_EXHAUSTED' or c.retry_at>clock_timestamp()
+        or r.failure_code<>'ING_RETRY_EXHAUSTED' and c.recovery_session is null))
+    and (r.failure_code<>'ING_RETRY_EXHAUSTED'
+      or exists(select 1 from ouf_ingestion.api_cursor c where c.exhausted_run=r.run_id))
     and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=r.run_id and d.receipt_ref is null
-      and (d.stop_code is not null or d.delivery_session_id is not null))
+      and (d.stop_code<>'ING_HANDOFF_BUDGET_EXHAUSTED' or d.retry_at>clock_timestamp()))
     and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and h.state<>'ACKED'
       and (h.next_attempt_at>clock_timestamp()
         or h.state='FAILED_TERMINAL' and h.delivery_stop_reason is distinct from 'ING_HANDOFF_BUDGET_EXHAUSTED'))

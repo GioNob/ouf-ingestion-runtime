@@ -257,9 +257,10 @@ public class VerticalCursorRepository {
       update ouf_ingestion.api_cursor set retry_run=:r,retry_at=case when :d>3155760000 then 'infinity'::timestamptz
       else clock_timestamp()+:d*interval '1 second' end,incident_id=coalesce(incident_id,:i),
       block_code=case when retry_attempts>=retry_limit or :d>=extract(epoch from retry_started_at+retry_seconds*interval '1 second'-clock_timestamp())
+        or exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=recovery_session and %s)
       then 'RETRY_EXHAUSTED' else block_code end
       where scope_id=:s
-      """).param("d",delay).param("r",l.claim.runId()).param("i",UUID.randomUUID()).param("s",l.scope).update();
+      """.formatted(RunRecoveryBudget.UNPROVEN_PROBE)).param("d",delay).param("r",l.claim.runId()).param("i",UUID.randomUUID()).param("s",l.scope).update();
     if("RETRY_EXHAUSTED".equals(state(l).block())){
       db.sql("update ouf_ingestion.api_cursor set exhausted_run=:r where scope_id=:s").param("s",l.scope).param("r",l.claim.runId()).update();
       pauseRead(l);

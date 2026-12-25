@@ -1497,6 +1497,82 @@ class VerticalCursorRuntimeTest {
     assertThat(db.sql("select attempts from ouf_ingestion.api_delivery where run_id=:r").param("r",run).query(Integer.class).single()).isEqualTo(129);
     scheduledPoll();assertThat(state()).containsEntry("confirmed_cursor","c1");
   }
+  private Optional<UUID> probe(){
+    var beans=new org.springframework.beans.factory.support.StaticListableBeanFactory(Map.of("controls",controls()));
+    return new RunRecoveryProbe(db,json,beans.getBeanProvider(RunLifecycleService.class),tx.getTransactionManager(),Duration.ofHours(1)).probeOne();
+  }
+  /** Move the recorded instants, never the clock. The audit is append-only by design. */
+  private void hourLater(){
+    db.sql("update ouf_ingestion.ing_run set paused_at=paused_at-interval '61 minutes',updated_at=updated_at-interval '61 minutes' where source_id=:s")
+        .param("s",source).update();
+    db.sql("alter table ouf_ingestion.audit_event disable trigger audit_append_only").update();
+    db.sql("update ouf_ingestion.audit_event set created_at=created_at-interval '61 minutes' where tenant_id=:t").param("t",tenant).update();
+    db.sql("alter table ouf_ingestion.audit_event enable trigger audit_append_only").update();
+    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp() where schedule_id=:s").param("s",schedule).update();
+    db.sql("update ouf_ingestion.api_delivery set retry_at=clock_timestamp() where receipt_ref is null").update();
+    makeReadDue();
+  }
+  private List<String> sessions(UUID run){
+    return db.sql("select state||':'||attempts from ouf_ingestion.run_recovery_session where run_id=:r order by epoch")
+        .param("r",run).query(String.class).list();
+  }
+  private UUID spentDelivery(String id)throws Exception{
+    journal.add(List.of(event(id,1,"UPSERT")));UUID run=scheduledPoll();
+    db.sql("update ouf_ingestion.api_delivery set started_at=clock_timestamp()-interval '25 hours' where run_id=:r").param("r",run).update();
+    unavailableIntake=true;deliver(true);
+    assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_HANDOFF_BLOCKED");
+    return run;
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void aDeliveryStoppedByADayOfOutageRestartsAlone(boolean reachedUdp)throws Exception{
+    UUID run=spentDelivery("outage");
+    if(reachedUdp){
+      // UDP had already taken charge of it: only the answer was lost.
+      var first=json.readTree(db.sql("select first_envelope::text from ouf_ingestion.api_event join ouf_ingestion.api_delivery using(handoff_id) where run_id=:r")
+          .param("r",run).query(String.class).single());
+      String wire=first.get("handoffId").textValue();
+      accepted.put(wire,first);udp.put(wire,RuntimePorts.UdpOutcomePort.Outcome.APPLIED);
+    }
+    assertThat(probe()).isEmpty(); // One hour has not passed.
+    if(!reachedUdp){
+      hourLater();
+      assertThat(probe()).contains(run);
+      deliver(true); // The same delivery, still refused: no ladder of further attempts.
+      assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_HANDOFF_BLOCKED");
+      assertThat(sessions(run)).containsExactly("EXHAUSTED:1");
+      assertThat(probe()).isEmpty();
+    }
+    hourLater();
+    assertThat(probe()).contains(run);
+    unavailableIntake=false;deliver(false);
+    assertThat(posts).isEqualTo(reachedUdp?0:1);
+    assertThat(accepted).hasSize(1);
+    assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
+    assertThat(db.sql("select count(*) from ouf_ingestion.audit_event where resource_id=:r and actor_type='HUMAN'")
+        .param("r",run.toString()).query(Long.class).single()).isZero();
+    scheduledPoll();assertThat(state()).containsEntry("confirmed_cursor","c1");
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"revoked","replaced","aborted","refused","asked to wait"})
+  void aStoppedDeliveryIsNeverProbedAgainstADecision(String decision)throws Exception{
+    UUID run=spentDelivery("decided");
+    switch(decision){
+      case "revoked" -> db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
+      case "replaced" -> replacePublication();
+      case "aborted" -> tx.executeWithoutResult(status->controls().abort(run,1,human(),"abort"));
+      case "refused" -> db.sql("update ouf_ingestion.api_delivery set stop_code='ING_EXECUTION_GATEWAY_403' where run_id=:r").param("r",run).update();
+      default -> { }
+    }
+    hourLater();
+    if("asked to wait".equals(decision))
+      db.sql("update ouf_ingestion.api_delivery set retry_at=clock_timestamp()+interval '3 hours' where run_id=:r").param("r",run).update();
+    assertThat(probe()).isEmpty();
+    unavailableIntake=false;
+    if(!"asked to wait".equals(decision))deliver(false);
+    assertThat(posts).isZero();
+    assertThat(sessions(run)).isEmpty();
+  }
   @Test void abortAuditsAndFencesTheInFlightVerticalHandoff()throws Exception{
     journal.add(List.of(event("in-flight",1,"UPSERT")));UUID run=scheduledPoll();
     abortDuringIntake=true;deliver(false);
@@ -1773,6 +1849,43 @@ class VerticalCursorRuntimeTest {
     assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
     assertThat(occurrences()).isZero();
   }
+  @Test void aReadStoppedByADayOfOutageRestartsAlone()throws Exception{
+    journal.add(List.of(event("outage",1,"UPSERT")));
+    fault=new RuntimePorts.SourceFailure(503,RuntimePorts.SourceCode.SOURCE_UNAVAILABLE,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
+    UUID run=scheduledPoll();
+    db.sql("update ouf_ingestion.api_cursor set retry_started_at=clock_timestamp()-interval '25 hours' where source_id=:s").param("s",source).update();
+    makeReadDue();execution().executeOne("reader");
+    assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RETRY_EXHAUSTED");
+    assertThat(probe()).isEmpty(); // One hour has not passed.
+    hourLater();
+    assertThat(probe()).contains(run);
+    int before=itemRequests;
+    assertThat(execution().executeOne("reader")).contains(run);
+    assertThat(itemRequests).isEqualTo(before+1);
+    assertThat(states.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RETRY_EXHAUSTED");
+    assertThat(sessions(run)).containsExactly("EXHAUSTED:1");
+    assertThat(probe()).isEmpty();
+    hourLater();fault=null;
+    assertThat(probe()).contains(run);
+    assertThat(execution().executeOne("reader")).contains(run);
+    deliver(false);
+    assertThat(accepted).hasSize(1);
+    scheduledPoll();assertThat(state()).containsEntry("confirmed_cursor","c1").containsEntry("block_code",null);
+  }
+  @Test void aStoppedReadIsNotProbedBeforeTheInstantAskedByTheSource(){
+    fault=new RuntimePorts.SourceFailure(429,RuntimePorts.SourceCode.SOURCE_RATE_LIMITED,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofHours(30));
+    UUID run=scheduledPoll();
+    assertThat(states.run(run)).containsEntry("failure_code","ING_RETRY_EXHAUSTED");
+    hourLater();
+    db.sql("update ouf_ingestion.api_cursor set retry_at=clock_timestamp()+interval '29 hours' where source_id=:s").param("s",source).update();
+    assertThat(probe()).isEmpty();
+    hourLater();
+    db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
+    assertThat(probe()).isEmpty();
+  }
+
   @Test void retryAfterAndExhaustionSurviveNewRuns(){
     fault=new RuntimePorts.SourceFailure(429,RuntimePorts.SourceCode.SOURCE_RATE_LIMITED,null,version,epoch,new byte[0],
       AdapterSpi.ErrorClass.TRANSIENT_SOURCE,Duration.ofHours(3));
