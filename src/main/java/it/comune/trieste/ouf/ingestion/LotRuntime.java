@@ -794,7 +794,11 @@ final class LotRuntime {
     Page page;
     try{page=owner.read(lot,plan,from,dispatch);}
     catch(RuntimeException failure){
-      if(copying && from!=null && cursorExpired(failure))return downloadAgain();
+      if(!plan.csv && cursorExpired(failure)){
+        // Without a position nothing can be lost: ask again later.
+        if(from==null)throw new Transient(null);
+        if(copying)return downloadAgain();
+      }
       throw failure;
     }
     if(copying && !sameReading(s,page))return downloadAgain();

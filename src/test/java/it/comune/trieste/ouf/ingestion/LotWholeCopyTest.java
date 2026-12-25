@@ -100,6 +100,28 @@ class LotWholeCopyTest {
     source.free();
   }
 
+  /** Without a cursor nothing can be lost: the source is starting again, or answers with an old position of its own. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+  void anExpiredAnswerToTheFirstRequestIsAWait(boolean whole){
+    var source=new Source();
+    source.whole=whole;
+    source.onRead=number->{if(number==1)
+      throw failure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,AdapterSpi.ErrorClass.CONFIGURATION);};
+    at(source,0).activate(lot);
+    LotRecovery.drain(at(source,0),partition);
+    assertFalse(store().read(partition).at("/jobs/read").has("stop"));
+    finish(source);
+  }
+  @Test void anotherEpochStillStopsTheLotAtTheFirstRequest(){
+    var source=new Source();
+    source.onRead=number->{throw new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"EPOCH_CHANGED",
+        null,"other",new byte[0],AdapterSpi.ErrorClass.CONFIGURATION,null);};
+    at(source,0).activate(lot);
+    LotRecovery.drain(at(source,0),partition);
+    assertTrue(store().read(partition).at("/jobs/read").has("stop"));
+  }
+
   @Test void aWithdrawalDuringTheDownloadStopsItAndDeletesTheCopy(){
     var source=new Source();
     at(source,0).activate(lot);
