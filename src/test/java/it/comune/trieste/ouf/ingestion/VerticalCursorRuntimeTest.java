@@ -2184,6 +2184,21 @@ class VerticalCursorRuntimeTest {
     allRequestsBeforeTheFirstCheck();
   }
 
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void anotherSchemaDuringTheDownloadStopsItBeforeAnyCheck(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->{if(number==2)observed="changed";};
+    poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_CHANGED");
+    assertThat(steps).doesNotContain("check");
+    assertThat(copyState()).isEqualTo("ABANDONED");
+    assertThat(copiedPages()).isZero();
+    // The source goes back to the approved schema: the reading begins again from the confirmed position.
+    onRequest=number->{};observed=version;
+    untilDelivered(4);
+    allRequestsBeforeTheFirstCheck();
+  }
+
   @Test void anItemOutsideTheContractIsRefusedByTheChecksAfterTheCopy()throws Exception{
     copyFirst();threePages("CURSOR");
     var bad=event("two",1,"UPSERT");
