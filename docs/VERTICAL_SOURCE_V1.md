@@ -27,8 +27,8 @@ Dopo un cambio di pubblicazione, un `404 UDP_HANDOFF_NOT_FOUND` apre il blocco g
 |---|---|
 | `410 SOURCE_CURSOR_EXPIRED` | `POSITION_LOST` (`SOURCE_EPOCH_CHANGED` con `reason: EPOCH_CHANGED` o epoca nuova). Mai un azzeramento. Un avviso di schema aperto riporta la posizione persa |
 | Epoca della busta diversa | `SOURCE_EPOCH_CHANGED` |
-| `429 SOURCE_RATE_LIMITED`, `503 SOURCE_UNAVAILABLE`, 429/502/503/504 non tipizzati del Gateway | Incidente con `retry_at` persistito (`Retry-After` incluso) e budget di 128 letture o 24 ore che sopravvive ai run; poi `RETRY_EXHAUSTED` e rinnovo HUMAN del budget |
-| `401`/`403`, `SOURCE_RESPONSE_TOO_LARGE`, `SOURCE_BINDING_NOT_ALLOWED` | Blocco durevole con il codice |
+| `429 SOURCE_RATE_LIMITED`, `503 SOURCE_UNAVAILABLE`, ogni 401, 403, 408, 425, 429 e 5xx non tipizzato (risponde il Gateway, non la fonte), risposta fuori contratto (`API_RESPONSE_INVALID`) | Incidente con `retry_at` persistito (`Retry-After` incluso) e budget di 128 letture o 24 ore che sopravvive ai run; poi `RETRY_EXHAUSTED`: il run va in pausa e una lettura all’ora riprova da sola, finché la pubblicazione è attiva |
+| Rifiuto tipizzato della fonte: `SOURCE_CREDENTIAL_REJECTED`, `SOURCE_ADMISSION_DENIED`, `SOURCE_BINDING_NOT_ALLOWED`, `SOURCE_RESPONSE_TOO_LARGE` | Blocco durevole con il codice |
 
 Il run che rileva un blocco terminale si mette in pausa con il codice. Gli slot successivi chiudono lasciando aperto l’incidente. Durante il blocco di schema continuano le letture degli esiti in volo e l’osservazione della prima pagina dalla posizione ferma. Le decisioni su conflitto e continuità della storia richiedono HUMAN.
 

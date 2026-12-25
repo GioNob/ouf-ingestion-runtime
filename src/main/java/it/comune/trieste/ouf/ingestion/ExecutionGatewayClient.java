@@ -587,7 +587,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(IOException|RuntimeException untyped){
       if(gatewayTransient)return new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
           headerSeconds>0?Duration.ofSeconds(headerSeconds):null);
-      return failure("ING_EXECUTION_GATEWAY_"+status,permanent);
+      // Not the source: the Gateway answered for itself. The status says whether to wait.
+      return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null);
     }
     boolean transientError=(status==429 && code==RuntimePorts.SourceCode.SOURCE_RATE_LIMITED)
         || (status==503 && code==RuntimePorts.SourceCode.SOURCE_UNAVAILABLE);

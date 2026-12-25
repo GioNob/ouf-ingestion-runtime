@@ -23,9 +23,9 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
     final boolean definitive;
     Reason(boolean definitive){this.definitive=definitive;}
   }
-  // The owner of the effect has compared the content, or the content itself cannot be sent.
   /** The source answered outside its contract: it is asked again. */
   static final String ILLEGIBLE="ING_API_RESPONSE_INVALID";
+  // The owner of the effect has compared the content, or the content itself cannot be sent.
   private static final Set<String> INVALID_CONTENT=Set.of("ING_LAKE_CONTENT_DIVERGED","ING_LAKE_CONTENT_INVALID",
       "ING_EXECUTION_REQUEST_TOO_LARGE","ING_SOURCE_REQUEST_INVALID","ING_SOURCE_REQUEST_REJECTED",
       "ING_SOURCE_CURSOR_EXPIRED","ING_SOURCE_RESPONSE_TOO_LARGE");

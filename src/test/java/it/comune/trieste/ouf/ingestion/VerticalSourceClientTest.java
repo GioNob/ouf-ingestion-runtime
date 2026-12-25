@@ -218,6 +218,18 @@ class VerticalSourceClientTest {
           assertThat(f.body).isEqualTo(expected);
         });
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"401,TRANSIENT_SOURCE","403,TRANSIENT_SOURCE","408,TRANSIENT_SOURCE",
+    "500,TRANSIENT_SOURCE","400,CONFIGURATION","404,CONFIGURATION","410,CONFIGURATION"})
+  void anAnswerWithoutASourceCodeIsOfTheGateway(int status,AdapterSpi.ErrorClass classification)throws Exception{
+    answer(status,"<html>gateway</html>",Map.of());
+    assertThatThrownBy(()->client.fetchPage("gateway://sources/fixture",Map.of(),"corr",Duration.ofSeconds(5)))
+        .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,f->{
+          assertThat(f).isNotInstanceOf(RuntimePorts.SourceFailure.class);
+          assertThat(f.safeCode()).isEqualTo("ING_EXECUTION_GATEWAY_"+status);
+          assertThat(RunCoordinator.classify(f).errorClass()).isEqualTo(classification);
+        });
+  }
   @Test void unrecognizedSourceCodeUsesGatewayStatus()throws Exception{
     answer(502,Map.of("code","SOURCE_FUTURE_CODE"),Map.of("Retry-After","31"));
     assertThatThrownBy(()->client.fetchPage("gateway://sources/fixture",Map.of(),"corr",Duration.ofSeconds(5)))

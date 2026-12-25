@@ -68,7 +68,7 @@ class VerticalCursorRuntimeTest {
   private final Map<String,Boolean> retired=new HashMap<>();
   private final List<JsonNode> postedHandoffs=new ArrayList<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
-  private RuntimePorts.SourceFailure fault;
+  private RuntimePorts.GatewayFailure fault;
   private String illegible;
   // What happens, in order: a request to the source, or the first durable effect of a check.
   private final List<String> steps=new ArrayList<>();
@@ -1563,7 +1563,7 @@ class VerticalCursorRuntimeTest {
       case "revoked" -> db.sql("update ouf_ingestion.ing_schedule set publication_enabled=false where schedule_id=:s").param("s",schedule).update();
       case "replaced" -> replacePublication();
       case "aborted" -> tx.executeWithoutResult(status->controls().abort(run,1,human(),"abort"));
-      case "refused" -> db.sql("update ouf_ingestion.api_delivery set stop_code='ING_EXECUTION_GATEWAY_403' where run_id=:r").param("r",run).update();
+      case "refused" -> db.sql("update ouf_ingestion.api_delivery set stop_code='ING_EXECUTION_GATEWAY_422' where run_id=:r").param("r",run).update();
       default -> { }
     }
     hourLater();
@@ -1870,6 +1870,23 @@ class VerticalCursorRuntimeTest {
     assertThat(accepted).hasSize(1);
     assertThat(db.sql("select count(*) from ouf_ingestion.runtime_issue where source_id=:s and status='OPEN'")
         .param("s",source).query(Long.class).single()).isZero();
+  }
+  /** Answered by a service on the way, a refusal is a wait. Answered by the source, with its own code, it is a refusal. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={401,403,500})
+  void anAnswerOfTheGatewayIsAWaitAndTheRefusalOfTheSourceIsNot(int status)throws Exception{
+    journal.add(List.of(event("later",1,"UPSERT")));
+    fault=RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null);
+    UUID run=scheduledPoll();
+    assertThat(state().get("block_code")).isNull();
+    assertThat(states.run(run)).containsEntry("state","RUNNING");
+    fault=null;makeReadDue();
+    execution().executeOne("reader");execution().executeOne("reader");deliver(false);
+    assertThat(accepted).hasSize(1);
+    fault=new RuntimePorts.SourceFailure(403,RuntimePorts.SourceCode.SOURCE_BINDING_NOT_ALLOWED,null,version,epoch,
+      new byte[0],AdapterSpi.ErrorClass.AUTH_ROUTE,null);
+    scheduledPoll();
+    assertThat(state()).containsEntry("block_code","SOURCE_BINDING_NOT_ALLOWED");
   }
   @Test void aReadStoppedByADayOfOutageRestartsAlone()throws Exception{
     journal.add(List.of(event("outage",1,"UPSERT")));

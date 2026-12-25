@@ -433,7 +433,8 @@ public class VerticalPollWorker {
     return cursors.transientFailure(l,LotFailure.ILLEGIBLE,null)?Slice.MORE:Slice.BLOCKED;
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
-    if(ExchangeScope.active() || cursors.copying(l)?!LotFailure.of(f).definitive():f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
+    if(ExchangeScope.active() || cursors.copying(l)?!LotFailure.of(f).definitive()
+        :RunCoordinator.classify(f).errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
       return cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null))?Slice.MORE:Slice.BLOCKED;
     return block(l,f.safeCode().replaceFirst("^ING_",""));
   }

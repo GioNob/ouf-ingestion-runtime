@@ -47,8 +47,11 @@ public class RunCoordinator {
     String code=failure.getMessage()!=null&&failure.getMessage().matches("ING_[A-Z0-9_]{1,76}")?failure.getMessage():"ING_PREFLIGHT_FAILED";
     return new Failure(code,AdapterSpi.ErrorClass.CONFIGURATION,null);
   }
-  /** The service or our identity is not available now. 403, 404 and the other answers judge the request. */
-  private static boolean passing(int status){return status>=500 || Set.of(401,408,425,429).contains(status);}
+  /**
+   * The service or our identity is not available now. A 403 of a service proves no withdrawal: that one comes from the
+   * publication, disabled, replaced or missing. 404 and the other answers judge the request.
+   */
+  private static boolean passing(int status){return status>=500 || Set.of(401,403,408,425,429).contains(status);}
   record Failure(String code,AdapterSpi.ErrorClass errorClass,Duration retryAfter,ValuePins.BindingFailure reference){
     Failure(String code,AdapterSpi.ErrorClass type,Duration retryAfter){this(code,type,retryAfter,null);}
     Failure { if(code==null || !code.matches("ING_[A-Z0-9_]{1,76}"))code="ING_RUNTIME_FAILURE"; }

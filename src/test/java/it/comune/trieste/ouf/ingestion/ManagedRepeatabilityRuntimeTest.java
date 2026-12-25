@@ -774,8 +774,8 @@ class ManagedRepeatabilityRuntimeTest {
   void permanentOrExhaustedHandoffHasOneGovernedExit(boolean permanent){
     publish(1,firstCsv);UUID old=dispatch().orElseThrow();assertThat(acquire()).contains(old);
     var actual=udp;
-    udp=(id,payload,key)->{throw new RuntimePorts.GatewayFailure(permanent?"ING_EXECUTION_GATEWAY_403":"ING_EXECUTION_GATEWAY_503",
-      permanent?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+    udp=(id,payload,key)->{throw new RuntimePorts.GatewayFailure(permanent?"ING_EXECUTION_GATEWAY_422":"ING_EXECUTION_GATEWAY_503",
+      permanent?AdapterSpi.ErrorClass.CONFIGURATION:AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
     if(!permanent)db.sql("update ouf_ingestion.handoff_outbox set attempts=127,delivery_started_at=clock_timestamp()-interval '2 hours'").update();
     assertThat(deliver()).isTrue();assertThat(deliver()).isFalse();
     assertThat(state.run(old)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_HANDOFF_BLOCKED");
@@ -1324,18 +1324,34 @@ class ManagedRepeatabilityRuntimeTest {
 
   @Test void refusedDeliveryIsNeverProbed(){
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();assertThat(acquire()).contains(run);
-    udp=(id,payload,key)->{throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",403,null,null);};
+    udp=(id,payload,key)->{throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",422,null,null);};
     assertThat(deliver()).isTrue();
     hourLater();
     assertThat(probe()).isEmpty();
     assertThat(state.run(run)).containsEntry("state","PAUSED");
   }
 
+  /** Policies and identities are reloaded while a service works: its 403 does not stop an approved publication. */
+  @Test void aServiceRefusalOfADeliveryIsAWait(){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();assertThat(acquire()).contains(run);
+    var available=udp;
+    udp=(id,payload,key)->{throw RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",403,null,null);};
+    assertThat(deliver()).isTrue();assertThat(deliver()).isFalse();
+    assertThat(state.run(run).get("state")).isNotEqualTo("PAUSED");
+    assertThat(db.sql("select state from ouf_ingestion.handoff_outbox where run_id=:r").param("r",run).query(String.class).single())
+        .isNotEqualTo("FAILED_TERMINAL");
+    db.sql("update ouf_ingestion.handoff_outbox set next_attempt_at=clock_timestamp() where run_id=:r").param("r",run).update();
+    udp=available;
+    assertThat(deliver()).isTrue();assertThat(execution.completeDrained()).isOne();
+    assertThat(status()).containsEntry("run_state","SUCCEEDED");
+    assertThat(receipts).hasSize(1);
+  }
+
   @Test void passingFailuresAreClassifiedByTheirAnswer(){
-    for(int status:List.of(401,408,425,429,500,501,502,503,504,505,507,599))
+    for(int status:List.of(401,403,408,425,429,500,501,502,503,504,505,507,599))
       assertThat(RunCoordinator.classify(RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null)).errorClass())
           .as("HTTP "+status).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-    for(int status:List.of(400,403,404,409,410,413,422))
+    for(int status:List.of(400,404,409,410,413,422))
       assertThat(RunCoordinator.classify(RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null)).errorClass())
           .as("HTTP "+status).isNotEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
     var wait=RunCoordinator.classify(new LotRuntime.Transient(Duration.ofHours(2)));
