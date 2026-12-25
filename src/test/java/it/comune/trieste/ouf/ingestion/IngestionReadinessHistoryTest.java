@@ -16,6 +16,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.health.contributor.Status;
 
 class IngestionReadinessHistoryTest {
+  @Test void longNumericVersions() {
+    String version = "1" + ".2_3".repeat(25_000);
+    assertThat(numericVersion(version)).isTrue();
+    assertThat(numericVersion(version + ".")).isFalse();
+  }
+
   private final List<HistoryRow> rows = new ArrayList<>();
 
   IngestionReadinessHistoryTest() {
