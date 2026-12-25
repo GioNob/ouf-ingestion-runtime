@@ -96,6 +96,12 @@ final class CompiledSchema {
     }
     return checks.size()==1?checks.getFirst():new All(checks.toArray(Rule[]::new));
   }
+  // The JSON Pointer grammar of the contracts, whose bytes are frozen by shared digests. Java repeats a group by recursion
+  // and a path of a few thousand characters exhausts the stack. Each character has one reading only, so the possessive
+  // form accepts exactly the same texts without going back.
+  private static final String POINTER="^(?:/(?:[^~/]|~[01])*)*$",POSSESSIVE="^(?:/(?:[^~/]|~[01])*+)*+$";
+  private static Pattern pattern(String text){return Pattern.compile(POINTER.equals(text)?POSSESSIVE:text);}
+
   private Rule[] all(JsonNode schemas){
     var rules=new ArrayList<Rule>();
     for(var schema:schemas)rules.add(compile(schema));
@@ -106,7 +112,7 @@ final class CompiledSchema {
     if(schema.has("const"))checks.add(new Values(List.of(schema.get("const"))));
     if(schema.has("enum"))checks.add(new Values(schema.get("enum")));
     if(schema.has("minLength") || schema.has("maxLength"))checks.add(new Length(schema));
-    if(schema.has("pattern"))checks.add(new Matching(Pattern.compile(schema.get("pattern").asText())));
+    if(schema.has("pattern"))checks.add(new Matching(pattern(schema.get("pattern").asText())));
     var format=Format.of(schema.path("format").asText());
     if(format!=null)checks.add(new Formatted(format));
     if(schema.has("minimum"))checks.add(new Limit(schema.get("minimum"),-1));

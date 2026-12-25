@@ -553,6 +553,41 @@ class CompiledSchemaTest {
         answer(()->COMPILED.validateDefinition("/contracts/rc3/job-status-v1.json","absent",value)));
   }
 
+  /** The grammar of the paths as the contract writes it, alone in a schema. */
+  private static CompiledSchema path()throws IOException{
+    var node=JSON.readTree(Path.of("contracts/ouf.codelist-exchange.v1/exchange.schema.json").toFile())
+        .at("/$defs/bundle/$defs/node/properties/portion");
+    assertTrue(node.has("pattern"));
+    var root=NODES.objectNode();
+    root.putObject("$defs").set("path",node);
+    return new CompiledSchema(root,Dialect.BASE,n->{throw new IOException("missing");});
+  }
+  @Test void aLongPathIsReadLikeAShortOne()throws Exception{
+    var schema=path();
+    for(String path:List.of("/"+"a".repeat(200_000),"/a~1b".repeat(50_000),"/".repeat(200_000))){
+      assertNull(schema.validate("path",NODES.textNode(path)));
+      assertNotNull(schema.validate("path",NODES.textNode(path+"~2")));
+    }
+  }
+  @Test void theGrammarOfThePathsIsTheOneOfTheContract()throws Exception{
+    var schema=path();
+    var published=Pattern.compile("^(?:/(?:[^~/]|~[01])*)*$");
+    var texts=new ArrayList<>(List.of(""));
+    int accepted=0;
+    for(int length=1,start=0;length<=6;length++){
+      int end=texts.size();
+      for(int i=start;i<end;i++)for(char c:"/~02a\n".toCharArray())texts.add(texts.get(i)+c);
+      start=end;
+    }
+    assertTrue(texts.size()>50_000);
+    for(String text:texts){
+      boolean expected=published.matcher(text).find();
+      if(expected)accepted++;
+      assertEquals(expected,schema.validate("path",NODES.textNode(text))==null,text);
+    }
+    assertTrue(accepted>1_000);
+  }
+
   /** The first values of a new process arrive on many threads, when nothing is compiled yet. */
   @Test void manyThreadsCompileTheSameSchema()throws Exception{
     var samples=new Samples();
