@@ -61,7 +61,7 @@ class PeriodicGenerationTest {
     long confirmed;
     int count,number;
     String fault="";
-    boolean empty;
+    boolean empty,whole;
     int writes,sends;
     VerticalCursorRepository.Lease lease;
 
@@ -85,6 +85,7 @@ class PeriodicGenerationTest {
     }
     public void verifyJournal(JsonNode state,PeriodicGeneration assigned){assigned.bind(state,activeGrant);}
     public void authorize(JsonNode lot,String capability){}
+    public boolean wholeCopy(){return whole;}
     public MappingPlan verify(JsonNode lot){return plan;}
     public long basePage(JsonNode lot){return confirmed;}
     public Page read(JsonNode lot,MappingPlan plan,String cursor,Dispatch dispatch){
@@ -213,6 +214,26 @@ class PeriodicGenerationTest {
     check(h(replay).equals(str(first,"grantHash")));
     rejects(()->runtime(dir,peer).activatePeriodic(replay,()->{throw new AssertionError();}));
     check(open(dir).read(LotJournal.partition(third.required("lot"))).equals(third));
+  }
+
+  @Test void aWholeCopyOfTwoPagesRestartsBetweenThemAndEndsLikeTheOthers(@TempDir Path dir,@TempDir Path other){
+    var peer=new Peer();
+    peer.whole=true;
+    var grant=peer.command(1,2);
+    String key=LotJournal.partition(grant.required("lot"));
+    runtime(dir,peer).activatePeriodic(grant,()->{});
+    for(int i=0;i<12 && !open(dir).read(key).has("cursor");i++)check(runtime(dir,peer).tick(key));
+    check(open(dir).read(key).required("pages").size()==1 && peer.writes==0);
+    PeriodicGeneration.journal(open(dir).read(key));
+    check(runtime(dir,peer).tick(key));
+    // Two pages, none prepared yet. After a restart the journal is still accepted.
+    check(open(dir).read(key).required("pages").size()==2 && peer.writes==0 && peer.reads.size()==2);
+    PeriodicGeneration.journal(open(dir).read(key));
+    LotRecovery.drain(runtime(dir,peer),key);
+    var whole=open(dir).read(key);
+    var page=run(other,new Peer(),1,2,false);
+    check(whole.path("finished").booleanValue() && peer.reads.size()==2);
+    for(String part:List.of("pages","rows","checkpoint","outcome"))check(whole.required(part).equals(page.required(part)));
   }
 
   @Test void variablePageCountsAndEmptySnapshotNeverCreateDeletes(@TempDir Path dir){

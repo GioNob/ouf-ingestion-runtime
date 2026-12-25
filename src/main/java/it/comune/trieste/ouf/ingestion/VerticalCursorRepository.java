@@ -23,8 +23,18 @@ public class VerticalCursorRepository {
   private boolean schemaChangeEnabled;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
   private boolean codelists;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.enabled:false}")
+  private boolean copyEnabled;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.max-bytes:2147483648}")
+  private long copyMaxBytes=2147483648L;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.reserve-bytes:67108864}")
+  private long copyReserveBytes=67108864;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.retention:P7D}")
+  private Duration copyRetention=Duration.ofDays(7);
+  private final VerticalCopy copies;
   public VerticalCursorRepository(JdbcClient db,DurablePipelineRepository durable,QuarantineService quarantine,ObjectMapper json,RunExecutionRepository runs){
     this.runs=runs;this.db=db;this.durable=durable;this.quarantine=quarantine;this.json=json;
+    copies=new VerticalCopy(db,json);
   }
   record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){
     boolean current(long cursorGeneration,long partitionGeneration,String worker,boolean cursorLive,boolean partitionLive){
@@ -37,7 +47,14 @@ public class VerticalCursorRepository {
   private record ReplayPosition(String next,String expiresAt,boolean coversSuspension){}
   private record SuspendedPosition(String mode,String cursor){}
   private record OriginalPage(String next,byte[] body,String expiresAt){}
-  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema,String mode){}
+  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema,String mode,
+      VerticalSourceAdapter.Copied copied){
+    /** The records can be read again here, exactly as this publication approves them. */
+    boolean usable(ExecutionBundle b,VerticalSourceAdapter.Profile p){
+      return body!=null && p.version().equals(version) && p.fields().equals(fields)
+          && (copied==null || Objects.equals(copied.fields(),VerticalSourceAdapter.approvedFields(b)));
+    }
+  }
   record Snapshot(long generation,String epoch,String publication,String state,long applied,String id,String at,
                   String cursor,String resume,boolean recovery){}
   record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,int attempts,
@@ -51,6 +68,7 @@ public class VerticalCursorRepository {
   @Transactional public Optional<Lease> acquire(RunExecutionRepository.Claim claim,ExecutionBundle b,VerticalSourceAdapter.Profile p){
     RunRecoveryBudget.requireCurrent(db,claim);
     db.sql("select set_config('ouf_ingestion.delta_rev4_worker','on',true)").query(String.class).single();
+    db.sql("select set_config('ouf_ingestion.copy_worker','on',true)").query(String.class).single();
     // The governed source deadline can exceed the ordinary two-minute worker slice.
     db.sql("""
       update ouf_ingestion.ing_partition set lease_until=greatest(lease_until,clock_timestamp()+:d*interval '1 second')
@@ -121,12 +139,16 @@ public class VerticalCursorRepository {
   }
   public Optional<Page> tail(Lease l,long page){
     return db.sql("""
-      select page_no,run_id,publication_ref,next_index,item_count,has_more,page_body,rendered_schema,fields_sha256,
-        schema_fields::text,schema_geometry::text,position_mode
-      from ouf_ingestion.api_page where scope_id=:s and page_no=:n
+      select p.page_no,p.run_id,p.publication_ref,p.next_index,p.item_count,p.has_more,
+        case when p.copy_id is null then p.page_body else k.body end,p.rendered_schema,p.fields_sha256,
+        p.schema_fields::text,p.schema_geometry::text,p.position_mode,p.copy_id,p.copy_page,x.approved_fields::text,k.proofs::text
+      from ouf_ingestion.api_page p left join ouf_ingestion.api_copy x on x.copy_id=p.copy_id
+      left join ouf_ingestion.api_copy_page k on k.copy_id=p.copy_id and k.copy_page=p.copy_page
+      where p.scope_id=:s and p.page_no=:n
       """).param("s",l.scope).param("n",page).query((rs,n)->new Page(rs.getLong(1),rs.getObject(2,UUID.class),
         rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),
-        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12))).optional();
+        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12),
+        rs.getObject(13)==null?null:VerticalCopy.copied(rs.getObject(13,UUID.class),rs.getInt(14),rs.getString(15),rs.getString(16)))).optional();
   }
   private JsonNode decodeSchema(String raw){
     try{return raw==null?null:json.readTree(raw);}
@@ -330,6 +352,7 @@ public class VerticalCursorRepository {
     if(!"CURSOR".equals(mode))requireRev4(l);
     var position=replay.get();
     insertPage(l,s.last+1,from,position.next,page,publication,mode,null,position.expiresAt);
+    if(page.copied()!=null && !body.path("hasMore").booleanValue())copies.applied(l.scope);
     if(position.coversSuspension)db.sql("""
       update ouf_ingestion.api_schema_notice n set target_page=:page
       from ouf_ingestion.api_cursor c where c.scope_id=:s and n.notice_id=c.notice_id and n.target_page is null
@@ -353,14 +376,15 @@ public class VerticalCursorRepository {
     if(!mode.equals(suspension.mode))return Optional.empty();
     if(Objects.equals(from,suspended))return Optional.of(new ReplayPosition(next,expires,true));
     var previous=db.sql("""
-      select nullif(p.next_cursor,'') as next,p.page_body,p.position_expires_at::text expiry
+      select nullif(p.next_cursor,'') as next,case when p.copy_id is null then p.page_body else k.body end,p.position_expires_at::text expiry
       from ouf_ingestion.api_cursor c join ouf_ingestion.api_schema_notice n using(notice_id)
       join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.cancelled and p.page_no>n.frozen_page and p.page_no<n.resume_page
+      left join ouf_ingestion.api_copy_page k on k.copy_id=p.copy_id and k.copy_page=p.copy_page
       where c.scope_id=:s and p.position_mode=:mode and p.from_cursor is not distinct from cast(:cursor as text)
       order by p.page_no limit 1
       """).param("s",l.scope).param("mode",mode).param("cursor",from)
       .query((rs,n)->new OriginalPage(rs.getString(1),rs.getBytes(2),rs.getString(3))).optional();
-    if(previous.isEmpty())return Optional.empty();
+    if(previous.isEmpty() || previous.get().body==null)return Optional.empty();
     var original=previous.get();
     String originalNext=original.next;
     if(Objects.equals(next,originalNext) && next!=null)return Optional.of(new ReplayPosition(next,expires,false));
@@ -398,16 +422,18 @@ public class VerticalCursorRepository {
     var body=page.body();
     db.sql("""
       insert into ouf_ingestion.api_page(scope_id,page_no,run_id,publication_ref,from_cursor,next_cursor,has_more,item_count,page_body,
-        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry,position_mode,snapshot_generation)
+        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry,position_mode,snapshot_generation,copy_id,copy_page)
       values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb),
-        cast(:geometry as jsonb),:mode,:g)
-      """).param("s",l.scope).param("n",number).param("r",l.claim.runId()).param("pub",publication).param("f",from)
+        cast(:geometry as jsonb),:mode,:g,:copy,:copyPage)
+      """).param("copy",page.copied()==null?null:page.copied().copy()).param("copyPage",page.copied()==null?null:page.copied().number())
+      .param("s",l.scope).param("n",number).param("r",l.claim.runId()).param("pub",publication).param("f",from)
         .param("mode",mode).param("g",generation)
         .param("version",page.version()).param("fields",page.fields())
         .param("next",next==null?"":next).param("m",body.get("hasMore").booleanValue()).param("i",body.get("items").size())
         .param("schema",encode(page.schema()==null?null:page.schema().fields()))
         .param("geometry",encode(page.schema()==null?null:page.schema().geometry()))
-        .param("body",bytes(body)).param("expires",expiresAt).update();
+        // The copy keeps the only body.
+        .param("body",page.copied()==null?bytes(body):new byte[0]).param("expires",expiresAt).update();
     db.sql("update ouf_ingestion.api_cursor set last_page=last_page+1 where scope_id=:s").param("s",l.scope).update();
   }
   // R2 and R4 span publications when the rendering is the same.
@@ -415,8 +441,8 @@ public class VerticalCursorRepository {
     fence(a.lease);
     var e=a.event;
     var existing=db.sql("""
-      select e.handoff_id,case when e.delta_rev4 then e.first_envelope #>> '{apiObservation,itemSha256}'
-        else e.item_sha256 end,e.delta_rev4,p.page_body,o.item_index
+      select e.handoff_id,case when e.delta_rev4 or p.copy_id is not null then e.first_envelope #>> '{apiObservation,itemSha256}'
+        else e.item_sha256 end,e.delta_rev4,case when p.copy_id is null then p.page_body end,o.item_index
       from ouf_ingestion.api_event e
       join ouf_ingestion.api_delivery d using(handoff_id)
       left join ouf_ingestion.api_occurrence o on o.original_handoff=e.handoff_id
@@ -854,6 +880,13 @@ public class VerticalCursorRepository {
     fence(l);
     // A slice interrupted before its first confirmation must reread the inclusive first request.
     // Keep the abandoned pages and their admissions as evidence and deduplication records.
+    // From a complete copy the first request is read again here, without asking the source.
+    db.sql("""
+      select p.copy_id from ouf_ingestion.api_cursor c join ouf_ingestion.api_page p on p.scope_id=c.scope_id
+      where c.scope_id=:s and (c.watermark_worker is distinct from :worker or c.watermark_slice_generation is not null)
+        and c.block_code is null and p.page_no>c.confirmed_page and not p.cancelled and p.position_mode='WATERMARK'
+        and p.from_cursor is null and p.copy_id is not null
+      """).param("s",l.scope).param("worker",worker).query(UUID.class).optional().ifPresent(copies::rewind);
     db.sql("""
       with restart as (
         select c.scope_id,c.confirmed_page from ouf_ingestion.api_cursor c
@@ -1425,7 +1458,7 @@ public class VerticalCursorRepository {
           from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
           join ouf_ingestion.api_page p on p.scope_id=e.scope_id and p.page_no=d.sequence_no/1024
           where e.scope_id=:s and (p.confirmed_at is not null and p.page_no<=:n
-            or p.cancelled and p.position_mode in ('CURSOR','WATERMARK'))
+            or p.cancelled and (p.position_mode in ('CURSOR','WATERMARK') or p.copy_id is not null))
             and coalesce(e.rev4_outcome,e.outcome) in ('APPLIED','REACTIVATED','RETIRED','REVISION_ADVANCED')
         ) ranked where observation_epoch=latest_epoch
         order by source_object_id,revision desc,sequence_no desc
@@ -1471,6 +1504,7 @@ public class VerticalCursorRepository {
     db.sql("update ouf_ingestion.api_snapshot set snapshot_id=:id,snapshot_at=:at,cursor=:c where scope_id=:s and generation=:g")
       .param("s",l.scope).param("g",snapshot.generation).param("id",id).param("at",at).param("c",next).update();
     if(next==null)validateSnapshot(l,snapshot,page,profile,id,at);
+    if(next==null && page.copied()!=null)copies.applied(l.scope);
     return true;
   }
   private void validateSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
@@ -1522,6 +1556,78 @@ public class VerticalCursorRepository {
     db.sql("update ouf_ingestion.api_cursor set resume_override=true where scope_id=:s")
       .param("s",l.scope).update();
   }
+  // Copies of the source. See VerticalCopy for their states.
+  private VerticalCopy.Settings copySettings(){
+    return new VerticalCopy.Settings(copyEnabled,copyMaxBytes,copyReserveBytes,copyRetention);
+  }
+  public Optional<VerticalCopy.Copy> copy(Lease l){return copies.open(l.scope);}
+  /** Turned off, the copy already begun still goes on to its end. */
+  public boolean copying(Lease l){return copyEnabled || copies.open(l.scope).isPresent();}
+  public boolean copyEnabled(){return copyEnabled;}
+  @Transactional public boolean startCopy(Lease l,ExecutionBundle b,VerticalSourceAdapter.Profile p,String publication,String mode,
+      String from,java.time.Instant since,int limit){
+    fence(l);
+    return copies.start(l.scope,l.claim.runId(),publication,VerticalSourceAdapter.contract(b,p),VerticalSourceAdapter.approvedFields(b),
+        mode,from,since,limit,copySettings());
+  }
+  @Transactional public VerticalCopy.Saved saveCopy(Lease l,VerticalCopy.Copy copy,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile){
+    fence(l);
+    String next=pageCursor(page.body(),copy.mode(),copy.next(),copy.limit());
+    if(page.body().hasNonNull("positionExpiresAt"))
+      java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(page.body(),"positionExpiresAt"));
+    if("SNAPSHOT".equals(copy.mode()))checkSnapshotPage(page.body(),next,profile);
+    var saved=copies.save(copy,page,next,copySettings());
+    if(saved!=VerticalCopy.Saved.MORE && saved!=VerticalCopy.Saved.COMPLETE)return saved;
+    if(!readSucceeded(l))throw lost();
+    return saved;
+  }
+  private static void checkSnapshotPage(JsonNode body,String next,VerticalSourceAdapter.Profile profile){
+    String at=VerticalSourceAdapter.required(body,"snapshotAt");
+    java.time.OffsetDateTime.parse(at);
+    if(!body.path("snapshotComplete").isBoolean() || body.path("snapshotComplete").booleanValue()!=(next==null)
+        || next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
+    if(next!=null)return;
+    var resume=body.path("resume");
+    if(!at.equals(VerticalSourceAdapter.required(resume,"snapshotAt")))throw VerticalSourceAdapter.badPage();
+    if("CURSOR".equals(profile.mode()))VerticalSourceAdapter.required(resume,"cursor");
+    if("WATERMARK".equals(profile.mode()))
+      java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(resume.path("watermark"),"changedSince"));
+  }
+  public Optional<VerticalSourceAdapter.Page> copiedPage(VerticalCopy.Copy copy,VerticalSourceAdapter.Profile p,String from){
+    return copies.page(copy,p.epoch(),from);
+  }
+  @Transactional public void abandonCopy(Lease l,String reason){fence(l);copies.abandon(l.scope,reason);}
+  public int copyRestarts(Lease l){return copies.restarts(l.scope);}
+  public boolean copiedSnapshot(Lease l,Snapshot snapshot){
+    return db.sql("select exists(select 1 from ouf_ingestion.api_page where scope_id=:s and snapshot_generation=:g and copy_id is not null)")
+      .param("s",l.scope).param("g",snapshot.generation).query(Boolean.class).single();
+  }
+  @Transactional public void adoptSnapshot(Lease l,Snapshot snapshot,String publication){
+    fence(l);
+    db.sql("update ouf_ingestion.api_snapshot set publication_ref=:p where scope_id=:s and generation=:g and state='VALIDATED'")
+      .param("p",publication).param("s",l.scope).param("g",snapshot.generation).update();
+  }
+  /**
+   * The pages not confirmed cannot be used any more: their copy is gone, or another publication approves other fields.
+   * They stay as evidence of what was already delivered. The source is read again from the confirmed position.
+   */
+  @Transactional public void discardUnconfirmed(Lease l){
+    fence(l);
+    copies.abandon(l.scope,"CONTRACT_CHANGED");
+    snapshot(l).ifPresent(current->{
+      db.sql("update ouf_ingestion.api_snapshot set state='CANCELLED' where scope_id=:s and generation=:g")
+        .param("s",l.scope).param("g",current.generation).update();
+      db.sql("update ouf_ingestion.api_page set cancelled=true where scope_id=:s and snapshot_generation=:g")
+        .param("s",l.scope).param("g",current.generation).update();
+    });
+    cancelUnconfirmedDelta(l);
+    db.sql("update ouf_ingestion.api_cursor set resume_override=true where scope_id=:s").param("s",l.scope).update();
+  }
+  public List<UUID> withdrawnCopies(){return copies.withdrawn();}
+  @Transactional public void withdrawCopies(UUID scope){copies.withdraw(scope);}
+  @Transactional public int expireCopies(){return copies.expire(copySettings());}
+
   @Transactional public void advanceSnapshot(Lease l){
     fence(l);
     advance(l);

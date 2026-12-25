@@ -89,9 +89,9 @@ public class VerticalPollWorker {
     var claim=l.claim();
     if(!p.snapshotBootstrap() && "FULL_SNAPSHOT".equals(states.run(claim.runId()).get("phase")))
       states.advancePhase(claim.runId(),"CATCH_UP");
-    boolean controlled=CodelistIndexCache.vertical(b);
-    if(!(controlled?cursors.beginRead(l,true):cursors.beginRead(l)))
-      return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:controlled?Slice.MORE:Slice.END;
+    boolean controlled=CodelistIndexCache.vertical(b),copying=cursors.copying(l);
+    if(!(controlled||copying?cursors.beginRead(l,true):cursors.beginRead(l)))
+      return "RETRY_EXHAUSTED".equals(cursors.state(l).block())?Slice.BLOCKED:copying?Slice.WAIT:controlled?Slice.MORE:Slice.END;
     if(controlled)pipeline.validateConfiguration(b);
     if("WATERMARK".equals(p.mode()))cursors.beginWatermarkSlice(l,workerInstance);
     var read=readOutcomes(b,l,deadline);
@@ -162,10 +162,15 @@ public class VerticalPollWorker {
       VerticalCursorRepository.Lease l,String correlation,String publication,long deadline){
     var claim=l.claim();
     var state=cursors.state(l);
+    boolean copying=cursors.copying(l);
     var tail=cursors.tail(l,state.last());
     if(state.block()==null && !state.resumeOverride() && tail.isPresent() && Set.of("CURSOR","WATERMARK").contains(tail.get().mode())){
       var last=tail.get();
       if(last.index()<last.size()){
+        if(last.copied()!=null && !last.usable(b,p)){
+          cursors.discardUnconfirmed(l);
+          return cursors.completeRead(l)?Slice.MORE:Slice.BLOCKED;
+        }
         // A crash or a new slot resumes the stored page after its last durable admission (§10).
         // Under another publication the stored rendering must still be the approved one.
         if(!publication.equals(last.publication()) && !(p.version().equals(last.version()) && p.fields().equals(last.fields())))
@@ -179,14 +184,18 @@ public class VerticalPollWorker {
     var suspension=cursors.schemaSuspension(l).orElse(null);
     if(!observing && suspension!=null && "SNAPSHOT".equals(suspension.mode()))return Slice.WAIT;
     if(!observing && cursors.inFlight(l)>=p.maxPages())
-      return !cursors.completeRead(l)?Slice.BLOCKED:cursors.governedInitialization(l)?Slice.WAIT:Slice.END;
+      return !cursors.completeRead(l)?Slice.BLOCKED:cursors.copy(l).isPresent() || cursors.governedInitialization(l)?Slice.WAIT:Slice.END;
     String mode=suspension==null?p.mode():suspension.mode();
     String from=observing?("SNAPSHOT".equals(mode)?null:state.cursor()):state.tail();
     int limit=suspension==null?p.pageSize():suspension.limit();
     var since="WATERMARK".equals(mode)?suspension!=null && suspension.changedSince()!=null?suspension.changedSince()
         :cursors.changedSince(l,p.lookback()):null;
     VerticalSourceAdapter.Page page;
-    try{
+    if(copying && !observing){
+      var reading=copied(adapter,b,p,l,mode,from,since,limit,correlation,publication,deadline,null);
+      if(reading.stop()!=null)return reading.stop();
+      page=reading.page();
+    }else try{
       page=adapter.fetch(b,p,mode,from,since,correlation,limit,cursors.schemaChangeEnabled() || suspension!=null);
       if(observing && suspension!=null && !"SNAPSHOT".equals(mode) && page.approved(p)
           && state.epoch().equals(page.epoch()) && !Objects.equals(from,suspension.cursor())){
@@ -211,7 +220,8 @@ public class VerticalPollWorker {
     }
     if(observing)return cursors.schemaReturned(l,b,publication,p)?Slice.MORE:Slice.BLOCKED;
     try{
-      if(from==null && "CURSOR".equals(p.mode())){
+      // For a copy this was asked at its first page.
+      if(from==null && "CURSOR".equals(p.mode()) && page.copied()==null){
         String failure=adapter.bootstrapBlock(b,p,correlation);
         if(failure!=null)return block(l,state.resumeOverride() && "API_BOOTSTRAP_UNPROVEN".equals(failure)?"POSITION_LOST":failure);
       }
@@ -221,6 +231,111 @@ public class VerticalPollWorker {
     catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
     var saved=cursors.tail(l,state.last()+1).orElseThrow();
     return processPage(adapter,b,p,l,saved,correlation,deadline);
+  }
+  /** The next page to check, or how this slice ends. */
+  private record Reading(VerticalSourceAdapter.Page page,Slice stop){}
+  /**
+   * The next page from the local copy. Without a complete copy it goes on downloading, and nothing is checked meanwhile:
+   * the source is asked for all its pages one after the other, then no more until the next reading.
+   */
+  private Reading copied(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,VerticalCursorRepository.Lease l,
+      String mode,String from,Instant since,int limit,String correlation,String publication,long deadline,
+      VerticalCursorRepository.Snapshot snapshot){
+    var open=cursors.copy(l);
+    if(open.isPresent()){
+      var copy=open.get();
+      boolean same=mode.equals(copy.mode()) && VerticalSourceAdapter.contract(b,p).equals(copy.contract());
+      if(same && copy.complete()){
+        var page=cursors.copiedPage(copy,p,from);
+        if(page.isPresent())return new Reading(page.get(),null);
+      }else if(same && Objects.equals(from,copy.start()))
+        return downloaded(adapter,b,p,l,copy,correlation,deadline,snapshot);
+      cursors.abandonCopy(l,same?"POSITION_CHANGED":"CONTRACT_CHANGED");
+    }
+    if(!cursors.copyEnabled())return new Reading(null,Slice.MORE);
+    if(snapshot!=null && snapshot.id()!=null){
+      // Begun without this copy: part of its pages came straight from the source.
+      cursors.cancelSnapshot(l);
+      return new Reading(null,cursors.completeRead(l)?Slice.MORE:Slice.BLOCKED);
+    }
+    // The next reading begins when everything of the previous one has its outcome: in this run only if it is the first.
+    if(cursors.inFlight(l)!=0 || cursors.hasOpenOccurrences(l))
+      return new Reading(null,!cursors.completeRead(l)?Slice.BLOCKED:
+        cursors.timeZero(l) || cursors.governedInitialization(l)?Slice.WAIT:Slice.END);
+    if(!cursors.startCopy(l,b,p,publication,mode,from,since,limit))return new Reading(null,noSpace(l));
+    return downloaded(adapter,b,p,l,cursors.copy(l).orElseThrow(),correlation,deadline,snapshot);
+  }
+  private Reading downloaded(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,VerticalCursorRepository.Lease l,
+      VerticalCopy.Copy copy,String correlation,long deadline,VerticalCursorRepository.Snapshot snapshot){
+    var stop=download(adapter,b,p,l,copy,correlation,deadline,snapshot);
+    if(stop!=null)return new Reading(null,stop);
+    return new Reading(cursors.copiedPage(copy,p,copy.start()).orElseThrow(),null);
+  }
+  /** Null when the copy is complete and this slice still has time for the checks. */
+  private Slice download(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,VerticalCursorRepository.Lease l,
+      VerticalCopy.Copy copy,String correlation,long deadline,VerticalCursorRepository.Snapshot snapshot){
+    while(true){
+      VerticalCopy.Saved saved;
+      try{
+        var page=adapter.fetch(b,p,copy.mode(),copy.next(),copy.since(),correlation,copy.limit(),
+          cursors.schemaChangeEnabled() || cursors.schemaSuspension(l).isPresent());
+        if(!p.epoch().equals(page.epoch())){
+          cursors.abandonCopy(l,"EPOCH_CHANGED");
+          return epochChanged(l,page.epoch());
+        }
+        if(!page.approved(p)){
+          // Nothing of this copy has been checked: the governed decision starts from the confirmed position.
+          cursors.abandonCopy(l,"SCHEMA_CHANGED");
+          return observe(adapter,b,p,l,page,new VerticalCursorRepository.SchemaSuspension(copy.mode(),copy.start(),copy.limit(),copy.since()),
+            correlation,snapshot);
+        }
+        if(copy.pages()==0 && copy.start()==null && "CURSOR".equals(copy.mode())){
+          String failure=adapter.bootstrapBlock(b,p,correlation);
+          if(failure!=null){
+            cursors.abandonCopy(l,failure);
+            return block(l,cursors.state(l).resumeOverride() && "API_BOOTSTRAP_UNPROVEN".equals(failure)?"POSITION_LOST":failure);
+          }
+        }
+        saved=cursors.saveCopy(l,copy,adapter.approvedCopy(page,b,p,l.tenant(),copy.mode()),p);
+      }catch(RuntimePorts.SourceFailure f){
+        if(f.status!=410 || f.code!=RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED)return sourceFailure(l,f);
+        if("EPOCH_CHANGED".equals(f.reason) || f.epoch!=null && !p.epoch().equals(f.epoch)){
+          cursors.abandonCopy(l,"EPOCH_CHANGED");
+          return epochChanged(l,f.epoch);
+        }
+        return expired(l,copy);
+      }catch(RuntimePorts.GatewayFailure f){
+        return "ING_EXECUTION_GATEWAY_410".equals(f.safeCode())?expired(l,copy):sourceFailure(l,f);
+      }catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){
+        // The page is not saved. The same one is asked again, less and less often, until the source corrects it.
+        cursors.transientFailure(l,"ING_API_RESPONSE_INVALID",null);
+        return Slice.MORE;
+      }
+      switch(saved){
+        case COMPLETE -> {return System.nanoTime()<deadline && cursors.beginRead(l,true)?null:Slice.MORE;}
+        case INCONSISTENT -> {return restart(l,"INCONSISTENT");}
+        case NO_SPACE -> {return noSpace(l);}
+        case MORE -> { /* The next page, while this slice lasts. */ }
+      }
+      if(System.nanoTime()>=deadline)return Slice.MORE;
+      if(!cursors.beginRead(l,true))return Slice.WAIT;
+      copy=cursors.copy(l).orElseThrow();
+    }
+  }
+  /** Only the position confirmed before this copy can be lost. Inside a copy the source is simply read again from there. */
+  private Slice expired(VerticalCursorRepository.Lease l,VerticalCopy.Copy copy){
+    if(copy.pages()>0 || copy.start()==null)return restart(l,"CURSOR_EXPIRED");
+    cursors.abandonCopy(l,"POSITION_LOST");
+    return block(l,"POSITION_LOST");
+  }
+  private Slice restart(VerticalCursorRepository.Lease l,String reason){
+    cursors.abandonCopy(l,reason);
+    cursors.transientFailure(l,"ING_API_COPY_"+reason,Duration.ofSeconds(LotRetry.delay(cursors.copyRestarts(l),null)));
+    return Slice.MORE;
+  }
+  private Slice noSpace(VerticalCursorRepository.Lease l){
+    cursors.transientFailure(l,"ING_API_COPY_SPACE",null);
+    return Slice.MORE;
   }
   private boolean snapshotCompletedThisRun(VerticalCursorRepository.Lease l){
     return cursors.snapshotCompletedThisRun(l);
@@ -237,9 +352,15 @@ public class VerticalPollWorker {
   }
   private Slice snapshot(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalCursorRepository.Snapshot s,String correlation,String publication,long deadline){
+    boolean fromCopy="VALIDATED".equals(s.state()) && cursors.copiedSnapshot(l,s);
+    if(fromCopy && !cursors.tail(l,s.applied()+1).orElseThrow().usable(b,p)){
+      cursors.discardUnconfirmed(l);
+      return cursors.completeRead(l)?Slice.MORE:Slice.BLOCKED;
+    }
     if(!s.publication().equals(publication)){
       if("READING".equals(s.state())){cursors.cancelSnapshot(l);return cursors.completeRead(l)?Slice.MORE:Slice.BLOCKED;}
-      return block(l,"API_PARTIAL_PAGE_RECONCILIATION");
+      if(!fromCopy)return block(l,"API_PARTIAL_PAGE_RECONCILIATION");
+      cursors.adoptSnapshot(l,s,publication);
     }
     if("VALIDATED".equals(s.state())){
       if(!cursors.completeRead(l))return Slice.BLOCKED;
@@ -250,6 +371,7 @@ public class VerticalPollWorker {
       }
       return processPage(adapter,b,p,l,page,correlation,deadline,s);
     }
+    if(cursors.copying(l))return stage(adapter,b,p,l,s,correlation,publication,deadline);
     try{
       var page=adapter.fetch(b,p,"SNAPSHOT",s.cursor(),null,correlation,p.pageSize(),
         cursors.schemaChangeEnabled() || cursors.schemaSuspension(l).isPresent());
@@ -276,6 +398,18 @@ public class VerticalPollWorker {
     }catch(RuntimePorts.GatewayFailure f){return sourceFailure(l,f);}
     catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){return block(l,"API_RESPONSE_INVALID");}
   }
+  private Slice stage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
+      VerticalCursorRepository.Lease l,VerticalCursorRepository.Snapshot s,String correlation,String publication,long deadline){
+    do{
+      var reading=copied(adapter,b,p,l,"SNAPSHOT",s.cursor(),null,p.pageSize(),correlation,publication,deadline,s);
+      if(reading.stop()!=null)return reading.stop();
+      var page=reading.page();
+      if(!cursors.stageSnapshot(l,s,page,p,page.copied().proofs().stream().map(VerticalSourceAdapter.Proof::id).toList()))return Slice.BLOCKED;
+      if(cursors.state(l).block()!=null)return Slice.BLOCKED;
+      s=cursors.snapshot(l).orElseThrow();
+    }while("READING".equals(s.state()) && System.nanoTime()<deadline && cursors.beginRead(l,true));
+    return Slice.MORE;
+  }
   private Slice observe(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalSourceAdapter.Page page,VerticalCursorRepository.SchemaSuspension suspension,String correlation,
       VerticalCursorRepository.Snapshot snapshot){
@@ -296,7 +430,7 @@ public class VerticalPollWorker {
     return Slice.BLOCKED;
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
-    if(ExchangeScope.active()?!LotFailure.of(f).definitive():f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
+    if(ExchangeScope.active() || cursors.copying(l)?!LotFailure.of(f).definitive():f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
       return cursors.transientFailure(l,f.safeCode(),f.retryAfter().orElse(null))?Slice.MORE:Slice.BLOCKED;
     return block(l,f.safeCode().replaceFirst("^ING_",""));
   }
@@ -315,8 +449,10 @@ public class VerticalPollWorker {
       var item=items.get(i);
       VerticalSourceAdapter.Event event;
       try{
-        event=snapshot==null?adapter.event(item,page.schema(),p,l.tenant(),b,ordinal):
-          "ABSENCE".equals(page.mode())?adapter.absence(item,p,l.tenant(),b,ordinal):
+        event="ABSENCE".equals(page.mode())?adapter.absence(item,p,l.tenant(),b,ordinal):
+          page.copied()!=null?adapter.copied(item,page.copied(),i,page.schema(),p,l.tenant(),b,ordinal,
+            snapshot==null?null:snapshot.generation(),snapshot==null?null:snapshot.at()):
+          snapshot==null?adapter.event(item,page.schema(),p,l.tenant(),b,ordinal):
           adapter.observation(item,page.schema(),p,l.tenant(),b,ordinal,snapshot.generation(),snapshot.at());
       }
       catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){

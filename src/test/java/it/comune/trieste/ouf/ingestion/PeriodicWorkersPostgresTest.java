@@ -104,6 +104,9 @@ class PeriodicWorkersPostgresTest {
         }
       };
       worker=new MappingWorker(installation,execution,cursors,true,clock);
+      // The same scenario holds with the whole copy first (D-154): run it with the variable of the installation.
+      if("true".equals(System.getenv("OUF_INGESTION_VERTICAL_COPY_ENABLED")))
+        org.springframework.test.util.ReflectionTestUtils.setField(worker,"wholeCopy",true);
     }
   }
 

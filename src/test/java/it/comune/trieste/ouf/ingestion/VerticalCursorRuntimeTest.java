@@ -69,6 +69,10 @@ class VerticalCursorRuntimeTest {
   private final List<JsonNode> postedHandoffs=new ArrayList<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
   private RuntimePorts.SourceFailure fault;
+  // What happens, in order: a request to the source, or the first durable effect of a check.
+  private final List<String> steps=new ArrayList<>();
+  private java.util.function.IntConsumer onRequest=number->{};
+  private int sourceRequests;
   private int rawWrites,failRawAt=-1,crashRawAt=-1;
   private RuntimePorts.DataLakePort.Zone crashAfterLake;
   private final Map<String,String> lakeEffects=new HashMap<>();
@@ -89,6 +93,7 @@ class VerticalCursorRuntimeTest {
   }
   @AfterEach void stopFixture(){
     org.springframework.test.util.ReflectionTestUtils.setField(cursors,"schemaChangeEnabled",false);
+    if(copyTouched)copySettings(false,2147483648L,67108864,Duration.ofDays(7));
     db.sql("update ouf_ingestion.ing_schedule set state='DISABLED',publication_enabled=false where schedule_id=:s").param("s",schedule).update();
     db.sql("update ouf_ingestion.ing_run set state='PAUSED' where source_id=:s and state in ('RUNNING','DRAINING')")
       .param("s",source).update();
@@ -152,7 +157,8 @@ class VerticalCursorRuntimeTest {
     return new RunExecutionRepository.Claim(run,"default",Map.of(),generation,worker);
   }
   private RuntimePorts.SourcePage fetch(String binding,Map<String,Object> parameters,String correlation){
-    if("ITEMS".equals(parameters.get("resource")))itemRequests++;
+    steps.add("source");
+    if("ITEMS".equals(parameters.get("resource"))){itemRequests++;onRequest.accept(++sourceRequests);}
     if(fault!=null)throw fault;
     assertThat(binding).isEqualTo("gateway://sources/fixture");
     String collection=(String)parameters.getOrDefault("collection","places");
@@ -211,6 +217,7 @@ class VerticalCursorRuntimeTest {
   }
   private VerticalSourceAdapter runtime(RuntimePorts.GatewaySourcePort gateway){
     var lake=(RuntimePorts.DataLakePort)(zone,run,id,body,hash,key)->{
+      steps.add("check");
       if(zone==RuntimePorts.DataLakePort.Zone.RAW && rawWrites++==failRawAt)
         throw new RuntimePorts.GatewayFailure("ING_LAKE_TRANSPORT_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       if(revokeAfterRaw && zone==RuntimePorts.DataLakePort.Zone.RAW)
@@ -232,6 +239,10 @@ class VerticalCursorRuntimeTest {
         });
         throw new AssertionError("fixture crash before admission commit");
       }).when(storage).admit(any(),any(),any(),any(),any());
+    }
+    if(stopBeforeChecks){
+      storage=mock(VerticalCursorRepository.class,org.mockito.AdditionalAnswers.delegatesTo(cursors));
+      doThrow(new AssertionError("fixture stop before the checks")).when(storage).copiedPage(any(),any(),any());
     }
     var worker=new VerticalPollWorker(storage,runs,states,pipe,new RuntimePorts.UdpOutcomePort(){
       public Optional<Outcome> read(String t,String s,UUID r,String h){
@@ -1978,5 +1989,260 @@ class VerticalCursorRuntimeTest {
       where scope_id=:s and state='VALIDATED'
       """).param("s",state().get("scope_id")).query().singleRow())
       .containsEntry("active_count",5L).containsEntry("missing_count",1L).containsKey("manifest_sha256");
+  }
+
+  // D-154: the source is downloaded in full, then the checks work on the copy.
+  private boolean copyTouched,stopBeforeChecks;
+  private void copySettings(boolean enabled,long max,long reserve,Duration retention){
+    copyTouched=true;
+    var set=Map.of("copyEnabled",enabled,"copyMaxBytes",max,"copyReserveBytes",reserve,"copyRetention",retention);
+    set.forEach((name,value)->org.springframework.test.util.ReflectionTestUtils.setField(cursors,name,value));
+  }
+  private void copyFirst(){copySettings(true,1L<<30,1024,Duration.ofDays(7));}
+  /** Three pages of the mode, ready for a reading that begins now. */
+  private void threePages(String kind)throws Exception{
+    mode=kind;
+    var pages=List.of(List.of(event("one",1,"UPSERT"),event("two",1,"UPSERT")),List.of(event("three",1,"UPSERT")),
+        List.of(event("four",1,"UPSERT")));
+    if("SNAPSHOT".equals(kind)){snapshotPages=pages;return;}
+    if("WATERMARK".equals(kind)){
+      snapshotPages=List.of(List.of());
+      poll();poll();
+    }
+    journal.addAll(pages);
+    steps.clear();itemRequests=0;sourceRequests=0;
+  }
+  private void untilDelivered(int objects)throws Exception{
+    for(int i=0;i<12 && accepted.size()<objects;i++){makeReadDue();poll();deliver(false);}
+    assertThat(accepted.values()).extracting(body->body.at("/sourceIdentity/sourceObjectId").textValue()).doesNotHaveDuplicates().hasSize(objects);
+    assertThat(state().get("block_code")).isNull();
+  }
+  private void allRequestsBeforeTheFirstCheck(){
+    int first=steps.indexOf("check");
+    assertThat(first).as(steps.toString()).isPositive();
+    assertThat(steps.subList(first,steps.size())).as(steps.toString()).doesNotContain("source");
+  }
+  private String copyState(){
+    return db.sql("""
+      select state from ouf_ingestion.api_copy where scope_id=:s order by started_at desc limit 1
+      """).param("s",state().get("scope_id")).query(String.class).single();
+  }
+  private int copiedPages(){
+    return db.sql("""
+      select count(*) from ouf_ingestion.api_copy_page where copy_id=
+        (select copy_id from ouf_ingestion.api_copy where scope_id=:s order by started_at desc limit 1)
+      """)
+      .param("s",state().get("scope_id")).query(Integer.class).single();
+  }
+  private void retentionPassed(){
+    db.sql("update ouf_ingestion.api_copy set changed_at=changed_at-interval '8 days' where scope_id=:s")
+      .param("s",state().get("scope_id")).update();
+  }
+  private RuntimePorts.SourceFailure expired(){
+    return new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"RETENTION",version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.CONFIGURATION,null);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void theSourceIsFreeBeforeTheFirstCheck(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->assertThat(steps).doesNotContain("check");
+    poll();
+    assertThat(itemRequests).isEqualTo(3);
+    assertThat(copyState()).isEqualTo("SNAPSHOT".equals(kind)?"APPLIED":"COMPLETE");
+    untilDelivered(4);
+    assertThat(copyState()).isEqualTo("APPLIED");
+    assertThat(itemRequests).isEqualTo(3);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void aStoppedDownloadGoesOnFromTheLastSavedPage(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->{if(number==3)throw new AssertionError("fixture stop");};
+    assertThatThrownBy(this::poll).isInstanceOf(AssertionError.class).hasMessage("fixture stop");
+    assertThat(copyState()).isEqualTo("DOWNLOADING");
+    assertThat(copiedPages()).isEqualTo(2);
+    assertThat(steps).doesNotContain("check");
+    onRequest=number->{};workerInstance=UUID.randomUUID();
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(4);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void anUnavailableSourceIsWaitedForWithoutLosingPages(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->{if(number==2)throw new RuntimePorts.SourceFailure(503,RuntimePorts.SourceCode.SOURCE_UNAVAILABLE,null,version,epoch,
+      new byte[0],AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);};
+    poll();
+    assertThat(state().get("block_code")).isNull();
+    assertThat(state().get("retry_at")).isNotNull();
+    assertThat(copiedPages()).isEqualTo(1);
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(4);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void anExpiredCursorStartsTheDownloadAgainByItself(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->{if(number==3)throw expired();};
+    poll();
+    assertThat(state().get("block_code")).isNull();
+    assertThat(state().get("retry_at")).isNotNull();
+    assertThat(copyState()).isEqualTo("ABANDONED");
+    assertThat(copiedPages()).isZero();
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(6);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void aWithdrawalDuringTheDownloadStopsItAndDeletesTheCopy(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    onRequest=number->{if(number==2)
+      db.sql("update ouf_ingestion.ing_schedule set state='DISABLED',publication_enabled=false where schedule_id=:s").param("s",schedule).update();};
+    try{poll();}catch(IllegalStateException refused){assertThat(refused).hasMessage("ING_PARTITION_LEASE_LOST");}
+    deliver(false);
+    assertThat(itemRequests).isEqualTo(2);
+    assertThat(steps).doesNotContain("check");
+    assertThat(accepted).isEmpty();
+    assertThat(copiedPages()).isEqualTo(1);
+    new VerticalCopyCleaner(cursors).clean();
+    assertThat(copyState()).isEqualTo("ABANDONED");
+    assertThat(copiedPages()).isZero();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void theChecksStartAgainFromTheCopy(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    crashRawAt=rawWrites+1;
+    var run=newRun();
+    assertThatThrownBy(()->{poll(run);poll(leasePartition(run.runId()));}).isInstanceOf(AssertionError.class)
+      .hasMessage("fixture crash during RAW persistence");
+    crashRawAt=-1;
+    assertThat(itemRequests).isEqualTo(3);
+    workerInstance=UUID.randomUUID();
+    fault=new RuntimePorts.SourceFailure(503,RuntimePorts.SourceCode.SOURCE_UNAVAILABLE,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
+    poll(leasePartition(run.runId()));
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(3);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
+  void anotherPublicationWithTheSameContractUsesTheSameCopy(String kind)throws Exception{
+    copyFirst();threePages(kind);
+    if("SNAPSHOT".equals(kind))poll();
+    else{
+      stopBeforeChecks=true;
+      assertThatThrownBy(this::poll).isInstanceOf(AssertionError.class).hasMessage("fixture stop before the checks");
+      stopBeforeChecks=false;
+    }
+    assertThat(steps).doesNotContain("check");
+    replacePublication();workerInstance=UUID.randomUUID();
+    fault=new RuntimePorts.SourceFailure(503,RuntimePorts.SourceCode.SOURCE_UNAVAILABLE,null,version,epoch,new byte[0],
+      AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(3);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @Test void onlyTheApprovedFieldsAreKeptAndTheProofIsOfTheOriginal()throws Exception{
+    schemaFields=List.of(schemaFields.get(0),schemaFields.get(1),
+      Map.of("name","zSecret","type","string","nullable",false,"description","Not approved"));
+    fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));
+    var item=event("one",1,"UPSERT");
+    item.put("properties",Map.of("id","one","name","value-1","zSecret","never-here"));
+    journal.add(List.of(item));journal.add(List.of(event("two",1,"DELETE")));
+    copyFirst();
+    poll();
+    assertThat(db.sql("""
+      select bool_or(position('never-here' in convert_from(k.body,'UTF8'))>0) from ouf_ingestion.api_copy_page k
+      join ouf_ingestion.api_copy x using(copy_id) where x.scope_id=:s
+      """).param("s",state().get("scope_id")).query(Boolean.class).single()).isFalse();
+    assertThat(copiedPages()).isEqualTo(2);
+    deliver(false);
+    var sent=accepted.values().stream().filter(body->"one".equals(body.at("/sourceIdentity/sourceObjectId").textValue())).findFirst().orElseThrow();
+    assertThat(sent.toString()).doesNotContain("never-here");
+    assertThat(sent.at("/apiObservation/itemSha256").textValue()).isEqualTo(VerticalSourceAdapter.itemDigest(json.valueToTree(item)));
+  }
+
+  @Test void anInvalidLastPageIsAskedAgainAndNothingIsChecked()throws Exception{
+    copyFirst();threePages("CURSOR");
+    var good=journal.get(2);
+    // More items than a page may have.
+    journal.set(2,java.util.stream.IntStream.range(0,11).mapToObj(i->event("extra-"+i,1,"UPSERT")).toList());
+    poll();
+    assertThat(steps).doesNotContain("check");
+    assertThat(copiedPages()).isEqualTo(2);
+    assertThat(state().get("block_code")).isNull();
+    journal.set(2,good);
+    untilDelivered(4);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @Test void anItemOutsideTheContractIsRefusedByTheChecksAfterTheCopy()throws Exception{
+    copyFirst();threePages("CURSOR");
+    var bad=event("two",1,"UPSERT");
+    bad.put("properties",Map.of("id","two","name","value-1","surplus","never-here"));
+    journal.set(0,List.of(event("one",1,"UPSERT"),bad));
+    poll();
+    assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE");
+    assertThat(itemRequests).isEqualTo(3);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @Test void withoutSpaceTheSourceIsNotAskedAndTheReadingWaits()throws Exception{
+    copySettings(true,100,200,Duration.ofDays(7));threePages("CURSOR");
+    poll();
+    assertThat(itemRequests).isZero();
+    assertThat(state().get("block_code")).isNull();
+    assertThat(state().get("retry_at")).isNotNull();
+    copyFirst();
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(3);
+  }
+
+  @Test void aCopyIsDeletedAtItsExpiryButNotWhileItsPagesAreStillNeeded()throws Exception{
+    copyFirst();threePages("CURSOR");
+    poll();retentionPassed();
+    new VerticalCopyCleaner(cursors).clean();
+    assertThat(copiedPages()).isEqualTo(3);
+    UUID used=db.sql("select copy_id from ouf_ingestion.api_copy where scope_id=:s").param("s",state().get("scope_id")).query(UUID.class).single();
+    untilDelivered(4);poll();
+    assertThat((long)state().get("confirmed_page")).isGreaterThanOrEqualTo(3L);
+    retentionPassed();
+    new VerticalCopyCleaner(cursors).clean();
+    assertThat(db.sql("select count(*) from ouf_ingestion.api_copy_page where copy_id=:c").param("c",used).query(Integer.class).single()).isZero();
+  }
+
+  @Test void anotherContractDoesNotUseTheCopyOfThePreviousOne()throws Exception{
+    copyFirst();threePages("CURSOR");
+    onRequest=number->{if(number==3)throw new AssertionError("fixture stop");};
+    assertThatThrownBy(this::poll).hasMessage("fixture stop");
+    onRequest=number->{};
+    schemaFields=List.of(schemaFields.get(0),schemaFields.get(1),
+      Map.of("name","zExtra","type","string","nullable",true,"description","Added"));
+    fields=VerticalCanonicalJson.hash(json.valueToTree(schemaFields));version=observed="second";
+    journal.replaceAll(page->page.stream().map(item->{
+      var changed=new LinkedHashMap<>(item);
+      var values=new HashMap<String,Object>((Map<String,Object>)item.get("properties"));
+      values.put("zExtra",null);changed.put("properties",values);
+      return (Map<String,Object>)changed;
+    }).toList());
+    replacePublication();
+    untilDelivered(4);
+    assertThat(itemRequests).isEqualTo(6);
+    allRequestsBeforeTheFirstCheck();
+  }
+
+  @Test void aPredecessorCannotTakeAScopeWithPagesOnlyInTheCopy()throws Exception{
+    copyFirst();threePages("CURSOR");
+    crashRawAt=1;
+    assertThatThrownBy(this::poll).isInstanceOf(AssertionError.class);
+    assertThat(db.sql("update ouf_ingestion.api_cursor set generation=generation+1,writer_run=started_run from ouf_ingestion.api_copy x where x.scope_id=api_cursor.scope_id and source_id=:s").param("s",source).update()).isZero();
   }
 }
