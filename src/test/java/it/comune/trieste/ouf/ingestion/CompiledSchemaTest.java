@@ -18,6 +18,29 @@ import org.junit.jupiter.api.*;
  * fixed, so that a difference can be repeated.
  */
 class CompiledSchemaTest {
+  private static final String POINTER="^(?:/(?:[^~/]|~[01])*)*$";
+
+  @Test void longPointers() throws IOException {
+    var schema=new CompiledSchema(NODES.objectNode().put("pattern",POINTER),Dialect.BASE,n->{throw new IOException();});
+    for(String path:List.of("/"+"a".repeat(99_999),"/a~1b".repeat(20_000),"/".repeat(100_000))){
+      assertNull(schema.validate(NODES.textNode(path)));
+      assertNotNull(schema.validate(NODES.textNode(path.substring(0,99_998)+"~2")));
+    }
+  }
+
+  @Test void shortPointersKeepTheContractGrammar() throws IOException {
+    var original=Pattern.compile(POINTER);
+    var schema=new CompiledSchema(NODES.objectNode().put("pattern",POINTER),Dialect.BASE,n->{throw new IOException();});
+    var texts=new ArrayList<>(List.of(""));
+    for(int start=0,length=1;length<=6;length++){
+      int end=texts.size();
+      for(int i=start;i<end;i++)for(char c:"/~012a\n".toCharArray())texts.add(texts.get(i)+c);
+      start=end;
+    }
+    for(String text:texts)
+      assertEquals(original.matcher(text).find(),schema.validate(NODES.textNode(text))==null,text);
+  }
+
   private static final ObjectMapper JSON=new ObjectMapper();
   private static final JsonNodeFactory NODES=JsonNodeFactory.instance;
   private static final InterpretedContractValidator INTERPRETED=new InterpretedContractValidator(JSON);

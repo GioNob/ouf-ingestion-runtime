@@ -20,6 +20,12 @@ import java.util.regex.Pattern;
  * it returns to the root. A reference is followed when a value first reaches it, so recursive schemas are finite.
  */
 final class CompiledSchema {
+  // Frozen contracts pin the original bytes. Slashes delimit segments and each escape
+  // has a unique reading, so neither loop needs backtracking or recursive repetition.
+  private static final String POINTER="^(?:/(?:[^~/]|~[01])*)*$";
+  private static Pattern compilePattern(String text){
+    return Pattern.compile(POINTER.equals(text)?"^(?:/(?:[^~/]|~[01])*+)*+$":text);
+  }
   /** Which keywords a family of contracts uses. The others are ignored, as they were when it was frozen. */
   enum Dialect {
     BASE, EXTENDED, CODELIST;
@@ -106,7 +112,7 @@ final class CompiledSchema {
     if(schema.has("const"))checks.add(new Values(List.of(schema.get("const"))));
     if(schema.has("enum"))checks.add(new Values(schema.get("enum")));
     if(schema.has("minLength") || schema.has("maxLength"))checks.add(new Length(schema));
-    if(schema.has("pattern"))checks.add(new Matching(Pattern.compile(schema.get("pattern").asText())));
+    if(schema.has("pattern"))checks.add(new Matching(compilePattern(schema.get("pattern").asText())));
     var format=Format.of(schema.path("format").asText());
     if(format!=null)checks.add(new Formatted(format));
     if(schema.has("minimum"))checks.add(new Limit(schema.get("minimum"),-1));
@@ -388,7 +394,7 @@ final class CompiledSchema {
       this.known=Set.copyOf(known);
       names=schema.has("propertyNames")?document.compile(schema.get("propertyNames")):null;
       patterns=schema.path("patternProperties").propertyStream()
-          .map(e->new Named(Pattern.compile(e.getKey()),document.compile(e.getValue()))).toArray(Named[]::new);
+          .map(e->new Named(compilePattern(e.getKey()),document.compile(e.getValue()))).toArray(Named[]::new);
       additional=schema.has("additionalProperties")?document.compile(schema.get("additionalProperties")):null;
     }
     @Override Violation test(JsonNode value,boolean report){

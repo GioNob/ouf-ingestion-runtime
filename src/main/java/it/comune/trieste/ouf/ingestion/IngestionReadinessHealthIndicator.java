@@ -25,7 +25,11 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
     }
   }
   private static final int MAX_FUTURE_MIGRATIONS = 16;
-  private static final Pattern NUMERIC_VERSION = Pattern.compile("[0-9]+(?:[._][0-9]+)*");
+  // Separators cannot be digits, so completed components never need backtracking.
+  private static final Pattern NUMERIC_VERSION = Pattern.compile("[0-9]+(?:[._][0-9]+)*+");
+  static boolean numericVersion(String version) {
+    return NUMERIC_VERSION.matcher(version).matches();
+  }
   // Only the SQL shipped by this release defines the prefix, never the database or extra Flyway locations.
   static final List<Migration> EXPECTED = releaseMigrations();
 
@@ -36,7 +40,7 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
       for (Resource resource : resolver.getResources("classpath:db/migration/V*.sql")) {
         String script = resource.getFilename();
         int separator = script.indexOf("__");
-        if (separator <= 1 || !NUMERIC_VERSION.matcher(script.substring(1, separator)).matches()) return List.of();
+        if (separator <= 1 || !numericVersion(script.substring(1, separator))) return List.of();
         var version = MigrationVersion.fromVersion(script.substring(1, separator));
         var migration = new Migration(version.getVersion(), script, checksum(resource));
         if (migrations.putIfAbsent(version, migration) != null) return List.of();
@@ -115,7 +119,7 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
         Migration expected = EXPECTED.get(i);
         if (!expected.version().equals(row.version()) || !expected.script().equals(row.script())
             || !Objects.equals(expected.checksum(), row.checksum())) return incompatible();
-      } else if (row.version() == null || !NUMERIC_VERSION.matcher(row.version()).matches()
+      } else if (row.version() == null || !numericVersion(row.version())
           || MigrationVersion.fromVersion(row.version()).compareTo(release) <= 0) {
         return incompatible();
       }
