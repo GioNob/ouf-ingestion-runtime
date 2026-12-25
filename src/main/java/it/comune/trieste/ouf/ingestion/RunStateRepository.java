@@ -15,6 +15,8 @@ public class RunStateRepository {
   private final JdbcClient sql;private final ObjectMapper json;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
   private String mappingChecksums="";
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT1H}")
+  private Duration probeInterval=Duration.ofHours(1);
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
   private boolean periodicEnabled;
   public RunStateRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
@@ -206,7 +208,7 @@ public class RunStateRepository {
         .param("s",c.scheduleId()).query().singleRow();
       long delay=RetryPolicy.delay((int)policy.get("activation_failures"),(int)policy.get("minimum"),failure.retryAfter());
       boolean transientFailure=failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
-      if(transientFailure && managedBudgetFits(c,run,delay,true)){
+      if(transientFailure && !RunRecoveryBudget.unproven(sql,run) && managedBudgetFits(c,run,delay,true)){
         sql.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp()+(:d*interval '1 second'),lease_owner=null,lease_until=null,lock_version=lock_version+1 where schedule_id=:s")
           .param("d",delay).param("s",c.scheduleId()).update();
         sql.sql("update ouf_ingestion.ing_run set failure_code=:c,updated_at=clock_timestamp() where run_id=:r and state='PREFLIGHT'").param("c",safe(failure.code())).param("r",run).update();
@@ -225,15 +227,18 @@ public class RunStateRepository {
     Map<String,Object> policy=sync.get("operationalPolicy") instanceof Map<?,?> m?(Map<String,Object>)m:Map.of();
     int attempts=((Number)row.get("activation_failures")).intValue()+1;long maxAttempts=((Number)policy.getOrDefault("maxRetryAttempts",0)).longValue();long maxElapsed=((Number)policy.getOrDefault("maxRetryElapsedSeconds",0)).longValue();long delay=((Number)sync.getOrDefault("retryBackoffSeconds",0)).longValue();
     if(failure.retryAfter()!=null)delay=Math.max(delay,Math.min(maxElapsed+1,RetryPolicy.seconds(failure.retryAfter())));
-    OffsetDateTime first=row.get("activation_first_failure_at")==null?OffsetDateTime.now(ZoneOffset.UTC):(OffsetDateTime)row.get("activation_first_failure_at");
-    boolean retry=failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE&&attempts<=maxAttempts&&delay>0&&Duration.between(first,OffsetDateTime.now(ZoneOffset.UTC)).getSeconds()+delay<=maxElapsed;
+    OffsetDateTime first=row.get("activation_first_failure_at") instanceof java.sql.Timestamp saved?saved.toInstant().atOffset(ZoneOffset.UTC):OffsetDateTime.now(ZoneOffset.UTC);
+    boolean retry=failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+    // A spent budget slows the retries down to one probe per interval. Attempts and first failure stay readable.
+    if(retry && !(attempts<=maxAttempts&&delay>0&&Duration.between(first,OffsetDateTime.now(ZoneOffset.UTC)).getSeconds()+delay<=maxElapsed))
+      delay=Math.max(probeInterval.toSeconds(),failure.retryAfter()==null?0:RetryPolicy.seconds(failure.retryAfter()));
     if(run!=null){
       if(retry && sql.sql("select 1 from ouf_ingestion.api_time_zero where run_id=:r").param("r",run).query(Integer.class).optional().isPresent()){
         sql.sql("update ouf_ingestion.ing_run set failure_code=:code,updated_at=clock_timestamp() where run_id=:r and state='PREFLIGHT'")
           .param("r",run).param("code",safe(failure.code())).update();
       }else preflightFailed(run,failure.code());
     }
-    sql.sql("update ouf_ingestion.ing_schedule set activation_failures=:attempts,activation_first_failure_at=:first,activation_blocked=:blocked,state=:state,next_run_at=transaction_timestamp()+(:delay*interval '1 second'),lease_owner=null,lease_until=null,lock_version=lock_version+1 where schedule_id=:id")
+    sql.sql("update ouf_ingestion.ing_schedule set activation_failures=:attempts,activation_first_failure_at=:first,activation_blocked=:blocked,state=:state,next_run_at=case when :delay>3155760000 then 'infinity'::timestamptz else transaction_timestamp()+(:delay*interval '1 second') end,lease_owner=null,lease_until=null,lock_version=lock_version+1 where schedule_id=:id")
       .param("attempts",attempts).param("first",first).param("blocked",!retry).param("state",retry?"ACTIVE":"PAUSED").param("delay",Math.max(1,delay)).param("id",c.scheduleId()).update();
     sql.sql("insert into ouf_ingestion.source_health(source_id,status,last_error_code) values(:s,'DEGRADED',:code) on conflict(source_id) do update set status='DEGRADED',last_error_code=:code,updated_at=transaction_timestamp()").param("s",c.sourceId()).param("code",safe(failure.code())).update();
   }

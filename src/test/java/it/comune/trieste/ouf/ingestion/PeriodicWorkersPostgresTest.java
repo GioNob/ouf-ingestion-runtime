@@ -505,7 +505,7 @@ class PeriodicWorkersPostgresTest {
     var expired=new MappingAuthority(dir,a.installation.journal,Clock.fixed(expiry,ZoneOffset.UTC),
         peers.tenant,"reader-i","reader-u",MappingDecisions.gateway(peers.gateway(),a.installation.credentials,
             "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision"));
-    assertThrows(IllegalArgumentException.class,()->expired.run(lot,LotRuntime.READ));
+    assertThrows(LotRuntime.Transient.class,()->expired.run(lot,LotRuntime.READ));
     assertEquals(peers.grant,a.installation.authority.run(lot,LotRuntime.READ));
     try(var pool=Executors.newSingleThreadExecutor()){
       var late=pool.submit(()->{

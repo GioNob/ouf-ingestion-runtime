@@ -29,7 +29,19 @@ public class RunLifecycleService {
     // after the original Retry-After, with a fresh lease. The grant alone cannot start it.
     if(!baseline.admissionPending())contracts.preflight(baseline.bundle());
     return transactions.execute(status->resumeVerified(run,version,actor,correlation,budget));}
-  private Map<String,Object> resumeVerified(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,RunRecoveryBudget.Request budget){Map<String,Object> current=locked(run,actor);expectVersion(current,version);if(!"PAUSED".equals(current.get("state")))throw new IllegalStateException("ING_RUN_NOT_PAUSED");
+  /** The scheduler repeats the operation that spent the budget. Same baseline, checks and effects as a HUMAN resume. */
+  Map<String,Object> probe(UUID run,long version,String tenant,String correlation){
+    var actor=RunRecoveryBudget.service(tenant);
+    var baseline=snapshot(run,actor);
+    if(!baseline.admissionPending())contracts.preflight(baseline.bundle());
+    return transactions.execute(status->resumeVerified(run,version,actor,correlation,RunRecoveryBudget.PROBE));
+  }
+  private Map<String,Object> resumeVerified(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,RunRecoveryBudget.Request budget){
+    boolean automatic=budget==RunRecoveryBudget.PROBE;
+    Map<String,Object> current=locked(run,actor);expectVersion(current,version);if(!"PAUSED".equals(current.get("state")))throw new IllegalStateException("ING_RUN_NOT_PAUSED");
+    // A withdrawal, a pause or a new wait may have been recorded during the remote check.
+    if(automatic && !sql.sql("select exists(select 1 from ouf_ingestion.ing_run r where r.run_id=:r and "+PROBE_ELIGIBLE+")")
+        .param("r",run).query(Boolean.class).single())throw new IllegalStateException("ING_RUN_STATE_CONFLICT");
     // A HUMAN retry authorizes each blocking record before the original cursor resumes.
     sql.sql("select lifecycle_state from ouf_ingestion.ing_quarantine where run_id=:r and "
       +BLOCKING_QUARANTINE+" for update").param("r",run).query().listOfRows();
@@ -47,7 +59,8 @@ public class RunLifecycleService {
     }
     boolean handoff=RecoveryAction.flag(facts,"handoff_recovery");
     boolean reconcileLake="HUMAN_RESUME_REQUIRED".equals(facts.get("lake_next_action"));
-    UUID session=RunRecoveryBudget.grant(sql,run,version,actor,correlation,budget);
+    UUID session=automatic?RunRecoveryBudget.probe(sql,run,version,actor.tenantId(),correlation)
+      :RunRecoveryBudget.grant(sql,run,version,actor,correlation,budget);
     if("ING_SCHEMA_INCOMPATIBLE".equals(current.get("failure_code")) && sql.sql("""
         select exists(select 1 from ouf_ingestion.api_page where item_run=:r and quarantine_id is not null)
         """).param("r",run).query(Boolean.class).single()){

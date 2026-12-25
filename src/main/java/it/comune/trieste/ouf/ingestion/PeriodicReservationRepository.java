@@ -39,21 +39,7 @@ class PeriodicReservationRepository {
             return old;
           }).optional();
       if(current.isPresent() && !current.get().hash().equals(proof.hash())){
-        var old=current.get();
-        if(!old.sameMandate(proof) || !proof.expiresAt().isAfter(old.expiresAt()))return false;
-        int changed=db.sql("""
-            update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
-              expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1,
-              verification_block_code=null
-            where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
-              and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
-              and conflict_hash is null and not observed_disabled
-              and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
-                or verification_block_code ~ :recoverableBlock)
-              and coalesce(verification_until,'-infinity')<=clock_timestamp()
-            """).param("recoverableBlock",RETRYABLE_BLOCK).param("name",name).param("old",old.hash()).param("hash",proof.hash())
-            .param("body",proof.body().toString()).param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update();
-        if(changed!=1)return false;
+        if(!current.get().sameMandate(proof) || !renew(name,current.get(),proof))return false;
       }else if(!receive(proof))return false;
     }else if(!receive(proof,partition,until))return false;
     db.sql("""
@@ -62,6 +48,23 @@ class PeriodicReservationRepository {
         on conflict do nothing
         """).param("name",name).param("hash",proof.hash()).param("body",proof.body().toString()).update();
     return true;
+  }
+
+  /** A later P of the same mandate replaces the expired one. Attempts, waits and the first instant survive. */
+  private boolean renew(String name,PeriodicPreflight old,PeriodicPreflight proof){
+    return proof.expiresAt().isAfter(old.expiresAt()) && db.sql("""
+        update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
+          expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1,
+          verification_block_code=null
+        where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
+          and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
+          and conflict_hash is null and not observed_disabled
+          and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+            or verification_block_code ~ :recoverableBlock)
+          and coalesce(verification_until,'-infinity')<=clock_timestamp()
+        """).param("recoverableBlock",RETRYABLE_BLOCK).param("name",name).param("old",old.hash()).param("hash",proof.hash())
+        .param("body",new String(canonical(proof.body()),StandardCharsets.UTF_8))
+        .param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update()==1;
   }
 
   @Transactional
@@ -130,6 +133,12 @@ class PeriodicReservationRepository {
                 and clock_timestamp()<to_timestamp(:until/1000.0)
               """).param("name",name).param("until",validUntil).update()==1 || confirmed(preflight.scope()));
           return true;
+        }
+        if(partition==null && name.equals(row.get("preflight_name")) && row.get("body")!=null){
+          var original=PeriodicPreflight.of(parse(((String)row.get("body")).getBytes(StandardCharsets.UTF_8)),true);
+          require(original.hash().equals(row.get("preflight_hash")));
+          // A new expiry of the same mandate is a new proof, not a conflict. Until the old one expires the owner waits.
+          if(original.sameMandate(preflight))return renew(name,original,preflight);
         }
         db.sql("""
             update ouf_ingestion.periodic_reservation set conflict_hash=:conflict
@@ -339,31 +348,18 @@ class PeriodicReservationRepository {
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).update()==1);
   }
 
-  record Verification(long generation,int attempt,boolean exchange) {}
+  record Verification(long generation,int attempt) {}
 
+  /**
+   * One attempt, debited before I/O. The frozen P is the time ceiling of the attempt, never of the retries:
+   * after 128 attempts or 24 hours each claim is one hourly probe, until an answer or a definitive refusal.
+   */
   Optional<Verification> beginVerification(PeriodicPreflight preflight) {
-    // The frozen P is the time ceiling, at most 24 h including an interrupted attempt.
-    return db.sql("""
-        update ouf_ingestion.periodic_reservation set verification_generation=verification_generation+1,
-          verification_attempts=verification_attempts+1,
-          verification_until=least(expires_at,clock_timestamp()+interval '2 minutes')
-        where preflight_name=:name and preflight_hash=:hash and checked_at is not null
-          and observed_publication is not null and not observed_disabled
-          and conflict_hash is null and expires_at>clock_timestamp() and verification_block_code is null
-          and verification_attempts<:limit and coalesce(verification_until,'-infinity')<=clock_timestamp()
-          and coalesce(verification_retry_at,'-infinity')<=clock_timestamp()
-        returning verification_generation,verification_attempts
-        """).param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
-        .param("limit",RetryPolicy.ATTEMPTS).query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2),false)).optional();
-  }
-
-  Optional<Verification> beginVerification(PeriodicPreflight preflight,boolean exchange) {
-    if(!exchange)return beginVerification(preflight);
     return db.sql("""
         update ouf_ingestion.periodic_reservation set verification_generation=verification_generation+1,
           verification_started_at=coalesce(verification_started_at,clock_timestamp()),
-          verification_retry_at=case when verification_attempts>=128 or verification_started_at<=clock_timestamp()-interval '24 hours'
-            then clock_timestamp()+interval '1 hour' else verification_retry_at end,
+          verification_retry_at=case when verification_attempts>=:limit or verification_started_at<=clock_timestamp()-interval '24 hours'
+            then clock_timestamp()+:probe*interval '1 second' else verification_retry_at end,
           verification_attempts=verification_attempts+1,verification_block_code=null,
           verification_until=least(expires_at,clock_timestamp()+interval '2 minutes')
         where preflight_name=:name and preflight_hash=:hash and checked_at is not null
@@ -374,9 +370,10 @@ class PeriodicReservationRepository {
           and coalesce(verification_until,'-infinity')<=clock_timestamp()
           and coalesce(verification_retry_at,'-infinity')<=clock_timestamp()
         returning verification_generation,verification_attempts
-        """).param("recoverableBlock",RETRYABLE_BLOCK)
+        """).param("recoverableBlock",RETRYABLE_BLOCK).param("limit",RetryPolicy.ATTEMPTS)
+        .param("probe",CodelistExchange.PROBE_SECONDS)
         .param("name",PeriodicPreflight.name(preflight.scope())).param("hash",preflight.hash())
-        .query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2),exchange)).optional();
+        .query((rs,n)->new Verification(rs.getLong(1),rs.getInt(2))).optional();
   }
 
   boolean reserved(String tenant, String source, String checksum) {

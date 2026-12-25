@@ -144,6 +144,8 @@ class PeriodicSlotTest {
     var ds = new DriverManagerDataSource(env("OUF_ING_DB_URL"),env("OUF_ING_DB_USER"),env("OUF_ING_DB_PASSWORD"));
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("31").load().migrate();
     var db = JdbcClient.create(ds);
+    // This version starts only after its migrations. The populated V31 borrows the V37 clock, then migrates for real.
+    db.sql("alter table ouf_ingestion.periodic_reservation add column verification_started_at timestamptz").update();
     var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
     String source = "slot-"+UUID.randomUUID();
     ObjectNode body = fixture("preflight").required("P").deepCopy();
@@ -165,6 +167,7 @@ class PeriodicSlotTest {
         schedules.reconcile(missing,p,verification,until)));
     assertEquals(0,count(db,source));
     tx.executeWithoutResult(status -> schedules.reconcile(publication,p,verification,until));
+    db.sql("alter table ouf_ingestion.periodic_reservation drop column verification_started_at").update();
     Flyway.configure().dataSource(ds).schemas("ouf_ingestion").target("36").load().migrate();
     var jdbc=new org.springframework.jdbc.core.JdbcTemplate(ds);
     var mandate=CodelistExchangeTest.fresh();
@@ -223,15 +226,17 @@ class PeriodicSlotTest {
     tx.executeWithoutResult(status->{
       db.sql("update ouf_ingestion.periodic_reservation set verification_attempts=127 where source_id=:s")
           .param("s",source).update();
-      var last=reservations.beginVerification(p,false).orElseThrow();
+      var last=reservations.beginVerification(p).orElseThrow();
       schedules.failed(publication,p,last,new LotRuntime.Transient(null));
       assertTrue(db.sql("""
-          select verification_attempts=128 and verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+          select verification_attempts=128 and verification_block_code is null
+            and verification_retry_at between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
           from ouf_ingestion.periodic_reservation where source_id=:s
           """).param("s",source).query(Boolean.class).single());
       db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=now() where source_id=:s")
           .param("s",source).update();
-      assertTrue(reservations.beginVerification(p,false).isEmpty());
+      assertEquals(129,reservations.beginVerification(p).orElseThrow().attempt());
+      assertTrue(reservations.beginVerification(p).isEmpty());
       status.setRollbackOnly();
     });
     db.sql("update ouf_ingestion.ing_schedule set periodic_attempts=0,periodic_retry_at=null where source_id=:s")
@@ -245,24 +250,23 @@ class PeriodicSlotTest {
         String block="ING_ACTIVATION_GATEWAY_"+code;
         db.sql("update ouf_ingestion.ing_schedule set periodic_block_code=:block where source_id=:s")
             .param("block",block).param("s",source).update();
-        schedules.reconcile(publication,p,reservations.beginVerification(p,true).orElseThrow(),until);
+        schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
         assertEquals(code==403 || code==422?block:"",db.sql("""
             select coalesce(periodic_block_code,'') from ouf_ingestion.ing_schedule where source_id=:s
             """).param("s",source).query(String.class).single());
         status.setRollbackOnly();
       });
     }
-    for(boolean exchange:List.of(false,true)){
+    {
       tx.executeWithoutResult(status -> {
         db.sql("""
             update ouf_ingestion.periodic_reservation set verification_started_at=now()-interval '25 hours',
               verification_attempts=1 where source_id=:s
             """).param("s",source).update();
-        var claim=reservations.beginVerification(p,exchange).orElseThrow();
+        var claim=reservations.beginVerification(p).orElseThrow();
         var after=Duration.ofSeconds(30);
         schedules.failed(publication,p,claim,new LotRuntime.Transient(after));
-        long base=Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(claim.attempt(),0,after));
-        long expected=exchange?3600:base;
+        long expected=3600;
         assertTrue(db.sql("""
             select verification_retry_at between now()+:seconds*interval '1 second'
               and clock_timestamp()+:seconds*interval '1 second'
@@ -297,25 +301,13 @@ class PeriodicSlotTest {
           """).param("s",source).update();
       assertTrue(slots.claim("exhausted").isEmpty());
       schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
-      assertEquals("ING_PERIODIC_SLOT_EXHAUSTED",db.sql("select periodic_block_code from ouf_ingestion.ing_schedule where source_id=:s")
-          .param("s",source).query(String.class).single());
-      ObjectNode extended=p.body().deepCopy();
-      extended.putArray("extensions").add(CodelistResolver.PROFILE);
-      var proof=PeriodicPreflight.of(extended);
-      db.sql("""
-          update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash
-          where source_id=:s
-          """).param("body",extended.toString()).param("hash",proof.hash()).param("s",source).update();
-      schedules.reconcile(publication,proof,reservations.beginVerification(proof,true).orElseThrow(),until);
       var enabled=new PeriodicSlotRepository(db,runs,JSON);
-      org.springframework.test.util.ReflectionTestUtils.setField(enabled,"codelists",true);
       assertTrue(enabled.claim("too-early").isEmpty());
       db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=now()-interval '1 minute' where source_id=:s")
           .param("s",source).update();
       var resumed=enabled.claim("restart").orElseThrow();
-      assertTrue(resumed.exchange());
       assertEquals(129,resumed.number());
-      enabled.renew(resumed,proof);
+      enabled.renew(resumed,p);
       enabled.failed(resumed,new LotRuntime.Transient(Duration.ofHours(30)));
       assertEquals(1,db.sql("""
           select count(*) from ouf_ingestion.periodic_retry_alert where source_id=:s and operation='SLOT'
@@ -324,6 +316,28 @@ class PeriodicSlotTest {
           select periodic_block_code is null and periodic_retry_at>now()+interval '29 hours'
           from ouf_ingestion.ing_schedule where source_id=:s
           """).param("s",source).query(Boolean.class).single());
+      status.setRollbackOnly();
+    });
+    // The same spent slot is due again, but its owner decided during the outage.
+    for(String decision:List.of("none","withdrawn","refused"))tx.executeWithoutResult(status -> {
+      db.sql("""
+          update ouf_ingestion.ing_schedule set periodic_attempts=128,periodic_started_at=now()-interval '25 hours',
+            periodic_retry_at=now()-interval '1 minute' where source_id=:s
+          """).param("s",source).update();
+      switch(decision){
+        case "withdrawn" -> {
+          var withdrawn=new PublishedActivation(publication.publicationId(),publication.sequence(),source,tenant,false,false,
+              publication.intervalSeconds(),publication.execution(),publication.timeZeroReceipt());
+          schedules.suspend(withdrawn);
+        }
+        case "refused" -> {
+          slots.failed(slots.claim("refused").orElseThrow(),new IllegalArgumentException("ING_CONTENT_DRIFT"));
+          db.sql("update ouf_ingestion.ing_schedule set periodic_retry_at=now()-interval '1 minute' where source_id=:s")
+              .param("s",source).update();
+        }
+        default -> {}
+      }
+      assertEquals(decision.equals("none"),slots.claim("after-"+decision).isPresent(),decision);
       status.setRollbackOnly();
     });
     PeriodicSlotRepository.Attempt stale;

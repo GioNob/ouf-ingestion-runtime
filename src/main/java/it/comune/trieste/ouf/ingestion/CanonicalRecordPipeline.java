@@ -173,8 +173,6 @@ public final class CanonicalRecordPipeline {
       var error=RunCoordinator.classify(failure);
       String cause=error.code();
       var disposition=disposition(cause);
-      // UDP may expose an unusable catalog entry as a bare 500 on the matching replay.
-      if(!intent.fresh() && "ING_EXECUTION_GATEWAY_500".equals(cause))disposition=Disposition.ABORT;
       if(disposition==Disposition.UNSENT){
         // Refusal during a replay cannot undo the original possible write.
         if(intent.fresh())durable.finishLakeWrite(c,suffix,hash,null);
@@ -188,7 +186,8 @@ public final class CanonicalRecordPipeline {
     try{
       durable.finishLakeWrite(c,suffix,hash,receipt.objectRef());
     }catch(org.springframework.dao.DataAccessException unavailable){
-      throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_RECEIPT_STORE_UNCONFIRMED",Disposition.HUMAN,null);
+      throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_RECEIPT_STORE_UNCONFIRMED",
+          DatabaseFailure.transientDatabase(unavailable)?Disposition.RETRY:Disposition.HUMAN,null);
     }
     return receipt;
   }
@@ -231,8 +230,9 @@ public final class CanonicalRecordPipeline {
     if(code==null)return Disposition.UNKNOWN;
     // Gateway or UDP refused the request before any lake effect (auth, route, size, input or hash check).
     if(code.matches("ING_(EXECUTION_)?GATEWAY_(400|401|403|404|413|422|429)"))return Disposition.UNSENT;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_(408|502|503|504)"))return Disposition.RETRY;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_(4[0-9]{2}|501|505)"))return Disposition.ABORT;
+    // The service is not available: the same key replays the same content. UDP names an unusable entry explicitly.
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_(408|425|5[0-9]{2})"))return Disposition.RETRY;
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_4[0-9]{2}"))return Disposition.ABORT;
     if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.HUMAN;
     return switch(code){
       case "ING_GATEWAY_PACING_WAIT","ING_GATEWAY_PACING_INTERRUPTED","ING_WORKLOAD_TOKEN_INVALID","ING_WORKLOAD_TOKEN_UNREADABLE","ING_TOKEN_READ_INTERRUPTED",
@@ -240,8 +240,8 @@ public final class CanonicalRecordPipeline {
            "ING_EXECUTION_REQUEST_INVALID","ING_EXECUTION_REQUEST_TOO_LARGE","ING_EXECUTION_SERIALIZATION_FAILED" -> Disposition.UNSENT;
       case "ING_LAKE_CONTENT_DIVERGED","ING_LAKE_OBJECT_UNUSABLE" -> Disposition.ABORT;
       case "ING_DATALAKE_NOT_DURABLE","ING_LAKE_RESPONSE_TIMEOUT","ING_LAKE_TRANSPORT_UNCONFIRMED",
-           "ING_EXECUTION_RECEIPT_INVALID","ING_RESPONSE_LIMIT" -> Disposition.RETRY;
-      case "ING_EXECUTION_TLS_FAILED","ING_EXECUTION_INTERRUPTED" -> Disposition.HUMAN;
+           "ING_EXECUTION_RECEIPT_INVALID","ING_RESPONSE_LIMIT",
+           "ING_EXECUTION_TLS_FAILED","ING_EXECUTION_INTERRUPTED","ING_DEPENDENCY_UNAVAILABLE" -> Disposition.RETRY;
       default -> Disposition.UNKNOWN;
     };
   }

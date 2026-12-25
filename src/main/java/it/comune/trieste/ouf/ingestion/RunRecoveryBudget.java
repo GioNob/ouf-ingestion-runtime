@@ -13,7 +13,22 @@ final class RunRecoveryBudget {
           ||reasonCode==null||!reasonCode.matches("[A-Z][A-Z0-9_]{0,79}"))
         throw new IllegalArgumentException("ING_RECOVERY_BUDGET_INVALID");
     }
-    static Request defaults(){return new Request(128,86400,"OPERATOR_REQUESTED_RECOVERY");}
+    static Request defaults(){return new Request(RetryPolicy.ATTEMPTS,RetryPolicy.SECONDS,"OPERATOR_REQUESTED_RECOVERY");}
+  }
+  /**
+   * Automatic session of a run stopped only by its spent budget. The first attempt repeats the operation that failed:
+   * while it is the only one, a transient failure ends the session and the run waits for the next probe. Its success
+   * leaves the rest of the finite session to the normal retries. It carries no human decision and extends none.
+   */
+  static final Request PROBE=new Request(RetryPolicy.ATTEMPTS,RetryPolicy.SECONDS,"AUTOMATIC_PROBE");
+  static final String UNPROVEN_PROBE="g.state='ACTIVE' and g.reason_code='AUTOMATIC_PROBE' and g.attempts<=1";
+  static TrustedAuthorizationContext.Context service(String tenant){
+    return new TrustedAuthorizationContext.Context("service:ouf-ingestion-recovery","SERVICE",tenant,Set.of(),"policy:ouf.run-recovery-probe.v1");
+  }
+  /** The operation repeated by the probe failed again: no ladder of retries before another hour. */
+  static boolean unproven(JdbcClient sql,UUID run){
+    return sql.sql("select exists(select 1 from ouf_ingestion.run_recovery_session g where g.run_id=:r and "+UNPROVEN_PROBE+")")
+        .param("r",run).query(Boolean.class).single();
   }
   static void requireHuman(TrustedAuthorizationContext.Context actor){
     if(actor==null||!"HUMAN".equals(actor.actorType())
@@ -28,7 +43,15 @@ final class RunRecoveryBudget {
   }
   /** Caller holds the tenant-scoped PAUSED run row and has revalidated its baseline. */
   static UUID grant(JdbcClient sql,UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,Request budget){
-    transaction();requireHuman(actor);Objects.requireNonNull(budget);
+    requireHuman(actor);Objects.requireNonNull(budget);
+    if(PROBE.reasonCode().equals(budget.reasonCode()))throw new IllegalArgumentException("ING_RECOVERY_BUDGET_INVALID");
+    return open(sql,run,version,actor,correlation,budget);
+  }
+  static UUID probe(JdbcClient sql,UUID run,long version,String tenant,String correlation){
+    return open(sql,run,version,service(tenant),correlation,PROBE);
+  }
+  private static UUID open(JdbcClient sql,UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,Request budget){
+    transaction();
     boolean paused=sql.sql("select 1 from ouf_ingestion.ing_run where run_id=:r and tenant_id=:t and state='PAUSED' and control_version=:v for update")
       .param("r",run).param("t",actor.tenantId()).param("v",version).query(Integer.class).optional().isPresent();
     if(!paused)throw new IllegalStateException("ING_RUN_STATE_CONFLICT");

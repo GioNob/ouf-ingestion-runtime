@@ -86,7 +86,7 @@ class CodelistPostgresTest {
         update ouf_ingestion.periodic_reservation set observed_publication=?,verification_attempts=127
         where preflight_name=?
         """,UUID.randomUUID(),name);
-    var claim=reservations.beginVerification(first,true).orElseThrow();
+    var claim=reservations.beginVerification(first).orElseThrow();
     var activation=mock(PublishedActivation.class);
     when(activation.enabled()).thenReturn(true);
     when(activation.tenantId()).thenReturn(str(first.scope(),"tenant"));
@@ -103,19 +103,115 @@ class CodelistPostgresTest {
         """,name);
     assertTrue(reservations.exchange(next,null,0));
     reservations.checkedExchange(next);
-    assertTrue(reservations.beginVerification(next,true).isEmpty());
+    assertTrue(reservations.beginVerification(next).isEmpty());
     db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=now()-interval '1 minute' where preflight_name=?",name);
-    var resumed=reservations.beginVerification(next,true).orElseThrow();
+    var resumed=reservations.beginVerification(next).orElseThrow();
     assertEquals(129,resumed.attempt());
     assertEquals(1,db.queryForObject("""
         select count(*) from ouf_ingestion.periodic_retry_alert where source_id=? and operation='VERIFICATION'
         """,Integer.class,str(first.scope(),"sourceId")));
     assertTrue(resumed.generation()>claim.generation());
     schedules.failed(activation,next,resumed,new IllegalArgumentException("ING_CONTENT_DRIFT"));
-    assertTrue(reservations.beginVerification(next,true).isEmpty());
+    assertTrue(reservations.beginVerification(next).isEmpty());
     assertEquals(0,db.queryForObject("""
         select count(*) from ouf_ingestion.periodic_retry_alert where source_id=? and operation='VERIFICATION'
         """,Integer.class,str(first.scope(),"sourceId")));
+  }
+
+  /** The same practice without the codelist exchange: 24 hours of outage, a new P, then the check passes. */
+  @Test void ordinaryVerificationOutlivesADayOfOutageAndResumesWithANewProof(){
+    ObjectNode p=ordinary("outage");
+    var first=expiring(p,3600);
+    assertTrue(reservations.receive(first));
+    reservations.checked(first);
+    var publication=UUID.randomUUID();
+    observed(first,publication,"verification_attempts=127,verification_started_at=clock_timestamp()-interval '25 hours'");
+    var activation=activation(first);
+    var last=reservations.beginVerification(first).orElseThrow();
+    schedules.failed(activation,first,last,new LotRuntime.Transient(null));
+    assertProbing(first);
+    // Before the hour ends a restart or another replica cannot ask again.
+    assertTrue(new PeriodicReservationRepository(org.springframework.jdbc.core.simple.JdbcClient.create(db))
+        .beginVerification(first).isEmpty());
+    // P lasts at most 24 hours. The owner issues the same mandate with a later expiry.
+    var next=expiring(p,7200);
+    assertFalse(reservations.receive(next));
+    db.update("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second' where preflight_name=?",name(first));
+    assertTrue(reservations.beginVerification(first).isEmpty());
+    assertTrue(reservations.receive(next));
+    assertTrue(reservations.receive(next));
+    assertTrue(reservations.beginVerification(next).isEmpty(),"the new proof must pass CHECK first");
+    reservations.checked(next);
+    db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=clock_timestamp() where preflight_name=?",name(first));
+    var resumed=reservations.beginVerification(next).orElseThrow();
+    assertEquals(129,resumed.attempt());
+    assertTrue(resumed.generation()>last.generation());
+    schedules.failed(activation,next,resumed,new LotRuntime.Transient(null));
+    assertProbing(next);
+  }
+
+  @Test void withdrawalOrAnotherMandateDuringTheOutageNeverResumes(){
+    for(String end:List.of("disabled","refused","other-mandate")){
+      ObjectNode p=ordinary(end);
+      var first=expiring(p,3600);
+      assertTrue(reservations.receive(first));
+      reservations.checked(first);
+      observed(first,UUID.randomUUID(),"verification_attempts=127");
+      var activation=activation(first);
+      var claim=reservations.beginVerification(first).orElseThrow();
+      schedules.failed(activation,first,claim,new LotRuntime.Transient(null));
+      var next=expiring(p,7200);
+      switch(end){
+        case "disabled" -> db.update("update ouf_ingestion.periodic_reservation set observed_disabled=true where preflight_name=?",name(first));
+        case "refused" -> {
+          db.update("update ouf_ingestion.periodic_reservation set verification_retry_at=null where preflight_name=?",name(first));
+          var probe=reservations.beginVerification(first).orElseThrow();
+          schedules.failed(activation,first,probe,new IllegalArgumentException("ING_CONTENT_DRIFT"));
+        }
+        default -> next=expiring(p.deepCopy().put("generation","another"),7200);
+      }
+      db.update("""
+          update ouf_ingestion.periodic_reservation set verification_retry_at=null,
+            expires_at=case when ? then expires_at else clock_timestamp()-interval '1 second' end where preflight_name=?
+          """,end.equals("refused"),name(first));
+      assertTrue(reservations.beginVerification(first).isEmpty(),end);
+      if(end.equals("refused"))
+        db.update("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second' where preflight_name=?",name(first));
+      assertFalse(reservations.receive(next),end);
+      assertTrue(reservations.beginVerification(next).isEmpty(),end);
+    }
+  }
+
+  private static ObjectNode ordinary(String label){
+    ObjectNode p=CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body").deepCopy();
+    p.remove("extensions");
+    p.withObject("/scope").put("sourceId",label+"-"+UUID.randomUUID());
+    return p;
+  }
+  private static PeriodicPreflight expiring(ObjectNode p,long seconds){
+    String until=Instant.now().plusSeconds(seconds).truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
+    return PeriodicPreflight.of(p.deepCopy().put("expiresAt",until).put("attestationExpiresAt",until));
+  }
+  private static String name(PeriodicPreflight p){return PeriodicPreflight.name(p.scope());}
+  private void observed(PeriodicPreflight p,UUID publication,String clocks){
+    db.update("update ouf_ingestion.periodic_reservation set observed_publication=?,"+clocks+" where preflight_name=?",publication,name(p));
+  }
+  private static PublishedActivation activation(PeriodicPreflight p){
+    var activation=mock(PublishedActivation.class);
+    when(activation.enabled()).thenReturn(true);
+    when(activation.tenantId()).thenReturn(str(p.scope(),"tenant"));
+    when(activation.sourceId()).thenReturn(str(p.scope(),"sourceId"));
+    return activation;
+  }
+  private void assertProbing(PeriodicPreflight p){
+    assertTrue(db.queryForObject("""
+        select verification_block_code is null
+          and verification_retry_at between clock_timestamp()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        from ouf_ingestion.periodic_reservation where preflight_name=?
+        """,Boolean.class,name(p)));
+    assertEquals(1,db.queryForObject("""
+        select count(*) from ouf_ingestion.periodic_retry_alert where source_id=? and operation='VERIFICATION'
+        """,Integer.class,str(p.scope(),"sourceId")));
   }
 
   @Test void firstLotAtomicSnapshotReleaseAndDrift(){

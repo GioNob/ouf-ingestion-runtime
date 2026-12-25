@@ -399,13 +399,14 @@ final class MappingAuthority {
         .min(Comparator.naturalOrder()).orElseThrow();
   }
   boolean expired(Instant until){return !clock.instant().isBefore(until);}
+  // Time alone never closes a lot: without a live proof nothing is written, and only the owners can refuse.
+  private void unexpired(Instant until){
+    if(expired(until))throw new LotRuntime.Transient(null);
+  }
   private void live(JsonNode grant){
     if(grant instanceof Reissued proof){
       if(expired(proof.until))throw new LotRuntime.Transient(null);
-    }else if(expired(Instant.parse(str(grant,"expiresAt")))){
-      if(grant.has("base") && grant.has("fileProof"))throw new LotRuntime.Transient(null);
-      throw invalid();
-    }
+    }else unexpired(Instant.parse(str(grant,"expiresAt")));
   }
 
   // The archived pair proves identity only. Recheck before reconciliation,
@@ -453,8 +454,8 @@ final class MappingAuthority {
   void commit(JsonNode grant,Runnable publish){
     var scope=grant.required("scope");
     journal.control(scope,state->{
-      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
-          && (grant instanceof Reissued || !expired(Instant.parse(str(state.required("installed"),"expiresAt")))));
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
+      if(!(grant instanceof Reissued))unexpired(Instant.parse(str(state.required("installed"),"expiresAt")));
       withdrawals.fenced(grant,()->{
         live(grant);
         if(grant instanceof Reissued){
@@ -474,8 +475,8 @@ final class MappingAuthority {
     });
     String id=uuid(installed,"publicationId");
     live(g);
-    require((g instanceof Reissued || !expired(Instant.parse(str(installed,"expiresAt"))))
-        && (!g.has("publicationId") || id.equals(str(g,"publicationId")))
+    if(!(g instanceof Reissued))unexpired(Instant.parse(str(installed,"expiresAt")));
+    require((!g.has("publicationId") || id.equals(str(g,"publicationId")))
         && installed.required("attestationRefs").equals(g.required("attestationRefs"))
         && str(installed,"candidateHash").equals(str(g,"candidateHash")));
   }

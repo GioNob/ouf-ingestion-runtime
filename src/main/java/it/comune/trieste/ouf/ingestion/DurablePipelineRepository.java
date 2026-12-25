@@ -159,22 +159,26 @@ public class DurablePipelineRepository {
     }
   }
 
+  private boolean unproven(UUID handoffId){
+    return sql.sql("select exists(select 1 from ouf_ingestion.handoff_outbox h join ouf_ingestion.run_recovery_session g on g.session_id=h.delivery_session_id where h.handoff_id=:h and "+RunRecoveryBudget.UNPROVEN_PROBE+")")
+      .param("h",handoffId).query(Boolean.class).single();
+  }
   @Transactional
   public void retry(UUID handoffId,String worker,String safeCode,Duration delay,boolean terminal){
     if(!deliveryAllowed(handoffId))return;
     var rows=sql.sql("""
       update ouf_ingestion.handoff_outbox set
-        state=case when :terminal or b.remaining<=0 or not b.authorized or clock_timestamp()+(:ms * interval '1 millisecond')>=b.deadline
+        state=case when :terminal or :unproven or b.remaining<=0 or not b.authorized or clock_timestamp()+(:ms * interval '1 millisecond')>=b.deadline
                  then 'FAILED_TERMINAL' else 'FAILED_RETRYABLE' end,
         delivery_stop_reason=case when :terminal then 'ING_HANDOFF_DISPOSITION_REQUIRED'
-            when b.remaining<=0 or not b.authorized or clock_timestamp()+(:ms * interval '1 millisecond')>=b.deadline
+            when :unproven or b.remaining<=0 or not b.authorized or clock_timestamp()+(:ms * interval '1 millisecond')>=b.deadline
             then 'ING_HANDOFF_BUDGET_EXHAUSTED' end,
         last_error_code=:c,next_attempt_at=case when :ms>3155760000000 then 'infinity'::timestamptz else clock_timestamp()+(:ms * interval '1 millisecond') end,
         lease_owner=null,lease_until=null
       from ouf_ingestion.handoff_delivery_budget b where b.handoff_id=:h and handoff_outbox.handoff_id=b.handoff_id
         and state='DELIVERING' and lease_owner=:w and lease_until>clock_timestamp()
       returning run_id,state
-      """).param("terminal",terminal).param("c",safeCode).param("ms",delay.getSeconds()>3155760000L?3155760000001L:delay.toMillis())
+      """).param("terminal",terminal).param("unproven",unproven(handoffId)).param("c",safeCode).param("ms",delay.getSeconds()>3155760000L?3155760000001L:delay.toMillis())
       .param("h",handoffId).param("w",worker).query().listOfRows();
     if(!rows.isEmpty() && "FAILED_TERMINAL".equals(rows.getFirst().get("state")))block((UUID)rows.getFirst().get("run_id"));
   }

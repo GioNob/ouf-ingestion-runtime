@@ -127,10 +127,14 @@ public class RunExecutionRepository {
       }
       var stop=sql.sql("""
         select case when r.publication_id is not null and not exists(select 1 from ouf_ingestion.ing_schedule s
-               where %s and %s)
+               where %1$s)
              then 'ING_ACTIVE_PUBLICATION_CHANGED'
-             when %s
-             then 'ING_RECOVERY_BUDGET_EXHAUSTED' else '' end
+             -- An outage of the Gateway also stops the discovery: the same publication, not verified lately, is unchanged.
+             when %3$s
+             then 'ING_RECOVERY_BUDGET_EXHAUSTED'
+             when r.publication_id is not null and not exists(select 1 from ouf_ingestion.ing_schedule s
+               where %1$s and %2$s)
+             then 'ING_ACTIVE_PUBLICATION_CHANGED' else '' end
         from ouf_ingestion.ing_partition p join ouf_ingestion.ing_run r using(run_id)
         where p.run_id=:r and p.partition_key=:p and retry_started_at is not null
         """.formatted(CURRENT_PUBLICATION,FRESH_DISCOVERY,PARTITION_EXHAUSTED))
@@ -171,8 +175,9 @@ public class RunExecutionRepository {
       where run_id=:r and partition_key=:p and :a<128 and clock_timestamp()+(:d*interval '1 second')
         < coalesce(retry_started_at,batch_started_at)+interval '24 hours'
         and not exists(select 1 from ouf_ingestion.run_recovery_session g where g.run_id=:r
-          and g.state='ACTIVE' and (g.attempts>=g.max_attempts or g.deadline_at<=clock_timestamp()+(:d*interval '1 second')))
-      """).param("code",failure.code()).param("a",attempts).param("d",Math.min(delay,RetryPolicy.SECONDS+1L)).param("r",c.runId()).param("p",c.partitionKey()).update();
+          and (g.state='ACTIVE' and (g.attempts>=g.max_attempts or g.deadline_at<=clock_timestamp()+(:d*interval '1 second'))
+            or %s))
+      """.formatted(RunRecoveryBudget.UNPROVEN_PROBE)).param("code",failure.code()).param("a",attempts).param("d",Math.min(delay,RetryPolicy.SECONDS+1L)).param("r",c.runId()).param("p",c.partitionKey()).update();
     if(changed==1)return true;
     sql.sql("update ouf_ingestion.ing_partition set retry_code=:code,retry_at=(select retry_not_before from ouf_ingestion.source_health where source_id=:s),retry_started_at=coalesce(retry_started_at,batch_started_at),retry_attempts=:a where run_id=:r and partition_key=:p")
       .param("r",c.runId()).param("p",c.partitionKey()).param("a",attempts).param("s",source).param("code",failure.code()).update();

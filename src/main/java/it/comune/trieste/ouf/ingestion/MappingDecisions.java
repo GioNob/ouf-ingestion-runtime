@@ -204,8 +204,9 @@ final class MappingDecisions {
       long version=LotFeed.position(answer.required("version"));
       var at=Instant.parse(str(answer,"effectiveAt"));
       var until=Instant.parse(str(answer,"expiresAt"));
-      require(!at.isAfter(clock.instant()) && clock.instant().isBefore(until)
-          && !until.isAfter(at.plusSeconds(86400)) && !Instant.parse(str(grant,"expiresAt")).isAfter(until));
+      // The veto was read above. An expired yes is neither a refusal nor a permission.
+      if(!clock.instant().isBefore(until))throw new LotRuntime.Transient(null);
+      require(!at.isAfter(clock.instant()) && !until.isAfter(at.plusSeconds(86400)) && !Instant.parse(str(grant,"expiresAt")).isAfter(until));
       var events=grant.required("events").required(owner);
       if(grant.has("base"))require(str(grant,"expiresAt").equals(str(answer,"expiresAt"))
           && str(events.required(events.size()-1),"effectiveAt").equals(str(answer,"effectiveAt")));
@@ -214,8 +215,10 @@ final class MappingDecisions {
           && hash.equals(str(answer,"grantHash")));
     }
     var now=clock.instant();
-    for(var answer:answers.values())require(now.isBefore(Instant.parse(str(answer,"expiresAt")))
-        && !now.isBefore(Instant.parse(str(answer,"effectiveAt"))));
+    for(var answer:answers.values()){
+      require(!now.isBefore(Instant.parse(str(answer,"effectiveAt"))));
+      if(!now.isBefore(Instant.parse(str(answer,"expiresAt"))))throw new LotRuntime.Transient(null);
+    }
     require(journal.control(scope,s->!s.has("revoked")));
     return Instant.parse(str(grant,"expiresAt"));
   }

@@ -256,9 +256,10 @@ final class MappingWithdrawals {
       if(grant instanceof MappingAuthority.Reissued proof && !clock.instant().isBefore(proof.until))
         throw new LotRuntime.Transient(null);
       require(!clock.instant().isBefore(Instant.parse(str(last,"effectiveAt")))
-          && (grant instanceof MappingAuthority.Reissued || clock.instant().isBefore(until))
           && !Instant.parse(str(grant,"expiresAt")).isAfter(until)
           && LotFeed.position(grant.required("withdrawalSequence"))>=head);
+      if(!(grant instanceof MappingAuthority.Reissued) && !clock.instant().isBefore(until))
+        throw new LotRuntime.Transient(null);
     }
   }
   void binding(JsonNode scope,JsonNode doc){

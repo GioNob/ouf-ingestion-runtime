@@ -137,6 +137,52 @@ class PeriodicAssentTest {
     rejects(()->authority.withdrawals.check(p.scope(),0,grant));
   }
 
+  private static void waits(Runnable action){
+    try{action.run();throw new AssertionError("Expected a wait");}
+    catch(RuntimeException failure){check(!LotFailure.of(failure).definitive());}
+  }
+  /** After the proof has expired the lot writes nothing, stays open and still hears the veto of its owners. */
+  @Test void expiredProofWaitsAndOnlyAVetoClosesThePeriodicLot(@TempDir Path dir){
+    var now=new java.util.concurrent.atomic.AtomicReference<>(NOW);
+    var clock=new Clock(){
+      public ZoneId getZone(){return ZoneOffset.UTC;}
+      public Clock withZone(ZoneId zone){return this;}
+      public Instant instant(){return now.get();}
+    };
+    var denied=new java.util.concurrent.atomic.AtomicBoolean();
+    var journal=new LotJournal(dir,2000000);
+    var authority=new MappingAuthority(dir,journal,clock,str(p.scope(),"tenant"),"reader-i","reader-u",(producer,scope)->
+        denied.get() && "AUTHORIZATION".equals(producer)
+            ?((ObjectNode)fixture.required("deny").deepCopy()).put("grantHash",str(pins,"first.grant")):yes(producer,scope));
+    controls(authority);
+    var grant=authority.project(p,request,pair(request),"test.fetch");
+    journal.control(p.scope(),state->{
+      var installed=state.putObject("installed");
+      for(String field:List.of("publicationId","attestationRefs","candidateHash","expiresAt"))
+        installed.set(field,grant.required(field));
+      return null;
+    });
+    authority.installed(lot,grant);
+    int[] writes={0};
+    authority.commit(grant,()->writes[0]++);
+    now.set(NOW.plusSeconds(25*3600));
+    waits(()->authority.run(lot,READ));
+    waits(()->authority.installed(lot,grant));
+    waits(()->authority.commit(grant,()->writes[0]++));
+    waits(()->PeriodicAssent.bind(p,request,grant,now.get()));
+    waits(()->PeriodicAssent.validate(p,request,pair(request),"test.fetch",now.get()));
+    check(writes[0]==1 && !authority.revoked(p.scope()) && authority.closure(lot,now.get())==null);
+    denied.set(true);
+    try{authority.run(lot,READ);throw new AssertionError("Expected a veto");}
+    catch(RuntimeException veto){check(LotFailure.of(veto).definitive());}
+    check(authority.closure(lot,now.get())==LotFailure.Reason.REVOKED);
+    denied.set(false);
+    now.set(NOW);
+    rejects(()->authority.run(lot,READ));
+    rejects(()->authority.commit(grant,()->writes[0]++));
+    check(writes[0]==1);
+  }
+
   @Test void crashBeforeDbRecoversSameProjectionAndRefusesChangedHash(@TempDir Path dir)throws Exception{
     var a=owner(dir,this::yes);
     controls(a);

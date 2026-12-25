@@ -81,6 +81,39 @@ final class RecoveryPredicates {
       select 1 from ouf_ingestion.ing_schedule s where %s)
     """.formatted(CURRENT_PUBLICATION);
 
+  /** Called with r (run) and a (its audit event): recorded after the last resume, each of which opened a session. */
+  static final String SINCE_LAST_RESUME = """
+    (a.detail_json->>'version')::bigint>coalesce((select max(g.expected_control_version)
+      from ouf_ingestion.run_recovery_session g where g.run_id=r.run_id),-1)
+    """;
+  /**
+   * Called with r (run). A run stopped only by a spent budget, whose waits have all elapsed and whose publication is
+   * still the enabled one, just verified. A quarantine, an effect to dispose of, a cursor stopped by its own budget,
+   * a replaced or withdrawn publication and a pause asked by a person are not the scheduler's to resume. Decisions
+   * are ordered by the version of the run, never by comparing instants: the clock of a host can step back.
+   */
+  static final String PROBE_ELIGIBLE = """
+    r.state='PAUSED' and r.failure_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED')
+    and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
+    and (r.publication_id is null or exists(select 1 from ouf_ingestion.ing_schedule s where %s and %s
+      and (not r.admission_pending or s.next_run_at<=clock_timestamp())))
+    and not exists(select 1 from ouf_ingestion.source_health sh where sh.source_id=r.source_id
+      and greatest(sh.retry_not_before,sh.circuit_open_until)>clock_timestamp())
+    and not exists(select 1 from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state='PAUSED'
+      and p.retry_at>clock_timestamp())
+    and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and %s)
+    and not exists(select 1 from ouf_ingestion.lake_write_evidence e where e.run_id=r.run_id and %s)
+    and not exists(select 1 from ouf_ingestion.api_cursor c where c.exhausted_run=r.run_id)
+    and not exists(select 1 from ouf_ingestion.api_delivery d where d.owner_run=r.run_id and d.receipt_ref is null
+      and (d.stop_code is not null or d.delivery_session_id is not null))
+    and not exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and h.state<>'ACKED'
+      and (h.next_attempt_at>clock_timestamp()
+        or h.state='FAILED_TERMINAL' and h.delivery_stop_reason is distinct from 'ING_HANDOFF_BUDGET_EXHAUSTED'))
+    and (r.control_version=0 or not exists(select 1 from ouf_ingestion.audit_event a
+      where a.event_type='RUN_PAUSED' and a.resource_type='RUN' and a.resource_id=r.run_id::text
+        and %s))
+    """.formatted(CURRENT_PUBLICATION, FRESH_DISCOVERY, BLOCKING_QUARANTINE, BLOCKED_LAKE_EFFECT, SINCE_LAST_RESUME);
+
   static final String SCHEDULE_ACTIVE_STATE = "s.state in ('ACTIVE','VERTICAL_ACTIVE')";
   static final String SCHEDULE_ACTIVE = SCHEDULE_ACTIVE_STATE + " and (not s.trigger_once or s.discovered_bundle is not null)";
   static final String SCHEDULE_NO_ACTIVE_RUN = """

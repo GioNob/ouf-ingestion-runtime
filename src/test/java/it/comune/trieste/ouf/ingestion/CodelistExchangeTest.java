@@ -71,7 +71,7 @@ class CodelistExchangeTest {
     when(db.sql(contains("periodic_retry_at"))).thenReturn(update);
     var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),tenant,"source",60,"worker");
     new PeriodicSlotRepository(db,null,JSON).failed(new PeriodicSlotRepository.Attempt(
-        claim,null,1,null,null,null,proof.hash(),128,true),error);
+        claim,null,1,null,null,null,proof.hash(),128),error);
     boolean retry=Set.of(401,408,425,429,507).contains(status);
     verify(update).param("retry",retry);
     verify(update).param("delay",retry?90001L:0L);
@@ -87,17 +87,16 @@ class CodelistExchangeTest {
     }
   }
 
-  @Test void disabledVerificationKeepsTask243Delay(){
+  @Test void verificationKeepsTheWholeRequestedPause(){
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
     var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(contains("verification_retry_at"))).thenReturn(update);
     var schedules=new PeriodicScheduleRepository(db,JSON);
-    // sprint-05/task-243-costo-riga (63fe827), PeriodicScheduleRepository.failed.
     for(var after:List.of(Duration.ofSeconds(30),Duration.ofHours(30))){
-      long expected=Math.min(RetryPolicy.SECONDS,RetryPolicy.delay(1,0,after));
+      long expected=after.toSeconds();
       schedules.failed(mock(PublishedActivation.class),proof,
-          new PeriodicReservationRepository.Verification(1,1,false),new LotRuntime.Transient(after));
+          new PeriodicReservationRepository.Verification(1,1),new LotRuntime.Transient(after));
       verify(update).param("delay",expected);
     }
   }
@@ -266,7 +265,7 @@ class CodelistExchangeTest {
     when(db.sql(contains("verification_retry_at"))).thenReturn(update);
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     var schedules=new PeriodicScheduleRepository(db,JSON);
-    schedules.failed(mock(PublishedActivation.class),proof,new PeriodicReservationRepository.Verification(3,128,true),
+    schedules.failed(mock(PublishedActivation.class),proof,new PeriodicReservationRepository.Verification(3,128),
         RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",429,Duration.ofSeconds(90001),null));
     verify(update).param("delay",90001L);
     verify(update).param("block",null);
@@ -278,7 +277,7 @@ class CodelistExchangeTest {
     when(db.sql(contains("verification_retry_at"))).thenReturn(update);
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     new PeriodicScheduleRepository(db,JSON).failed(mock(PublishedActivation.class),proof,
-        new PeriodicReservationRepository.Verification(3,128,true),new LotRuntime.Transient(null));
+        new PeriodicReservationRepository.Verification(3,128),new LotRuntime.Transient(null));
     verify(update).param("delay",3600L);
   }
 

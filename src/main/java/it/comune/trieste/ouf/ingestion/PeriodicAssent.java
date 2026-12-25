@@ -28,12 +28,12 @@ final class PeriodicAssent {
     require(value.matches(exchange && p.body().has("extensions")?"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"
         :"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z"));
     var expiry=java.time.LocalDateTime.parse(value.substring(0,value.length()-1)).toInstant(java.time.ZoneOffset.UTC);
-    if(!exchange)require(now.isBefore(expiry) && !expiry.isAfter(p.expiresAt()));
+    if(!exchange)require(!expiry.isAfter(p.expiresAt()));
     else{
       String attested=str(grant,"attestationExpiresAt");
       require(attested.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"));
       var ceiling=Instant.parse(attested);
-      require(now.isBefore(expiry) && !expiry.isAfter(ceiling) && !ceiling.isAfter(p.expiresAt()));
+      require(!expiry.isAfter(ceiling) && !ceiling.isAfter(p.expiresAt()));
     }
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var stream=grant.required("events").required(owner);
@@ -41,6 +41,8 @@ final class PeriodicAssent {
       var at=Instant.parse(str(stream.required(stream.size()-1),"effectiveAt"));
       require(!at.isAfter(now) && !expiry.isAfter(at.plusSeconds(86400)));
     }
+    // The binding is right but its time is over: wait for the owners, never close the lot.
+    if(!now.isBefore(expiry))throw new LotRuntime.Transient(null);
   }
 
   static JsonNode validate(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
@@ -54,8 +56,8 @@ final class PeriodicAssent {
         sequence==0?null:id(base,"lotId"),sequence==0?null:id(base,"ingestionRunId"),
         sequence==0?null:str(base,"outcomeHash"));
     var due=Instant.parse(str(request,"dueAt"));
-    require(!due.isAfter(now) && now.isBefore(p.expiresAt())
-        && h(request).equals(h(PeriodicSlot.request(p,id(request,"publicationId"),id(request,"receiptId"),
+    if(!now.isBefore(p.expiresAt()))throw new LotRuntime.Transient(null);
+    require(!due.isAfter(now) && h(request).equals(h(PeriodicSlot.request(p,id(request,"publicationId"),id(request,"receiptId"),
             due,LotFeed.position(lot.required("revision")),prior,base,id(lot,"lotId"),id(lot,"ingestionRunId")))));
     require(pair.isObject() && pair.size()==2 && command.isObject() && command.size()==1
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))

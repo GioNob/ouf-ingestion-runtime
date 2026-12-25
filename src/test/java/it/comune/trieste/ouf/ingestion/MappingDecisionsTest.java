@@ -194,7 +194,7 @@ class MappingDecisionsTest {
       decisions.check(grant);
       assertEquals(4,calls.get());
       time.set(start.plusSeconds(10));
-      assertThrows(IllegalArgumentException.class,()->decisions.check(grant));
+      assertThrows(LotRuntime.Transient.class,()->decisions.check(grant));
       assertEquals(6,calls.get());
     }
   }

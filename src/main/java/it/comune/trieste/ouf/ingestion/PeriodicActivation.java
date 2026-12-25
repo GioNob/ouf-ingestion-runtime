@@ -33,11 +33,11 @@ final class PeriodicActivation {
         PeriodicPreflight proof;
         try{proof=reservations.read(scope,true);}
         catch(LotRuntime.Transient missing){schedules.suspend(publication);return true;}
-        var claim=reservations.beginVerification(proof,installation.exchange(proof.body()));
+        var claim=reservations.beginVerification(proof);
         if(claim.isEmpty())return true;
         var verification=claim.orElseThrow();
         try {
-          var validity=ExchangeScope.run(verification.exchange(),
+          var validity=ExchangeScope.run(installation.exchange(proof.body()),
               ()->installation.verifyPeriodicPublication(publication,proof));
           schedules.reconcile(publication,proof,verification,validity);
         } catch(RuntimeException failure) {
