@@ -27,8 +27,8 @@ class LotBulkGroupTest {
    * The approved file of the vectors. Onboarding wrote it with other separators, with the same rows.
    * Its rule carries the engine before the current one: what is already published must leave with the same bytes.
    */
-  private record Approved(LotBulkFile.Source source,byte[] csv,JsonNode vector){}
-  private static Approved approved()throws Exception{
+  record Approved(LotBulkFile.Source source,byte[] csv,JsonNode vector){}
+  static Approved approved()throws Exception{
     var fixture=parse(Files.readAllBytes(Path.of("src/test/resources/csv-earlier-engine-v3.json")));
     var vector=vector("csv");
     var manifest=vector.at("/manifests/0/body");

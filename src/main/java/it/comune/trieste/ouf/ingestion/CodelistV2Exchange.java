@@ -56,7 +56,7 @@ final class CodelistV2Exchange {
     return v2;
   }
 
-  private static final class Wire {
+  static final class Wire {
     static final JsonNode SCHEMA=compose(false);
     static JsonNode compose(boolean third){
       ObjectNode schema=CodelistExchange.SCHEMA.deepCopy();
@@ -80,7 +80,7 @@ final class CodelistV2Exchange {
       node.forEach(Wire::qualify);
     }
   }
-  private static final class ThirdWire {static final JsonNode SCHEMA=Wire.compose(true);}
+  static final class ThirdWire {static final JsonNode SCHEMA=Wire.compose(true);}
   static void validate(String name,JsonNode value){
     boolean v3=switch(name){
       case "bundle" -> CodelistV3.PROFILE.equals(profile(value.path("include")));
