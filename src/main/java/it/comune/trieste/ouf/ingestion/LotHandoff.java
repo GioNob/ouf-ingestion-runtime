@@ -84,7 +84,7 @@ final class LotHandoff {
         require((plan.v2?plan.v2Resolvers.containsKey(field):plan.resolvers.containsKey(field)) && !proofs.has(property));
         if(plan.v2){
           var proof=cell.required("resolution");
-          require(node.equals(proof.at("/target/node").textValue()) && leaf.at("/codelist/ruleHash").equals(proof.get("ruleHash")));
+          require(node.equals(proof.path("target").path("node").textValue()) && leaf.path("codelist").path("ruleHash").equals(proof.get("ruleHash")));
           // UDP recomputes the outcome from the lake record: no relation, same classes in the counts.
           if(CodelistV2.oversize(proof.required("originals"))){
             require(!cell.has("value"));

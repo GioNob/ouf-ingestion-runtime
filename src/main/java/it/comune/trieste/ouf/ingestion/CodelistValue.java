@@ -24,9 +24,12 @@ final class CodelistValue {
     return "ouf.codelist.value.v2".equals(n.path("contract").textValue()) || CodelistV3.VALUE.equals(n.path("contract").textValue());
   }
   static void validate(FrozenContractValidator contracts,String base,Object payload){
-    JsonNode wire=JSON.valueToTree(payload);
+    JsonNode wire=CONTRACTS.tree(payload);
     if(!wire.has("codeResolutions")){contracts.validate(base,payload);return;}
-    contracts.validate(base,without(wire,"codeResolutions"));
+    // Only the first level is new. Nothing below it is modified.
+    var legacy=shallow(wire);
+    legacy.remove("codeResolutions");
+    contracts.validate(base,legacy);
     var proofs=wire.required("codeResolutions");
     var values=wire.required("canonicalPayload");
     require(proofs.isObject() && !proofs.isEmpty() && "UPSERT".equals(str(wire,"operation")));

@@ -150,6 +150,11 @@ final class LotCells {
     for(int i:index)field=field.replaceFirst("/\\*(?=/|$)","/"+i);
     return field;
   }
+  private static ArrayNode indexes(List<Integer> index){
+    var values=arr();
+    for(int i:index)values.add(i);
+    return values;
+  }
   private JsonNode get(String field,List<Integer> index){
     return plan.csv?input.path(field):input.at(path(field,index));
   }
@@ -174,7 +179,7 @@ final class LotCells {
   static Set<String> csvIdentity(JsonNode key,Iterable<JsonNode> leaves){
     var required=new HashSet<String>();
     for(var name:key)required.add(name.asText());
-    for(var leaf:leaves)if("IDENTITY".equals(leaf.at("/target/role").asText()))required.add(str(leaf,"field"));
+    for(var leaf:leaves)if("IDENTITY".equals(leaf.path("target").path("role").asText()))required.add(str(leaf,"field"));
     return required;
   }
   static boolean usableIdentity(JsonNode cells,Set<String> identity){
@@ -196,7 +201,7 @@ final class LotCells {
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();
     for(var f:fields)for(var cell:cells){
-      if(f.equals(cell.path("field")) && cell.path("index").equals(JSON.valueToTree(index)) && (cell.has("value") || cell.has("resolution"))){
+      if(f.equals(cell.path("field")) && cell.path("index").equals(indexes(index)) && (cell.has("value") || cell.has("resolution"))){
         var v=cell.path(cell.has("resolution")?"original":"value");
         // A code can carry an outcome for an empty cell. That is no key, in UDP too.
         if(!missing(v))values.add(v.isTextual()?TextNode.valueOf(CellWhitespace.trim(v.asText())):v);
@@ -218,13 +223,13 @@ final class LotCells {
       for(var index:indices(node==null?"":node.path("portion").asText())){
         var item=obj();
         item.set("projection",p);
-        item.set("index",JSON.valueToTree(index));
+        item.set("index",indexes(index));
         var values=item.putObject("values");
         boolean content=node==null;
         for(var cell:cells){
           var f=cell.path("field").asText();
           if(CsvLocalKey.technical(plan.fields.get(f)))continue;
-          String owner=plan.fields.get(f).at("/target/node").asText();
+          String owner=plan.fields.get(f).path("target").path("node").asText();
           boolean same=owner.equals(id);
           while(!owner.equals(id) && plan.nodes.containsKey(owner))owner=str(plan.nodes.get(owner),"parent");
           if(!owner.equals(id) || !prefix(index,cell.path("index")))continue;
@@ -254,12 +259,15 @@ final class LotCells {
     for(int i=0;i<index.size();i++)if(index.get(i)!=actual.get(i).intValue())return false;
     return true;
   }
+  private boolean numeric(String field,List<Integer> index){
+    return !numbers.isEmpty() && numbers.contains(plan.csv?"/"+escape(field):path(field,index));
+  }
   private void readCell(String f,List<Integer> index,boolean csvIdentity){
     var leaf=plan.fields.get(f);
     var schema=plan.columns.get(f);
     var raw=get(f,index);
     var cell=cells.addObject().put("field",f);
-    cell.set("index",JSON.valueToTree(index));
+    cell.set("index",indexes(index));
     var warnings=cell.putArray("warnings");
     boolean missing=missing(raw);
     if(!raw.isMissingNode())cell.set("original",raw);
@@ -269,7 +277,7 @@ final class LotCells {
       boolean third=CodelistV2.third(leaf.path("codelist"));
       if(!third && (raw.isMissingNode() || raw.isNull() || raw.isTextual() && raw.textValue().isEmpty()))return;
       var proof=v2.resolve(k->{
-        require(!numbers.contains(plan.csv?"/"+escape(k):path(k,index)));
+        require(!numeric(k,index));
         return get(k,index);
       });
       // In v3 the proof of a missing cell keeps its original, which is still no content for the node.
@@ -288,7 +296,7 @@ final class LotCells {
     if(missing && !leaf.has("constructor"))return;
     String reader=str(leaf,"reader");
     String text=CellWhitespace.trim(raw.asText());
-    boolean numeric=numbers.contains(plan.csv?"/"+escape(f):path(f,index));
+    boolean numeric=numeric(f,index);
     boolean type=missing || switch(str(schema,"type")){
       case "string" -> raw.isTextual() && !numeric;
       case "integer","number" -> numeric;
@@ -325,7 +333,7 @@ final class LotCells {
         boolean list="LIST".equals(str(n,"kind"));
         String producer=list?f:str(n,"listField");
         var scheme=get(producer,index);
-        if(missing(scheme) || !scheme.isTextual() || numbers.contains(plan.csv?"/"+escape(producer):path(producer,index))){
+        if(missing(scheme) || !scheme.isTextual() || numeric(producer,index)){
           cell.put("review","LIST_MISSING");
           warnings.add("UNRESOLVED_CODE");
         }else{

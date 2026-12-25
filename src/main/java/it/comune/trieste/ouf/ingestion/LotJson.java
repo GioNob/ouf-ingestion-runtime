@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.util.*;
 
@@ -47,37 +46,22 @@ final class LotJson {
     copy.remove(key);
     return copy;
   }
-  static byte[] canonical(JsonNode n){
-    var out=new StringBuilder();
-    append(n,out);
-    return out.toString().getBytes(StandardCharsets.UTF_8);
+  static byte[] canonical(JsonNode n){return new CanonicalBytes().append(n).toByteArray();}
+  static String h(JsonNode n){
+    var written=new CanonicalBytes().append(n);
+    var digest=DIGEST.get();
+    written.update(digest);
+    return hash(digest);
   }
-  static String h(JsonNode n){return digest(canonical(n));}
   static String digest(byte[] bytes){
-    try{return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));}
+    var digest=DIGEST.get();
+    digest.update(bytes);
+    return hash(digest);
+  }
+  // digest() leaves it ready for the next hash, and nothing can fail between the update and it.
+  private static final ThreadLocal<MessageDigest> DIGEST=ThreadLocal.withInitial(()->{
+    try{return MessageDigest.getInstance("SHA-256");}
     catch(NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}
-  }
-  private static void append(JsonNode n,StringBuilder out){
-    if(n.isObject()){
-      var keys=new TreeSet<String>();
-      n.fieldNames().forEachRemaining(keys::add);
-      out.append('{');
-      boolean first=true;
-      for(String key:keys){
-        if(!first)out.append(',');
-        first=false;
-        VerticalCanonicalJson.string(key,out);
-        out.append(':');
-        append(n.get(key),out);
-      }
-      out.append('}');
-    }else if(n.isArray()){
-      out.append('[');
-      for(int i=0;i<n.size();i++){if(i>0)out.append(',');append(n.get(i),out);}
-      out.append(']');
-    }else if(n.isTextual())VerticalCanonicalJson.string(n.textValue(),out);
-    else if(n.isIntegralNumber() && n.bigIntegerValue().abs().bitLength()<=53)out.append(n.asText());
-    else if(n.isNull() || n.isBoolean())out.append(n.asText());
-    else throw invalid();
-  }
+  });
+  private static String hash(MessageDigest digest){return "sha256:"+HexFormat.of().formatHex(digest.digest());}
 }

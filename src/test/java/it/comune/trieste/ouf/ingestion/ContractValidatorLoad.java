@@ -86,7 +86,7 @@ class ContractValidatorLoad {
       }
       var file=repeated(approved,Integer.getInteger("load.times",10_000));
       for(int round=0;round<Integer.getInteger("load.rounds",4);round++){
-        long started=System.nanoTime(),elements=0;
+        long cpu=cpu(),started=System.nanoTime(),elements=0;
         var hash=java.security.MessageDigest.getInstance("SHA-256");
         try(var reading=new LotBulkFile(file.source(),file.csv(),0,true,n->true,pool,2*threads)){
           for(var row=reading.next();row!=null;row=reading.next()){
@@ -98,7 +98,7 @@ class ContractValidatorLoad {
             }
           }
         }
-        print("whole conversion",threads,System.nanoTime()-started,elements);
+        print("whole conversion",threads,System.nanoTime()-started,cpu()-cpu,elements);
         System.out.println("LOAD bytes "+HexFormat.of().formatHex(hash.digest()));
       }
     }
@@ -112,15 +112,19 @@ class ContractValidatorLoad {
   }
   private static void measure(String name,ExecutorService pool,int threads,int items,int each,Work work)throws Exception{
     for(int round=0;round<5;round++){
-      long started=System.nanoTime();
+      long cpu=cpu(),started=System.nanoTime();
       var futures=new ArrayList<Future<?>>();
       for(int t=0;t<threads;t++)futures.add(pool.submit(()->{for(int i=0;i<each;i++)work.run(i%items);}));
       for(var future:futures)future.get();
-      print(name,threads,System.nanoTime()-started,(long)threads*each);
+      print(name,threads,System.nanoTime()-started,cpu()-cpu,(long)threads*each);
     }
   }
-  private static void print(String name,int threads,long nanos,long elements){
+  /** Of the whole process: other programs lengthen the elapsed time, not this one. */
+  private static long cpu(){
+    return ((com.sun.management.OperatingSystemMXBean)java.lang.management.ManagementFactory.getOperatingSystemMXBean()).getProcessCpuTime();
+  }
+  private static void print(String name,int threads,long nanos,long cpu,long elements){
     System.out.printf(Locale.ROOT,"LOAD %-18s threads=%d elements=%d ms=%d cpuMicrosPerElement=%.1f%n",name,threads,elements,
-        nanos/1_000_000,nanos/1000.0*threads/elements);
+        nanos/1_000_000,cpu/1000.0/elements);
   }
 }

@@ -19,7 +19,7 @@ final class CsvLocalKey {
   private static void material(boolean ok){if(!ok)throw new Refusal("CSV_LOCAL_KEY_MATERIALIZED");}
   static void matches(boolean ok){if(!ok)throw new Refusal("CSV_LOCAL_KEY_MISMATCH");}
 
-  static boolean technical(JsonNode leaf){return "LOCAL_KEY".equals(leaf.at("/target/role").textValue());}
+  static boolean technical(JsonNode leaf){return "LOCAL_KEY".equals(leaf.path("target").path("role").textValue());}
   static boolean present(JsonNode leaves){return leaves.valueStream().anyMatch(CsvLocalKey::technical);}
 
   static void schema(JsonNode document,boolean row){

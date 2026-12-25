@@ -39,6 +39,7 @@ final class MappingInput {
       require(payload.containsKey(field));
       var value=payload.get(field);
       if("".equals(value))selected.putNull(field);
+      else if(value instanceof String text)selected.put(field,text);
       else selected.set(field,JSON.valueToTree(value));
     }
     return canonical(selected);
