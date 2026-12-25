@@ -50,6 +50,9 @@ class ManagedRepeatabilityRuntimeTest {
   final String firstCsv="id;name\n1;Library\n";
   final List<UUID> receipts=new ArrayList<>();
   PublishedActivation current;
+  Map<String,Object> envelope;
+  java.util.function.Consumer<ExecutionBundle> verifyRetry=
+    b->assertThat(b.configuration()).containsEntry("publicationId",current.publicationId().toString());
   RuntimePorts.ActiveBundlePort bundles=id->current.execution();
   RuntimePorts.ManagedObjectPort objects=(ref,size,hash)->assets.get(hash);
   RuntimePorts.DataLakePort lake=(zone,run,object,content,hash,key)->new RuntimePorts.DataLakePort.Receipt("lake:"+key,true);
@@ -71,7 +74,7 @@ class ManagedRepeatabilityRuntimeTest {
   }
   private PublishedActivation publish(long sequence,String csv,Map<String,Object> sync,String targetClassIri){
     byte[] bytes=csv.getBytes(StandardCharsets.UTF_8);
-    var envelope=PublishedActivationTest.envelope(source,true,sequence);
+    envelope=PublishedActivationTest.envelope(source,true,sequence);
     var b=PublishedActivation.map(envelope,"bundle");
     var config=PublishedActivation.map(new FrozenConfigurationProbeTest().candidate(),"configuration");
     for(String key:List.of("extractionProfile","semanticMapping","sourceObjectIdentityPolicy","changeRepresentationProfile","dataAccessPolicies"))
@@ -88,8 +91,7 @@ class ManagedRepeatabilityRuntimeTest {
   private Optional<UUID> dispatch(){return new RunCoordinator(state,bundles,refs->{}).dispatchOne("preflight");}
   private Optional<UUID> acquire(){
     var pipeline=new CanonicalRecordPipeline(json,contracts,durable,quarantine,lake);
-    return new RunExecutionWorker(execution,b->new ManagedTabularAdapter(objects),pipeline,schemas,state,
-      b->assertThat(b.configuration()).containsEntry("publicationId",current.publicationId().toString())).executeOne("acquisition");
+    return new RunExecutionWorker(execution,b->new ManagedTabularAdapter(objects),pipeline,schemas,state,verifyRetry).executeOne("acquisition");
   }
   private boolean deliver(){return new OutboxDispatcher(durable,udp,metrics).dispatchOne("udp");}
   private UUID finish(UUID run){
@@ -1076,6 +1078,88 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(sessions()).containsExactly("ACTIVE:2");
     finish(run);
     assertThat(sessions()).containsExactly("COMPLETED:2");
+  }
+
+  /** Onboarding leaves out for a moment a source that it cannot resolve: nobody withdrew it. */
+  @Test void aSourceLeftOutBeforeTheStartResumesWhenItReturns() throws Exception {
+    publish(1,firstCsv);
+    try(var owner=new PublicationOwner(envelope)){
+      bundles=owner.client;owner.status=403;
+      assertThat(dispatch()).isEmpty();
+      UUID run=(UUID)status().get("job_ref");
+      assertThat(status()).containsEntry("run_state","RETRY_WAIT").containsEntry("recoveryAction","AUTOMATIC_RETRY");
+      // Missing from the list, the publication is no longer verified: nothing starts, nothing closes.
+      db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp(),discovery_verified_at=clock_timestamp()-interval '6 minutes'").update();
+      assertThat(dispatch()).isEmpty();
+      assertThat(state.run(run)).containsEntry("state","PREFLIGHT");
+      owner.status=200;activation.reconcile(current);
+      assertThat(dispatch()).contains(run);
+      finish(run);
+    }
+  }
+  @Test void aSourceLeftOutDuringTheRunResumesWhenItReturns() throws Exception {
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    try(var owner=new PublicationOwner(envelope)){
+      verifyRetry=owner.client::verifyForRetry;
+      var available=lake;
+      lake=(zone,r,id,bytes,hash,key)->{throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+      assertThat(acquire()).contains(run);
+      lake=available;owner.status=403;
+      for(int i=0;i<3;i++){
+        retryDue();assertThat(acquire()).contains(run);
+        assertThat(state.run(run)).containsEntry("state","RUNNING");
+      }
+      assertThat(status()).containsEntry("recoveryAction","AUTOMATIC_RETRY");
+      owner.status=200;retryDue();
+      finish(run);
+    }
+  }
+  @Test void aSourceLeftOutBeyondTheBudgetIsProbedUntilItReturns() throws Exception {
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    try(var owner=new PublicationOwner(envelope)){
+      verifyRetry=owner.client::verifyForRetry;
+      var available=lake;spentAcquisition(run);lake=available;
+      owner.status=403;
+      for(int i=0;i<2;i++){
+        // A retry verifies the publication again before it goes on.
+        hourLater();assertThat(probe()).contains(run);retryDue();assertThat(acquire()).contains(run);
+        assertThat(state.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RECOVERY_BUDGET_EXHAUSTED");
+        assertThat(probing().status(source,1,human).getFirst()).containsEntry("recoveryAction","AUTOMATIC_RETRY");
+      }
+      owner.status=200;hourLater();
+      assertThat(probe()).contains(run);
+      finish(run);
+      assertThat(sessions()).containsExactly("EXHAUSTED:1","EXHAUSTED:1","COMPLETED:1");
+    }
+  }
+  @ParameterizedTest @ValueSource(strings={"DISABLED","404"})
+  void aWithdrawnSourceStaysStoppedEvenIfListedAgain(String answer) throws Exception {
+    publish(1,firstCsv);
+    try(var owner=new PublicationOwner(envelope)){
+      bundles=owner.client;
+      if(answer.equals("404"))owner.status=404;else owner.withdraw();
+      assertThat(dispatch()).isEmpty();
+      UUID run=(UUID)status().get("job_ref");
+      assertThat(state.run(run)).containsEntry("state","PAUSED");
+      activation.reconcile(current);
+      for(int i=0;i<2;i++){hourLater();assertThat(dispatch()).isEmpty();assertThat(probe()).isEmpty();}
+      assertThat(state.run(run)).containsEntry("state","PAUSED");
+    }
+  }
+  @ParameterizedTest @ValueSource(strings={"DISABLED","404"})
+  void aSourceWithdrawnDuringTheRunStaysStopped(String answer) throws Exception {
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    try(var owner=new PublicationOwner(envelope)){
+      verifyRetry=owner.client::verifyForRetry;
+      lake=(zone,r,id,bytes,hash,key)->{throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+      assertThat(acquire()).contains(run);
+      if(answer.equals("404"))owner.status=404;else owner.withdraw();
+      retryDue();assertThat(acquire()).contains(run);
+      assertThat(state.run(run)).containsEntry("state","PAUSED");
+      activation.reconcile(current);hourLater();
+      assertThat(probe()).isEmpty();assertThat(acquire()).isEmpty();
+      assertThat(state.run(run)).containsEntry("state","PAUSED");
+    }
   }
 
   @ParameterizedTest @ValueSource(strings={"disabled","replaced","paused","aborted","refused","quarantine"})

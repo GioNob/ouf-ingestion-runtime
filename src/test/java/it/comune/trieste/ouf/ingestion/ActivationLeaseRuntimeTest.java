@@ -63,5 +63,31 @@ class ActivationLeaseRuntimeTest {
   elapse(refused);
   assertThat(state.claimDue("refused",Duration.ofMinutes(2))).isEmpty();
  }
+ /** Left out by Onboarding for a moment, not withdrawn: the cadence goes on when the source is listed again. */
+ @Test void aRecurrentSourceLeftOutOfTheListResumesWhenItReturns() throws Exception {
+  String source="lease-omitted-"+UUID.randomUUID();
+  var envelope=PublishedActivationTest.envelope(source,false,1);
+  var a=PublishedActivation.decode(envelope,"tenant-a",PublishedActivationTest.JSON);activations.reconcile(a);
+  try(var owner=new PublicationOwner(envelope)){
+   var coordinator=new RunCoordinator(state,owner.client,owner.client);
+   owner.status=403;
+   assertThat(coordinator.dispatchOne("worker")).isEmpty();
+   assertThat(schedule(source)).containsEntry("state","ACTIVE").containsEntry("activation_blocked",false).containsEntry("activation_failures",1);
+   elapse(source);
+   db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()-interval '6 minutes' where source_id=:s").param("s",source).update();
+   assertThat(coordinator.dispatchOne("missing")).isEmpty();
+   owner.status=200;activations.reconcile(a);
+   assertThat(coordinator.dispatchOne("returned")).isPresent();
+   assertThat(schedule(source)).containsEntry("state","ACTIVE").containsEntry("activation_failures",0);
+   // Withdrawn while it was missing: the list says so, and nothing starts.
+   owner.withdraw();
+   elapse(source);
+   db.sql("update ouf_ingestion.ing_run set state='SUCCEEDED' where source_id=:s and state<>'FAILED'").param("s",source).update();
+   assertThat(coordinator.dispatchOne("withdrawn")).isEmpty();
+   assertThat(schedule(source)).containsEntry("state","PAUSED").containsEntry("activation_blocked",true);
+   activations.reconcile(a);elapse(source);
+   assertThat(coordinator.dispatchOne("listed")).isEmpty();
+  }
+ }
  private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
 }
