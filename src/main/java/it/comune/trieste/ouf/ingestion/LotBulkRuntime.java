@@ -457,19 +457,15 @@ final class LotBulkRuntime {
     }
     m.close();
     // Each value of a column with a codelist is listed, in about a hundred bytes. Check before building the outcome.
-    if(m.rows.listed()*100>settings.maxOutcomeBytes())throw outcomeTooLarge();
+    if(m.rows.listed()*100>settings.maxOutcomeBytes())throw LotForecast.outcomeTooLarge();
     var refs=owner.evidence(lot);
     var proof=obj();
     var outcome=m.rows.finish(m.items.size(),m.items.hash(),refs,proof);
     byte[] body=canonical(outcome);
-    if(body.length>settings.maxOutcomeBytes())throw outcomeTooLarge();
+    if(body.length>settings.maxOutcomeBytes())throw LotForecast.outcomeTooLarge();
     work.stopReading();
     work.outcome=body;
     return new Measured(outcome,proof,refs,m.groups);
-  }
-  /** The limit is a setting of four services: the lot waits for them, and nobody can correct it in the file. */
-  private static RuntimePorts.GatewayFailure outcomeTooLarge(){
-    return new RuntimePorts.GatewayFailure("ING_LOT_OUTCOME_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
   }
   private static ObjectNode summary(ObjectNode outcome){
     var summary=shallow(outcome);

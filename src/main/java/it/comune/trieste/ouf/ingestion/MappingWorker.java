@@ -716,6 +716,15 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     };
   }
   @Override public int available(boolean raw){return gateway==null?Integer.MAX_VALUE:gateway.available(raw);}
+  @Override public int maxOutcomeBytes(){return installation.bulk.maxOutcomeBytes();}
+  @Override public void forecast(JsonNode state,MappingPlan plan,LotRuntime.Dispatch dispatch){
+    var forecast=new LotForecast(plan,journal.limit(),maxOutcomeBytes());
+    if(!forecast.needed())return;
+    var lot=state.required("lot");
+    byte[] csv=file(state,plan,dispatch);
+    var changes=MappingInput.listChanges(grant(state));
+    forecast.check(lot,csv,changes,evidence(lot),clock);
+  }
   @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
   @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,LotRuntime.Dispatch dispatch){
     if(dispatch!=LotRuntime.Dispatch.DIRECT){

@@ -196,7 +196,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       case LotRuntime.ONBOARDING -> LotRuntime.ONBOARDING_WRITE;
       default -> throw LotJson.invalid();
     };
-    LotJson.require(key!=null && !key.isBlank() && LotJson.canonical(document).length<=2097152);
+    LotJson.require(key!=null && !key.isBlank() && (outcome(route) || LotJson.canonical(document).length<=2097152));
     var response=start(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
         Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
     return ()->reply(response.get().body());
@@ -391,6 +391,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     return start(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,headers).get();
   }
+  /** The outcome of a lot was measured against the limit of the installation when it was written. */
+  private static boolean outcome(String path){return LotRuntime.UDP.equals(path) || LotRuntime.ONBOARDING.equals(path);}
   /** Sends the request on the calling thread, inside the fence of its credentials. The supplier waits and classifies the reply. */
   private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
@@ -413,7 +415,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(body==null)builder.GET();
       else {
         byte[] encoded=json.writeValueAsBytes(body);
-        if(encoded.length>10_485_760 || credentials!=null && !lake && encoded.length>2097152)throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
+        if(!outcome(path) && (encoded.length>10_485_760 || credentials!=null && !lake && encoded.length>2097152))throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
         if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
         if(conflictReport && body instanceof Map<?,?> proof)
           builder.header("Idempotency-Key",(String)proof.get("occurrenceRef"));

@@ -83,6 +83,8 @@ a stati: pronta, in corso, in attesa, chiusa, conclusa.
 - **Chiusa**: rifiuto esplicito `allowed:false`, ritiro o revoca (`REVOKED`), fine
   del mandato del lotto (`EXPIRED`), scarto deciso (`DISCARDED`), dati o contenuto
   non validi (`INVALID`). Un 401 o un 403 non prova mai una revoca.
+- `CONFIGURATION` vale anche per i limiti dell'installazione: il registro degli errori riporta
+  il codice, i byte richiesti e il limite. Alzato il limite, il lavoro riprende da solo.
 
 Il controllo conserva `reason`, `since` (secondi) e `due`, il prossimo tentativo.
 ### Prime attese brevi

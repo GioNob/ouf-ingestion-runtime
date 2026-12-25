@@ -41,7 +41,7 @@ final class LotJournal {
   }
   ObjectNode read(String id){
     require(id.matches("[0-9a-f]{64}"));
-    return change(id,false,state->state).value();
+    return change(id,false,false,state->state).value();
   }
   /** The committed head of a partition: it changes with every commit. Null when there is none to compare. */
   String head(String id){
@@ -101,13 +101,18 @@ final class LotJournal {
   <T> T update(String id,Function<ObjectNode,T> action){
     return transition(id,action).value();
   }
+  long limit(){return limit;}
   // Both digests are observed under the same partition lock, including on replay.
   record Change<T>(String before,String after,T value){}
   <T> Change<T> transition(String id,Function<ObjectNode,T> action){
-    return change(id,false,action);
+    return change(id,false,false,action);
+  }
+  /** Also in a full journal: only for a claim, a wait or a withdrawal, which add nothing at every repetition. */
+  <T> Change<T> always(String id,Function<ObjectNode,T> action){
+    return change(id,false,true,action);
   }
   <T> T control(JsonNode scope,Function<ObjectNode,T> action){
-    return change(h(scope).substring(7),true,action).value();
+    return change(h(scope).substring(7),true,false,action).value();
   }
   /** Without reading it: the control file is still the one that was read at that stamp. Null when it is missing. */
   LotLog.Stamp stamp(JsonNode scope){
@@ -123,7 +128,7 @@ final class LotJournal {
   LotLog.Stamp inboxStamp(){return stamp(inbox());}
   <T> T inbox(Function<ObjectNode,T> action){
     String id=h(inbox()).substring(7);
-    return change(id,true,s->{
+    return change(id,true,false,s->{
       recover(id,s);
       if(!s.has("indexed")){
         indexWithdrawals(s);
@@ -180,7 +185,7 @@ final class LotJournal {
   private static final class Turn extends ReentrantLock {int users;}
   private static final long TURN_SECONDS=10;
   private final ConcurrentHashMap<String,Turn> turns=new ConcurrentHashMap<>();
-  private <T> Change<T> change(String id,boolean control,Function<ObjectNode,T> action){
+  private <T> Change<T> change(String id,boolean control,boolean spare,Function<ObjectNode,T> action){
     require(id.matches("[0-9a-f]{64}"));
     var turn=turns.compute(id,(k,known)->{
       if(known==null)known=new Turn();
@@ -191,7 +196,7 @@ final class LotJournal {
     try{
       mine=turn.tryLock(TURN_SECONDS,TimeUnit.SECONDS);
       if(!mine)throw new LotRuntime.Transient(null);
-      return changeAlone(id,control,action);
+      return changeAlone(id,control,spare,action);
     }catch(InterruptedException stopped){
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(null);
@@ -200,12 +205,12 @@ final class LotJournal {
       turns.compute(id,(k,known)->--known.users==0?null:known);
     }
   }
-  private <T> Change<T> changeAlone(String id,boolean control,Function<ObjectNode,T> action){
+  private <T> Change<T> changeAlone(String id,boolean control,boolean spare,Function<ObjectNode,T> action){
     var target=directory.resolve(id+(control?".control":".lot"));
     try(var channel=FileChannel.open(directory.resolve(id+".lock"),StandardOpenOption.CREATE,StandardOpenOption.WRITE);
         var lock=channel.tryLock()){
       if(lock==null)throw new LotRuntime.Transient(null);
-      if(!control)return log.change(target,id,()->readFile(target,id),action);
+      if(!control)return log.change(target,id,spare,()->readFile(target,id),action);
       var state=readFile(target,id);
       state.put("controlId",id);
       String before=h(state);

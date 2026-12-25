@@ -87,6 +87,24 @@ mentre `distinct`, `observations`, `missing` e `coverage` restano esatti. UDP e 
 devono accettare l'array vuoto. Oltre `max-outcome-bytes` il lotto aspetta con
 `ING_LOT_OUTCOME_TOO_LARGE`. L'esito della consegna singola non cambia.
 
+## Limiti della consegna singola
+
+Un lotto consegnato un elemento per volta tiene righe e ricevute nel journal
+(`max-partition-bytes`) ed elenca nell'esito i valori diversi di ogni colonna
+(`max-outcome-bytes`). Prima della prima pagina, e quindi prima di ogni scrittura, il worker
+calcola i due pesi se il file potrebbe superarli:
+
+| Peso | Calcolo | Oltre il limite |
+|---|---|---|
+| Esito | Esatto, con la stessa misura della chiusura | Attesa `CONFIGURATION`, codice `ING_LOT_OUTCOME_TOO_LARGE` |
+| Journal | Per difetto, così un file che ci sta non viene mai fermato | Attesa `CONFIGURATION`, codice `ING_LOT_JOURNAL_FULL` |
+
+Se il journal si riempie lo stesso, il risultato che non ci sta non viene salvato e il lotto
+aspetta con lo stesso motivo. Un margine di 64 KiB oltre il limite serve solo a registrare
+l'attesa o una revoca. Alla ripresa gli effetti si ripetono con le stesse chiavi. In tutti i
+casi basta alzare il limite. In alternativa, per i nuovi lotti, attivare la consegna a gruppi:
+non tiene righe nel journal e non elenca i valori delle colonne senza codici.
+
 ## Ritmo del worker
 
 Ogni passaggio serve una volta l'ammissione CSV, il lavoro periodico e i comandi.

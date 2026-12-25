@@ -224,8 +224,9 @@ class CsvDispatchTest {
 
   LotBulkSettings bulk=LotBulkSettings.OFF;
   boolean altered;
+  long journalBytes=33554432;
   MappingInstallation replica(){
-    var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
+    var i=new MappingInstallation(owners,execution,dir.toString(),journalBytes,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
     i.configurePeriodic(PeriodicProfile.empty(),repository==null?reservations:repository,new MappingServiceIdentity(null,"owner","other",cert,tenant),

@@ -77,6 +77,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
           new LotFailure(gateway(cause),wait.after,soon(cause.httpStatus()));
       // Approved work resumes by itself when the installation gives more memory. A new CHECK is refused with the reason.
       case LotRuntime.Transient wait when CodelistMemory.tooLarge(wait) -> new LotFailure(Reason.CONFIGURATION,wait.after);
+      case LotLog.Full full -> new LotFailure(Reason.CONFIGURATION,null);
       case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after,soon(wait.status));
       case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null),soon(f.httpStatus()));
       case RuntimeException f when DatabaseFailure.classify(f)!=DatabaseFailure.Kind.OTHER ->
