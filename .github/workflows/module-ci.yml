@@ -125,6 +125,22 @@ jobs:
         env:
           OUF_LOT_RETURN_FIXTURE: synthetic
         run: mvn -B -ntp '-Dtest=CodelistPostgresTest,CodelistIndexReuseTest,CodelistStorageTest' test
+      - name: Verify the periodic slots on an empty PostgreSQL database of their own
+        env:
+          OUF_ING_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_periodic_slot
+          OUF_PERIODIC_SLOT_FIXTURE: synthetic
+        run: |
+          set -euo pipefail
+          docker exec '${{ job.services.postgres.id }}' createdb -U ouf_ingestion ouf_periodic_slot
+          mvn -B -ntp -Dtest=PeriodicSlotTest test
+          # A test that is not run must not look like a test that passes.
+          python3 - <<'PYSLOT'
+          import xml.etree.ElementTree as xml
+          suite=xml.parse('target/surefire-reports/TEST-it.comune.trieste.ouf.ingestion.PeriodicSlotTest.xml').getroot()
+          names=[case.get('name') for case in suite.iter('testcase') if case.find('skipped') is None]
+          if not any(name.startswith('populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart') for name in names):
+              raise SystemExit('PeriodicSlotTest did not run on PostgreSQL')
+          PYSLOT
       - name: Validate OpenAPI release contract
         run: |
           bash scripts/install-authorization-sdk.sh
