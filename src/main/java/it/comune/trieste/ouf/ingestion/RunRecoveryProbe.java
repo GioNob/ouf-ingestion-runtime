@@ -63,7 +63,11 @@ class RunRecoveryProbe {
     return Optional.of(c.run());
   }
 
-  /** The debit commits before any remote call: a crash or another replica cannot ask twice in one interval. */
+  /**
+   * The debit commits before any remote call: a crash or another replica cannot ask twice in one interval. The first
+   * statement may see the audit as it was before another replica committed its debit and released the row, so the
+   * debit is read again under the lock.
+   */
   private Optional<Candidate> claim(){
     return transactions.execute(tx->{
       var due=db.sql("""
@@ -77,9 +81,19 @@ class RunRecoveryProbe {
           order by r.paused_at,r.run_id limit 1 for update of r skip locked
           """.formatted(RecoveryPredicates.PROBE_ELIGIBLE,RecoveryPredicates.SINCE_LAST_RESUME)).param("seconds",interval.toSeconds())
           .query((rs,n)->new Candidate(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3),rs.getString(4))).optional();
+      if(due.isPresent() && probedLately(due.get()))return Optional.empty();
       due.ifPresent(c->audit("RUN_RECOVERY_PROBED",c,Map.of("version",c.version())));
       return due;
     });
+  }
+
+  private boolean probedLately(Candidate c){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.audit_event a where a.correlation_id=:c and a.resource_type='RUN'
+          and a.resource_id=:r and a.event_type='RUN_RECOVERY_PROBED'
+          and a.created_at>clock_timestamp()-:seconds*interval '1 second')
+        """).param("c",c.correlation()).param("r",c.run().toString()).param("seconds",interval.toSeconds())
+        .query(Boolean.class).single();
   }
 
   private void audit(String event,Candidate c,Map<String,Object> detail){

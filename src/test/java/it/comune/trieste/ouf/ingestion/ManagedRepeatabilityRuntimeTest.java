@@ -938,6 +938,31 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(sessions()).containsExactly("ACTIVE:2");
   }
 
+  @Test @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+  void manyReplicasDebitOneProbeInAnInterval()throws Exception{
+    var pool=java.util.concurrent.Executors.newFixedThreadPool(8);
+    try{
+      publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+      spentAcquisition(run);
+      for(int round=1;round<=40;round++){
+        hourLater();
+        var gate=new java.util.concurrent.CountDownLatch(1);
+        var replicas=new ArrayList<java.util.concurrent.Future<Optional<UUID>>>();
+        for(int i=0;i<8;i++)replicas.add(pool.submit(()->{gate.await();return probe();}));
+        gate.countDown();
+        for(var replica:replicas)replica.get();
+        assertThat(db.sql("select count(*) from ouf_ingestion.audit_event where event_type='RUN_RECOVERY_PROBED' and resource_id=:r")
+            .param("r",run.toString()).query(Integer.class).single()).isEqualTo(round);
+        assertThat(sessions()).hasSize(round);
+        assertThat(acquire()).contains(run);
+      }
+    }finally{
+      pool.shutdown();
+      db.sql("truncate ouf_ingestion.ing_schedule,ouf_ingestion.ing_run cascade").update();
+      db.sql("delete from ouf_ingestion.source_health where source_id=:s").param("s",source).update();
+    }
+  }
+
   /** A thousand slices are 100,000 rows. */
   @Test void aHealthyRunNeverStopsAfterTheProbe(){
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();
