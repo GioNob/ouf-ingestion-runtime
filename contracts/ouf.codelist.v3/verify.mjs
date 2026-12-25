@@ -41,7 +41,9 @@ if (existsSync(src)) for (const [file,digest] of Object.entries(pack.engine))
 assert.equal(hash(pack.engine),pack.engineHash);
 assert.equal(sha(bytes('g14.txt')),pack.listsHash);
 const defs=load('ouf.codelist.v3.schema.json').$defs;
-for (const k of ['engineHash','listsHash']) assert.equal(defs.rule.properties[k].const,pack[k]);
+// The current engine first, then the earlier ones that give every cell the same outcome.
+assert.deepEqual(defs.rule.properties.engineHash.enum,[pack.engineHash,...pack.equivalentEngines]);
+assert.equal(defs.rule.properties.listsHash.const,pack.listsHash);
 const oracle=load('oracle.json');
 assert(oracle.length>1);
 const classes={POSITIVE:0,NEGATIVE:0,DOUBT:0};
@@ -77,7 +79,8 @@ assert(vectors.length>0);
 for (const file of vectors) {
   const {published,receipt,evidence,cases,reject}=load(file);
   const {rule,ruleHash,verification}=published;
-  for (const k of ['engineHash','listsHash']) assert.equal(rule[k],pack[k]);
+  assert(rule.engineHash===pack.engineHash || pack.equivalentEngines.includes(rule.engineHash));
+  assert.equal(rule.listsHash,pack.listsHash);
   assert.equal(hash(rule),ruleHash,file);
   assert.equal(hash(receipt),verification.receiptHash,file);
   assert.equal(receipt.assessmentRef,verification.assessmentRef);
@@ -98,7 +101,7 @@ for (const file of vectors) {
     assert.equal('alternatives' in expected,expected.class==='DOUBT');
     if (expected.alternatives) {
       assert(expected.alternatives.length>0 && expected.alternatives.length<=5);
-      assert.deepEqual(expected.alternatives,[...new Set(expected.alternatives)].sort());
+      assert.equal(new Set(expected.alternatives).size,expected.alternatives.length);
     }
     const field=expected.reason==='FIELD_MISSING'?'missing':expected.class.toLowerCase();
     distinct[field]++;

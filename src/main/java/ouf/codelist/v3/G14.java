@@ -20,8 +20,21 @@ public final class G14 {
   public record Result(Kind kind,String iri,Reason reason,List<String> alternatives) {
     static Result no(Reason reason) { return new Result(Kind.NEGATIVE,null,reason,List.of()); }
     static Result yes(String iri,Reason reason) { return new Result(Kind.POSITIVE,iri,reason,List.of()); }
-    static Result doubt(Reason reason,Collection<String> ids) {
-      return new Result(Kind.DOUBT,null,reason,ids.stream().sorted().distinct().limit(5).toList());
+    static Result doubt(Reason reason,Map<String,Offer> offers) {
+      return new Result(Kind.DOUBT,null,reason,offers.entrySet().stream()
+          .sorted(Map.Entry.<String,Offer>comparingByValue().thenComparing(Map.Entry.comparingByKey()))
+          .limit(5).map(Map.Entry::getKey).toList());
+    }
+  }
+  /** How plausible an entry is, for the person who solves a doubt. The first ones have fewer errors, then are in force,
+   * then share more of their information with the text. The IRI only makes the order the same everywhere. */
+  record Offer(int errors,boolean current,double share) implements Comparable<Offer> {
+    static final Offer EXACT=new Offer(0,true,1);
+    private static final Comparator<Offer> ORDER=Comparator.comparingInt(Offer::errors)
+        .thenComparing(Offer::current,Comparator.reverseOrder()).thenComparing(Offer::share,Comparator.reverseOrder());
+    @Override public int compareTo(Offer other) { return ORDER.compare(this,other); }
+    static void add(Map<String,Offer> offers,String iri,Offer offer) {
+      offers.merge(iri,offer,(a,b)->a.compareTo(b)<=0?a:b);
     }
   }
 
@@ -296,8 +309,12 @@ public final class G14 {
     return new Query(raw,context,null).run();
   }
 
-  Result constrained(String raw,Set<String> allowed) {
-    return new Query(raw,null,allowed).run();
+  /** offers receives the entries of a doubt: several searches can then be put in one order. */
+  Result constrained(String raw,Set<String> allowed,Map<String,Offer> offers) {
+    var query=new Query(raw,null,allowed);
+    var result=query.run();
+    if (result.kind==Kind.DOUBT) query.offers.forEach((iri,offer)->Offer.add(offers,iri,offer));
+    return result;
   }
 
   private final class Query {
@@ -322,7 +339,10 @@ public final class G14 {
     final Set<String> allowed;
     final Map<Label,Integer> wide=new LinkedHashMap<>();
     final Set<Label> strict=new HashSet<>(),altered=new HashSet<>();
-    final Set<String> partial=new TreeSet<>();
+    // The partial matches weighed so far, and those that the decision does not need.
+    final Map<String,Offer> offers=new HashMap<>();
+    final List<Label> skipped=new ArrayList<>();
+    final List<Map<String,Option>> opts=new ArrayList<>();
 
     Query(String raw,String context,Set<String> allowed) {
       this.context=context;
@@ -348,8 +368,24 @@ public final class G14 {
       return ids.isEmpty()?label.parents.keySet():ids;
     }
 
-    Result doubt(Reason reason,Collection<String> ids) {
-      return Result.doubt(reason,ids.stream().map(id->current.getOrDefault(id,id)).toList());
+    void offer(Label label,int errors,double share) {
+      for (String id:entities(label))
+        Offer.add(offers,current.getOrDefault(id,id),new Offer(errors,current.containsKey(id),share));
+    }
+
+    /** The outcome is decided: only now look for every other plausible entry, exact being the one written as the text.
+     * This search never changes the outcome. If it exceeds a limit, the entries found so far are offered. */
+    Result doubt(Reason reason,Label exact) {
+      try {
+        if (exact!=null) {
+          offer(exact,0,1);
+          whole();
+          combinations();
+        }
+        skipped.forEach(this::weigh);
+      } catch (IllegalArgumentException limit) { }
+      wide.forEach((label,errors)->offer(label,errors,1));
+      return Result.doubt(reason,offers);
     }
 
     Result positive(String id,boolean exact) {
@@ -371,8 +407,25 @@ public final class G14 {
       });
     }
 
+    void weigh(Label l) {
+      int n=l.words.size(), m=query.size();
+      Match best=new Assignment(opts,l.words,query).solve();
+      if (best==null) return;
+      boolean anchor=context!=null || allowed!=null || best.anchor;
+      if (best.level==1 && !anchor) return;
+      if (m==n && best.errors<=3) {
+        wide.merge(l,best.errors,Math::min);
+        if (best.level==0) altered.add(l);
+        if (best.level>=(anchor?1:3)) strict.add(l);
+      } else if (m!=n) {
+        double total=0;
+        for (String word:l.words) total+=info.get(word);
+        total+=StrictMath.log(index.size()+1.0)*(m-best.count);
+        if (best.weight>=0.5*total) offer(l,best.errors+m-best.count,best.weight/total);
+      }
+    }
+
     void combinations() {
-      var opts=new ArrayList<Map<String,Option>>();
       int size=0;
       for (var token:content) {
         var choices=options(token,this);
@@ -390,20 +443,8 @@ public final class G14 {
         Label l=hit.getKey();
         int n=l.words.size(), m=query.size();
         if (hit.getValue()<Math.min(m,n) || strict.contains(l) || !admits(l)) continue;
-        if (m!=n && !wide.isEmpty()) continue;
-        Match best=new Assignment(opts,l.words,query).solve();
-        if (best==null) continue;
-        boolean anchor=context!=null || allowed!=null || best.anchor;
-        if (best.level==1 && !anchor) continue;
-        if (m==n && best.errors<=3) {
-          wide.merge(l,best.errors,Math::min);
-          if (best.level==0) altered.add(l);
-          if (best.level>=(anchor?1:3)) strict.add(l);
-        } else if (m!=n) {
-          double total=0;
-          for (String word:l.words) total+=info.get(word);
-          if (best.weight>=0.5*(total+StrictMath.log(index.size()+1.0)*(m-best.count))) partial.addAll(entities(l));
-        }
+        if (m!=n && !wide.isEmpty()) skipped.add(l);
+        else weigh(l);
       }
       var single=tokens.stream().filter(t->length(t.word)==1 || content.contains(t)).map(Token::word).sorted().toList();
       if (single.size()>query.size()) {
@@ -429,14 +470,15 @@ public final class G14 {
       return false;
     }
 
-    Set<String> rivals(String chosen) {
-      if (query.size()>1 && query.stream().anyMatch(w->per.containsKey(w) && length(w)>2)) return Set.of();
+    /** Whether another entry is almost as near. Those found join the candidates. */
+    boolean rivals(String chosen) {
+      if (query.size()>1 && query.stream().anyMatch(w->per.containsKey(w) && length(w)>2)) return false;
       int e=Collections.min(wide.values())+1;
       for (String w:query) if (!digits(w)) e+=(int)w.codePoints().filter(data.ocr::containsKey).count();
       limit(e<=16);
       var fixed=query.stream().filter(G14.this::known).toList();
-      var candidates=new HashSet<Label>();
-      for (String x:near(labels,key,e).keySet()) candidates.add(index.get(x));
+      var candidates=new HashMap<Label,Integer>();
+      near(labels,key,e).forEach((x,d)->candidates.put(index.get(x),d));
       var opts=new ArrayList<Map<String,Option>>();
       Set<Label> common=null;
       for (String w:query) {
@@ -453,44 +495,43 @@ public final class G14 {
         if (common.isEmpty()) break;
       }
       if (common!=null) for (Label l:common) {
-        if (candidates.contains(l) || l.words.size()!=query.size() || !admits(l)) continue;
+        if (candidates.containsKey(l) || l.words.size()!=query.size() || !admits(l)) continue;
         Match best=new Assignment(opts,l.words,query).solve();
-        if (best!=null && best.errors<=e) candidates.add(l);
+        if (best!=null && best.errors<=e) candidates.put(l,best.errors);
       }
-      var ids=new TreeSet<String>();
-      for (Label l:candidates) {
+      boolean found=false;
+      for (var candidate:candidates.entrySet()) {
+        Label l=candidate.getKey();
         if (!admits(l)) continue;
         if (l.words.size()==query.size()) {
           if (!l.protectedWords.equals(protectedWords)) continue;
           var free=new ArrayList<>(l.words);
           if (!fixed.stream().allMatch(free::remove)) continue;
         }
-        ids.addAll(entities(l));
+        if (entities(l).equals(Set.of(chosen))) continue;
+        wide.merge(l,candidate.getValue(),Math::min);
+        found=true;
       }
-      ids.remove(chosen);
-      return ids;
+      return found;
     }
 
     Result run() {
       if (key.isEmpty()) return Result.no(Reason.EMPTY);
       Label exact=index.get(key);
       if (exact!=null) {
-        if (!admits(exact)) return doubt(Reason.OUTSIDE_CONTEXT,exact.parents.keySet());
+        if (!admits(exact)) return doubt(Reason.OUTSIDE_CONTEXT,exact);
         var ids=entities(exact);
-        return ids.size()==1?positive(ids.iterator().next(),true):doubt(Reason.HOMONYM,ids);
+        return ids.size()==1?positive(ids.iterator().next(),true):doubt(Reason.HOMONYM,exact);
       }
       whole();
       combinations();
-      if (wide.isEmpty()) return partial.isEmpty()?Result.no(Reason.NONE):doubt(Reason.PARTIAL,partial);
+      if (wide.isEmpty()) return offers.isEmpty()?Result.no(Reason.NONE):doubt(Reason.PARTIAL,null);
       var ids=new TreeSet<String>();
       for (Label l:wide.keySet()) ids.addAll(entities(l));
-      if (ids.size()!=1) return doubt(Reason.MULTIPLE,ids);
-      if (strict.isEmpty()) return doubt(Reason.WEAK,ids);
-      if (damaged()) return doubt(Reason.DAMAGED_NEGATION,ids);
-      var others=rivals(ids.first());
-      if (others.isEmpty()) return positive(ids.first(),false);
-      ids.addAll(others);
-      return doubt(Reason.CLOSE_RIVAL,ids);
+      if (ids.size()!=1) return doubt(Reason.MULTIPLE,null);
+      if (strict.isEmpty()) return doubt(Reason.WEAK,null);
+      if (damaged()) return doubt(Reason.DAMAGED_NEGATION,null);
+      return rivals(ids.first())?doubt(Reason.CLOSE_RIVAL,null):positive(ids.first(),false);
     }
   }
 }

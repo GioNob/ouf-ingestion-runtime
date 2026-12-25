@@ -23,10 +23,13 @@ class LotBulkGroupTest {
 
   private static JsonNode vector(String name)throws Exception{return JSON.readTree(Files.readAllBytes(CONTRACT.resolve("vectors/"+name+".json")));}
 
-  /** The approved file of the vectors. Onboarding wrote it with other separators, with the same rows. */
+  /**
+   * The approved file of the vectors. Onboarding wrote it with other separators, with the same rows.
+   * Its rule carries the engine before the current one: what is already published must leave with the same bytes.
+   */
   private record Approved(LotBulkFile.Source source,byte[] csv,JsonNode vector){}
   private static Approved approved()throws Exception{
-    var fixture=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve("local-linked.json")));
+    var fixture=parse(Files.readAllBytes(Path.of("src/test/resources/csv-earlier-engine-v3.json")));
     var vector=vector("csv");
     var manifest=vector.at("/manifests/0/body");
     var plan=CsvAgreementV3Test.plan(fixture);
