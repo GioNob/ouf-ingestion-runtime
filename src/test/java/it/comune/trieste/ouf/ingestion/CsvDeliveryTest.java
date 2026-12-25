@@ -64,6 +64,8 @@ class CsvDeliveryTest {
         call.<Function<ObjectNode,?>>getArgument(1).apply(state));
     when(journal.transition(eq(id),any())).thenAnswer(call->
         new LotJournal.Change<>(null,null,call.<Function<ObjectNode,?>>getArgument(1).apply(state)));
+    when(journal.always(eq(id),any())).thenAnswer(call->
+        new LotJournal.Change<>(null,null,call.<Function<ObjectNode,?>>getArgument(1).apply(state)));
     when(journal.control(any(),any())).thenReturn(true); // already admitted
     var clock=mock(Clock.class,withSettings().stubOnly());
     when(clock.instant()).thenAnswer(call->Instant.ofEpochMilli(millis));
