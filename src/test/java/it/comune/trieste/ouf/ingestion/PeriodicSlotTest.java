@@ -275,6 +275,48 @@ class PeriodicSlotTest {
         status.setRollbackOnly();
       });
     }
+    // From the first failure a reader sees the source, the reason and the next attempt, never a position.
+    var operations=new OperationalAwarenessService(db);
+    var viewer=new TrustedAuthorizationContext.Context("reader","HUMAN",tenant,Set.of(),"decision:synthetic");
+    var stranger=new TrustedAuthorizationContext.Context("reader","HUMAN","another-tenant",Set.of(),"decision:synthetic");
+    assertTrue(operations.status(null,10,viewer).stream().noneMatch(row -> row.containsKey("waitOperation")));
+    for(int code:List.of(403,503))tx.executeWithoutResult(status -> {
+      schedules.failed(publication,p,reservations.beginVerification(p).orElseThrow(),
+          RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",code,null,null));
+      String next=db.sql("select verification_retry_at from ouf_ingestion.periodic_reservation where source_id=:s")
+          .param("s",source).query(OffsetDateTime.class).single().toInstant().toString();
+      for(var rows:List.of(operations.status(source,10,viewer),operations.status(null,10,viewer),
+          operations.timeZero(source,publication.publicationId(),viewer),operations.delta(source,viewer))){
+        assertEquals(1,rows.size());
+        var row=rows.getFirst();
+        assertEquals(List.of(source,"VERIFICATION","ING_ACTIVATION_GATEWAY_"+code,"AUTOMATIC_RETRY",next,1,"POLL",false),
+            List.of(row.get("sourceId"),row.get("waitOperation"),row.get("error_code"),row.get("recoveryAction"),
+                row.get("retryAt"),row.get("waitAttempts"),row.get("nextAction"),row.get("positionConfirmed")));
+        assertFalse(row.containsKey("nextActor") || row.containsKey("confirmedCheckpointRef"));
+        assertEquals(code==403,row.containsKey("personMessage"));
+      }
+      assertTrue(operations.status(null,10,stranger).isEmpty() && operations.status(source,10,stranger).isEmpty());
+      assertEquals(1,db.sql("""
+          select count(*) from ouf_ingestion.operational_event where source_id=:s and event_type='PERIODIC_RETRY_WAIT'
+            and severity='WARN' and error_code=:code and detail_json='{"operation":"VERIFICATION","attempt":1}'
+          """).param("s",source).param("code","ING_ACTIVATION_GATEWAY_"+code).query(Integer.class).single());
+      status.setRollbackOnly();
+    });
+    tx.executeWithoutResult(status -> {
+      schedules.failed(publication,p,reservations.beginVerification(p).orElseThrow(),new IllegalArgumentException("ING_CONTENT_DRIFT"));
+      var row=operations.status(source,10,viewer).getFirst();
+      assertEquals(List.of("ING_CONTENT_DRIFT","NEW_PUBLICATION_REQUIRED","BLOCKED","HUMAN_THS"),
+          List.of(row.get("error_code"),row.get("recoveryAction"),row.get("nextAction"),row.get("nextActor")));
+      assertFalse(row.containsKey("retryAt"));
+      status.setRollbackOnly();
+    });
+    tx.executeWithoutResult(status -> {
+      db.sql("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp() where source_id=:s").param("s",source).update();
+      var row=operations.status(null,10,viewer).getFirst();
+      assertEquals(List.of("ATTESTATION","ING_PERIODIC_ATTESTATION_PENDING","WAITING_FOR_PUBLICATION_VERIFICATION"),
+          List.of(row.get("waitOperation"),row.get("error_code"),row.get("recoveryAction")));
+      status.setRollbackOnly();
+    });
     // Age the untouched synthetic calendar before the first claim. No sleeps.
     tx.executeWithoutResult(status -> {
       db.sql("update ouf_ingestion.api_time_zero set periodic_t0=periodic_t0-interval '3 minutes' where source_id=:s")
@@ -361,6 +403,9 @@ class PeriodicSlotTest {
     assertEquals(2,retry.number());
     assertThrows(IllegalStateException.class,() -> tx.executeWithoutResult(status -> slots.renew(stale,p)));
     tx.executeWithoutResult(status -> replica.failed(retry,new LotRuntime.Transient(Duration.ofHours(2))));
+    var waiting=operations.status(null,10,viewer).getFirst();
+    assertEquals(List.of("SLOT","ING_DEPENDENCY_UNAVAILABLE","AUTOMATIC_RETRY",2),
+        List.of(waiting.get("waitOperation"),waiting.get("error_code"),waiting.get("recoveryAction"),waiting.get("waitAttempts")));
     assertTrue(tx.execute(status -> slots.claim("early")).isEmpty());
     assertTrue(db.sql("""
         select periodic_retry_at>clock_timestamp()+interval '119 minutes' and next_run_at=periodic_t0

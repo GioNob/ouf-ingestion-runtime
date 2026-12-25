@@ -16,21 +16,27 @@ public class OperationalAwarenessService {
   private final JdbcClient sql;
   private final OperationalRecovery recovery;
   private final boolean rowDeliveryEnabled;
+  private final Long probeSeconds;
   @Autowired private org.springframework.beans.factory.ObjectProvider<MappingInstallation> installations;
-  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false);}
+  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false,false,"PT1H");}
   @Autowired
   public OperationalAwarenessService(JdbcClient sql,
       @Value("${ouf.ingestion.recovery.human-decision-window:" + DEFAULT_HUMAN_DECISION_WINDOW + "}") String humanDecisionWindow,
-      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled,
+      @Value("${ouf.ingestion.activation.enabled:false}") boolean probing,
+      @Value("${ouf.ingestion.recovery.probe-interval:PT1H}") String probeInterval){
     this.sql=sql;
     this.recovery=new OperationalRecovery(Duration.parse(humanDecisionWindow));
     this.rowDeliveryEnabled=rowDeliveryEnabled;
+    this.probeSeconds=OperationalRecovery.probeSeconds(probing,probeInterval);
   }
 
   public List<Map<String,Object>> status(String source,int limit,TrustedAuthorizationContext.Context actor){
     if(source!=null){
       var view=periodic(source,null,false,false,actor);
       if(view.isPresent())return view.get();
+      var waits=periodicWaits(source,null,false,1,actor);
+      if(!waits.isEmpty())return waits;
     }
     var rows=sql.sql("""
       with page as materialized (
@@ -44,7 +50,7 @@ public class OperationalAwarenessService {
         order by last_seen_at desc nulls last,source_ref limit :n
       )
       """+OperationalRecovery.SELECT+" order by page.last_seen_at desc nulls last,page.source_ref")
-      .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).param("rowEnabled",rowDeliveryEnabled).query().listOfRows()
+      .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
       .stream().map(recovery::project).toList();
     if(source!=null && rows.size()==1){
       var row=rows.getFirst();
@@ -60,6 +66,11 @@ public class OperationalAwarenessService {
           if(current.get(field)!=null)row.put(field,current.get(field));
         }
       }
+    }
+    if(source==null){
+      var all=new ArrayList<>(periodicWaits(null,null,false,bound(limit,100),actor));
+      all.addAll(rows);
+      return all.subList(0,Math.min(all.size(),bound(limit,100)));
     }
     return rows;
   }
@@ -108,7 +119,8 @@ public class OperationalAwarenessService {
     var installation=installations==null?null:installations.getIfAvailable();
     if(selected.size()!=1 || installation==null || !Boolean.TRUE.equals(row.get("permitted"))
         || publication!=null && !publication.equals(row.get("publication_id")) || row.get("publication_ref")==null)
-      return Optional.of(List.of());
+      return Optional.of(selected.size()!=1 || Boolean.TRUE.equals(row.get("permitted"))?List.of()
+        :periodicWaits(source,publication,delta,1,actor));
     try{
       var p=PeriodicPreflight.parseWire(((String)row.get("proof")).getBytes(java.nio.charset.StandardCharsets.UTF_8),
           installation.exchangesEnabled());
@@ -130,8 +142,92 @@ public class OperationalAwarenessService {
             row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
       }
       installation.authority.preventive(p);
-      return Optional.of(List.of(periodicDecision(row,delta)));
+      var decision=periodicDecision(row,delta);
+      // The next slot may be waiting. A completed or stopped answer keeps its own meaning.
+      if("POLL".equals(decision.get("nextAction")))periodicWaits(source,publication,delta,1,actor).stream()
+        .filter(wait->wait.get("retryAt")!=null).findFirst().ifPresent(wait->{
+          for(String field:List.of("recoveryAction","retryAt","error_code","waitOperation","waitAttempts","waitSince","personMessage"))
+            if(wait.get(field)!=null)decision.put(field,wait.get(field));
+        });
+      return Optional.of(List.of(decision));
     }catch(RuntimeException denied){return Optional.of(List.of());}
+  }
+
+  /**
+   * What each periodic source is waiting for, from its durable counters and from the first failure. It never carries a
+   * position: an unverified publication shows only its reason and its next attempt, or that a person must look at it.
+   */
+  private List<Map<String,Object>> periodicWaits(String source,UUID publication,boolean delta,int limit,
+      TrustedAuthorizationContext.Context actor){
+    return sql.sql("""
+        with latest as (
+          select distinct on (tenant_id,source_id) * from ouf_ingestion.periodic_reservation
+          where tenant_id=:tenant and (cast(:source as text) is null or source_id=:source)
+            and csv_partition is null and observed_publication is not null
+          order by tenant_id,source_id,observed_sequence desc
+        ), wait as (
+          select pr.source_id source_ref,pr.observed_publication publication_id,pr.tenant_id,pr.source_id,pr.checksum,
+            pr.preflight_json#>>'{scope,bundleRef}' publication_ref,z.collection,z.completed_at is null as first,
+            case when pr.conflict_hash is not null then 'ING_PERIODIC_PREFLIGHT_CONFLICT'
+              when pr.verification_block_code !~ :reopened then pr.verification_block_code
+              when s.periodic_block_code !~ :reopened then s.periodic_block_code end stop_code,
+            case when pr.checked_at is null then 'PREFLIGHT' when pr.expires_at<=clock_timestamp() then 'ATTESTATION'
+              when pr.verification_retry_at is not null or pr.verification_block_code is not null then 'VERIFICATION'
+              when s.periodic_attempts>0 and s.periodic_retry_at is not null or s.periodic_block_code is not null then 'SLOT'
+              end operation,
+            greatest(pr.verification_retry_at,pr.verification_until) verification_at,s.periodic_retry_at slot_at,
+            pr.verification_attempts,pr.verification_started_at,s.periodic_attempts,s.periodic_started_at
+          from latest pr
+          left join ouf_ingestion.ing_schedule s on s.tenant_id=pr.tenant_id and s.source_id=pr.source_id
+            and s.publication_id=pr.observed_publication and s.periodic_owned
+          left join ouf_ingestion.api_time_zero z on z.tenant_id=pr.tenant_id and z.source_id=pr.source_id
+            and z.publication_id=pr.observed_publication and z.periodic_t0 is not null
+          where not pr.observed_disabled and s.state is distinct from 'DISABLED'
+            and (cast(:publication as uuid) is null or pr.observed_publication=:publication)
+        )
+        select wait.source_ref,wait.publication_id,wait.publication_ref,wait.collection,wait.first,wait.stop_code,wait.operation,
+          case wait.operation when 'VERIFICATION' then wait.verification_at when 'SLOT' then wait.slot_at end retry_at,
+          case wait.operation when 'VERIFICATION' then wait.verification_attempts when 'SLOT' then wait.periodic_attempts end attempts,
+          case wait.operation when 'VERIFICATION' then wait.verification_started_at when 'SLOT' then wait.periodic_started_at end since,
+          (select e.error_code from ouf_ingestion.operational_event e where e.correlation_id=%swait.checksum
+            and e.event_type='PERIODIC_RETRY_WAIT' and e.detail_json->>'operation'=wait.operation
+            order by e.occurred_at desc,e.event_id desc limit 1) error_code
+        from wait where wait.stop_code is not null or wait.operation is not null
+        order by retry_at nulls last,wait.source_ref limit :n
+        """.formatted(PeriodicScheduleRepository.WAIT_KEY)).param("tenant",actor.tenantId()).param("source",source)
+        .param("publication",publication,java.sql.Types.OTHER).param("n",limit)
+        .param("reopened","("+PeriodicReservationRepository.RETRYABLE_BLOCK+")|^ING_PERIODIC_(VERIFICATION|SLOT)_EXHAUSTED$")
+        .query().listOfRows().stream().map(row->periodicWait(row,delta)).toList();
+  }
+
+  private static Map<String,Object> periodicWait(Map<String,Object> row,boolean delta){
+    var result=new LinkedHashMap<String,Object>();
+    for(String name:List.of("source_ref","publication_id","collection"))if(row.get(name)!=null)result.put(name,row.get(name));
+    result.put("sourceId",row.get("source_ref"));
+    result.put("publicationId",row.get("publication_id"));
+    if(row.get("publication_ref")!=null)result.put("publicationRef",row.get("publication_ref"));
+    for(String fact:List.of("positionConfirmed","udpHandoffConfirmed","definitive"))result.put(fact,false);
+    String stage=row.get("stop_code")!=null?"BLOCKED":"AWAITING_START";
+    result.put("run_state",stage);
+    result.put("runState",stage);
+    if(row.get("stop_code")!=null){
+      result.put("error_code",row.get("stop_code"));
+      result.put("recoveryAction",RecoveryAction.NEW_PUBLICATION_REQUIRED.name());
+      decision(result,"BLOCKED","RUN_REVIEW_REQUIRED");
+      return result;
+    }
+    String operation=(String)row.get("operation");
+    boolean timed=row.get("retry_at")!=null;
+    result.put("waitOperation",operation);
+    result.put("error_code",timed && row.get("error_code")!=null?row.get("error_code"):"ING_PERIODIC_"+operation+"_PENDING");
+    if(row.get("attempts")!=null)result.put("waitAttempts",row.get("attempts"));
+    if(row.get("since") instanceof java.sql.Timestamp since)result.put("waitSince",since.toInstant().toString());
+    // Without a time of ours, the next move belongs to the owner that renews the evidence.
+    result.put("recoveryAction",(timed?RecoveryAction.AUTOMATIC_RETRY:RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION).name());
+    if(row.get("retry_at") instanceof java.sql.Timestamp at)result.put("retryAt",at.toInstant().toString());
+    if(RecoveryAction.refused(result.get("error_code")))result.put("personMessage",RecoveryAction.NOT_AUTHORIZED);
+    decision(result,"POLL",!delta && Boolean.TRUE.equals(row.get("first"))?"SOURCE_API_TIME_ZERO_RUNNING":"SOURCE_API_DELTA_RUNNING");
+    return result;
   }
 
   static void applyJournal(Map<String,Object> row,JsonNode lot,JsonNode current){
@@ -169,6 +265,8 @@ public class OperationalAwarenessService {
   public List<Map<String,Object>> timeZero(String source,UUID publication,TrustedAuthorizationContext.Context actor){
     var view=periodic(source,publication,true,false,actor);
     if(view.isPresent())return view.get();
+    var waits=periodicWaits(source,publication,false,1,actor);
+    if(!waits.isEmpty())return waits;
     return sql.sql("""
       with page as materialized (
         select z.tenant_id,z.source_id source_ref,z.publication_id,z.publication_ref,z.collection,
@@ -186,7 +284,7 @@ public class OperationalAwarenessService {
       )
       """+OperationalRecovery.SELECT)
       .param("t",actor.tenantId()).param("s",source).param("p",publication)
-      .param("rowEnabled",rowDeliveryEnabled).query().listOfRows().stream()
+      .param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows().stream()
       .map(recovery::project).map(OperationalAwarenessService::timeZeroDecision).toList();
   }
 
@@ -213,6 +311,8 @@ public class OperationalAwarenessService {
       decision(row,"BLOCKED","SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED");
     }else if("SCHEMA_CHANGED".equals(block)){
       decision(row,"CALL_TOOL","SCHEMA_CHANGED");
+    }else if(block==null && (row.get("optionalDecision")!=null || row.get("restartsAfterVerification")!=null && "PAUSED".equals(row.get("run_state")))){
+      decision(row,"POLL","SOURCE_API_TIME_ZERO_RUNNING"); // Paused by an outage: the probe restarts it.
     }else if(block!=null || blocked || started && Set.of("PAUSED","FAILED","ABORTED").contains(row.get("run_state"))){
       decision(row,"BLOCKED",block instanceof String code?code:"RUN_REVIEW_REQUIRED");
     }else{
@@ -224,6 +324,8 @@ public class OperationalAwarenessService {
   public List<Map<String,Object>> delta(String source,TrustedAuthorizationContext.Context actor){
     var view=periodic(source,null,false,true,actor);
     if(view.isPresent())return view.get();
+    var waits=periodicWaits(source,null,true,1,actor);
+    if(!waits.isEmpty())return waits;
     return sql.sql("""
       select c.source_id source_ref,c.collection,s.publication_id,s.publication_enabled,c.block_code,
         'api-position:'||c.scope_id||'/'||c.confirmed_page "confirmedCheckpointRef",
@@ -236,15 +338,18 @@ public class OperationalAwarenessService {
         n.payload#>>'{unitProfileRef,unitRef}' unit_ref,n.payload#>>'{unitProfileRef,schemaHash}' schema_hash,
         n.payload->>'positionState' "positionState",n.payload->>'gapFromCheckpointRef' "gapFromCheckpointRef",n.resume_page,
         coalesce(n.observation_polls,0) "observationPolls",
-        latest.job_ref,ouf_ingestion.logical_run_state(latest.run_state) run_state,p.confirmed_at is not null and not p.has_more definitive
+        latest.job_ref,ouf_ingestion.logical_run_state(latest.run_state) run_state,p.confirmed_at is not null and not p.has_more definitive,
+        probe.next_at probe_at,probe.unverified
       from ouf_ingestion.api_cursor c
       join ouf_ingestion.ing_schedule s on s.tenant_id=c.tenant_id and s.source_id=c.source_id
       left join ouf_ingestion.current_source_status latest on latest.tenant_id=c.tenant_id and latest.source_ref=c.source_id
       left join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.page_no=c.last_page and p.run_id=latest.job_ref
       left join ouf_ingestion.api_schema_notice n on n.notice_id=c.notice_id
+      left join ouf_ingestion.ing_run r on r.run_id=latest.job_ref and r.tenant_id=c.tenant_id
+      left join lateral (%s) probe on true
       where c.tenant_id=:t and c.source_id=:s and not s.periodic_owned
       order by c.collection limit 100
-      """).param("t",actor.tenantId()).param("s",source).query().listOfRows().stream().map(row->{
+      """.formatted(RecoveryPredicates.NEXT_PROBE)).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).param("t",actor.tenantId()).param("s",source).query().listOfRows().stream().map(row->{
         Object block=row.remove("block_code");
         boolean enabled=Boolean.TRUE.equals(row.remove("publication_enabled"));
         boolean definitive=Boolean.TRUE.equals(row.remove("definitive"));
@@ -255,6 +360,8 @@ public class OperationalAwarenessService {
         if(profile!=null && version instanceof String v && v.matches("[0-9]{1,9}") && unit!=null && hash!=null)
           row.put("unitProfileRef",Map.of("profileId",profile,"profileVersion",Integer.parseInt(v),"unitRef",unit,"schemaHash",hash));
         Object state=row.get("run_state");
+        Object probe=row.remove("probe_at");
+        boolean unverified=Boolean.TRUE.equals(row.remove("unverified"));
         row.put("sourceId",row.get("source_ref"));
         row.put("publicationId",row.get("publication_id"));
         if(row.get("job_ref")!=null)row.put("runId",row.get("job_ref"));
@@ -272,6 +379,13 @@ public class OperationalAwarenessService {
           row.put("workflowState","RESUME_RUNNING");
         }else if(!hasNotice && definitive && ("SUCCEEDED".equals(state)||"COMPLETED_WITH_WARNINGS".equals(state))){
           decision(row,"DONE","SOURCE_API_DELTA_COMPLETE");
+        }else if("PAUSED".equals(state) && probe instanceof java.sql.Timestamp at){
+          row.put("recoveryAction",RecoveryAction.AUTOMATIC_RETRY.name());row.put("retryAt",at.toInstant().toString());
+          decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
+        }else if("PAUSED".equals(state) && unverified){
+          row.put("recoveryAction",RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION.name());
+          row.put("restartsAfterVerification",true);row.put("personMessage",RecoveryAction.notConfirmed(true));
+          decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
         }else if("PAUSED".equals(state)||"FAILED".equals(state)||"ABORTED".equals(state)){
           decision(row,"BLOCKED","RUN_REVIEW_REQUIRED");
         }else{
@@ -307,14 +421,15 @@ public class OperationalAwarenessService {
         order by is_current_publication desc,last_seen_at desc,source_ref,job_ref desc limit :n
       )
       """+OperationalRecovery.SELECT+" order by page.is_current_publication desc,page.last_seen_at desc,page.source_ref,page.job_ref desc")
-      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",bound(limit,200)).param("rowEnabled",rowDeliveryEnabled).query().listOfRows()
+      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",bound(limit,200)).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
       .stream().map(recovery::project).toList();
   }
 
   public List<Map<String,Object>> incidents(String state,String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
     if(state!=null&&!Set.of("OPEN","RECOVERING","RESOLVED").contains(state))throw new IllegalArgumentException("ING_OPERATIONAL_STATE_INVALID");
     var storage="RESOLVED".equals(state)?List.<Map<String,Object>>of():storage(null,source,since,actor);
-    var issues=sql.sql("select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,r.correlation_id,case when i.status='OPEN' then true else false end as action_required,i.evidence_ref,concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where r.tenant_id=:t and (cast(:s as text) is null or i.source_id=:s) and (cast(:since as timestamptz) is null or i.last_updated_at>=:since) and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st) order by case when i.status='OPEN' then 0 else 1 end,case when i.severity='ERROR' then 2 else 1 end desc,i.last_updated_at desc,i.issue_id asc limit :n")
+    var issues=sql.sql("select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,r.correlation_id,i.status='OPEN' and probe.next_at is null as action_required,i.evidence_ref,concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id left join lateral ("+RecoveryPredicates.NEXT_PROBE+") probe on i.issue_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED') where r.tenant_id=:t and (cast(:s as text) is null or i.source_id=:s) and (cast(:since as timestamptz) is null or i.last_updated_at>=:since) and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st) order by case when i.status='OPEN' then 0 else 1 end,case when i.severity='ERROR' then 2 else 1 end desc,i.last_updated_at desc,i.issue_id asc limit :n")
+      .param("probeSeconds",probeSeconds,java.sql.Types.BIGINT)
       .param("t",actor.tenantId()).param("s",source).param("since",since).param("st",state).param("n",bound(limit,100)).query().listOfRows();
     if(storage.isEmpty())return issues;
     var all=new ArrayList<>(storage);
@@ -371,6 +486,10 @@ public class OperationalAwarenessService {
           if(unknownRunState)RunStateProjection.warnUnknown(row.get("job_ref"));
         }else{partial=true;out.put("partial",true);out.put("authorization","REDACTED");}
       }
+    }
+    if(!partial && !degraded){
+      var waits=periodicWaits(source,null,false,1,actor);
+      degraded=!waits.isEmpty() && visible("operations.status.read",waits.getFirst(),actor);
     }
     out.put("status",partial?"UNKNOWN":degraded?"DEGRADED":unknownState?"UNKNOWN":"HEALTHY");out.put("openIncidents",open);return out;
   }

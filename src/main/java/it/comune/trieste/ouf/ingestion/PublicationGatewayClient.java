@@ -145,7 +145,17 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
       || !published.execution().checksum().equals(snapshot.checksum()))throw new IllegalArgumentException("ING_ACTIVE_PUBLICATION_CHANGED");
   preflight(published.execution());
  }
- private PublishedActivation active(String source){return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
+ /**
+  * The owner leaves out a source it cannot resolve now, and answers 403 for it alone: that proves nothing about the
+  * publication, so the reading is repeated. A withdrawn one is answered DISABLED, replaced or missing: that is final.
+  */
+ private PublishedActivation active(String source){
+  try{return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
+  catch(RuntimePorts.GatewayFailure refused){
+   if(refused.httpStatus()!=403)throw refused;
+   throw new RuntimePorts.GatewayFailure("ING_PUBLICATION_OMITTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+  }
+ }
  com.fasterxml.jackson.databind.JsonNode mappingDocument(String path,LotCredentials credentials,String scope){
    return mappingDocument(path,credentials,scope,null);
  }

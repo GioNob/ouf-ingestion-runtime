@@ -10,8 +10,14 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class RuntimeIssueService {
-  private final JdbcClient sql;private final ObjectMapper json;
-  public RuntimeIssueService(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
+  private final JdbcClient sql;private final ObjectMapper json;private final Long probeSeconds;
+  public RuntimeIssueService(JdbcClient sql,ObjectMapper json){this(sql,json,false,"PT1H");}
+  @org.springframework.beans.factory.annotation.Autowired
+  public RuntimeIssueService(JdbcClient sql,ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.activation.enabled:false}") boolean probing,
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT1H}") String interval){
+    this.sql=sql;this.json=json;this.probeSeconds=OperationalRecovery.probeSeconds(probing,interval);
+  }
   public List<Map<String,Object>> search(String state,String severity,String source,UUID run,int limit,TrustedAuthorizationContext.Context actor){validate(state,severity);return sql.sql("select i.issue_id,i.run_id,i.source_id,i.type_code,i.severity,i.issue_code,i.evidence_ref,i.status,i.lock_version,i.quarantine_id,i.onboarding_review_ref,i.created_at,i.resolved_at from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where r.tenant_id=:t and (cast(:s as text) is null or i.status=:s) and (cast(:v as text) is null or i.severity=:v) and (cast(:o as text) is null or i.source_id=:o) and (cast(:r as uuid) is null or i.run_id=:r) order by i.created_at desc limit :n").param("t",actor.tenantId()).param("s",state).param("v",severity).param("o",source).param("r",run).param("n",Math.max(1,Math.min(limit,200))).query().listOfRows();}
   public Map<String,Object> get(UUID id,TrustedAuthorizationContext.Context actor){List<Map<String,Object>> rows=sql.sql("select i.issue_id,i.run_id,i.source_id,i.type_code,i.severity,i.issue_code,i.evidence_ref,i.status,i.lock_version,i.quarantine_id,i.onboarding_review_ref,i.resolution_reason,i.created_at,i.resolved_at from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where i.issue_id=:i and r.tenant_id=:t").param("i",id).param("t",actor.tenantId()).query().listOfRows();if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"ING_ISSUE_NOT_FOUND");return rows.getFirst();}
   public Map<String,Object> explain(UUID id,TrustedAuthorizationContext.Context actor){Map<String,Object> issue=get(id,actor);String code=String.valueOf(issue.get("issue_code"));String action=switch(code){case "ING_SCHEMA_INCOMPATIBLE","ING_SCHEMA_UNKNOWN_VERSION"->"REQUEST_ONBOARDING_REVIEW";case "ING_HANDOFF_BLOCKED"->"INSPECT_HANDOFF_AND_ABORT_RUN";case "ING_RECOVERY_BUDGET_EXHAUSTED"->"RESUME_OR_ABORT_RUN";case "ING_QUARANTINE_ITEM"->"INSPECT_QUARANTINE_AND_REPROCESS";default->"INSPECT_RUN_EVIDENCE";};Map<String,Object> result=new LinkedHashMap<>();result.put("issueId",issue.get("issue_id"));result.put("classification",code);result.put("severity",issue.get("severity"));result.put("status",issue.get("status"));result.put("evidenceRef",issue.get("evidence_ref"));result.put("quarantineId",issue.get("quarantine_id"));result.put("recommendedAction",action);result.put("explanationCode","EXPLAIN_"+code);
@@ -28,6 +34,20 @@ public class RuntimeIssueService {
         if("ING_HANDOFF_BUDGET_EXHAUSTED".equals(row.get("delivery_stop_reason")))result.put("recommendedAction","RESUME_OR_ABORT_RUN");
         result.put("deliveryStopReason",row.get("delivery_stop_reason"));result.put("deliveryErrorCode",row.get("cause"));
         result.put("runId",issue.get("run_id"));result.put("expectedVersion",row.get("control_version"));
+      }
+    }
+    if("RESUME_OR_ABORT_RUN".equals(result.get("recommendedAction")) && "OPEN".equals(issue.get("status"))){
+      var next=sql.sql("select probe.next_at,probe.unverified from ouf_ingestion.ing_run r cross join lateral (%s) probe where r.run_id=:r and r.tenant_id=:tenant"
+          .formatted(RecoveryPredicates.NEXT_PROBE)).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT)
+          .param("r",issue.get("run_id")).param("tenant",actor.tenantId()).query().listOfRows();
+      if(!next.isEmpty()){
+        var probe=next.getFirst();
+        if(probe.get("next_at") instanceof java.sql.Timestamp at){
+          result.put("recommendedAction","WAIT_FOR_AUTOMATIC_RESTART");result.put("retryAt",at.toInstant().toString());
+        }else{
+          result.put("recommendedAction",RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION.name());
+          result.put("restartsAfterVerification",true);result.put("personMessage",RecoveryAction.notConfirmed(true));
+        }
       }
     }
     return result;}

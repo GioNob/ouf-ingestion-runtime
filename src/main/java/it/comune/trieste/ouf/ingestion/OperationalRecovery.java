@@ -28,7 +28,10 @@ final class OperationalRecovery {
       s.state projected_schedule_state, s.activation_blocked schedule_blocked,
       schedule.retry_at schedule_retry_at,
       coalesce(r.paused_at,r.created_at) run_paused_at, pause_budget.deadline run_budget_deadline,
-      incident.started_at schedule_incident_at,
+      incident.started_at schedule_incident_at, incident.own schedule_incident_own, probe.next_at run_probe_at,
+      probe.unverified run_unverified, acquisition.verified_first acquisition_verified_first,
+      case when r.run_id is not null then exists(select 1 from ouf_ingestion.ing_schedule s where %s and (%s) is not true)
+        else s.publication_id is not null and s.publication_enabled and (%s) is not true end publication_stale,
       s.paused_at schedule_paused_at,
       case when ack.confirmed then
         case when jsonb_typeof(snap.snapshot_json#>'{configuration,publishedBundle}')='object'
@@ -58,9 +61,11 @@ final class OperationalRecovery {
       and g.run_id=r.run_id and g.state='ACTIVE'
     left join lateral (%s where r.state='PAUSED') f on true
     left join lateral (
-      select min(coalesce(blocked.paused_at,blocked.created_at)) started_at
+      select min(coalesce(blocked.paused_at,blocked.created_at)) started_at,
+        bool_and(blocked.run_id is not distinct from r.run_id) own
       %s and %s
     ) incident on true
+    left join lateral (%s) probe on true
     left join lateral (
       select least(
         (select deadline_at from ouf_ingestion.run_recovery_session
@@ -74,7 +79,7 @@ final class OperationalRecovery {
     ) pause_budget on true
     left join lateral (
       select coalesce(greatest(case when p.retry_at is not null then %s end,p.lease_until),statement_timestamp()) retry_at,
-        %s reconciling
+        %s reconciling, coalesce(%s>statement_timestamp(),false) verified_first
       from ouf_ingestion.ing_partition p
       left join lateral (select (%s) allowed,deadline_at from ouf_ingestion.run_recovery_session
         where run_id=r.run_id order by epoch desc limit 1) budget on true
@@ -111,9 +116,9 @@ final class OperationalRecovery {
         and h.acked_at is not null) confirmed
       from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
     ) ack on true
-    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
+    """.formatted(CURRENT_PUBLICATION, FRESH_DISCOVERY, FRESH_DISCOVERY, RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, NEXT_PROBE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
       DELIVERY_HEAD, DELIVERY_SUPERSEDED,
-      ACQUISITION_RETRY_AT, PENDING_LAKE_WRITE, SESSION_CAN_ATTEMPT, ACQUISITION_LANE,
+      ACQUISITION_RETRY_AT, PENDING_LAKE_WRITE, PARTITION_DEADLINE, SESSION_ADMITS, ACQUISITION_LANE,
       PENDING_LAKE_WRITE, BLOCKED_LAKE_WRITE, PARTITION_EXHAUSTED, ACQUISITION_RETRY_AT, PARTITION_DEADLINE,
       ACQUISITION_RETRY_AT, CURRENT_PUBLICATION,
       DELIVERY_RECONCILING, DELIVERY_LANE, DELIVERY_HEAD, DELIVERY_SUPERSEDED, DELIVERY_EXPIRED,
@@ -124,7 +129,13 @@ final class OperationalRecovery {
     "handoff_renewable", "publication_required", "publication_current", "publication_fresh", "acquisition_retry_at",
     "lake_reconciling", "delivery_retry_at", "handoff_reconciling", "projected_schedule_state", "schedule_blocked",
     "schedule_incident_at", "schedule_retry_at", "run_paused_at", "run_budget_deadline",
-    "schedule_paused_at", "pinned_type", "handoff_confirmed");
+    "schedule_paused_at", "schedule_incident_own", "run_probe_at", "run_unverified", "acquisition_verified_first",
+    "publication_stale", "pinned_type", "handoff_confirmed");
+
+  /** The pace of the probe, or null where the activation loop is off and no run restarts by itself. */
+  static Long probeSeconds(boolean probing, String interval) {
+    return probing ? Duration.parse(interval).toSeconds() : null;
+  }
 
   private final Duration humanDecisionWindow;
 
@@ -150,9 +161,25 @@ final class OperationalRecovery {
       row.put("schedule_state",displayedSchedule.equals(storedSchedule) ? scheduleState : scheduleState(displayedSchedule));
     }
     var scheduleRetryAt = instant(row.get("schedule_retry_at"));
+    // An admission first needs a publication verified a short time ago. Without it no hour can be promised.
+    if (RecoveryAction.flag(row,"publication_stale")) scheduleRetryAt = null;
     var run = runRecovery(state,row,scheduleRetryAt);
     var schedule = unknownRun ? RecoveryAction.NONE : scheduleAction(scheduleState,state,run.action(),row);
+    boolean restartsAlone = state == RecoveryAction.RunState.PAUSED && run.action() == RecoveryAction.AUTOMATIC_RETRY;
+    // The schedule waits for this run, which has its own time.
+    if (restartsAlone && schedule == RecoveryAction.AUTOMATIC_RETRY) scheduleRetryAt = run.retryAt();
     var recovery = stored == null ? new Decision(schedule,scheduleRetryAt) : run;
+    boolean waitsPublication = recovery.action() == RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION
+      || schedule == RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION;
+    if (waitsPublication) {
+      // A paused run may still need a person after the verification.
+      boolean alone = state != RecoveryAction.RunState.PAUSED || RecoveryAction.flag(row,"run_unverified");
+      if (alone) row.put("restartsAfterVerification",true);
+      row.put("personMessage",RecoveryAction.notConfirmed(alone));
+    } else if (RecoveryAction.refused(row.get("error_code")) && (recovery.action() == RecoveryAction.AUTOMATIC_RETRY
+        || recovery.action() == RecoveryAction.AUTOMATIC_RECONCILIATION || schedule == RecoveryAction.AUTOMATIC_RETRY)) {
+      row.put("personMessage",RecoveryAction.NOT_AUTHORIZED);
+    }
     boolean confirmed = RecoveryAction.flag(row,"handoff_confirmed");
     Object typeCode = row.get("pinned_type");
     row.put("runState", state == RecoveryAction.RunState.SUCCEEDED && confirmed && typeCode != null
@@ -181,6 +208,8 @@ final class OperationalRecovery {
     if (state == RecoveryAction.RunState.PAUSED) {
       row.put("runId",row.get("job_ref"));
       row.put("expectedVersion",((Number) row.get("action_version")).longValue());
+      // A person may anticipate the probe or stop the run. Nobody has to.
+      if (restartsAlone) row.put("optionalDecision","RESUME_OR_ABORT");
     }
     Object streak=row.remove("retry_streak");
     if(streak!=null && row.containsKey("consecutive_failures"))row.put("consecutive_failures",streak);
@@ -222,10 +251,16 @@ final class OperationalRecovery {
     if (state == null) return new Decision(RecoveryAction.NONE);
     return switch (state) {
       case SUCCEEDED, COMPLETED_WITH_WARNINGS, FAILED, ABORTED -> new Decision(RecoveryAction.TERMINAL);
-      case PAUSED -> new Decision(RecoveryAction.paused(row));
+      case PAUSED -> {
+        var action = RecoveryAction.paused(row);
+        var probe = instant(row.get("run_probe_at"));
+        if (action != RecoveryAction.HUMAN_RESUME_OR_ABORT) yield new Decision(action);
+        if (RecoveryAction.flag(row,"run_unverified")) yield new Decision(RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION);
+        yield probe != null ? new Decision(RecoveryAction.AUTOMATIC_RETRY,probe) : new Decision(action);
+      }
       case READY -> new Decision(RecoveryAction.NONE);
-      case PREFLIGHT -> scheduleRetryAt == null ? new Decision(RecoveryAction.NONE)
-        : new Decision(RecoveryAction.AUTOMATIC_RETRY,scheduleRetryAt);
+      case PREFLIGHT -> scheduleRetryAt != null ? new Decision(RecoveryAction.AUTOMATIC_RETRY,scheduleRetryAt)
+        : new Decision(row.get("schedule_retry_at") == null ? RecoveryAction.NONE : RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION);
       case RUNNING, DRAINING -> executionRecovery(row);
     };
   }
@@ -233,6 +268,11 @@ final class OperationalRecovery {
   private static Decision executionRecovery(Map<String,Object> row) {
     var acquisition = instant(row.get("acquisition_retry_at"));
     var delivery = instant(row.get("delivery_retry_at"));
+    // The claim of a retry asks for a fresh verification until the deadline of the partition. A delivery does not.
+    if (acquisition != null && RecoveryAction.flag(row,"publication_stale") && RecoveryAction.flag(row,"acquisition_verified_first")) {
+      if (delivery == null) return new Decision(RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION);
+      acquisition = null;
+    }
     if (acquisition != null && (delivery == null || !acquisition.isAfter(delivery))) {
       return new Decision(automatic(RecoveryAction.flag(row,"lake_reconciling")),acquisition);
     }
@@ -263,8 +303,17 @@ final class OperationalRecovery {
           ? RecoveryAction.NEW_PUBLICATION_REQUIRED : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
       }
       case "ACTIVE", "VERTICAL_ACTIVE" -> {
-        if (row.get("schedule_incident_at") != null) yield RecoveryAction.HUMAN_SCHEDULE_REVIEW;
-        yield row.get("schedule_retry_at") != null ? RecoveryAction.AUTOMATIC_RETRY : RecoveryAction.NONE;
+        if (row.get("schedule_incident_at") != null) {
+          boolean restartsAlone = run == RecoveryAction.AUTOMATIC_RETRY
+            || run == RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION && RecoveryAction.flag(row,"run_unverified");
+          yield state == RecoveryAction.RunState.PAUSED && restartsAlone
+            && RecoveryAction.flag(row,"schedule_incident_own") ? run : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
+        }
+        // A source that has never started waits for the verification as well.
+        if (row.get("schedule_retry_at") == null) yield state == null && RecoveryAction.flag(row,"publication_stale")
+          ? RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION : RecoveryAction.NONE;
+        yield RecoveryAction.flag(row,"publication_stale")
+          ? RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION : RecoveryAction.AUTOMATIC_RETRY;
       }
       default -> RecoveryAction.NONE;
     };

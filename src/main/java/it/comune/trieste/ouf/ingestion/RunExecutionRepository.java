@@ -72,10 +72,12 @@ public class RunExecutionRepository {
   @Transactional public Optional<Claim> claim(String worker,Duration lease){
     RunStateRepository.enableTimeZeroWorker(sql);
     String pressure=sql.sql("select ouf_ingestion.refresh_pressure_state()").query(String.class).single();
-    Optional<Claim> claimed=sql.sql("""
+    record Taken(Claim claim,boolean afterFailure) {}
+    var taken=sql.sql("""
       with candidate as (
         select p.run_id,p.partition_key,r.publication_id,
-               p.lease_owner is not null and p.retry_started_at is not null reclaiming
+               p.lease_owner is not null and p.retry_started_at is not null reclaiming,
+               p.lease_owner is not null crashed
         from ouf_ingestion.ing_partition p join ouf_ingestion.ing_run r using(run_id)
         left join ouf_ingestion.source_health sh on sh.source_id=r.source_id
         where %s and (p.retry_at is null or %s<=clock_timestamp())
@@ -102,11 +104,14 @@ public class RunExecutionRepository {
       from candidate c where p.run_id=c.run_id and p.partition_key=c.partition_key
       returning p.run_id,p.partition_key,p.checkpoint_json::text,p.lease_generation,
                 c.publication_id is not null and (p.retry_at is not null or exists(
-                  select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id))
+                  select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id)),
+                c.crashed or (p.retry_at is not null and p.retry_code is not null) or exists(
+                  select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id)
       """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,codelists?"(c.codelist_v1 or c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp())":
           "c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()",CURRENT_PUBLICATION,FRESH_DISCOVERY))
     .param("reserved",reserved()).param("periodic_tenant",periodicProfile.tenant()).param("periodic_sources",periodicProfile.assignments())
-    .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5))).optional();
+    .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Taken(new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5)),rs.getBoolean(6))).optional();
+    var claimed=taken.map(Taken::claim);
     if(claimed.isPresent()){
       var c=claimed.orElseThrow();
       // A worker can die between the POST and defer(). Re-enter the finite partition
@@ -140,8 +145,9 @@ public class RunExecutionRepository {
         """.formatted(CURRENT_PUBLICATION,FRESH_DISCOVERY,PARTITION_EXHAUSTED))
         .param("r",c.runId()).param("p",c.partitionKey()).query(String.class).optional();
       if(stop.isPresent() && !stop.get().isEmpty()){pause(c,stop.get());return Optional.empty();}
-      if(!RunRecoveryBudget.admit(sql,c))return Optional.empty();
-      if(stop.isPresent())sql.sql("update ouf_ingestion.ing_partition set retry_attempts=retry_attempts+1 where run_id=:r and partition_key=:p and retry_at is not null")
+      boolean afterFailure=taken.orElseThrow().afterFailure();
+      if(!RunRecoveryBudget.admit(sql,c,afterFailure))return Optional.empty();
+      if(stop.isPresent() && afterFailure)sql.sql("update ouf_ingestion.ing_partition set retry_attempts=retry_attempts+1 where run_id=:r and partition_key=:p and retry_at is not null")
         .param("r",c.runId()).param("p",c.partitionKey()).update();
     }
     return claimed;
@@ -186,9 +192,10 @@ public class RunExecutionRepository {
 
   // A successful slice clears its wait. Keep the original recovery deadline and cumulative attempts for this run.
   @Transactional public void release(Claim c){owned(c,"update ouf_ingestion.ing_partition set retry_at=null,lease_owner=null,lease_until=null where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()");}
+  /** A slice that waits for its outcome has not failed: the wait carries no failure code. */
   @Transactional public void awaitVerticalOutcome(Claim c){
     owned(c,"""
-      update ouf_ingestion.ing_partition set retry_at=clock_timestamp()+interval '5 seconds',lease_owner=null,lease_until=null
+      update ouf_ingestion.ing_partition set retry_code=null,retry_at=clock_timestamp()+interval '5 seconds',lease_owner=null,lease_until=null
       where run_id=:r and partition_key=:p and lease_owner=:w and lease_generation=:g and lease_until>transaction_timestamp()
       """);
   }
