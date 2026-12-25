@@ -131,15 +131,20 @@ final class RecoveryPredicates {
     exists(select 1 from ouf_ingestion.audit_event a where a.correlation_id=r.correlation_id and a.resource_type='RUN'
       and a.resource_id=r.run_id::text and a.event_type='RUN_RECOVERY_REFUSED' and %s)
     """.formatted(SINCE_LAST_RESUME);
-  /** Called with r (run) and :probeSeconds, null when no probe runs here. The next probe, null when a person is needed. */
+  /**
+   * Called with r (run) and :probeSeconds, null when no probe runs here. No row: a person is needed. A row without a
+   * time: the run restarts by itself, but only after its publication has been verified again, and nobody knows when.
+   */
   static final String NEXT_PROBE = """
-    select greatest(coalesce(r.paused_at,r.updated_at)+cast(:probeSeconds as bigint)*interval '1 second',
+    select w.unverified, case when not w.unverified then greatest(statement_timestamp(),coalesce(r.paused_at,r.updated_at)+cast(:probeSeconds as bigint)*interval '1 second',
         (select max(a.created_at) from ouf_ingestion.audit_event a where a.correlation_id=r.correlation_id
           and a.resource_type='RUN' and a.resource_id=r.run_id::text and a.event_type='RUN_RECOVERY_PROBED')
           +cast(:probeSeconds as bigint)*interval '1 second',
-        %s) as next_at
+        %s) end as next_at
+      from (select r.publication_id is not null and not exists(
+        select 1 from ouf_ingestion.ing_schedule s where %s and %s) as unverified) w
       where cast(:probeSeconds as bigint) is not null and %s and not %s
-    """.formatted(RESTART_WAIT, RESTARTS_ALONE, PROBE_REFUSED);
+    """.formatted(RESTART_WAIT, CURRENT_PUBLICATION, FRESH_DISCOVERY, RESTARTS_ALONE, PROBE_REFUSED);
 
   static final String SCHEDULE_ACTIVE_STATE = "s.state in ('ACTIVE','VERTICAL_ACTIVE')";
   static final String SCHEDULE_ACTIVE = SCHEDULE_ACTIVE_STATE + " and (not s.trigger_once or s.discovered_bundle is not null)";

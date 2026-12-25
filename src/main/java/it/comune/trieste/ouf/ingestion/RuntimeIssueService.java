@@ -37,10 +37,18 @@ public class RuntimeIssueService {
       }
     }
     if("RESUME_OR_ABORT_RUN".equals(result.get("recommendedAction")) && "OPEN".equals(issue.get("status"))){
-      var next=sql.sql("select probe.next_at from ouf_ingestion.ing_run r cross join lateral (%s) probe where r.run_id=:r and r.tenant_id=:tenant"
+      var next=sql.sql("select probe.next_at,probe.unverified from ouf_ingestion.ing_run r cross join lateral (%s) probe where r.run_id=:r and r.tenant_id=:tenant"
           .formatted(RecoveryPredicates.NEXT_PROBE)).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT)
-          .param("r",issue.get("run_id")).param("tenant",actor.tenantId()).query(java.time.OffsetDateTime.class).optional();
-      next.ifPresent(at->{result.put("recommendedAction","WAIT_FOR_AUTOMATIC_RESTART");result.put("retryAt",at.toInstant().toString());});
+          .param("r",issue.get("run_id")).param("tenant",actor.tenantId()).query().listOfRows();
+      if(!next.isEmpty()){
+        var probe=next.getFirst();
+        if(probe.get("next_at") instanceof java.sql.Timestamp at){
+          result.put("recommendedAction","WAIT_FOR_AUTOMATIC_RESTART");result.put("retryAt",at.toInstant().toString());
+        }else{
+          result.put("recommendedAction",RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION.name());
+          result.put("restartsAfterVerification",true);result.put("personMessage",RecoveryAction.notConfirmed(true));
+        }
+      }
     }
     return result;}
   public List<Map<String,Object>> observations(String source,String outcome,int limit,TrustedAuthorizationContext.Context actor){if(outcome!=null&&!Set.of("MATCH","COMPATIBLE_ADDITIVE","UNKNOWN_VERSION","INCOMPATIBLE").contains(outcome))throw new IllegalArgumentException("ING_SCHEMA_OUTCOME_INVALID");return sql.sql("select o.observation_id,o.run_id,o.source_id,o.type_code,o.schema_checksum,o.outcome,o.expected_schema_version,o.observed_schema_version,o.field_names,o.observation_count,o.first_observed_at,o.last_observed_at from ouf_ingestion.schema_observation o join ouf_ingestion.ing_run r on r.run_id=o.run_id where r.tenant_id=:t and (cast(:s as text) is null or o.source_id=:s) and (cast(:o as text) is null or o.outcome=:o) order by o.last_observed_at desc limit :n").param("t",actor.tenantId()).param("s",source).param("o",outcome).param("n",Math.max(1,Math.min(limit,200))).query().listOfRows();}

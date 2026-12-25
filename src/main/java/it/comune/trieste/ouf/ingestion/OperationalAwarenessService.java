@@ -146,7 +146,7 @@ public class OperationalAwarenessService {
       // The next slot may be waiting. A completed or stopped answer keeps its own meaning.
       if("POLL".equals(decision.get("nextAction")))periodicWaits(source,publication,delta,1,actor).stream()
         .filter(wait->wait.get("retryAt")!=null).findFirst().ifPresent(wait->{
-          for(String field:List.of("recoveryAction","retryAt","error_code","waitOperation","waitAttempts","waitSince"))
+          for(String field:List.of("recoveryAction","retryAt","error_code","waitOperation","waitAttempts","waitSince","personMessage"))
             if(wait.get(field)!=null)decision.put(field,wait.get(field));
         });
       return Optional.of(List.of(decision));
@@ -225,6 +225,7 @@ public class OperationalAwarenessService {
     // Without a time of ours, the next move belongs to the owner that renews the evidence.
     result.put("recoveryAction",(timed?RecoveryAction.AUTOMATIC_RETRY:RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION).name());
     if(row.get("retry_at") instanceof java.sql.Timestamp at)result.put("retryAt",at.toInstant().toString());
+    if(RecoveryAction.refused(result.get("error_code")))result.put("personMessage",RecoveryAction.NOT_AUTHORIZED);
     decision(result,"POLL",!delta && Boolean.TRUE.equals(row.get("first"))?"SOURCE_API_TIME_ZERO_RUNNING":"SOURCE_API_DELTA_RUNNING");
     return result;
   }
@@ -310,7 +311,7 @@ public class OperationalAwarenessService {
       decision(row,"BLOCKED","SOURCE_API_TIME_ZERO_CONFIRMATION_REQUIRED");
     }else if("SCHEMA_CHANGED".equals(block)){
       decision(row,"CALL_TOOL","SCHEMA_CHANGED");
-    }else if(block==null && row.get("optionalDecision")!=null){
+    }else if(block==null && (row.get("optionalDecision")!=null || row.get("restartsAfterVerification")!=null && "PAUSED".equals(row.get("run_state")))){
       decision(row,"POLL","SOURCE_API_TIME_ZERO_RUNNING"); // Paused by an outage: the probe restarts it.
     }else if(block!=null || blocked || started && Set.of("PAUSED","FAILED","ABORTED").contains(row.get("run_state"))){
       decision(row,"BLOCKED",block instanceof String code?code:"RUN_REVIEW_REQUIRED");
@@ -338,7 +339,7 @@ public class OperationalAwarenessService {
         n.payload->>'positionState' "positionState",n.payload->>'gapFromCheckpointRef' "gapFromCheckpointRef",n.resume_page,
         coalesce(n.observation_polls,0) "observationPolls",
         latest.job_ref,ouf_ingestion.logical_run_state(latest.run_state) run_state,p.confirmed_at is not null and not p.has_more definitive,
-        probe.next_at probe_at
+        probe.next_at probe_at,probe.unverified
       from ouf_ingestion.api_cursor c
       join ouf_ingestion.ing_schedule s on s.tenant_id=c.tenant_id and s.source_id=c.source_id
       left join ouf_ingestion.current_source_status latest on latest.tenant_id=c.tenant_id and latest.source_ref=c.source_id
@@ -360,6 +361,7 @@ public class OperationalAwarenessService {
           row.put("unitProfileRef",Map.of("profileId",profile,"profileVersion",Integer.parseInt(v),"unitRef",unit,"schemaHash",hash));
         Object state=row.get("run_state");
         Object probe=row.remove("probe_at");
+        boolean unverified=Boolean.TRUE.equals(row.remove("unverified"));
         row.put("sourceId",row.get("source_ref"));
         row.put("publicationId",row.get("publication_id"));
         if(row.get("job_ref")!=null)row.put("runId",row.get("job_ref"));
@@ -379,6 +381,10 @@ public class OperationalAwarenessService {
           decision(row,"DONE","SOURCE_API_DELTA_COMPLETE");
         }else if("PAUSED".equals(state) && probe instanceof java.sql.Timestamp at){
           row.put("recoveryAction",RecoveryAction.AUTOMATIC_RETRY.name());row.put("retryAt",at.toInstant().toString());
+          decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
+        }else if("PAUSED".equals(state) && unverified){
+          row.put("recoveryAction",RecoveryAction.WAITING_FOR_PUBLICATION_VERIFICATION.name());
+          row.put("restartsAfterVerification",true);row.put("personMessage",RecoveryAction.notConfirmed(true));
           decision(row,"POLL","SOURCE_API_DELTA_RUNNING");
         }else if("PAUSED".equals(state)||"FAILED".equals(state)||"ABORTED".equals(state)){
           decision(row,"BLOCKED","RUN_REVIEW_REQUIRED");

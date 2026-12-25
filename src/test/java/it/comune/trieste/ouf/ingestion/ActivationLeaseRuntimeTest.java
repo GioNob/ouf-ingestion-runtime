@@ -76,6 +76,9 @@ class ActivationLeaseRuntimeTest {
    elapse(source);
    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()-interval '6 minutes' where source_id=:s").param("s",source).update();
    assertThat(coordinator.dispatchOne("missing")).isEmpty();
+   var reader=new TrustedAuthorizationContext.Context("reader","HUMAN","tenant-a",Set.of(),"decision:synthetic");
+   assertThat(new OperationalAwarenessService(db).status(source,1,reader)).singleElement().satisfies(row->
+     assertThat(row).containsEntry("scheduleRecoveryAction","WAITING_FOR_PUBLICATION_VERIFICATION").containsKey("personMessage").doesNotContainKeys("retryAt","scheduleRetryAt"));
    owner.status=200;activations.reconcile(a);
    assertThat(coordinator.dispatchOne("returned")).isPresent();
    assertThat(schedule(source)).containsEntry("state","ACTIVE").containsEntry("activation_failures",0);

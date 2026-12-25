@@ -293,6 +293,7 @@ class PeriodicSlotTest {
             List.of(row.get("sourceId"),row.get("waitOperation"),row.get("error_code"),row.get("recoveryAction"),
                 row.get("retryAt"),row.get("waitAttempts"),row.get("nextAction"),row.get("positionConfirmed")));
         assertFalse(row.containsKey("nextActor") || row.containsKey("confirmedCheckpointRef"));
+        assertEquals(code==403,row.containsKey("personMessage"));
       }
       assertTrue(operations.status(null,10,stranger).isEmpty() && operations.status(source,10,stranger).isEmpty());
       assertEquals(1,db.sql("""

@@ -154,6 +154,8 @@ components:
           type: string
           enum: [RESUME_OR_ABORT]
           description: Present when a paused run restarts by itself at retryAt. A person may anticipate or stop it with runId and expectedVersion, but nothing waits for that decision.
+        restartsAfterVerification: {type: boolean, description: Present and true with WAITING_FOR_PUBLICATION_VERIFICATION when the work restarts by itself after the owner has confirmed the publication again. No time is known.}
+        personMessage: {type: string, description: Text in Italian for the person. The publication is not confirmed or the source is not authorized now. It says who can help.}
         waitOperation: {type: string, enum: [PREFLIGHT, ATTESTATION, VERIFICATION, SLOT], description: What a periodic source is waiting for. The reason is error_code and no position is implied.}
         waitAttempts: {type: integer, minimum: 0, description: Attempts of the awaited operation. They do not end after a number.}
         waitSince: {type: string, format: date-time}

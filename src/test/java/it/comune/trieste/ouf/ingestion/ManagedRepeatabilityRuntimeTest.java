@@ -892,6 +892,12 @@ class ManagedRepeatabilityRuntimeTest {
   }
   private void spentAcquisition(UUID run){
     lake=(zone,r,id,bytes,hash,key)->{throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+    spent(run);
+  }
+  private void unverified(){
+    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()-interval '6 minutes'").update();
+  }
+  private void spent(UUID run){
     assertThat(acquire()).contains(run);
     db.sql("update ouf_ingestion.ing_partition set retry_started_at=clock_timestamp()-interval '25 hours'").update();
     // The same outage has also stopped the discovery.
@@ -957,6 +963,22 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(probing().incidents("OPEN",source,null,10,human)).singleElement()
         .satisfies(i->assertThat(i).containsEntry("action_required",false));
   }
+  /** It restarts by itself, but nobody knows when: no hour, and who to ask. */
+  private void assertWaitsForThePublication(){
+    for(var row:List.of(probing().status(source,1,human).getFirst(),probing().history(source,null,1,human).getFirst())){
+      assertThat(row).containsEntry("recoveryAction","WAITING_FOR_PUBLICATION_VERIFICATION").containsEntry("restartsAfterVerification",true)
+          .doesNotContainKeys("retryAt","scheduleRetryAt","optionalDecision","decisionDeadline","scheduleDecisionDeadline",
+              "publication_stale","run_unverified","acquisition_verified_first");
+      assertThat((String)row.get("personMessage")).contains("non risulta autorizzata","riparte da solo","rivolgiti a chi gestisce la fonte in Onboarding");
+    }
+  }
+  private void assertWaitsForThePublicationWithItsIncident(){
+    assertWaitsForThePublication();
+    assertThat(explained()).containsEntry("recommendedAction","WAITING_FOR_PUBLICATION_VERIFICATION")
+        .containsEntry("restartsAfterVerification",true).containsKey("personMessage").doesNotContainKey("retryAt");
+    assertThat(probing().incidents("OPEN",source,null,10,human)).singleElement()
+        .satisfies(i->assertThat(i).containsEntry("action_required",true));
+  }
   private void assertNeedsAPerson(OperationalAwarenessService service){
     assertThat(service.status(source,1,human).getFirst()).containsEntry("recoveryAction","HUMAN_RESUME_OR_ABORT")
         .containsKey("decisionDeadline").doesNotContainKeys("retryAt","optionalDecision");
@@ -979,6 +1001,35 @@ class ManagedRepeatabilityRuntimeTest {
     db.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp()+interval '3 hours' where source_id=:s").param("s",source).update();
     assertRestartsAlone(db.sql("select retry_not_before from ouf_ingestion.source_health where source_id=:s").param("s",source)
         .query(Timestamp.class).single().toInstant(),1);
+  }
+
+  @Test void aSourceNotStartedSaysThatItWaitsForItsPublication(){
+    publish(1,firstCsv);unverified();
+    assertThat(dispatch()).isEmpty();
+    assertWaitsForThePublication();
+    activation.reconcile(current);
+    assertThat(status()).doesNotContainKeys("personMessage","restartsAfterVerification");
+    finish(dispatch().orElseThrow());
+  }
+
+  @Test void aRunNeverPromisesAnHourWhileItsPublicationIsNotVerified(){
+    publish(1,firstCsv);
+    UUID run=dispatch().orElseThrow();
+    var readable=objects;
+    objects=(ref,size,hash)->{throw new RuntimePorts.GatewayFailure("ING_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+    spent(run);
+    assertThat(count("lake_write_evidence")).isZero(); // Nothing written: only the reading of the source has failed.
+    hourLater();unverified();
+    assertThat(probe()).isEmpty();
+    assertWaitsForThePublicationWithItsIncident();
+    activation.reconcile(current);
+    var asked=Instant.now().minusSeconds(1);
+    var row=probing().status(source,1,human).getFirst();
+    assertThat(row).containsEntry("recoveryAction","AUTOMATIC_RETRY").doesNotContainKeys("personMessage","restartsAfterVerification");
+    assertThat(Instant.parse((String)row.get("retryAt"))).isAfter(asked); // The hour has passed: the probe is due now.
+    objects=readable;
+    assertThat(probe()).contains(run);
+    finish(run);
   }
 
   @ParameterizedTest @ValueSource(strings={"paused","refused"})
@@ -1088,9 +1139,11 @@ class ManagedRepeatabilityRuntimeTest {
       assertThat(dispatch()).isEmpty();
       UUID run=(UUID)status().get("job_ref");
       assertThat(status()).containsEntry("run_state","RETRY_WAIT").containsEntry("recoveryAction","AUTOMATIC_RETRY");
+      assertThat((String)status().get("personMessage")).contains("non è autorizzata","rivolgiti a chi gestisce la fonte in Onboarding");
       // Missing from the list, the publication is no longer verified: nothing starts, nothing closes.
-      db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp(),discovery_verified_at=clock_timestamp()-interval '6 minutes'").update();
+      db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp()").update();unverified();
       assertThat(dispatch()).isEmpty();
+      assertWaitsForThePublication();
       assertThat(state.run(run)).containsEntry("state","PREFLIGHT");
       owner.status=200;activation.reconcile(current);
       assertThat(dispatch()).contains(run);
@@ -1109,8 +1162,14 @@ class ManagedRepeatabilityRuntimeTest {
         retryDue();assertThat(acquire()).contains(run);
         assertThat(state.run(run)).containsEntry("state","RUNNING");
       }
-      assertThat(status()).containsEntry("recoveryAction","AUTOMATIC_RETRY");
-      owner.status=200;retryDue();
+      // The write interrupted before has no receipt yet.
+      assertThat(status()).containsEntry("recoveryAction","AUTOMATIC_RECONCILIATION").containsKeys("retryAt","personMessage");
+      // Absent for longer than a verification lasts: nothing is asked, nothing closes.
+      unverified();retryDue();
+      assertThat(acquire()).isEmpty();
+      assertThat(state.run(run)).containsEntry("state","RUNNING");
+      assertWaitsForThePublication();
+      owner.status=200;activation.reconcile(current);retryDue();
       finish(run);
     }
   }
@@ -1126,7 +1185,13 @@ class ManagedRepeatabilityRuntimeTest {
         assertThat(state.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RECOVERY_BUDGET_EXHAUSTED");
         assertThat(probing().status(source,1,human).getFirst()).containsEntry("recoveryAction","AUTOMATIC_RETRY");
       }
-      owner.status=200;hourLater();
+      // Absent for longer than a verification lasts: no probe, however many hours pass.
+      for(int i=0;i<2;i++){
+        hourLater();unverified();
+        assertThat(probe()).isEmpty();
+        assertWaitsForThePublicationWithItsIncident();
+      }
+      owner.status=200;activation.reconcile(current);
       assertThat(probe()).contains(run);
       finish(run);
       assertThat(sessions()).containsExactly("EXHAUSTED:1","EXHAUSTED:1","COMPLETED:1");
