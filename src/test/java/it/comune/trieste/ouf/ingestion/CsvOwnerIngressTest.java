@@ -120,6 +120,9 @@ class CsvOwnerIngressTest {
     var apiDir=CsvWorkersPostgresTest.apiDirectory(dir);
     var csvDir=CsvWorkersPostgresTest.csvDirectory(dir);
     var context=new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+        // As SpringApplication does: the settings of the copy are durations.
+        .withInitializer(c->c.getBeanFactory().setConversionService(
+            org.springframework.boot.convert.ApplicationConversionService.getSharedInstance()))
         .withUserConfiguration(MappingInstallation.class,MappingApi.class,MappingControlApi.class,
             MappingServiceIdentity.class,MappingWorker.class,PeriodicProfile.class,ExecutionGatewayClient.class)
         .withBean(org.springframework.security.oauth2.jwt.JwtDecoder.class,()->PeriodicIngress.DECODER)

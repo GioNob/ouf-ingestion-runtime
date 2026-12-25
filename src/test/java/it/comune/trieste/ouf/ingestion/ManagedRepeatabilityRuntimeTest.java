@@ -1062,8 +1062,8 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(version(run)).isEqualTo(3);
     controls().abort(run,0,human,"approved-before");
     assertThat(state.run(run)).containsEntry("state","ABORTED");
-    assertThat(db.sql("select (detail_json->>'approvedVersion')||':'||(detail_json->>'version') from ouf_ingestion.audit_event where event_type='RUN_ABORTED'")
-        .query(String.class).single()).isEqualTo("0:3");
+    assertThat(db.sql("select (detail_json->>'approvedVersion')||':'||(detail_json->>'version') from ouf_ingestion.audit_event where event_type='RUN_ABORTED' and resource_id=:r")
+        .param("r",run.toString()).query(String.class).single()).isEqualTo("0:3");
   }
 
   @Test void anInterruptionApprovedBeforeAProbeOfTheDeliveryStaysValid(){

@@ -449,6 +449,7 @@ class VerticalCursorRuntimeTest {
   }
 
   @Test void suapV4FreezesOnlySciaAndResumesFromTheSameCursorAfterRevision() throws Exception {
+    pageByPage();
     enableSchemaChange();
     onboardingVersion=UUID.randomUUID();
     var feed=new SuapCursorFeed(json,bundle().bindingRef());
@@ -1094,6 +1095,7 @@ class VerticalCursorRuntimeTest {
   }
 
   @Test void v4ResumesFromFrozenCursorAndRequiresAllOutcomesOfTheSuspendedPage()throws Exception{
+    pageByPage();
     enableSchemaChange();
     journal.add(List.of(event("prefix",1,"UPSERT")));
     journal.add(List.of(event("first",1,"UPSERT"),event("last",1,"UPSERT")));
@@ -1548,7 +1550,7 @@ class VerticalCursorRuntimeTest {
     hourLater();
     assertThat(probe()).contains(run);
     unavailableIntake=false;deliver(false);
-    assertThat(posts).isEqualTo(reachedUdp?0:1);
+    assertThat(posts).isOne(); // UDP recognizes the same identity if it already had it.
     assertThat(accepted).hasSize(1);
     assertThat(states.run(run)).containsEntry("state","SUCCEEDED");
     assertThat(db.sql("select count(*) from ouf_ingestion.audit_event where resource_id=:r and actor_type='HUMAN'")
@@ -2150,6 +2152,11 @@ class VerticalCursorRuntimeTest {
     var set=Map.of("copyEnabled",enabled,"copyMaxBytes",max,"copyReserveBytes",reserve,"copyRetention",retention);
     set.forEach((name,value)->org.springframework.test.util.ReflectionTestUtils.setField(cursors,name,value));
   }
+  /**
+   * The first page is already at work when the schema of the next one changes. With the whole copy that cannot happen:
+   * see anotherSchemaDuringTheDownloadStopsItBeforeAnyCheck.
+   */
+  private void pageByPage(){copySettings(false,1L<<30,1024,Duration.ofDays(7));}
   private void copyFirst(){copySettings(true,1L<<30,1024,Duration.ofDays(7));}
   /** Three pages of the mode, ready for a reading that begins now. */
   private void threePages(String kind)throws Exception{

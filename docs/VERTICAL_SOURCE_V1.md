@@ -52,6 +52,7 @@ Stati di una copia (`ouf_ingestion.api_copy`, codice in `VerticalCopy`):
 - La copia contiene solo i campi del profilo approvato. L'impronta di ogni elemento è quella dell'originale.
 - 410 a metà, snapshot cambiato o oggetti ripetuti: la copia si butta e lo scarico ricomincia da solo, ogni volta un po'
   più tardi. Un 410 sulla prima pagina riguarda la posizione già confermata e resta `POSITION_LOST`.
+  Un lotto non riparte da una posizione: un 410 alla sua prima pagina è un'attesa.
 - Una pagina non valida, la fonte assente o lo spazio insufficiente sono attese con ripresa automatica.
 - Una nuova pubblicazione con lo stesso contratto e gli stessi campi usa la copia già scaricata.
 - Scadenza: `copy.retention` dopo l'uso, mai mentre una pagina non è confermata o un avviso di schema è aperto. Se serve
