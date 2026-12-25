@@ -102,17 +102,14 @@ final class MappingAccess {
   private static Map<String,String> relationLabels(MappingPlan plan){
     boolean eligible=plan.bundle.has("openLinksV1");
     boolean included=false;
-    boolean localComponent=false;
+    var groups=new HashMap<String,JsonNode>();
     for(var group:plan.bundle.required("groups")){
+      groups.put(str(group,"id"),group);
       if(!"INCLUDE".equals(str(group,"action")))continue;
       included=true;
       var key=group.path("key");
       eligible &= !key.isEmpty();
-      for(var component:key){
-        var leaf=plan.fields.get(component.textValue());
-        if(leaf!=null && CsvLocalKey.technical(leaf))localComponent=true;
-        else eligible &= publicField(leaf);
-      }
+      for(var component:key)eligible &= plan.fields.containsKey(component.textValue());
     }
     // MappingPlan already checks dependencies for every open field, including derived inputs.
     var columns=new HashMap<String,Boolean>();
@@ -126,9 +123,10 @@ final class MappingAccess {
     var result=new HashMap<String,String>();
     for(var node:plan.bundle.required("nodes"))for(var edge:node.required("path"))
       result.put(str(edge,"propertyIri"),"RESTRICTED");
-    if(!eligible || !included || (localComponent && !publicRecord))return result;
+    // The columns that tell the rows apart may stay reserved, and are never shown: a public description of the row is enough.
+    if(!eligible || !included || !publicRecord)return result;
     // The owner and the UDP reader use the same rule: a linked column constrains EVERY hop
-    // back to the row, together with the parent columns and the keys of those hops.
+    // back to the row, together with the parent columns, the keys of those hops and the key of another row.
     var decisions=new HashMap<String,Boolean>();
     for(String id:columns.keySet()){
       if(!plan.nodes.containsKey(id))continue;
@@ -142,6 +140,8 @@ final class MappingAccess {
         for(var edge:node.required("path")){
           relations.add(str(edge,"propertyIri"));
           for(var key:edge.required("key"))open&=publicField(plan.fields.get(key.textValue()));
+          if(edge.has("recordGroup"))for(var key:groups.get(str(edge,"recordGroup")).required("key"))
+            open&=publicField(plan.fields.get(key.textValue()));
         }
         at=str(node,"parent");
       }
