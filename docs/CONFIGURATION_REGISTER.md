@@ -43,6 +43,19 @@ riprovare, e non restano in coda dietro il caricamento.
 Il contatore locale è volatile. Dopo un riavvio restano le attese del
 journal e il Gateway continua a imporre la quota della rotta.
 
+## Lettura del file approvato da Onboarding
+
+Valgono per ogni lettura di un file da Onboarding (`/internal/object-storage/v1/content`). Un valore fuori intervallo ferma l'avvio con `ING_FILE_READ_LIMIT_INVALID`.
+
+| Proprietà dopo `ouf.ingestion.file-read.` | Variabile d'ambiente | Default | Intervallo | Che cosa limita |
+|---|---|---:|---|---|
+| `connect-timeout` | `OUF_INGESTION_FILE_READ_CONNECT_TIMEOUT` | PT3S | 1 ms – 80 s | Apertura della connessione. |
+| `idle-timeout` | `OUF_INGESTION_FILE_READ_IDLE_TIMEOUT` | PT10S | 1 ms – 80 s | Silenzio: tempo senza alcun byte, compresa l'attesa della prima risposta. |
+| `call-timeout` | `OUF_INGESTION_FILE_READ_CALL_TIMEOUT` | PT1M | 1 ms – 80 s | Durata totale. Resta sotto i 90 secondi della presa in carico, altrimenti un altro lavoratore ricomincerebbe lo stesso scarico. |
+| `max-bytes` | `OUF_INGESTION_FILE_READ_MAX_BYTES` | 104857600 | 1 – 104857600 | Dimensione del file. Il massimo è quello di `ouf.onboarding.files.csv.max-bytes`: tenere questo valore uguale o maggiore di quello. |
+
+Un tempo scaduto è un guasto passeggero: il lavoro aspetta e riprova. Un file oltre `max-bytes` è rifiutato nel controllo di compatibilità, prima dell'approvazione, con 422 e `ING_FILE_TOO_LARGE`. Sopra 10.000 righe è possibile solo la consegna a gruppi, quindi vale anche `ouf.ingestion.lot-bulk.max-original-bytes`. Un file già approvato aspetta con motivo `CONFIGURATION` e riparte quando il limite torna sufficiente.
+
 ## Limiti di `managed-xlsx-v1`
 
 Worker e probe leggono gli stessi default da `managed-xlsx.properties`. La proprietà JVM con prefisso `ouf.ingestion.xlsx.` ha precedenza sulla variabile d’ambiente indicata. Registrare i valori effettivi nel profilo d’installazione e ripristinarli per entrambi i processi. I sei parametri sono pubblici e positivi.

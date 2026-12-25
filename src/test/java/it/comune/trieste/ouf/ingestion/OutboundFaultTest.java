@@ -149,7 +149,7 @@ class OutboundFaultTest {
   }
 
   private static final String BULK="bulk ";
-  private static final Set<String> TRANSPORT=Set.of("exchange","exchangeResponse","start","periodicWrite","get","getConfiguration");
+  private static final Set<String> TRANSPORT=Set.of("exchange","exchangeResponse","start","file","periodicWrite","get","getConfiguration");
   // The lot effects start in a block and wait later. Their waiting form is the route tested here.
   private static final Map<String,String> STARTED=Map.of("startLot","postLot","startRaw","lotRaw");
 

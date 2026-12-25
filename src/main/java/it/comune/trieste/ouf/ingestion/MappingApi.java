@@ -155,6 +155,8 @@ final class MappingApi {
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",CodelistV2.UNSUPPORTED));
     if(CodelistMemory.tooLarge(failure))
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",CodelistMemory.TOO_LARGE));
+    if(FileReadSettings.tooLarge(failure))
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",FileReadSettings.TOO_LARGE));
     if(failure instanceof MappingAccess.InvalidChoice)
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",failure.getMessage()));
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){

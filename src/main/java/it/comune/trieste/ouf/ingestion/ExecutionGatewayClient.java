@@ -30,6 +30,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   private static final String HANDOFF_CONTRACT="/contracts/rc3/handoff-payload-v1.json";
   private final ObjectMapper json;private final RunExecutionRepository runs;private final URI gateway;private final Path token;private final HttpClient http;
   private final GatewayPacing pacing;
+  final FileReadSettings files;
   private URI exchangeGateway;
   void configureExchange(String origin){
     var uri=URI.create(origin);
@@ -47,18 +48,41 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token,GatewayPacing pacing){
     this(json,runs,url,token,pacing,false);
   }
+  public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token,GatewayPacing pacing,boolean rowDeliveryEnabled){
+    this(json,runs,url,token,pacing,rowDeliveryEnabled,FileReadSettings.DEFAULT);
+  }
   @org.springframework.beans.factory.annotation.Autowired
-  public ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,@Value("${ouf.ingestion.activation.gateway-url}") String url,@Value("${ouf.ingestion.activation.token-file}") String token,GatewayPacing pacing,
-      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled){
+  ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,@Value("${ouf.ingestion.activation.gateway-url}") String url,@Value("${ouf.ingestion.activation.token-file}") String token,GatewayPacing pacing,
+      @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled,FileReadSettings files){
+    this.files=files;
     this.pacing=pacing;this.json=json;this.runs=runs;this.gateway=URI.create(url);this.token=Path.of(token);
     this.rowDeliveryEnabled=rowDeliveryEnabled;this.contracts=new FrozenContractValidator(json);
     if(!Set.of("http","https").contains(gateway.getScheme())||gateway.getHost()==null||gateway.getUserInfo()!=null||gateway.getQuery()!=null||gateway.getFragment()!=null||!Set.of("","/").contains(gateway.getPath()))throw new IllegalArgumentException("ING_EXECUTION_GATEWAY_INVALID");
-    http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
+    http=HttpClient.newBuilder().connectTimeout(files.connect()).followRedirects(HttpClient.Redirect.NEVER).build();
   }
   public byte[] read(String ref,long size,String hash){
-    if(size<1||size>50_000_000||!ref.matches("object://[a-z0-9._/-]+")||!hash.matches("sha256:[a-f0-9]{64}"))throw new IllegalArgumentException("ING_MANAGED_REFERENCE_INVALID");
-    byte[] data=exchange("/internal/object-storage/v1/content?ref="+escape(ref),null,Math.toIntExact(size),200);
+    if(size<1||!ref.matches("object://[a-z0-9._/-]+")||!hash.matches("sha256:[a-f0-9]{64}"))throw new IllegalArgumentException("ING_MANAGED_REFERENCE_INVALID");
+    byte[] data=file(ref,size,null,null);
     if(data.length!=size||!hash.equals(hash(data)))throw new IllegalArgumentException("ING_MANAGED_INTEGRITY_MISMATCH");return data;
+  }
+  /** Silence and duration have their own limits: a large file on a slow network arrives, a mute peer frees its worker. */
+  private byte[] file(String ref,long size,LotCredentials credentials,String scope){
+    FileReadSettings.check(size,files.maxBytes());
+    return start("/internal/object-storage/v1/content?ref="+escape(ref),null,Math.toIntExact(size),200,files.call(),false,null,
+        credentials,scope,Map.of(),new Heard()).get().body();
+  }
+  private static final class Heard {
+    private volatile long at=System.nanoTime();
+    void now(){at=System.nanoTime();}
+  }
+  private <T> T await(CompletableFuture<T> pending,Heard heard)throws InterruptedException,ExecutionException,TimeoutException{
+    long end=System.nanoTime()+files.call().toNanos();
+    while(true){
+      long now=System.nanoTime(),left=Math.min(end-now,heard.at+files.idle().toNanos()-now);
+      if(pending.isDone() || left<=0)return pending.get(0,TimeUnit.NANOSECONDS);
+      try{return pending.get(left,TimeUnit.NANOSECONDS);}
+      catch(TimeoutException quiet){} // Perhaps something arrived in the meantime.
+    }
   }
   public byte[] fetch(String binding,Map<String,Object> parameters,String correlation){
     if(binding==null||!binding.startsWith("gateway://"))throw new IllegalArgumentException("ING_GATEWAY_BINDING_REQUIRED");
@@ -268,9 +292,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     String ref=bundle.bindingRef();
     var config=bundle.configuration();
     int size=Math.toIntExact(PublishedActivation.number(config,"expectedSize"));
-    LotJson.require(ref.matches("object://[a-z0-9._/-]+") && size>0 && size<=50_000_000);
-    byte[] data=exchangeResponse("/internal/object-storage/v1/content?ref="+escape(ref),null,size,200,
-        Duration.ofSeconds(10),false,null,credentials,scope).body();
+    LotJson.require(ref.matches("object://[a-z0-9._/-]+") && size>0);
+    byte[] data=file(ref,size,credentials,scope);
     verifyCsv(data,size,PublishedActivation.text(config,"expectedHash"));
     return data;
   }
@@ -396,6 +419,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   /** Sends the request on the calling thread, inside the fence of its credentials. The supplier waits and classifies the reply. */
   private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
+    return start(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,headers,null);
+  }
+  private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+      String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers,Heard heard){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean csvHandoff=LotRuntime.HANDOFF.equals(path) && headers.containsKey("X-OUF-File-Hash")
@@ -434,6 +461,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     try{
       pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->{
         int status=info.statusCode();
+        if(heard!=null){
+          heard.now();
+          if(status==expected)return new BoundedBody(limit,false,heard::now);
+        }
         if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
         if(exchange){
           boolean details=source && (status==410 || status==429 || status==503)
@@ -444,10 +475,10 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
       }));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
-    return ()->receive(path,body,expected,timeout,source,idempotencyKey,credentials,pending,lane,quota);
+    return ()->receive(path,body,expected,timeout,source,idempotencyKey,credentials,pending,lane,quota,heard);
   }
   private HttpResponse<byte[]> receive(String path,Object body,int expected,Duration timeout,boolean source,String idempotencyKey,
-      LotCredentials credentials,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota){
+      LotCredentials credentials,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota,Heard heard){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean csvHandoff=quota!=null && lane==null;
@@ -456,7 +487,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
     boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     HttpResponse<byte[]> response;
-    try{response=pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
+    try{response=heard!=null?await(pending,heard):pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
     catch(InterruptedException interrupted){
       pending.cancel(true);Thread.currentThread().interrupt();
       if(row)throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -612,10 +643,13 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     private final int limit;private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();private Flow.Subscription subscription;
     private final boolean optional;
     BoundedBody(int limit){this(limit,false);}
-    private BoundedBody(int limit,boolean optional){this.limit=limit;this.optional=optional;}
+    private final Runnable heard;
+    private BoundedBody(int limit,boolean optional){this(limit,optional,()->{});}
+    private BoundedBody(int limit,boolean optional,Runnable heard){this.limit=limit;this.optional=optional;this.heard=heard;}
     public CompletionStage<byte[]> getBody(){return result;}
     public void onSubscribe(Flow.Subscription s){subscription=s;s.request(1);}
     public void onNext(List<ByteBuffer> buffers){
+      heard.run();
       for(var b:buffers){
         if((long)bytes.size()+b.remaining()>limit){
           if(optional)result.complete(new byte[0]);

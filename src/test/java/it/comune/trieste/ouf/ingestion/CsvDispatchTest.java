@@ -150,7 +150,7 @@ class CsvDispatchTest {
       if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
     }).when(reservations).checked(any(CsvPublication.class),anyLong());
-    execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
+    execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused",new GatewayPacing(key->null),false,files){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
         downloads++;
         downloadScope=capability;
@@ -225,6 +225,7 @@ class CsvDispatchTest {
   LotBulkSettings bulk=LotBulkSettings.OFF;
   boolean altered;
   long journalBytes=33554432;
+  FileReadSettings files=FileReadSettings.DEFAULT;
   MappingInstallation replica(){
     var i=new MappingInstallation(owners,execution,dir.toString(),journalBytes,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",

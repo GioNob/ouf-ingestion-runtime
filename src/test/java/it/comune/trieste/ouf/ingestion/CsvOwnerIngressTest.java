@@ -129,6 +129,7 @@ class CsvOwnerIngressTest {
         .withBean(PublicationGatewayClient.class,()->gateway)
         .withBean(com.fasterxml.jackson.databind.ObjectMapper.class,()->JSON)
         .withBean(GatewayPacing.class,()->new GatewayPacing(k->null))
+        .withBean(FileReadSettings.class,()->FileReadSettings.DEFAULT)
         .withBean(RunExecutionRepository.class,()->mock(RunExecutionRepository.class))
         .withPropertyValues("ouf.ingestion.iam.enabled=true","ouf.ingestion.activation.enabled=true",
             "ouf.ingestion.execution.enabled=true","ouf.ingestion.activation.tenant-id="+peers.tenant,

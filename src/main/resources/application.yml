@@ -54,6 +54,13 @@ ouf.ingestion.provenance.row:
 
 ouf.ingestion.mapping-bundle.enabled: false
 
+# Reading of an approved file from Onboarding. The size is the ceiling of ouf.onboarding.files.csv.max-bytes.
+ouf.ingestion.file-read:
+  connect-timeout: ${OUF_INGESTION_FILE_READ_CONNECT_TIMEOUT:PT3S}
+  idle-timeout: ${OUF_INGESTION_FILE_READ_IDLE_TIMEOUT:PT10S}
+  call-timeout: ${OUF_INGESTION_FILE_READ_CALL_TIMEOUT:PT1M}
+  max-bytes: ${OUF_INGESTION_FILE_READ_MAX_BYTES:104857600}
+
 # Bulk delivery of the files (ouf.lot-bulk.v1). Turn it on after the routes of UDP and of the Gateway.
 ouf.ingestion.lot-bulk:
   enabled: ${OUF_INGESTION_LOT_BULK_ENABLED:false}

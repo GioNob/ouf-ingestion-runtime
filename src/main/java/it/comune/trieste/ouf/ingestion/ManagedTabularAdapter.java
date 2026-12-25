@@ -27,7 +27,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
 
   public RecordCursor open(ExecutionBundle bundle,Checkpoint checkpoint){
     Map<String,Object> c=bundle.configuration();
-    long expectedSize=number(c,"expectedSize",1,50_000_000);
+    long expectedSize=number(c,"expectedSize",1,FileReadSettings.CEILING);
     String expectedHash=required(c,"expectedHash");
     byte[] bytes=objects.read(bundle.bindingRef(),expectedSize,expectedHash);
     if(bytes.length!=expectedSize) throw error("ING_MANAGED_SIZE_MISMATCH",ErrorClass.DATA);

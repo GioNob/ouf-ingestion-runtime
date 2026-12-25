@@ -377,6 +377,11 @@ class MappingInstallation implements MappingWorker.Installation {
         && JSON.valueToTree(renewal).equals(grant.required("renewal"))
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
   }
+  /** Beyond a number of rows only the delivery in groups is possible, and it has its own size. */
+  private int maxFileBytes(int rows){
+    int most=(gateway==null || gateway.files==null?FileReadSettings.DEFAULT:gateway.files).maxBytes();
+    return rows>LotBulkSettings.SINGLE_ROWS?Math.min(most,bulk.maxOriginalBytes()):most;
+  }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
     boolean v2=CodelistV2Exchange.check(candidate,v2Enabled(),v3Enabled());
     if(v2 || CodelistV2Exchange.selected(grant))CodelistV2Exchange.supported(v2 && grant.path("extensions").equals(candidate.at("/evidence/extensions")));
@@ -409,6 +414,8 @@ class MappingInstallation implements MappingWorker.Installation {
     }
     var plan=publications.answering(()->check(activation,candidate.required("mapping"),archive,periodic));
     // Before the approval is attested: afterwards nobody could correct it in the file.
+    if(plan.csv && plan.execution.configuration().get("expectedSize") instanceof Number size)
+      FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
