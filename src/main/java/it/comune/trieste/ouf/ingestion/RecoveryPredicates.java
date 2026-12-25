@@ -64,6 +64,12 @@ final class RecoveryPredicates {
   static final String PARTITION_EXHAUSTED = "not (" + PARTITION_ATTEMPTS_LEFT + ") or " + PARTITION_DEADLINE + "<=clock_timestamp()";
   static final String SESSION_CAN_ATTEMPT = "state='ACTIVE' and attempts<max_attempts and deadline_at>clock_timestamp()";
 
+  /** Called with p (partition) as well: a slice that only waits for its outcome continues on the debit already paid. */
+  static final String SESSION_ADMITS = """
+    state='ACTIVE' and deadline_at>clock_timestamp()
+      and (attempts<max_attempts or attempts>0 and p.lease_owner is null and p.retry_code is null)
+    """;
+
   static final String DELIVERY_LANE = "r.state in ('RUNNING','DRAINING','VERTICAL_DRAINING')";
   static final String DELIVERY_HEAD = """
     not exists(select 1 from ouf_ingestion.handoff_outbox prior

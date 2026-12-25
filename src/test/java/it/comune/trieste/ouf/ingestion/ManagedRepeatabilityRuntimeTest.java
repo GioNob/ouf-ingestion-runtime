@@ -835,7 +835,7 @@ class ManagedRepeatabilityRuntimeTest {
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();var lifecycle=controls();
     lifecycle.pause(run,0,human,"pause");
     lifecycle.resume(run,1,human,"resume",new RunRecoveryBudget.Request(1,3600,"DEPENDENCY_REPAIRED"));
-    var last=execution.claim("last",Duration.ofMinutes(2)).orElseThrow();execution.release(last);
+    var last=execution.claim("last",Duration.ofMinutes(2)).orElseThrow();db.sql("update ouf_ingestion.ing_partition set lease_until=clock_timestamp()-interval '1 second' where run_id=:r").param("r",last.runId()).update();
     assertThat(execution.claim("restart",Duration.ofMinutes(2))).isEmpty();
     publish(2,firstCsv);assertThat(dispatch()).isEmpty();
     lifecycle.abort(run,2,human,"abort");
@@ -936,6 +936,21 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(state.run(run)).containsEntry("state","RUNNING");
     assertThat(status()).containsEntry("run_state","RETRY_WAIT");
     assertThat(sessions()).containsExactly("ACTIVE:2");
+  }
+
+  /** A thousand slices are 100,000 rows. */
+  @Test void aHealthyRunNeverStopsAfterTheProbe(){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    var available=lake;spentAcquisition(run);hourLater();lake=available;
+    assertThat(probe()).contains(run);
+    for(int i=0;i<1000;i++){
+      if(i%200==0)db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()").update();
+      execution.release(execution.claim("healthy",Duration.ofMinutes(2)).orElseThrow());
+    }
+    assertThat(state.run(run)).containsEntry("state","RUNNING");
+    assertThat(sessions()).containsExactly("ACTIVE:2");
+    finish(run);
+    assertThat(sessions()).containsExactly("COMPLETED:2");
   }
 
   @ParameterizedTest @ValueSource(strings={"disabled","replaced","paused","aborted","refused","quarantine"})

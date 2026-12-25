@@ -64,13 +64,21 @@ final class RunRecoveryBudget {
       .param("actor",actor.subject()).param("decision",actor.decisionRef()).param("reason",budget.reasonCode()).param("c",correlation).update();
     return id;
   }
-  /** Count one owned worker batch BEFORE adapter I/O; never retain a lock across I/O. */
-  static boolean admit(JdbcClient sql,RunExecutionRepository.Claim claim){
+  /**
+   * Debit one attempt BEFORE adapter I/O; never retain a lock across I/O. Only failures spend the budget: the debit of
+   * a batch that ended well stays valid for the next one, however long the run is. A batch pays again when the previous
+   * one failed or its worker disappeared, and once after a probe, whose second admission records the proof.
+   */
+  static boolean admit(JdbcClient sql,RunExecutionRepository.Claim claim,boolean afterFailure){
     transaction();
-    var sessions=sql.sql("select session_id, ("+RecoveryPredicates.SESSION_CAN_ATTEMPT+") allowed from ouf_ingestion.run_recovery_session where run_id=:r order by epoch desc limit 1 for update").param("r",claim.runId()).query().listOfRows();
+    var sessions=sql.sql("select g.session_id,g.attempts=0 or :failed or ("+UNPROVEN_PROBE+") debit,g.attempts<g.max_attempts funded,g.state='ACTIVE' and g.deadline_at>clock_timestamp() live from ouf_ingestion.run_recovery_session g where g.run_id=:r order by g.epoch desc limit 1 for update").param("failed",afterFailure).param("r",claim.runId()).query().listOfRows();
     if(sessions.isEmpty())return true; // Initial-run policy adoption is a separate, explicitly open tranche.
     var row=sessions.getFirst();UUID id=(UUID)row.get("session_id");
-    if(Boolean.TRUE.equals(row.get("allowed"))){sql.sql("update ouf_ingestion.run_recovery_session set attempts=attempts+1 where session_id=:i").param("i",id).update();return true;}
+    boolean debit=RecoveryAction.flag(row,"debit");
+    if(RecoveryAction.flag(row,"live") && (!debit || RecoveryAction.flag(row,"funded"))){
+      if(debit)sql.sql("update ouf_ingestion.run_recovery_session set attempts=attempts+1 where session_id=:i").param("i",id).update();
+      return true;
+    }
     exhausted(sql,claim.runId());
     sql.sql("update ouf_ingestion.ing_partition set state='PAUSED',lease_owner=null,lease_until=null where run_id=:r and state='RUNNING'").param("r",claim.runId()).update();
     sql.sql("update ouf_ingestion.ing_run set state='PAUSED',failure_code='ING_RECOVERY_BUDGET_EXHAUSTED',updated_at=clock_timestamp() where run_id=:r and state='RUNNING'").param("r",claim.runId()).update();

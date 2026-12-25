@@ -25,8 +25,38 @@ import org.springframework.test.context.*;
   void resume(UUID run,long version,int attempts,int seconds){controls().resume(run,version,human,"corr-human",new RunRecoveryBudget.Request(attempts,seconds,"DEPENDENCY_REPAIRED"));}
   List<Map<String,Object>> sessions(UUID run){return sql.sql("select session_id,epoch,state,attempts,max_attempts,authorization_decision_ref from ouf_ingestion.run_recovery_session where run_id=:r order by epoch").param("r",run).query().listOfRows();}
 
+  /** The worker of this attempt never came back. */
+  void crashed(RunExecutionRepository.Claim c){sql.sql("update ouf_ingestion.ing_partition set lease_until=clock_timestamp()-interval '1 second' where run_id=:r and lease_generation=:g").param("r",c.runId()).param("g",c.generation()).update();}
+  void waitsElapsed(UUID run){
+    sql.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r and retry_at is not null").param("r",run).update();
+    sql.sql("update ouf_ingestion.source_health set retry_not_before=null,circuit_open_until=null where source_id=(select source_id from ouf_ingestion.ing_run where run_id=:r)").param("r",run).update();
+  }
+  RunExecutionRepository.Claim next(UUID run){waitsElapsed(run);return execution.claim("next",Duration.ofMinutes(2)).orElseThrow();}
+
+  @Test void healthyBatchesNeverSpendTheDefaultBudget(){
+    UUID run=paused();controls().resume(run,0,human,"corr-human");
+    for(int i=0;i<300;i++)execution.release(next(run));
+    assertThat(state.run(run)).containsEntry("state","RUNNING");
+    assertThat(sessions(run)).singleElement().satisfies(s->assertThat(s).containsEntry("state","ACTIVE").containsEntry("attempts",1).containsEntry("max_attempts",128));
+  }
+  @Test void waitingForAnOutcomeIsNotAFailedAttempt(){
+    UUID run=paused();resume(run,0,2,3600);
+    for(int i=0;i<10;i++)execution.awaitVerticalOutcome(next(run));
+    assertThat(sessions(run).getFirst()).containsEntry("state","ACTIVE").containsEntry("attempts",1);
+  }
+  @Test void eachFailedAttemptSpendsTheBudgetAmongHealthyBatches(){
+    UUID run=paused();resume(run,0,3,3600);String source=String.valueOf(state.run(run).get("source_id"));
+    var failure=new RunCoordinator.Failure("ING_EXECUTION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
+    for(int failed=1;failed<=3;failed++){
+      for(int i=0;i<5;i++)execution.release(next(run));
+      assertThat(sessions(run).getFirst()).containsEntry("attempts",failed);
+      assertThat(execution.defer(next(run),source,failure,state)).isEqualTo(failed<3);
+    }
+    assertThat(state.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RECOVERY_BUDGET_EXHAUSTED");
+    assertThat(sessions(run).getFirst()).containsEntry("state","EXHAUSTED").containsEntry("attempts",3);
+  }
   @Test void humanGrantsNewBudgetAfterExhaustionWithoutResettingHistoryOrProgress(){
-    UUID run=paused();resume(run,0,1,3600);var claim=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();execution.release(claim);
+    UUID run=paused();resume(run,0,1,3600);var claim=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();crashed(claim);
     assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();assertThat(state.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_RECOVERY_BUDGET_EXHAUSTED");
     resume(run,1,2,3600);var rows=sessions(run);assertThat(rows).hasSize(2);assertThat(rows.getFirst()).containsEntry("state","EXHAUSTED").containsEntry("attempts",1);assertThat(rows.getLast()).containsEntry("state","ACTIVE").containsEntry("attempts",0).containsEntry("max_attempts",2);
     assertThat(rows.getFirst().get("session_id")).isNotEqualTo(rows.getLast().get("session_id"));assertThat(sql.sql("select checkpoint_json::text||committed_watermark_json::text from ouf_ingestion.ing_partition where run_id=:r").param("r",run).query(String.class).single()).contains("7","5");
@@ -48,7 +78,7 @@ import org.springframework.test.context.*;
     assertThat(sessions(run).getFirst()).containsEntry("state","SUPERSEDED").containsEntry("attempts",1);
   }
   @Test void cumulativeAttemptsAndOneIncidentSurviveRepeatedHumanRenewal(){
-    UUID run=paused();for(int i=0;i<3;i++){resume(run,i,1,3600);var c=execution.claim("cycle",Duration.ofMinutes(2)).orElseThrow();execution.release(c);assertThat(execution.claim("limit",Duration.ofMinutes(2))).isEmpty();}
+    UUID run=paused();for(int i=0;i<3;i++){resume(run,i,1,3600);var c=execution.claim("cycle",Duration.ofMinutes(2)).orElseThrow();crashed(c);assertThat(execution.claim("limit",Duration.ofMinutes(2))).isEmpty();}
     assertThat(sql.sql("select sum(attempts) from ouf_ingestion.run_recovery_session where run_id=:r").param("r",run).query(Long.class).single()).isEqualTo(3);
     assertThat(sql.sql("select count(*) from ouf_ingestion.runtime_issue where run_id=:r and issue_code='ING_RECOVERY_BUDGET_EXHAUSTED' and status='OPEN'").param("r",run).query(Long.class).single()).isOne();
   }
@@ -91,7 +121,7 @@ import org.springframework.test.context.*;
   }
   @Test void schedulerCannotCreateANewRunAroundAnExhaustedIncident(){
     sql.sql("truncate table ouf_ingestion.ing_schedule cascade").update();UUID run=paused();resume(run,0,1,3600);
-    var claim=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();execution.release(claim);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();
+    var claim=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();crashed(claim);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();
     String source=String.valueOf(state.run(run).get("source_id"));
     sql.sql("insert into ouf_ingestion.ing_schedule(schedule_id,tenant_id,source_id,interval_seconds,next_run_at) values(:i,:t,:s,60,clock_timestamp()-interval '1 minute')").param("i",UUID.randomUUID()).param("t",human.tenantId()).param("s",source).update();
     assertThat(state.claimDue("scheduler",Duration.ofMinutes(2))).isEmpty();assertThat(sessions(run)).hasSize(1);assertThat(sessions(run).getFirst()).containsEntry("attempts",1);
@@ -106,11 +136,11 @@ import org.springframework.test.context.*;
     assertThatThrownBy(()->durable.stage(command)).hasMessage("ING_RECOVERY_CLAIM_REQUIRED");assertThat(sql.sql("select count(*) from ouf_ingestion.handoff_outbox where run_id=:r").param("r",run).query(Long.class).single()).isZero();
   }
   @Test void exhaustedRunDoesNotStopAnIndependentRun(){
-    UUID exhausted=paused();resume(exhausted,0,1,3600);var first=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();execution.release(first);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();
+    UUID exhausted=paused();resume(exhausted,0,1,3600);var first=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();crashed(first);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();
     UUID independent=paused();resume(independent,0,2,3600);assertThat(execution.claim("healthy",Duration.ofMinutes(2)).orElseThrow().runId()).isEqualTo(independent);assertThat(state.run(exhausted)).containsEntry("state","PAUSED");
   }
   @Test void recoveryIncidentResolvesOnlyAfterActualHandoffAckAndDrain(){
-    UUID run=paused();resume(run,0,1,3600);var first=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();execution.release(first);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();resume(run,1,2,3600);
+    UUID run=paused();resume(run,0,1,3600);var first=execution.claim("first",Duration.ofMinutes(2)).orElseThrow();crashed(first);assertThat(execution.claim("exhaust",Duration.ofMinutes(2))).isEmpty();resume(run,1,2,3600);
     AdapterSpi adapter=new AdapterSpi(){public String adapterId(){return "test-adapter";}public Set<String> acquisitionModes(){return Set.of("INTERNAL_MANAGED_CSV");}public Compatibility compatibility(){return new Compatibility("1.0.0","1.0.0");}public RecordCursor open(ExecutionBundle b,Checkpoint c){return new RecordCursor(){boolean sent;public Optional<SourceRecord> next(){if(sent)return Optional.empty();sent=true;return Optional.of(new SourceRecord("object",8,Map.of("name","Town Hall"),Map.of("managedObjectRef","managed:object")));}public Checkpoint checkpoint(){return new Checkpoint(Map.of("ordinal",8));}public void close(){}};}};
     RuntimePorts.DataLakePort lake=(zone,r,o,bytes,hash,key)->new RuntimePorts.DataLakePort.Receipt("lake:"+zone+":"+key,true);
     RunExecutionWorker worker=new RunExecutionWorker(execution,b->adapter,new CanonicalRecordPipeline(json,validator,durable,quarantine,lake),schemas,state);
