@@ -69,6 +69,7 @@ class VerticalCursorRuntimeTest {
   private final List<JsonNode> postedHandoffs=new ArrayList<>();
   private final Map<String,JsonNode> accepted=new HashMap<>();
   private RuntimePorts.SourceFailure fault;
+  private String illegible;
   // What happens, in order: a request to the source, or the first durable effect of a check.
   private final List<String> steps=new ArrayList<>();
   private java.util.function.IntConsumer onRequest=number->{};
@@ -160,6 +161,7 @@ class VerticalCursorRuntimeTest {
     steps.add("source");
     if("ITEMS".equals(parameters.get("resource"))){itemRequests++;onRequest.accept(++sourceRequests);}
     if(fault!=null)throw fault;
+    if(illegible!=null)return new RuntimePorts.SourcePage(illegible.getBytes(java.nio.charset.StandardCharsets.UTF_8),null,null);
     assertThat(binding).isEqualTo("gateway://sources/fixture");
     String collection=(String)parameters.getOrDefault("collection","places");
     if("COLLECTIONS".equals(parameters.get("resource"))){
@@ -1848,6 +1850,26 @@ class VerticalCursorRuntimeTest {
     journal.add(List.of(event("bad\u0001",1,"UPSERT")));poll();
     assertThat(state()).containsEntry("block_code","SCHEMA_INCOMPATIBLE").containsEntry("confirmed_page",0L);
     assertThat(occurrences()).isZero();
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource(delimiter='|',value={
+    "CURSOR|<html>maintenance</html>","CURSOR|[]","CURSOR|{}","SNAPSHOT|<html>maintenance</html>","SNAPSHOT|{}",
+    "SNAPSHOT|{\"mode\":\"SNAPSHOT\",\"collection\":\"places\",\"items\":null}"})
+  void anIllegibleAnswerIsAskedAgainWithoutAPerson(String delta,String body)throws Exception{
+    mode=delta;
+    journal.add(List.of(event("later",1,"UPSERT")));
+    snapshotPages=List.of(List.of(event("later",1,"UPSERT")));
+    illegible=body;
+    UUID run=scheduledPoll();
+    assertThat(state().get("block_code")).isNull();
+    assertThat(states.run(run)).containsEntry("state","RUNNING");
+    assertThat(db.sql("select retry_at>clock_timestamp() and incident_id is not null from ouf_ingestion.api_cursor where source_id=:s")
+        .param("s",source).query(Boolean.class).single()).isTrue();
+    illegible=null;makeReadDue();
+    execution().executeOne("reader");execution().executeOne("reader");deliver(false);
+    assertThat(accepted).hasSize(1);
+    assertThat(db.sql("select count(*) from ouf_ingestion.runtime_issue where source_id=:s and status='OPEN'")
+        .param("s",source).query(Long.class).single()).isZero();
   }
   @Test void aReadStoppedByADayOfOutageRestartsAlone()throws Exception{
     journal.add(List.of(event("outage",1,"UPSERT")));

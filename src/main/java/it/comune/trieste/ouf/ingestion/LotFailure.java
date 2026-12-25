@@ -24,6 +24,8 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
     Reason(boolean definitive){this.definitive=definitive;}
   }
   // The owner of the effect has compared the content, or the content itself cannot be sent.
+  /** The source answered outside its contract: it is asked again. */
+  static final String ILLEGIBLE="ING_API_RESPONSE_INVALID";
   private static final Set<String> INVALID_CONTENT=Set.of("ING_LAKE_CONTENT_DIVERGED","ING_LAKE_CONTENT_INVALID",
       "ING_EXECUTION_REQUEST_TOO_LARGE","ING_SOURCE_REQUEST_INVALID","ING_SOURCE_REQUEST_REJECTED",
       "ING_SOURCE_CURSOR_EXPIRED","ING_SOURCE_RESPONSE_TOO_LARGE");
@@ -108,7 +110,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   private static Reason gateway(RuntimePorts.GatewayFailure f){
     String code=f.safeCode();
     if(f.errorClass()==AdapterSpi.ErrorClass.DATA || INVALID_CONTENT.contains(code))return Reason.INVALID;
-    if(RAW_CHANGING.equals(code))return Reason.SERVICE;
+    if(RAW_CHANGING.equals(code) || ILLEGIBLE.equals(code))return Reason.SERVICE;
     // Only the execution routes carry the content of the lot. 409 is a recorded, different content on every route.
     if(f.httpStatus()==409 || Set.of(400,413,422).contains(f.httpStatus()) && code.startsWith("ING_EXECUTION_"))
       return Reason.INVALID;

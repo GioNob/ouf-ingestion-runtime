@@ -95,25 +95,30 @@ final class MappingInput {
     if(cursor!=null)parameters.put("cursor",cursor);
     var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
     var page=snapshotBody(result.body());
-    require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection"))
-        && page.path("items").isArray() && page.path("items").size()<=profile.pageSize());
+    legible(()->require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection"))
+        && page.path("items").isArray() && page.path("items").size()<=profile.pageSize()
+        && !str(page,"schemaVersion").isEmpty() && !str(page,"epoch").isEmpty() && !str(page,"fieldsSha256").isEmpty()));
     if(!profile.version().equals(str(page,"schemaVersion")) || !profile.epoch().equals(str(page,"epoch"))
         || !profile.fields().equals(str(page,"fieldsSha256"))
         || result.schemaVersion()!=null && !result.schemaVersion().equals(profile.version())
         || result.epoch()!=null && !result.epoch().equals(profile.epoch()))
       return new LotRuntime.Page(List.of(new LotRuntime.Input(new byte[0],"",false,Map.of())),null,true,position);
-    String next=nextSnapshot(page);
     var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
         .put("revisionFromTime",profile.revisionFromTime());
     snapshot.set("generation",grant.required("snapshotGeneration"));
-    for(String k:List.of("collection","epoch","schemaVersion","fieldsSha256","snapshotId","snapshotAt"))
-      snapshot.put(k,str(page,k));
-    OffsetDateTime.parse(str(snapshot,"snapshotAt"));
-    if(next==null){
-      require(str(snapshot,"snapshotAt").equals(str(page.required("resume"),"snapshotAt")));
-      position.set("resume",page.required("resume"));
-    }else require(!page.hasNonNull("resume"));
-    for(byte[] raw:LotSource.originals(result.body())){
+    var originals=new ArrayList<byte[]>();
+    legible(()->{
+      boolean last=nextSnapshot(page)==null;
+      for(String k:List.of("collection","epoch","schemaVersion","fieldsSha256","snapshotId","snapshotAt"))
+        snapshot.put(k,str(page,k));
+      OffsetDateTime.parse(str(snapshot,"snapshotAt"));
+      if(last)require(str(snapshot,"snapshotAt").equals(str(page.required("resume"),"snapshotAt")));
+      else require(!page.hasNonNull("resume"));
+      originals.addAll(LotSource.originals(result.body()));
+    });
+    String next=nextSnapshot(page);
+    if(next==null)position.set("resume",page.required("resume"));
+    for(byte[] raw:originals){
       var item=LotSource.tree(raw);
       boolean approved=true;
       try{
@@ -125,15 +130,21 @@ final class MappingInput {
     require(records.size()==page.path("items").size());
     return new LotRuntime.Page(records,next,next==null,position);
   }
-  static JsonNode snapshotBody(byte[] bytes){
-    try{
-      var body=LotSource.tree(bytes);
-      if(ExchangeScope.active() && (body==null || !body.isObject()))throw new LotRuntime.Transient(null);
-      return body;
-    }catch(IllegalArgumentException malformed){
-      if(ExchangeScope.active())throw new LotRuntime.Transient(null);
-      throw malformed;
+  /** An answer outside the contract says nothing about the lot: the same page is asked again. */
+  private static void legible(Runnable check){
+    try{check.run();}
+    catch(IllegalArgumentException | DateTimeException malformed){
+      throw new LotRuntime.Transient(null,
+          new RuntimePorts.GatewayFailure(LotFailure.ILLEGIBLE,AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
     }
+  }
+  static JsonNode snapshotBody(byte[] bytes){
+    var body=new JsonNode[1];
+    legible(()->{
+      body[0]=LotSource.tree(bytes);
+      require(body[0]!=null && body[0].isObject());
+    });
+    return body[0];
   }
   static String nextSnapshot(JsonNode page){
     String next=page.required("next").isNull()?null:str(page,"next");

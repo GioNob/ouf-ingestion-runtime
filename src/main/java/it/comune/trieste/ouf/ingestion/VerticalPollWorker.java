@@ -213,7 +213,7 @@ public class VerticalPollWorker {
       if("ING_EXECUTION_GATEWAY_410".equals(f.safeCode()))return block(l,"POSITION_LOST");
       return sourceFailure(l,f);
     }
-    catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
+    catch(IllegalArgumentException invalid){return illegible(l);}
     if(!state.epoch().equals(page.epoch()))return epochChanged(l,page.epoch());
     if(!page.approved(p)){
       return observe(adapter,b,p,l,page,new VerticalCursorRepository.SchemaSuspension(mode,from,limit,since),correlation,null);
@@ -228,7 +228,7 @@ public class VerticalPollWorker {
       if(!cursors.savePage(l,from,page,publication,limit,mode))return Slice.BLOCKED;
     }
     catch(RuntimePorts.GatewayFailure failure){return sourceFailure(l,failure);}
-    catch(IllegalArgumentException invalid){return block(l,"API_RESPONSE_INVALID");}
+    catch(IllegalArgumentException invalid){return illegible(l);}
     var saved=cursors.tail(l,state.last()+1).orElseThrow();
     return processPage(adapter,b,p,l,saved,correlation,deadline);
   }
@@ -308,8 +308,7 @@ public class VerticalPollWorker {
         return "ING_EXECUTION_GATEWAY_410".equals(f.safeCode())?expired(l,copy):sourceFailure(l,f);
       }catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){
         // The page is not saved. The same one is asked again, less and less often, until the source corrects it.
-        cursors.transientFailure(l,"ING_API_RESPONSE_INVALID",null);
-        return Slice.MORE;
+        return illegible(l);
       }
       switch(saved){
         case COMPLETE -> {return System.nanoTime()<deadline && cursors.beginRead(l,true)?null:Slice.MORE;}
@@ -396,7 +395,7 @@ public class VerticalPollWorker {
       }
       return sourceFailure(l,f);
     }catch(RuntimePorts.GatewayFailure f){return sourceFailure(l,f);}
-    catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){return block(l,"API_RESPONSE_INVALID");}
+    catch(IllegalArgumentException|DateTimeException|ArithmeticException invalid){return illegible(l);}
   }
   private Slice stage(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,
       VerticalCursorRepository.Lease l,VerticalCursorRepository.Snapshot s,String correlation,String publication,long deadline){
@@ -428,6 +427,10 @@ public class VerticalPollWorker {
     if(v4 && page.verificationFailure()!=null && "SCHEMA_CHANGED".equals(cursors.state(l).block()))
       return sourceFailure(l,page.verificationFailure());
     return Slice.BLOCKED;
+  }
+  /** An answer outside the contract proves nothing about the position: the same page is asked again. */
+  private Slice illegible(VerticalCursorRepository.Lease l){
+    return cursors.transientFailure(l,LotFailure.ILLEGIBLE,null)?Slice.MORE:Slice.BLOCKED;
   }
   private Slice sourceFailure(VerticalCursorRepository.Lease l,RuntimePorts.GatewayFailure f){
     if(ExchangeScope.active() || cursors.copying(l)?!LotFailure.of(f).definitive():f.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
