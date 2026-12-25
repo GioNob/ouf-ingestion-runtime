@@ -268,7 +268,7 @@ class PeriodicReservationRepository {
         where tenant_id=:t and source_id=:s and csv_partition is not null and csv_owner_hash=preflight_hash
           and preflight_json->'scope'->>'bundleRef'=:bundle
           and (not :positive or (csv_binding is not null and conflict_hash is null
-            and verification_block_code is null and expires_at>clock_timestamp()))
+            and verification_block_code is null and coalesce(csv_renewal_until,expires_at)>clock_timestamp()))
         """).param("t",str(event,"tenant")).param("s",str(event,"sourceId"))
         .param("bundle",str(event,"bundleRef")).param("positive",positive).query((rs,n)->{
           var p=PeriodicPreflight.of(parse(rs.getString(2).getBytes(StandardCharsets.UTF_8)),codelists);
