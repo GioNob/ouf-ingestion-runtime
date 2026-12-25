@@ -34,7 +34,7 @@ final class CodelistMemory {
   private static final long BUILDER_SECONDS=10;
   private static final Logger LOG=LoggerFactory.getLogger(CodelistMemory.class);
 
-  /** This vocabulary alone needs more than the limit: only a larger limit or a smaller vocabulary changes it. */
+  /** What must be in memory together needs more than the limit: only a larger limit or smaller vocabularies change it. */
   static final class TooLarge extends RuntimeException {
     TooLarge(){super(TOO_LARGE);}
   }
@@ -65,6 +65,8 @@ final class CodelistMemory {
   private final LinkedHashMap<Object,Slot> resident=new LinkedHashMap<>(16,.75f,true);
   private final Set<Slot> leaving=Collections.newSetFromMap(new IdentityHashMap<>());
   private final ReentrantLock builder=new ReentrantLock(true);
+  // What each value weighed when it was loaded, also once it has left. The content of a key never changes.
+  private final Map<Object,Long> weights=new HashMap<>();
   // own is the part of bytes that the builder is loading or needs.
   private long bytes,own,peak;
 
@@ -155,6 +157,7 @@ final class CodelistMemory {
         loading.giveBack(loading.charged-slot.weight);
         slot.borrowed=1;
         resident.put(key,slot);
+        weights.put(key,slot.weight);
       }
       return slot;
     }catch(RuntimeException | Error failed){
@@ -162,12 +165,22 @@ final class CodelistMemory {
       throw failed;
     }
   }
+  private static LotRuntime.Transient tooLarge(long requested,long most){
+    LOG.error("{} requestedBytes={} limitBytes={}",TOO_LARGE,requested,most);
+    return new LotRuntime.Transient(Duration.ofSeconds(900),new TooLarge());
+  }
+  /**
+   * The rows of one file read all these values, one cell after the other. If they do not fit together they take turns
+   * for the whole file, and it practically never ends: refuse it before it begins.
+   */
+  synchronized void together(Set<Object> keys){
+    long most=limit.getAsLong(),total=0;
+    for(var key:keys)total+=weights.getOrDefault(key,0L);
+    if(total>most)throw tooLarge(total,most);
+  }
   private synchronized void charge(long more){
     long most=limit.getAsLong(),start=System.nanoTime();
-    if(own+more>most){
-      LOG.error("{} requestedBytes={} limitBytes={}",TOO_LARGE,own+more,most);
-      throw new LotRuntime.Transient(Duration.ofSeconds(900),new TooLarge());
-    }
+    if(own+more>most)throw tooLarge(own+more,most);
     while(true){
       long wait=room(more,most,false);
       if(bytes+more<=most)break;

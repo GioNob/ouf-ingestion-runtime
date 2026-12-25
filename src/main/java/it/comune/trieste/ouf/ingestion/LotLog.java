@@ -22,6 +22,12 @@ final class LotLog {
   private final Map<Path,Cursor> cache=new LinkedHashMap<>();
 
   private final IntConsumer written;
+  /** The room left for what a full lot must still write: a wait with its reason, a withdrawal. Never for results. */
+  static final long SPARE=65536;
+  /** The lot does not fit in the limit of this installation. A larger limit is enough, and nobody can correct it in the file. */
+  static final class Full extends RuntimeException {
+    Full(){super("ING_LOT_JOURNAL_FULL");}
+  }
   LotLog(long limit,IntConsumer written){this.limit=limit;this.written=written;}
   /** Another stamp is another file, or another writing of it. */
   record Stamp(Object key,FileTime modified,long size){}
@@ -51,7 +57,7 @@ final class LotLog {
     return State.MISSING_HEAD;
   }
 
-  <T> LotJournal.Change<T> change(Path target,String id,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
+  <T> LotJournal.Change<T> change(Path target,String id,boolean spare,Supplier<ObjectNode> legacy,Function<ObjectNode,T> action)throws IOException{
     Path log=target.resolveSibling(target.getFileName()+".log");
     Cursor c=release(target);
     State state=inspect(target,log);
@@ -69,7 +75,7 @@ final class LotLog {
         c=new Cursor(id);
         var delta=new LotDelta(c.state);
         delta.root().setAll(original);
-        append(target,log,id,c,delta.changes());
+        append(target,log,id,c,delta.changes(),limit);
       }else{
         require(raw.length<=512 && Arrays.equals(raw,canonical(head)));
         var current=stamp(log);
@@ -84,7 +90,7 @@ final class LotLog {
     var delta=new LotDelta(c.state);
     T result=detach(action.apply(delta.root()));
     var changes=delta.changes();
-    if(!changes.isEmpty())append(target,log,id,c,changes);
+    if(!changes.isEmpty())append(target,log,id,c,changes,spare?limit+SPARE:limit);
     if(c.number>0)keep(target,c);
     return new LotJournal.Change<>(before,c.hash,result);
   }
@@ -115,7 +121,7 @@ final class LotLog {
         && c.hash.equals(str(record,"previous")) && record.path("changes").isArray()
         && !record.path("changes").isEmpty());
     c.bytes+=LotDelta.apply(c.state,record.required("changes"));
-    require(c.bytes+85<=limit && !c.state.has("controlId") && !c.state.has("checksum")
+    require(!c.state.has("controlId") && !c.state.has("checksum")
         && id.equals(LotJournal.partition(c.state.required("lot"))));
     var version=c.state.path("journalVersion");
     require(version.isMissingNode() || version.isIntegralNumber() &&
@@ -134,6 +140,7 @@ final class LotLog {
         int size=read(file,4).getInt();
         require(size>0 && size<=end-c.end-4 && size<=maxFrame());
         apply(c,id,read(file,size).array());
+        require(c.bytes+CHECKSUM<=limit+SPARE);
       }
     }
     return c;
@@ -143,9 +150,12 @@ final class LotLog {
     while(buffer.hasRemaining())if(file.read(buffer)<0)throw new EOFException();
     return buffer.flip();
   }
+  // What the checksum adds when the lot is archived.
+  private static final int CHECKSUM=85;
   private long maxFrame(){return Math.min(limit,Integer.MAX_VALUE)*16+1024;}
 
-  private void append(Path target,Path log,String id,Cursor c,com.fasterxml.jackson.databind.JsonNode changes)throws IOException{
+  private void append(Path target,Path log,String id,Cursor c,com.fasterxml.jackson.databind.JsonNode changes,
+      long most)throws IOException{
     var record=obj().put("sequence",c.number+1).put("previous",c.hash);
     record.set("changes",changes);
     byte[] data=canonical(record);
@@ -153,6 +163,7 @@ final class LotLog {
     long offset=c.end;
     // Parse a detached copy. A callback may retain references to its input or result.
     apply(c,id,data);
+    if(c.bytes+CHECKSUM>most)throw new Full();
     try(var file=FileChannel.open(log,CREATE,WRITE,LinkOption.NOFOLLOW_LINKS)){
       require(file.size()>=offset);
       if(file.size()>offset)file.truncate(offset);

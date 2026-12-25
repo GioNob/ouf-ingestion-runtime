@@ -279,11 +279,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     }
     try(var round=installation.authority.begin(null)){
       return call(()->{
-        var csv=installation.csv(scope);
+        var csv=installation.admitting(scope);
         return ExchangeScope.run(installation.exchange(csv.proof().body()),()->admit(scope,admission,round,csv));
       });
     }catch(RuntimeException failure){
-      admission.failed(failure,()->installation.authority.admissionClosure(scope,clock.instant()));
+      admission.failed(failure,()->installation.authority.admissionClosure(scope));
       throw failure;
     }
   }
@@ -343,27 +343,30 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       return true;
     }
     csv.predecessor(request,prior);
-    require(csv.equals(installation.csv(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
+    require(csv.equals(installation.admitting(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
+    var live=installation.live(csv);
     var pair=installation.csvPair(request,submit->fence.commit(check->{
       require(publication.equals(authority.withdrawals.publication(csv)));
-      authority.preventive(csv.proof(),()->{
+      authority.preventive(live,()->{
         check.run();
         submit.run();
       });
     }));
-    var grant=authority.projectCsv(csv,request,pair,action->fence.commit(check->{
-      require(csv.equals(installation.csv(scope)));
+    var projected=authority.projectCsv(csv,live,request,pair,action->fence.commit(check->{
+      require(csv.equals(installation.admitting(scope)));
       check.run();
       action.run();
       advanceCsv(request,Stage.PROJECTED,check);
     }));
     var plan=installation.verify(lot);
     require(plan.csv && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan)));
+    // The same grant, with the validity that the owners give it now.
+    var grant=authority.run(lot,LotRuntime.READ);
+    require(projected.equals(grant));
     authority.installed(lot,grant);
-    require(grant.equals(authority.run(lot,LotRuntime.READ)));
     boolean groups=bulk.chosen(plan);
     fence.commit(check->{
-      require(csv.equals(installation.csv(scope)));
+      require(csv.equals(installation.admitting(scope)));
       authority.commit(grant,()->runtime.activateCsv(csv,grant,groups,check));
     });
     round.consumed();
@@ -718,6 +721,15 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     };
   }
   @Override public int available(boolean raw){return gateway==null?Integer.MAX_VALUE:gateway.available(raw);}
+  @Override public int maxOutcomeBytes(){return installation.bulk.maxOutcomeBytes();}
+  @Override public void forecast(JsonNode state,MappingPlan plan,LotRuntime.Dispatch dispatch){
+    var forecast=new LotForecast(plan,journal.limit(),maxOutcomeBytes());
+    if(!forecast.needed())return;
+    var lot=state.required("lot");
+    byte[] csv=file(state,plan,dispatch);
+    var changes=MappingInput.listChanges(grant(state));
+    forecast.check(lot,csv,changes,evidence(lot),clock);
+  }
   @Override public LotQuality.Evidence evidence(JsonNode lot){return installation.evidence(lot);}
   @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,LotRuntime.Dispatch dispatch){
     if(dispatch!=LotRuntime.Dispatch.DIRECT){

@@ -52,6 +52,10 @@ final class LotRuntime {
     }
     /** Requests of that kind that can start now. With none, nothing is claimed and no owner is asked. */
     default int available(boolean raw){return Integer.MAX_VALUE;}
+    /** The outcome that the services of this installation accept. */
+    default int maxOutcomeBytes(){return LotBulkSettings.SINGLE_BYTES;}
+    /** Before the first page of a file: refuses a lot that could not end, when nothing has been written yet. */
+    default void forecast(JsonNode state,MappingPlan plan,Dispatch dispatch){}
     default MappingDecisions.Round begin(String head){return null;}
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
@@ -171,7 +175,7 @@ final class LotRuntime {
     });
   }
   void revoke(JsonNode lot){
-    store.update(LotJournal.partition(lot),s->{
+    store.always(LotJournal.partition(lot),s->{
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
       s.remove("denial");
@@ -234,6 +238,7 @@ final class LotRuntime {
     // Check the actual lot under its partition lock, even if polling observed its predecessor.
     if(s.has("csvGrantHash") && !CsvAdmission.completed(store,s.required("lot")))return null;
     var now=now();
+    if(s.at("/full/due").asLong()>now)return null;
     var jobs=s.path("jobs");
     for(var job:jobs)if(job.has("token") && job.path("due").asLong()>now)return null;
     var order=new ArrayList<String>();
@@ -312,7 +317,7 @@ final class LotRuntime {
   }
   private Tick tick(String id,JsonNode lot,CheckpointVerifier verify){
     if(!enabled)return Tick.IDLE;
-    var transition=store.transition(id,s->{
+    var transition=store.always(id,s->{
       if(verify!=null)require(s.path("periodic").booleanValue() && lot.equals(s.path("lot")));
       var claim=claim(s);
       if(verify!=null && claim!=null)require("checkpoint".equals(claim.name));
@@ -376,7 +381,9 @@ final class LotRuntime {
     final var verdict=failure==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(failure)
         :LotFailure.of(failure,()->owner.closure(c.snapshot.required("lot")));
     final boolean invalidJournal=checkingJournal;
-    var saved=store.transition(id,s->{
+    LotJournal.Change<Tick> saved;
+    try{saved=store.transition(id,s->{
+      if(failure==null)s.remove("full");
       if(failure==null && commit instanceof Deliveries block)return settle(s,c,block);
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
         // Record the acknowledged effect even if revoked in flight. A replaced
@@ -424,10 +431,27 @@ final class LotRuntime {
       if(paused || job.has("stop") || s.has("finished") || s.has("reconciliationRequired"))return Tick.YIELD;
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
-    });
+    });}
+    catch(LotLog.Full full){saved=wait(id,c,full);}
     owner.committed(id,saved.before(),saved.after());
     if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
     return saved.value();
+  }
+  // Nothing of the result was saved. The same effects have the same keys, and are repeated when there is room. The whole
+  // lot waits: another operation would send its effects, and its result would not fit either.
+  private LotJournal.Change<Tick> wait(String id,Claim c,LotLog.Full full){
+    LOG.atError().addKeyValue("event","LOT_JOURNAL_FULL").addKeyValue("operation",c.name)
+        .addKeyValue("limitBytes",store.limit()).log(full.getMessage());
+    return store.always(id,s->{
+      var room=s.withObject("/full");
+      LotRetry.initialize(room);
+      LotRetry.pause(room,LotFailure.of(full),now());
+      for(var name:c.items.isEmpty()?Set.of(c.name):c.items.keySet())
+        if(current(s,c,name))
+          LotRetry.pause((ObjectNode)s.path("jobs").get(name),LotFailure.of(full),now(),ExchangeScope.active());
+      owner.report(s);
+      return Tick.YIELD;
+    });
   }
   // One result for each handoff: a failure never touches the others. Announcements and failures come
   // first, because the first receipt also releases the announced ones.
@@ -607,6 +631,7 @@ final class LotRuntime {
           };
         }
         require(plan.bundle.equals(s.path("bundle")));
+        if(plan.csv && s.path("pages").isEmpty())owner.forecast(s,plan,fence(c,c.name));
         return acquire(s,lot,plan,csvFence(c));
       }
       case "prepare" -> {return prepare(c,lot);}
@@ -616,6 +641,7 @@ final class LotRuntime {
         var proof=obj();
         var refs=owner.evidence(lot);
         var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof);
+        LotForecast.outcome(canonical(outcome).length,owner.maxOutcomeBytes());
         return (state,job)->{
           state.set("evidence",proof);
           state.set("references",JSON.valueToTree(refs));

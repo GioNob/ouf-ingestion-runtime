@@ -235,17 +235,22 @@ final class MappingWithdrawals {
       var events=grant.required("events").required(owner);
       var stream=streams.get(owner);
       complete(stream!=null && stream.size()>=events.size());
-      require(events.isArray() && events.size()==stream.size());
+      // The grant of a file never changes. When its proof expires the owners confirm the same decision with
+      // one more event: the grant holds the first ones, in their order.
+      require(events.isArray() && (grant.has("base") && grant.has("fileProof") || events.size()==stream.size()));
       long head=0;
-      for(int i=0;i<events.size();i++){
+      for(int i=0;i<stream.size();i++){
         var wire=stream.get(i+1L);
-        var event=events.get(i);
-        require(owner.equals(str(wire,"producer")) && grant.required("scope").equals(event.required("scope"))
-            && reader.equals(readerOf(wire)) && wire.path("allowed").booleanValue());
-        for(String k:List.of("eventId","sequence","tenant","sourceId","effectiveAt"))
-          require(wire.required(k).equals(event.required(k)));
-        require(wire.required("authorityVersion").equals(event.required("version"))
-            && !event.path("revoked").asBoolean(true) && LotFeed.position(wire.required("withdrawalHead"))>=head);
+        require(owner.equals(str(wire,"producer")) && reader.equals(readerOf(wire)) && wire.path("allowed").booleanValue()
+            && LotFeed.position(wire.required("withdrawalHead"))>=head);
+        if(i<events.size()){
+          var event=events.get(i);
+          require(grant.required("scope").equals(event.required("scope")));
+          for(String k:List.of("eventId","sequence","tenant","sourceId","effectiveAt"))
+            require(wire.required(k).equals(event.required(k)));
+          require(wire.required("authorityVersion").equals(event.required("version"))
+              && !event.path("revoked").asBoolean(true));
+        }
         head=LotFeed.position(wire.required("withdrawalHead"));
         if(revision==null){revision=wire.required("configRevision");version=wire.required("version");}
         require(revision.equals(wire.required("configRevision")) && version.equals(wire.required("version")));

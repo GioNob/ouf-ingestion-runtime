@@ -26,27 +26,29 @@ import org.springframework.test.util.ReflectionTestUtils;
 class CsvDispatchTest {
   @TempDir Path dir;
   final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
-  private final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
+  final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
   final HttpClient http=mock(HttpClient.class);
   private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
+  /** The real SQL, for the tests that have a database. */
+  PeriodicReservationRepository repository;
   private final AtomicInteger sends=new AtomicInteger();
   private final AtomicInteger checks=new AtomicInteger();
   private final CountDownLatch lastCheck=new CountDownLatch(1),resume=new CountDownLatch(1);
   MappingActivation.Gateway owners;
   ExecutionGatewayClient execution;
   MappingInstallation installation;
-  private JsonNode scope,base,committed;
-  private ObjectNode template;
-  private JsonNode checkedCandidate;
+  JsonNode scope,base,committed;
+  ObjectNode template;
+  JsonNode checkedCandidate;
   private String tenant;
-  private int headStatus=200,grantStatus=200,heads,posts;
-  private IOException lost;
+  int headStatus=200,grantStatus=200,heads,posts;
+  IOException lost;
   private boolean bodyFailure,grantPending;
   private Map<String,List<String>> waitHeaders=Map.of("Retry-After",List.of("180"));
   private Consumer<String> beforeRead=path->{};
   private CompletableFuture<HttpResponse<byte[]>> pendingGrant;
   private Runnable beforeGrant=()->{};
-  private Runnable beforeActive=()->{};
+  Runnable beforeActive=()->{};
   private boolean delivering;
   LotBlock size=LotBlock.SINGLE;
   private byte[] original;
@@ -148,7 +150,7 @@ class CsvDispatchTest {
       if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
     }).when(reservations).checked(any(CsvPublication.class),anyLong());
-    execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
+    execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused",new GatewayPacing(key->null),false,files){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
         downloads++;
         downloadScope=capability;
@@ -213,6 +215,7 @@ class CsvDispatchTest {
     });
     installation=replica();
     checkedCandidate=c.deepCopy();
+    if(repository!=null)assertTrue(installation.receiveCsv(proof));
     var local=installation.compatibility(c,proof.body());
     owners.evidence.putArray("attestations").add(local).add(((ObjectNode)local.deepCopy())
         .put("consumer","UDP").put("attestationRef",udp));
@@ -221,11 +224,13 @@ class CsvDispatchTest {
 
   LotBulkSettings bulk=LotBulkSettings.OFF;
   boolean altered;
+  long journalBytes=33554432;
+  FileReadSettings files=FileReadSettings.DEFAULT;
   MappingInstallation replica(){
-    var i=new MappingInstallation(owners,execution,dir.toString(),33554432,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
+    var i=new MappingInstallation(owners,execution,dir.toString(),journalBytes,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
         tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
-    i.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,"owner","other",cert,tenant),
+    i.configurePeriodic(PeriodicProfile.empty(),repository==null?reservations:repository,new MappingServiceIdentity(null,"owner","other",cert,tenant),
         null,"",false,true,true);
     i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     i.csvLocalKeyEnabled=localKeyEnabled;
@@ -576,7 +581,7 @@ class CsvDispatchTest {
   }
 
   // Every effect reached the owner exactly once, unless the test lost its reply.
-  private void finishOnce(long from){
+  void finishOnce(long from){
     for(int i=0;i<32 && !lifecycle.state().path("finished").asBoolean();i++)worker(from+i*60L).poll();
     assertTrue(lifecycle.state().path("finished").asBoolean(),lifecycle.state().path("jobs")::toString);
     assertEquals(2,lifecycle.state().path("prefix").asInt());
@@ -959,10 +964,10 @@ class CsvDispatchTest {
     return CompletableFuture.completedFuture(response);
   }
 
-  private ObjectNode admission(){
+  ObjectNode admission(){
     return installation.journal.control(arr().add("csv-admission").add(scope),ObjectNode::deepCopy);
   }
-  private ObjectNode command(){
+  ObjectNode command(){
     return installation.journal.control(CsvPublication.commandKey(scope),ObjectNode::deepCopy);
   }
 

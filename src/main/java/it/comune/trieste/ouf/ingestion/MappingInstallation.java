@@ -112,18 +112,36 @@ class MappingInstallation implements MappingWorker.Installation {
 
   boolean csvScope(JsonNode scope){return reservations!=null && reservations.csvReserved(scope);}
 
-  CsvPublication csv(JsonNode scope){
+  private CsvPublication reserved(JsonNode scope){
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
     require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
     require(linksChoice || !csv.binding().has("openLinksV1"));
-    if(authority.expired(csv.proof().expiresAt()) && CsvAdmission.completed(journal,
-        journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot")))){
+    return csv;
+  }
+  /** For an admission in progress, also under its control: it always needs a proof that is valid now. */
+  CsvPublication admitting(JsonNode scope){
+    var csv=reserved(scope);
+    checkPeriodicAuthority(live(csv));
+    return csv;
+  }
+  /** For a lot. Once admitted, it goes on after the end of its technical proof. */
+  CsvPublication csv(JsonNode scope){
+    var csv=reserved(scope);
+    var lot=journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot"));
+    if(authority.expired(csv.proof().expiresAt()) && !lot.isMissingNode() && CsvAdmission.completed(journal,lot)){
       MappingAuthority.service(scope,csv.proof().body(),periodicIdentity.tenant,periodicIdentity.onboarding,
           Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
       require(journal.control(scope,s->!s.has("revoked") && csv.proof().hash().equals(str(s,"csvPreflight"))));
-    }else checkPeriodicAuthority(csv.proof());
+    }else checkPeriodicAuthority(live(csv));
     return csv;
+  }
+  /** The proof that is valid now. The first one stays the identity of the file, a renewal only gives it time. */
+  PeriodicPreflight live(CsvPublication csv){
+    if(!authority.expired(csv.proof().expiresAt()))return csv.proof();
+    var renewal=reservations.read(csv.proof().scope(),true);
+    require(csv.proof().sameMandate(renewal));
+    return renewal;
   }
 
   JsonNode csvHead(CsvPublication csv){
@@ -350,7 +368,7 @@ class MappingInstallation implements MappingWorker.Installation {
         && csv.binding().required("fileProof").equals(grant.required("fileProof"))
         && csv.binding().required("revision").equals(grant.at("/lot/revision")));
     for(var e:csv.proof().body().properties())
-      if(!"expiresAt".equals(e.getKey()))require(e.getValue().equals(grant.required(e.getKey())));
+      if(!Set.of("expiresAt","attestationExpiresAt").contains(e.getKey()))require(e.getValue().equals(grant.required(e.getKey())));
   }
   @Override public void verifyHumanGrant(JsonNode lot,String operation,LotRuntime.Renewal renewal){
     var grant=authority.run(lot,LotRuntime.READ).required("recovery");
@@ -358,6 +376,11 @@ class MappingInstallation implements MappingWorker.Installation {
         && grant.path("authorized").booleanValue() && operation.equals(str(grant,"operation"))
         && JSON.valueToTree(renewal).equals(grant.required("renewal"))
         && Instant.now().isBefore(Instant.parse(str(grant,"expiresAt"))));
+  }
+  /** Beyond a number of rows only the delivery in groups is possible, and it has its own size. */
+  private int maxFileBytes(int rows){
+    int most=(gateway==null || gateway.files==null?FileReadSettings.DEFAULT:gateway.files).maxBytes();
+    return rows>LotBulkSettings.SINGLE_ROWS?Math.min(most,bulk.maxOriginalBytes()):most;
   }
   JsonNode compatibility(JsonNode candidate,JsonNode grant){
     boolean v2=CodelistV2Exchange.check(candidate,v2Enabled(),v3Enabled());
@@ -390,6 +413,10 @@ class MappingInstallation implements MappingWorker.Installation {
       codelists.stage(candidate.required("mapping"));
     }
     var plan=publications.answering(()->check(activation,candidate.required("mapping"),archive,periodic));
+    // Before the approval is attested: afterwards nobody could correct it in the file.
+    if(plan.csv && plan.execution.configuration().get("expectedSize") instanceof Number size)
+      FileReadSettings.check(size.longValue(),maxFileBytes(rows));
+    if(controlled)codelists.together(plan.v2Resolvers.values());
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
     var attestation=authority.attest(candidate,grant,dynamic);
     if(periodic!=null){
@@ -740,7 +767,7 @@ class MappingInstallation implements MappingWorker.Installation {
       return s.required("request");
     });
     var pair=authority.pinned(request).orElseThrow(LotJson::invalid);
-    var grant=authority.resume(csv,request,pair,Instant.now());
+    var grant=authority.resume(csv,request,pair,authority.now());
     var b=plan.execution;
     var published=JSON.<JsonNode>valueToTree(b.configuration().get("publishedBundle"));
     var runtime=published.at("/extractionProfile/runtime");

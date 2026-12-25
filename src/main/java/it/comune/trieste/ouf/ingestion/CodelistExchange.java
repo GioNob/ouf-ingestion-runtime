@@ -69,8 +69,10 @@ final class CodelistExchange {
     if(code!=200)throw failure(code,after,"ING_CODELIST_REFUSED");
   }
   // Resolve contract-specific alternatives first. Diagnostic bodies cannot override this verdict.
+  // A service 403 proves nothing about the mandate (D-155): policies and identities are reloaded while it works.
+  // A withdrawal has its own answer or event, and closes from there.
   static RuntimeException failure(int code,List<String> after,String reason){
-    if(code>=400 && code<500 && !Set.of(401,408,425,429).contains(code))
+    if(code>=400 && code<500 && !Set.of(401,403,408,425,429).contains(code))
       return new Refusal(code,reason,retryAfter(after));
     return new LotRuntime.Transient(retryAfter(after),null,code);
   }

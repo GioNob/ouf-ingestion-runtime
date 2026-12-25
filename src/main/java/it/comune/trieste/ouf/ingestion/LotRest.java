@@ -43,6 +43,6 @@ final class LotRest {
   private static long wake(JsonNode state,long now){
     long wake=CLOSED;
     for(var job:state.path("jobs"))wake=Math.min(wake,LotRetry.wake((ObjectNode)job,now));
-    return wake;
+    return wake==CLOSED?wake:Math.max(wake,state.at("/full/due").asLong());
   }
 }

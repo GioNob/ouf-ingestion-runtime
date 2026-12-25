@@ -133,7 +133,7 @@ class CsvAdmissionsTest {
     var listed=new ConcurrentSkipListMap<String,JsonNode>();
     var installation=installation(new LotJournal(dir,2_000_000),listed);
     var threads=new LinkedBlockingQueue<String>();
-    when(installation.csv(any())).thenAnswer(call->{
+    when(installation.admitting(any())).thenAnswer(call->{
       threads.add(Thread.currentThread().getName());
       throw new LotRuntime.Transient(null);
     });
@@ -171,7 +171,7 @@ class CsvAdmissionsTest {
     var inbox=installation.authority.withdrawals;
     var begun=new ConcurrentHashMap<String,Long>();
     var slow=new CountDownLatch(1);
-    when(installation.csv(any())).thenAnswer(call->{
+    when(installation.admitting(any())).thenAnswer(call->{
       String source=str(call.getArgument(0),"sourceId");
       begun.putIfAbsent(source,time.get()-START);
       if(source.equals("s1010"))slow.await();

@@ -83,8 +83,11 @@ final class CodelistV2 {
   interface Vocabulary {
     <R> R index(Function<CodelistV2Index,R> call);
     <R> R search(String key,JsonNode request,Function<CodelistV3.Search,R> call);
+    /** What a cell of this rule reads, as named in the shared memory. */
+    default Set<Object> used(){return Set.of();}
   }
   private final Vocabulary vocabulary;
+  Set<Object> used(){return vocabulary.used();}
   private final boolean third;
   final JsonNode receipt;
   final CodelistV3 engine;

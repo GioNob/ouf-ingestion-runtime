@@ -276,6 +276,58 @@ class CodelistPostgresTest {
         """,Integer.class,name));
   }
 
+  /** Policies and identities of a service are reloaded while it works: its 403 is a wait, also when it was saved as the end. */
+  @Test void aPassingServiceRefusalNeverClosesAReadOfTheFirstVocabularies(){
+    var gateway=mock(CodelistGateway.class);
+    ObjectNode mapping=CodelistExchangeTest.fixture("CHECK_I").at("/request/body/mapping").deepCopy();
+    String tenant=str(mapping.required("scope"),"tenant"),source="forbidden-"+UUID.randomUUID();
+    mapping.withObject("/scope").put("sourceId",source);
+    var semantic=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    var forbidden=CodelistExchange.failure(403,List.of("600"),"ING_CODELIST_REFUSED");
+    when(gateway.post(any(),any())).thenThrow(forbidden);
+    assertSame(forbidden,assertThrows(RuntimeException.class,()->semantic.stage(mapping)));
+    var name=org.mockito.ArgumentCaptor.forClass(String.class);
+    var asked=org.mockito.ArgumentCaptor.forClass(JsonNode.class);
+    verify(gateway).post(name.capture(),asked.capture());
+    String key=h(arr().add(tenant).add(source).add(name.getValue()).add(asked.getValue()));
+    assertTrue(db.queryForObject("""
+        select refused is null and attempts=1 and due>clock_timestamp()+interval '9 minutes'
+        from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,key));
+    // Nobody is asked before the wait ends.
+    assertThrows(LotRuntime.Transient.class,()->semantic.stage(mapping));
+    verify(gateway,times(1)).post(any(),any());
+    // As the previous version left it.
+    db.update("update ouf_ingestion.codelist_read set refused=403,due=now() where read_key=?",key);
+    assertThrows(LotRuntime.Transient.class,()->semantic.stage(mapping));
+    verify(gateway,times(2)).post(any(),any());
+    assertTrue(db.queryForObject("select refused is null and attempts=2 from ouf_ingestion.codelist_read where read_key=?",Boolean.class,key));
+    // What is refused for its content stays refused.
+    reset(gateway);
+    when(gateway.post(any(),any())).thenThrow(CodelistExchange.failure(410,List.of(),"ING_CODELIST_REFUSED"));
+    db.update("update ouf_ingestion.codelist_read set due=now() where read_key=?",key);
+    for(int i=0;i<3;i++)
+      assertEquals(410,assertThrows(CodelistExchange.Refusal.class,()->semantic.stage(mapping)).status);
+    verify(gateway,times(1)).post(any(),any());
+  }
+
+  @Test void aRecoveryWaitsForAServiceRefusalAndEndsWithARevocation(){
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    String tenant=UUID.randomUUID().toString();
+    var mandate=obj().put("tenant",tenant).put("sourceId","src").put("operationId",tenant)
+        .put("evidenceRef","ref").put("expiresAt",Instant.now().plusSeconds(3600).toString());
+    assertTrue(store.enqueue("FIRST_LOT",tenant,"epoch",mandate));
+    var claim=store.claim("FIRST_LOT").orElseThrow();
+    store.pause(claim,CodelistExchange.failure(403,List.of(),"ING_CODELIST_REFUSED"));
+    assertTrue(store.result(mandate).isEmpty());
+    db.update("update ouf_ingestion.codelist_work set due=now() where work_key=?",claim.key());
+    var again=store.claim("FIRST_LOT").orElseThrow();
+    assertEquals(claim.key(),again.key());
+    // The owner answered: the mandate is no longer current.
+    store.pause(again,new CodelistExchange.Refusal(403));
+    assertEquals(403,assertThrows(CodelistExchange.Refusal.class,()->store.result(mandate)).status);
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints={400,409,410,422})
   void v2RefusalClosesOnlyTheReadAndNewCheckCanFetchTheSameDigest(int status)throws Exception{

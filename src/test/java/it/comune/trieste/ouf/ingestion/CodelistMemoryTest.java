@@ -131,6 +131,80 @@ class CodelistMemoryTest {
     compile(small,mine);
   }
 
+  /** Two columns of the same file read two vocabularies, cell after cell: each fits, together they do not. */
+  @Test void vocabulariesThatNeverFitTogetherAreRefusedBeforeTheApproval()throws Exception{
+    var db=new Artifacts();
+    var first=approve(db,named(rich(600,"x")),1).getFirst();
+    var second=approve(db,named(rich(600,"y")),1).getFirst();
+    var cache=cache(db);
+    compile(cache,first);
+    long one=cache.memory.bytes();
+    compile(cache,second);
+    long both=cache.memory.bytes();
+    assertTrue(both>one*3/2,"one "+one+" both "+both);
+    // Enough for both.
+    cache.together(List.of(compile(cache,first),compile(cache,second)));
+    // Enough for each one, compiled alone, in turn.
+    var small=cache(db);
+    small.byteLimit=one+one/4;
+    var columns=List.of(compile(small,first),compile(small,second));
+    var refused=assertThrows(LotRuntime.Transient.class,()->small.together(columns));
+    assertTrue(CodelistMemory.tooLarge(refused));
+    assertEquals(LotFailure.Reason.CONFIGURATION,LotFailure.of(refused).reason());
+    assertFalse(LotFailure.of(refused).definitive());
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST","/ingestion/mapping-compatibility");
+    request.setAttribute("codelistExchange",true);
+    var answer=new MappingApi(null,null).refused(refused,request);
+    assertEquals(422,answer.getStatusCode().value());
+    assertEquals(Map.of("code","ING_CODELIST_MEMORY_LIMIT"),answer.getBody());
+    // The same vocabulary in two columns counts once, and a file with one vocabulary is not touched.
+    small.together(List.of(columns.getFirst(),compile(small,first)));
+    small.together(List.of());
+    // A larger limit is enough.
+    small.byteLimit=2*both;
+    small.together(columns);
+  }
+
+  @Test void aRefusedMemoryIsNeverAttested(@TempDir Path dir)throws Exception{
+    var fixture=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve("two-vocabularies.json")));
+    var candidate=(ObjectNode)fixture.required("candidate");
+    var issued=fixture.at("/grant/grant");
+    String until=java.time.Instant.now().plusSeconds(3600).toString();
+    var grant=obj().put("expiresAt",until).put("attestationExpiresAt",until);
+    for(String field:List.of("scope","withdrawalSequence","bundleHash","generation","reserved","policyVerified","historyVerified",
+        "newPractice","candidateHash","evidenceHash","onboardingClient","gatewayCertificateSha256","extensions"))
+      grant.set(field,issued.required(field));
+    var scope=candidate.at("/mapping/scope");
+    var gateway=new MappingActivation.Gateway(candidate,str(scope,"tenant")){
+      @Override JsonNode candidate(JsonNode request,LotCredentials credentials){return CsvWorkersPostgresTest.approved(request);}
+    };
+    var installation=new MappingInstallation(gateway,new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"),
+        dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),"unused","",str(scope,"tenant"),"reader-i","reader-u",
+        "/api/internal/v1/onboarding/ingestion-decision","/api/internal/v1/authorization/ingestion-decision",false);
+    var reservations=org.mockito.Mockito.mock(PeriodicReservationRepository.class);
+    org.mockito.Mockito.when(reservations.csvReserved(scope)).thenReturn(true);
+    org.mockito.Mockito.when(reservations.confirmed(scope)).thenReturn(true);
+    installation.configurePeriodic(PeriodicProfile.empty(),reservations,new MappingServiceIdentity(null,str(grant,"onboardingClient"),
+        "other",str(grant,"gatewayCertificateSha256"),str(scope,"tenant")),null,"",false,true,true);
+    installation.configureCsv("part-0",CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
+    var cache=org.mockito.Mockito.spy(CsvAgreementV3Test.cache(fixture));
+    org.mockito.Mockito.doNothing().when(cache).stage(org.mockito.ArgumentMatchers.any());
+    org.mockito.Mockito.doNothing().when(cache).remember(org.mockito.ArgumentMatchers.any());
+    installation.codelists=cache;
+    installation.csvLocalKeyEnabled=installation.linksChoice=true;
+    var tooLarge=new LotRuntime.Transient(Duration.ofSeconds(900),new CodelistMemory.TooLarge());
+    org.mockito.Mockito.doThrow(tooLarge).when(cache).together(org.mockito.ArgumentMatchers.argThat(all->all.size()==2));
+    ExchangeScope.run(true,()->{
+      org.mockito.Mockito.when(reservations.read(scope,false)).thenReturn(PeriodicPreflight.of(grant));
+      assertSame(tooLarge,assertThrows(LotRuntime.Transient.class,()->installation.compatibility(candidate,grant)));
+      return null;
+    });
+    assertFalse(installation.journal.<Boolean>control(scope,s->s.has("attestation")));
+    assertFalse(Files.exists(dir.resolve(PeriodicPreflight.name(scope))));
+    org.mockito.Mockito.verify(reservations,org.mockito.Mockito.never())
+        .checkedExchange(org.mockito.ArgumentMatchers.any(CsvPublication.class),org.mockito.ArgumentMatchers.anyLong());
+  }
+
   @Test void theLimitFollowsTheHeapAndTheInstallationOnlyLowersIt(){
     var cache=cache(null);
     long heap=Runtime.getRuntime().maxMemory();

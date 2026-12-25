@@ -116,7 +116,8 @@ class MappingWorkerPacingTest {
     var paused=installation.journal.read(id);
     assertEquals(clock.instant().getEpochSecond()+180,paused.at("/jobs/prepare/due").asLong());
     assertEquals(1,paused.at("/jobs/prepare/attempts").asInt());
-    verify(journal,times(2)).transition(eq(id),any()); // claim and pause, no empty claim
+    verify(journal,times(1)).always(eq(id),any()); // the claim, no empty claim
+    verify(journal,times(1)).transition(eq(id),any()); // the pause
     new MappingWorker(installation,gateway,null,false,Clock.offset(clock,Duration.ofSeconds(179)),16,30000,LotBlock.SINGLE).poll();
     assertEquals(paused,installation.journal.read(id));
     verify(installation,times(1)).raw(lot);
