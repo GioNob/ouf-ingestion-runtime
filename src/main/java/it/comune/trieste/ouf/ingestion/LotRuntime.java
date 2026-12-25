@@ -70,6 +70,10 @@ final class LotRuntime {
     default long basePage(JsonNode lot){return 0;}
     /** Recorded facts only: a refusal by a person, a withdrawal or the end of the mandate. Null while the lot is valid. */
     default boolean exchangesEnabled(){return false;}
+    /** A new lot of an API is downloaded in full, and the source left alone, before its first record is prepared (D-154). */
+    default boolean wholeCopy(){return false;}
+    /** The free bytes without which a download does not begin. */
+    default long copySpace(){return 0;}
     default LotFailure.Reason closure(JsonNode lot){return null;}
     /** What a person must see: a stop, a wait with its reason, or the return to work. Never fails. */
     default void report(JsonNode state){}
@@ -171,6 +175,12 @@ final class LotRuntime {
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
       s.remove("denial");
+      // Without an authorization, a copy that nobody has used yet does not stay here.
+      if(s.has("copy") && s.path("handoffs").isEmpty()){
+        s.putArray("rows");
+        s.putArray("pages");
+        s.withObject("/copy").put("state","WITHDRAWN");
+      }
       if(s.has("csvGrantHash") && !s.path("finished").asBoolean()){
         hold(s,"REVOKED",now());
         owner.report(s);
@@ -591,6 +601,7 @@ final class LotRuntime {
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);
+            if(!plan.csv && owner.wholeCopy())state.putObject("copy").put("state","DOWNLOADING");
             job.put("receipt",str(plan.bundle,"bundleHash"));
             state.withObject("/jobs").putObject("read");
           };
@@ -777,7 +788,16 @@ final class LotRuntime {
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
-    var page=owner.read(lot,plan,from,dispatch);
+    // DOWNLOADING -> DOWNLOADING with every page, -> COMPLETE with the last one. Only then the first record is prepared.
+    boolean copying=s.has("copy");
+    if(copying && from==null && !store.room(owner.copySpace()))throw new Transient(null);
+    Page page;
+    try{page=owner.read(lot,plan,from,dispatch);}
+    catch(RuntimeException failure){
+      if(copying && from!=null && cursorExpired(failure))return downloadAgain();
+      throw failure;
+    }
+    if(copying && !sameReading(s,page))return downloadAgain();
     if(s.path("periodic").booleanValue()){
       var assigned=PeriodicGeneration.saved(s);
       assigned.header(page.position.required("snapshot"));
@@ -805,15 +825,59 @@ final class LotRuntime {
     }
     var staged=page;
     boolean blocked=!rows.isEmpty() && rows.get(rows.size()-1).has("block");
+    boolean last=staged.closed || blocked;
+    if(copying && last && !blocked && repeatedObject(s.path("rows"),rows))return downloadAgain();
     return (state,job)->{
       if(plan.csv)state.set("fileProof",staged.position.required("fileProof"));
       state.withArray("rows").addAll(rows);
       var saved=state.withArray("pages").addObject().put("end",start+rows.size()).put("next",staged.next)
-          .put("closed",staged.closed || blocked).put("blocked",blocked);
+          .put("closed",last).put("blocked",blocked);
       saved.set("position",staged.position);
       job.put("receipt","STAGED");
-      state.withObject("/jobs").putObject("prepare").put("row",start).put("contribution",0);
+      if(copying && !last){
+        state.put("cursor",staged.next);
+        state.withObject("/jobs").putObject("read");
+        return;
+      }
+      if(copying)state.withObject("/copy").put("state","COMPLETE").put("pages",state.path("pages").size())
+          .put("rows",state.path("rows").size()).put("completedAt",now());
+      state.withObject("/jobs").putObject("prepare").put("row",copying?0:start).put("contribution",0);
     };
+  }
+  /** Nothing of this copy has been used: the source is read again from the beginning, each time a little later. */
+  private Commit downloadAgain(){
+    return (state,job)->{
+      var copy=state.withObject("/copy");
+      int times=copy.path("restarts").asInt()+1;
+      copy.put("restarts",times);
+      state.putArray("rows");
+      state.putArray("pages");
+      state.remove("cursor");
+      LotRetry.pause(job,LotFailure.Reason.SERVICE,now(),LotRetry.delay(times,null),null,ExchangeScope.active());
+    };
+  }
+  private static boolean cursorExpired(RuntimeException failure){
+    var cause=failure instanceof Transient?failure.getCause():failure;
+    return cause instanceof RuntimePorts.SourceFailure f?f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED
+            && !"EPOCH_CHANGED".equals(f.reason)
+        :cause instanceof RuntimePorts.GatewayFailure g && "ING_EXECUTION_GATEWAY_410".equals(g.safeCode());
+  }
+  // A page of another snapshot, or a position already read. A different contract is not here: it stops the lot.
+  private static boolean sameReading(JsonNode s,Page page){
+    var first=s.at("/pages/0/position/snapshot");
+    var next=page.position.path("snapshot");
+    if(!first.isMissingNode() && !next.isMissingNode() && !first.equals(next)){
+      var a=(ObjectNode)first.deepCopy();
+      var b=(ObjectNode)next.deepCopy();
+      if(a.remove(List.of("snapshotId","snapshotAt")).equals(b.remove(List.of("snapshotId","snapshotAt"))))return false;
+    }
+    if(page.next!=null)for(var prior:s.path("pages"))if(page.next.equals(prior.path("next").textValue()))return false;
+    return true;
+  }
+  private static boolean repeatedObject(JsonNode... parts){
+    var ids=new HashSet<String>();
+    for(var rows:parts)for(var row:rows)if(row.has("rootId") && !ids.add(str(row,"rootId")))return true;
+    return false;
   }
 
   private record Part(int row,int contribution){}
@@ -833,8 +897,9 @@ final class LotRuntime {
   private Commit prepare(Claim claim,JsonNode lot){
     var s=claim.snapshot;
     var pages=s.required("pages");
-    var page=pages.get(pages.size()-1);
     var first=nextPart(s);
+    // One page at a time, or all the pages of a copy: every row knows its own.
+    var page=first==null?pages.get(pages.size()-1):pageOf(s,first);
     if(first==null)return (state,current)->{
       var jobs=state.withObject("/jobs");
       current.put("receipt","PREPARED");
@@ -870,7 +935,7 @@ final class LotRuntime {
     var results=block.run(parts.size(),clock::millis,n->{
       var part=parts.get(n);
       var work=shallow(s.path("rows").get(part.row));
-      work.set("position",page.required("position"));
+      work.set("position",pageOf(s,part).required("position"));
       if(basePage!=null)work.put("basePage",basePage);
       return writes.start(part.row,work,work.path("contributions").required(part.contribution),fence(claim,claim.name));
     },failure->true);
@@ -919,6 +984,9 @@ final class LotRuntime {
       LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
     };
   }
+  private static JsonNode pageOf(JsonNode s,Part part){
+    return s.required("pages").required(s.required("rows").required(part.row).required("page").intValue());
+  }
   /** Copies only what a handoff writes: the lineage of the cells and the list of the items. */
   private static ObjectNode working(ObjectNode row){
     var copy=shallow(row);
@@ -930,8 +998,7 @@ final class LotRuntime {
     return copy;
   }
   private static void pageComplete(ObjectNode state){
-    var pages=state.withArray("pages");
-    ((ObjectNode)pages.get(pages.size()-1)).put("prepared",true);
+    for(var page:state.withArray("pages"))((ObjectNode)page).put("prepared",true);
   }
   // A valid pending answer has no server cadence, but every probe spends one of the
   // 128 attempts: a fixed short wait would exhaust a slow lot in minutes. The wait

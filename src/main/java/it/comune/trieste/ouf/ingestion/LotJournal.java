@@ -73,6 +73,11 @@ final class LotJournal {
       Files.deleteIfExists(pending(file));
     }catch(IOException e){throw unavailable();}
   }
+  /** Whether the volume has these bytes free, besides one more copy of the largest partition. */
+  boolean room(long bytes){
+    try{return Files.getFileStore(directory).getUsableSpace()-limit>=bytes;}
+    catch(IOException e){throw unavailable();}
+  }
   /** A closed lot stays on disk only. */
   void forget(String id){
     require(id.matches("[0-9a-f]{64}"));

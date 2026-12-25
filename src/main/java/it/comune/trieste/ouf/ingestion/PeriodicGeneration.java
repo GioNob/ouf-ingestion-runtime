@@ -87,6 +87,8 @@ record PeriodicGeneration(UUID scopeId, long generation, long basePage) {
     int end=0;
     String cursor=null;
     boolean closed=false;
+    // The pages of a whole copy follow one another before any of them is prepared.
+    boolean copying=state.has("copy");
     for(int i=0;i<pages.size();i++){
       var page=pages.required(i);
       var snapshot=page.at("/position/snapshot");
@@ -94,10 +96,10 @@ record PeriodicGeneration(UUID scopeId, long generation, long basePage) {
       boolean prepared=page.path("prepared").booleanValue();
       boolean last=i==pages.size()-1;
       require(page.required("closed").isBoolean() && page.required("blocked").isBoolean()
-          && (last || prepared && !page.path("closed").booleanValue()));
+          && (last || (prepared || copying) && !page.path("closed").booleanValue()));
       if(!page.path("closed").booleanValue()){
         var nextCursor=str(page,"next");
-        if(prepared)cursor=nextCursor;
+        if(prepared || copying)cursor=nextCursor;
       }else{
         require(page.path("blocked").booleanValue() || page.required("next").isNull());
         closed=prepared;

@@ -32,6 +32,36 @@ Dopo un cambio di pubblicazione, un `404 UDP_HANDOFF_NOT_FOUND` apre il blocco g
 
 Il run che rileva un blocco terminale si mette in pausa con il codice. Gli slot successivi chiudono lasciando aperto l’incidente. Durante il blocco di schema continuano le letture degli esiti in volo e l’osservazione della prima pagina dalla posizione ferma. Le decisioni su conflitto e continuità della storia richiedono HUMAN.
 
+## Scarico completo prima dei controlli (D-154, task-489)
+
+Con `ouf.ingestion.vertical.copy.enabled=true` la fonte viene letta tutta e subito, poi lasciata libera. I controlli
+cominciano solo a copia completa e lavorano sulla copia: durante i controlli la fonte non riceve richieste. Vale per
+SNAPSHOT, CURSOR e WATERMARK. Spento (valore di serie) il comportamento non cambia.
+
+Stati di una copia (`ouf_ingestion.api_copy`, codice in `VerticalCopy`):
+
+| Da | A | Quando |
+|---|---|---|
+| nessuna | `DOWNLOADING` | Niente della lettura precedente è in lavorazione e lo spazio basta. |
+| `DOWNLOADING` | `DOWNLOADING` | Una pagina è arrivata, rispetta il contratto approvato ed è salvata. Dopo un arresto si riparte da qui. |
+| `DOWNLOADING` | `COMPLETE` | È salvata l'ultima pagina e l'insieme è coerente: stesso snapshot, nessun oggetto o cursore ripetuto. |
+| `COMPLETE` | `APPLIED` | L'ultima pagina è passata ai controlli. |
+| `APPLIED` | `COMPLETE` | Una lettura per data interrotta ricomincia, dalla copia. |
+| `DOWNLOADING`, `COMPLETE` | `ABANDONED` | Cursore scaduto (410) a metà, contratto o posizione cambiati, autorizzazione ritirata. Le pagine si cancellano subito. |
+
+- La copia contiene solo i campi del profilo approvato. L'impronta di ogni elemento è quella dell'originale.
+- 410 a metà, snapshot cambiato o oggetti ripetuti: la copia si butta e lo scarico ricomincia da solo, ogni volta un po'
+  più tardi. Un 410 sulla prima pagina riguarda la posizione già confermata e resta `POSITION_LOST`.
+- Una pagina non valida, la fonte assente o lo spazio insufficiente sono attese con ripresa automatica.
+- Una nuova pubblicazione con lo stesso contratto e gli stessi campi usa la copia già scaricata.
+- Scadenza: `copy.retention` dopo l'uso, mai mentre una pagina non è confermata o un avviso di schema è aperto. Se serve
+  spazio, le copie già usate si cancellano prima, dalla più vecchia. Con la fonte disattivata si cancella tutto subito.
+- I lotti (`LotRuntime`) seguono la stessa regola nel loro giornale: tutte le pagine, poi la prima preparazione. La scelta
+  si fissa all'inizio del lotto. Le righe del giornale restano come prova del lotto e non seguono `copy.retention`.
+- Spegnere il parametro ferma le copie nuove; quelle cominciate finiscono. Prima di tornare a una versione precedente,
+  spegnerlo e lasciare finire copie e lotti in corso. Il database impedisce alla versione precedente di prendere una fonte
+  con pagine non confermate che esistono solo nella copia; per i lotti questa barriera non c'è.
+
 ## Accensione
 `ouf.ingestion.vertical.enabled=true` (registro della configurazione) solo con UDP compatibile (task-61i) e con le rotte Gateway del workload dell'Ingestion per `fetch` (task-61f), lettura degli esiti e avviso di schema.
 

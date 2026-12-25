@@ -99,6 +99,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     call(()->{runtime.renew(lot,operation,renewal,installation::verifyHumanGrant);return null;});
   }
 
+  @Value("${ouf.ingestion.vertical.copy.enabled:false}") private boolean wholeCopy;
+  @Value("${ouf.ingestion.vertical.copy.reserve-bytes:67108864}") private long copySpace;
+  @Override public boolean wholeCopy(){return wholeCopy;}
+  @Override public long copySpace(){return copySpace;}
+
   @Value("${ouf.ingestion.mapping-bundle.poll-ms:1000}") private long pollMs=1000;
   /** Admissions side by side. Each one asks the owners and may read whole national lists. */
   @Value("${ouf.ingestion.mapping-bundle.csv-admissions:4}") private int places=4;
