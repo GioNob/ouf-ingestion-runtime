@@ -1149,6 +1149,10 @@ public class VerticalCursorRepository {
     checkLot(lot,grant,bundle,lease);
     return lease;
   }
+  // Time alone never closes a lot: this transaction writes nothing and the lot waits for a live proof of its owners.
+  private static void unexpired(JsonNode grant){
+    if(!java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))))throw new LotRuntime.Transient(null);
+  }
   @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,Lease l){
     var scope=lot.required("scope");
     var profile=VerticalSourceAdapter.profile(bundle);
@@ -1160,8 +1164,7 @@ public class VerticalCursorRepository {
     LotJson.require(l.scope.toString().equals(LotJson.str(grant,"scopeId"))
         && l.tenant.equals(LotJson.str(scope,"tenant")) && lot.equals(grant.required("lot"))
         && l.claim.runId().toString().equals(LotJson.str(lot,"ingestionRunId"))
-        && l.claim.partitionKey().equals(LotJson.str(lot,"partitionKey"))
-        && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+        && l.claim.partitionKey().equals(LotJson.str(lot,"partitionKey")));
     fence(l);
     if(initial && grant.has("dueAt"))
       PeriodicGeneration.successor(grant,new PeriodicSlot.Checkpoint(l.scope,0,0,null,null,null));
@@ -1219,6 +1222,7 @@ public class VerticalCursorRepository {
     }
     LotJson.require(eligible && snapshot(l).isEmpty() && profile.snapshot() && profile.snapshotBootstrap()
         && CanonicalRecordPipeline.bundleRef(bundle).equals(LotJson.str(scope,"bundleRef")));
+    unexpired(grant);
   }
 
   /** The history receipt and native snapshot move in one transaction. Reconcile a lost return by exact proof. */
@@ -1307,8 +1311,8 @@ public class VerticalCursorRepository {
         advanceLotPosition(l,absolute,ordinal-first,generation);
       }
     }
-    LotJson.require(offset==state.path("rows").size() && state(l).last==last
-        && java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    LotJson.require(offset==state.path("rows").size() && state(l).last==last);
+    unexpired(grant);
     advanceSnapshot(l);
     LotJson.require(state(l).confirmed==last);
     db.sql("""
@@ -1317,7 +1321,7 @@ public class VerticalCursorRepository {
         """).param("id",UUID.randomUUID()).param("run",run).param("pk",partition).param("seq",sequence)
         .param("receipt",encode(receipt)).update();
     fence(l);
-    LotJson.require(java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+    unexpired(grant);
     if(state.at("/jobs/checkpoint").has("due"))
       LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
     if(periodic){
@@ -1330,7 +1334,7 @@ public class VerticalCursorRepository {
             and confirmed_page=:last and last_page=:last and snapshot_generation=:generation
           """).param("s",l.scope).param("g",l.generation).param("r",run).param("last",last)
           .param("generation",generation).update()==1);
-      LotJson.require(java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))));
+      unexpired(grant);
       LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
     }else{
       runs.inputExhausted(l.claim);

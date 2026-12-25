@@ -20,6 +20,11 @@ class LotCheckpointPostgresTest {
   @Autowired VerticalCursorRepository cursors;
   @Autowired TransactionTemplate tx;
 
+  private static void waits(org.junit.jupiter.api.function.Executable action){
+    var failure=assertThrows(RuntimeException.class,action);
+    assertFalse(LotFailure.of(failure).definitive(),failure::toString);
+  }
+
   @Test void nativeSnapshotRollbackFenceAndLostResponse(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory){
     UUID schedule=UUID.randomUUID(),publication=UUID.randomUUID(),run=UUID.randomUUID();
     com.fasterxml.jackson.databind.node.ObjectNode lot=LotVectors.fixture("esempi/esito").required("lot").deepCopy();
@@ -57,6 +62,13 @@ class LotCheckpointPostgresTest {
     var grant=obj().put("scopeId",run.toString()).put("snapshotGeneration",1)
         .put("expiresAt",java.time.Instant.now().plusSeconds(240).toString());
     grant.set("lot",lot);
+    // The proof of the owners is over: a wait that writes nothing. A grant of another lot stays a refusal.
+    var expired=grant.deepCopy().put("expiresAt",java.time.Instant.now().minusSeconds(1).toString());
+    waits(()->cursors.claimLot(lot,expired,bundle,worker,null));
+    assertEquals(0L,db.sql("select count(*) from ouf_ingestion.api_cursor where scope_id=:s").param("s",run).query(Long.class).single());
+    var foreign=expired.deepCopy();
+    foreign.withObject("/lot").put("lotId",UUID.randomUUID().toString());
+    assertThrows(IllegalArgumentException.class,()->cursors.claimLot(lot,foreign,bundle,worker,null));
     var stale=cursors.claimLot(lot,grant,bundle,worker,null);
     assertEquals(stale,cursors.claimLot(lot,grant,bundle,worker,stale));
     assertThrows(LotRuntime.Transient.class,()->cursors.claimLot(lot,grant,bundle,"other",null));
@@ -78,6 +90,11 @@ class LotCheckpointPostgresTest {
     tx.executeWithoutResult(status->{cursors.commitLot(state,grant,bundle,proof,lease);status.setRollbackOnly();});
     assertEquals(0,cursors.state(lease).confirmed());
     assertNull(cursors.state(lease).cursor());
+    waits(()->cursors.commitLot(state,expired,bundle,proof,lease));
+    assertThrows(IllegalArgumentException.class,()->cursors.commitLot(state,foreign,bundle,proof,lease));
+    assertEquals(0,cursors.state(lease).confirmed());
+    assertEquals(0L,db.sql("select count(*) from ouf_ingestion.checkpoint_history where run_id=:r").param("r",run).query(Long.class).single());
+    // With a live proof the same lot goes on from where it was.
     cursors.commitLot(state,grant,bundle,proof,lease);
     cursors.commitLot(state,grant,bundle,proof,null);
     assertEquals(2,cursors.state(lease).confirmed());
