@@ -121,7 +121,8 @@ final class MappingAuthority {
       require(tenant.equals(str(scope,"tenant")) && !state.has("revoked"));
       withdrawals.fencedPreflight(scope,expected,()->{
         Instant now=clock.instant();
-        require(now.isBefore(preflight.expiresAt()) && !preflight.expiresAt().isAfter(now.plusSeconds(86400)));
+        if(!now.isBefore(preflight.expiresAt()))throw new LotRuntime.Transient(null);
+        require(!preflight.expiresAt().isAfter(now.plusSeconds(86400)));
         submit.run();
       });
       return null;
@@ -159,21 +160,28 @@ final class MappingAuthority {
           && checkpointMatches(previous,base));
     }else require(previous.isEmpty());
     verified(scope,grant,request);
-    publish(preflight,request,pair);
+    publish(preflight,preflight,request,pair);
     return grant;
   }
 
   JsonNode projectCsv(CsvPublication csv,JsonNode request,JsonNode pair,java.util.function.Consumer<Runnable> fence){
+    return projectCsv(csv,csv.proof(),request,pair,fence);
+  }
+  /** @param live the proof valid now, csv.proof() or a renewal of it */
+  JsonNode projectCsv(CsvPublication csv,PeriodicPreflight live,JsonNode request,JsonNode pair,
+                      java.util.function.Consumer<Runnable> fence){
     var proof=csv.proof();
-    preventive(proof);
-    var grant=csv.validate(request,pair,clock.instant());
-    decisions.check(grant);
+    preventive(live);
+    var grant=csv.received(live,request,pair,clock.instant());
+    // The owners confirm an expired grant only once it is pinned. Here it only fixes the lot: run() asks them.
+    boolean late=expired(Instant.parse(str(grant,"expiresAt")));
+    if(!late)decisions.check(grant);
     // A worker returning from either GET after its lease cannot pin or publish.
     fence.accept(()->{
-      preventive(proof);
-      require(clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
+      preventive(live);
+      if(!late && expired(Instant.parse(str(grant,"expiresAt"))))throw new LotRuntime.Transient(null);
       pin(proof.scope(),grant,request,LotFeed.position(grant.required("withdrawalSequence")));
-      publish(proof,request,pair);
+      publish(proof,live,request,pair);
     });
     return grant;
   }
@@ -198,13 +206,13 @@ final class MappingAuthority {
     });
   }
 
-  private void publish(PeriodicPreflight preflight,JsonNode request,JsonNode pair){
+  private void publish(PeriodicPreflight preflight,PeriodicPreflight live,JsonNode request,JsonNode pair){
     var scope=preflight.scope();
     var lot=request.required("lot");
     var grant=pair.required("grant");
     journal.control(scope,state->{
-      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash"))
-          && clock.instant().isBefore(preflight.expiresAt()));
+      require(!state.has("revoked") && h(grant).equals(str(state,"grantHash")));
+      if(expired(live.expiresAt()))throw new LotRuntime.Transient(null);
       withdrawals.fenced(grant,()->{
         var target=directory.resolve(h(scope).substring(7)+".json");
         var activation=directory.resolve(h(lot).substring(7)+".activation");
@@ -275,7 +283,6 @@ final class MappingAuthority {
     require(journal.control(scope,state->!state.has("revoked")));
     boolean renew=request==null && grant.has("base") && grant.has("fileProof")
         && expired(Instant.parse(str(grant,"expiresAt")));
-    if(renew)require(CsvAdmission.completed(journal,grant.required("lot")));
     var until=decisions.check(grant,renew);
     return pin(scope,renew?new Reissued(grant,until):grant,request,sourceSequence);
   }
@@ -441,14 +448,15 @@ final class MappingAuthority {
           ?LotFailure.Reason.EXPIRED:null;
     });
   }
-  /** Before the lot exists, the checked preflight fixes the end of the mandate. */
-  LotFailure.Reason admissionClosure(JsonNode scope,Instant now){
-    return closure(now,scope,directory.resolve(PeriodicPreflight.name(scope)));
-  }
-  private LotFailure.Reason closure(Instant now,JsonNode scope,Path mandate){
+  /** Before the lot exists only the owners end the mandate. An expired technical proof waits for its renewal. */
+  LotFailure.Reason admissionClosure(JsonNode scope){return revoked(scope)?LotFailure.Reason.REVOKED:null;}
+  /** The background reads of a CHECK end with its preflight. The next CHECK starts them again. */
+  LotFailure.Reason preflightClosure(JsonNode scope,Instant now){
     if(revoked(scope))return LotFailure.Reason.REVOKED;
-    return now.isBefore(Instant.parse(str(load(mandate),"expiresAt")))?null:LotFailure.Reason.EXPIRED;
+    var preflight=load(directory.resolve(PeriodicPreflight.name(scope)));
+    return now.isBefore(Instant.parse(str(preflight,"expiresAt")))?null:LotFailure.Reason.EXPIRED;
   }
+  Instant now(){return clock.instant();}
   void announce(JsonNode scope){decisions.announce(scope);}
   void commit(JsonNode grant,Runnable publish){
     var scope=grant.required("scope");
@@ -652,13 +660,14 @@ final class MappingAuthority {
   }
   void verify(JsonNode doc,JsonNode grant,UUID publicationId){
     require(!grant.has("publicationId") || publicationId.toString().equals(str(grant,"publicationId")));
-    if(grant instanceof Reissued){
+    boolean reissued=grant instanceof Reissued;
+    if(reissued && journal.control(grant.required("scope"),s->s.has("installed"))){
       // resolve() already rehashed the complete candidate and checked active publication.
       installed(grant.required("lot"),grant);
       return;
     }
-    var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null);
-    if(grant.has("base"))require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
+    var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null,reissued);
+    if(grant.has("base") && !reissued)require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
   }
   Instant verifyPeriodicAttestations(JsonNode doc,PeriodicPreflight preflight){
     var refs=obj();
@@ -667,11 +676,19 @@ final class MappingAuthority {
     for(var attestation:list)refs.set(str(attestation,"consumer"),attestation.required("attestationRef"));
     String udp=uuid(refs,"UDP");
     require(!new UUID(0,0).toString().equals(udp));
-    return verifyAttestations(doc,str(preflight.body(),"candidateHash"),refs,null,preflight.expiresAt());
+    return verifyAttestations(doc,str(preflight.body(),"candidateHash"),refs,null,preflight.expiresAt(),false);
   }
-  private Instant verifyAttestations(JsonNode doc,String candidateHash,JsonNode refs,UUID publicationId,Instant expiryLimit){
+  // A renewed CHECK gives the same attestation with a later expiry.
+  private static boolean renewed(JsonNode list,JsonNode first,JsonNode renewal,boolean reissued){
+    if(!reissued)return renewal!=null && has(list,renewal);
+    return list.valueStream().anyMatch(a->without(a,"expiresAt").equals(without(first,"expiresAt")));
+  }
+  /** @param reissued the live decisions replace the validity of the attestations, not their content */
+  private Instant verifyAttestations(JsonNode doc,String candidateHash,JsonNode refs,UUID publicationId,Instant expiryLimit,
+                                     boolean reissued){
     boolean exchange=ExchangeScope.active() && doc.has("extensions");
     if(CodelistV2Exchange.selected(doc))require(exchange);
+    boolean csv="CSV".equals(doc.at("/model/source/mode").textValue());
     var list=doc.required("attestations");
     exactFields(refs,"INGESTION_RUNTIME","UDP");
     require(list.isArray() && list.size()==2);
@@ -680,13 +697,14 @@ final class MappingAuthority {
     for(var a:list){
       var expiry=Instant.parse(str(a,"expiresAt"));
       require(a.size()==(exchange?8:7) && (!exchange || a.path("extensions").equals(doc.path("extensions"))) && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
-          && clock.instant().isBefore(expiry)
+          && (csv || clock.instant().isBefore(expiry))
           && str(a,"attestationRef").equals(str(refs,str(a,"consumer")))
           && (expiryLimit==null || !expiry.isAfter(expiryLimit)));
       if(expiry.isBefore(until))until=expiry;
       for(String k:List.of("configurationHash","configRevision","bundleHash"))require(doc.required(k).equals(a.required(k)));
     }
     require(consumers.equals(Set.of("INGESTION_RUNTIME","UDP")));
+    if(csv && !reissued && expired(until))throw new LotRuntime.Transient(null);
     var record=obj().put("expiresAt",until.toString()).put("candidateHash",candidateHash);
     if(publicationId!=null)record.put("publicationId",publicationId.toString());
     record.set("attestationRefs",refs);
@@ -694,7 +712,7 @@ final class MappingAuthority {
       // The publication UUID is outside H(candidate). Bind it once under the
       // same lock as the local attestation check, including across restarts.
       var local=s.required("attestation");
-      require(!s.has("revoked") && has(list,local)
+      require(!s.has("revoked") && (has(list,local) || csv && renewed(list,local,s.get("csvRenewal"),reissued))
           && str(local,"attestationRef").equals("ingestion:"+candidateHash.substring(7))
           && !str(local,"attestationRef").equals(str(refs,"UDP")));
       if(publicationId!=null){

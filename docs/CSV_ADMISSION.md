@@ -16,7 +16,8 @@ abilita un job. La tabella si applica sotto il lock del controllo, per token.
 | Comando attivo | Commit riuscito con risposta persa | Pausa se il guasto è temporaneo. Anche se la selezione SQL ora esclude la riserva, il lotto la identifica. Alla ripresa si riconcilia con lo stesso aggiornamento idempotente che conserva la prima data. |
 | Attivazione SQL confermata | Token valido entro il termine | Completata. Si registra la prova legata a intento, richiesta e lotto. |
 | In corso | Guasto temporaneo | In pausa fino a T tra due tentativi, secondo RetryPolicy, incluso Retry-After. A budget esaurito si apre una nuova finestra e resta l'avviso `alert: EXHAUSTED`. |
-| In corso | Rifiuto, ritiro, fine del mandato o dati non validi | Chiusa (`INTERVENTION_REQUIRED`) con `reason`. Nessuna ripresa automatica. |
+| In corso o in pausa | Prova tecnica scaduta (al massimo 24 ore) | In attesa. La riserva esce dall'elenco e torna quando Onboarding rinnova la prova e il CHECK passa. Il tempo da solo non chiude nulla. |
+| In corso | Rifiuto, ritiro, fine del consenso decisa dai titolari o dati non validi | Chiusa (`INTERVENTION_REQUIRED`) con `reason`. Nessuna ripresa automatica. |
 | In corso | Riavvio o subentro | Prima della scadenza del token nessuna presa. Dopo la scadenza un solo nuovo token, stesso budget, riconciliazione dai fatti persistiti. Le risposte del vecchio token non avanzano lo stato. |
 | In pausa fino a T | Polling, riavvio o subentro | Attesa invariata fino a T. Poi nuova presa. |
 | Chiusa con `reason` | Polling, riavvio o subentro | Stato invariato, anche dopo un commit SQL. |
@@ -27,6 +28,19 @@ Il tentativo dura al massimo 90 secondi. La finestra di 128 tentativi e 24 ore
 non chiude: dopo di essa si riprova ogni 15 minuti al massimo.
 Le attese avvengono senza lock e senza transazioni aperte. Se manca la
 conferma della scrittura nel journal non si autorizza il lotto.
+
+### Rinnovo oltre le 24 ore
+
+La prova iniziale dura al massimo 24 ore, il file approvato no. Onboarding ripete PREFLIGHT
+e CHECK con lo stesso mandato e una scadenza più lontana.
+
+- La prima prova resta l'identità del file: impronta, proiezione e comando non cambiano. La
+  nuova dà solo tempo (`csv_renewal_until`), e vale prima e dopo il grant.
+- Un grant già emesso si usa anche se è scaduto mentre il file aspettava: fissa il lotto, e
+  l'autorizzazione a lavorare viene solo dalle due decisioni attuali dei titolari.
+- Gli eventi arrivati con il rinnovo possono essere più di quelli scritti nel grant. Quelli
+  del grant devono essere i primi, nello stesso ordine.
+- Un rifiuto, una revoca o la fine del consenso chiudono come prima, in ogni momento.
 
 ## Quale ammissione parte, e quando
 
@@ -50,7 +64,7 @@ un riavvio si ricostruisce dal database e dal journal.
 - La coda è in ordine di arrivo. Una fonte occupa un solo posto. Le ammissioni che hanno
   fallito l'ultima volta occupano al massimo metà dei posti.
 - Se l'elenco non si può leggere non parte nessuna ammissione in coda: una riserva scaduta
-  nel frattempo verrebbe chiusa invece di uscire dall'elenco. Fa eccezione quella di un lotto
+  nel frattempo aspetterebbe il rinnovo occupando un posto. Fa eccezione quella di un lotto
   già nel journal, che non dipende dall'elenco.
 - I thread dello stesso processo fanno la fila per un controllo del journal, al massimo 10
   secondi. Un'altra replica riceve come prima un guasto temporaneo.

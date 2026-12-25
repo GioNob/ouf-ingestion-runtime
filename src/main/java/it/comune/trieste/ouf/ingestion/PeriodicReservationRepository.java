@@ -304,27 +304,30 @@ class PeriodicReservationRepository {
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).param("until",validUntil).update()==1);
   }
 
-  /** The CSV reservations not yet activated, by name. */
+  /** The CSV reservations not yet activated and with a valid proof, by name. A renewed one comes back into the list. */
   List<JsonNode> waitingCsv(String tenant,String after,int size){
     return db.sql("""
         select (preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
         where tenant_id=:tenant and preflight_name>:after and csv_binding is not null
           and csv_owner_hash=preflight_hash and csv_activated_at is null and conflict_hash is null and verification_block_code is null
-          and expires_at>clock_timestamp() order by preflight_name limit :size
+          and coalesce(csv_renewal_until,expires_at)>clock_timestamp() order by preflight_name limit :size
         """).param("tenant",tenant).param("after",after).param("size",size)
         .query((rs,n)->parse(rs.getString(1).getBytes(StandardCharsets.UTF_8))).list();
   }
 
   CsvPublication csv(JsonNode scope,String partition){
     return db.sql("""
-        select preflight_json::text,preflight_hash,csv_binding::text from ouf_ingestion.periodic_reservation
+        select preflight_json::text,preflight_hash,csv_binding::text,
+               coalesce(csv_renewal_until,expires_at)>clock_timestamp() or csv_activated_at is not null
+        from ouf_ingestion.periodic_reservation
         where preflight_name=:name and csv_partition=:partition and csv_binding is not null and csv_owner_hash=preflight_hash
           and csv_binding->>'stagingHash' is not null
           and conflict_hash is null and verification_block_code is null
-          and (expires_at>clock_timestamp() or csv_activated_at is not null)
         """).param("name",PeriodicPreflight.name(scope)).param("partition",partition).query((rs,n)->{
           var proof=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)),codelists);
           require(scope.equals(proof.scope()) && proof.hash().equals(rs.getString(2)));
+          // Time alone refuses nothing: Onboarding renews the proof of a file that is still approved.
+          if(!rs.getBoolean(4))throw new LotRuntime.Transient(null);
           return new CsvPublication(proof,partition,parse(rs.getString(3).getBytes(StandardCharsets.UTF_8)));
         }).optional().orElseThrow(LotJson::invalid);
   }
@@ -334,7 +337,7 @@ class PeriodicReservationRepository {
         update ouf_ingestion.periodic_reservation set csv_activated_at=coalesce(csv_activated_at,clock_timestamp())
         where preflight_name=:name and preflight_hash=:hash and csv_partition=:partition
           and csv_owner_hash=preflight_hash and csv_binding=cast(:binding as jsonb) and conflict_hash is null and verification_block_code is null
-          and expires_at>clock_timestamp()
+          and coalesce(csv_renewal_until,expires_at)>clock_timestamp()
         """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
         .param("partition",csv.partition()).param("binding",csv.binding().toString()).update()==1);
   }

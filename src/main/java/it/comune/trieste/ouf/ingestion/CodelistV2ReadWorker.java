@@ -33,7 +33,7 @@ final class CodelistV2ReadWorker {
     try{
       grant=installation.preventive(scope);
     }catch(RuntimeException failure){
-      var closure=installation.authority.admissionClosure(scope,java.time.Instant.now());
+      var closure=installation.authority.preflightClosure(scope,java.time.Instant.now());
       if(closure!=null)throw new CodelistExchange.Refusal(410,closure.name());
       throw failure;
     }

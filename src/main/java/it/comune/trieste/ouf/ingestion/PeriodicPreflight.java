@@ -86,6 +86,12 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
 
   static String name(JsonNode scope) { return h(scope).substring(7) + ".preflight"; }
 
+  /** The same mandate, with the validity of a later proof. */
+  PeriodicPreflight until(String expiry) {
+    var renewed = without(body, "expiresAt").put("expiresAt", expiry).put("attestationExpiresAt", expiry);
+    return of(renewed);
+  }
+
   boolean sameMandate(PeriodicPreflight other) {
     return identity(body).equals(identity(other.body));
   }

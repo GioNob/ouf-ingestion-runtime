@@ -101,6 +101,24 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     for(String k:List.of("lotId","ingestionRunId","sequenceNo"))require(base.required(k).equals(prior.required(k)));
   }
 
+  /**
+   * The pair received from Onboarding, against the proof that is valid now. A file admitted late has a grant made with
+   * a renewed proof, or the pair that Onboarding had already issued before the renewal: the same one, by now expired.
+   * That pair is checked as it was issued. It fixes the lot, and only the live decisions of the owners let it work.
+   */
+  JsonNode received(PeriodicPreflight live,JsonNode request,JsonNode pair,Instant now){
+    var grant=pair.required("grant");
+    require(proof.sameMandate(live));
+    if(live.equals(proof))issued(grant,proof);
+    else require(!Instant.parse(str(grant,"attestationExpiresAt")).isAfter(live.expiresAt()));
+    var end=Instant.parse(str(grant,"expiresAt"));
+    return validate(request,pair,now.isBefore(end)?now:end.minusMillis(1));
+  }
+  private static void issued(JsonNode grant,PeriodicPreflight proof){
+    // The exchange profile can shorten this validity. PeriodicAssent checks its ceiling.
+    require(ExchangeScope.active() || grant.required("attestationExpiresAt").equals(proof.body().required("attestationExpiresAt")));
+  }
+
   JsonNode validate(JsonNode request,JsonNode pair,Instant now){
     var lot=request.required("lot");
     require(request.equals(request(id(request,"publicationId"),request.required("base"),id(lot,"lotId"),id(lot,"ingestionRunId"))));
@@ -112,8 +130,11 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
         && grant.path("extensions").equals(proof.body().path("extensions")) && grant.path("udpInstalled").booleanValue()
         && grant.required("fileProof").equals(binding.required("fileProof"))
         && request.required("publicationId").equals(grant.at("/events/ONBOARDING/0/eventId")));
-    PeriodicAssent.bind(proof,request,grant,now);
-    PeriodicAssent.execution(proof,grant,CONTENT,now);
+    var valid=proof;
+    if(Instant.parse(str(grant,"attestationExpiresAt")).isAfter(proof.expiresAt()))
+      valid=proof.until(str(grant,"attestationExpiresAt"));
+    PeriodicAssent.bind(valid,request,grant,now);
+    PeriodicAssent.execution(valid,grant,CONTENT,now);
     return grant;
   }
 }
