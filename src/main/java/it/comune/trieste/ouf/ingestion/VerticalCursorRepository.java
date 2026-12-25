@@ -1152,7 +1152,8 @@ public class VerticalCursorRepository {
   }
   // Time alone never closes a lot: this transaction writes nothing and the lot waits for a live proof of its owners.
   private static void unexpired(JsonNode grant){
-    if(!java.time.Instant.now().isBefore(java.time.Instant.parse(LotJson.str(grant,"expiresAt"))))throw new LotRuntime.Transient(null);
+    var until=grant instanceof MappingAuthority.Reissued renewed?renewed.until:java.time.Instant.parse(LotJson.str(grant,"expiresAt"));
+    if(!java.time.Instant.now().isBefore(until))throw new LotRuntime.Transient(null);
   }
   @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,Lease l){
     var scope=lot.required("scope");

@@ -194,6 +194,77 @@ class PeriodicWorkersPostgresTest {
     }
   }
 
+  /**
+   * A lot longer than its grant. At the end of the day it waits, without losing or repeating anything. When the owners
+   * confirm the same mandate it goes on from there, and when they refuse it closes.
+   */
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
+  @org.junit.jupiter.params.provider.ValueSource(strings={"renewed","refused","not started"})
+  void aLotLongerThanItsGrantWaitsForTheRenewal(String event,@TempDir Path temporary) throws Exception {
+    boolean refused="refused".equals(event), started=!"not started".equals(event);
+    dir=temporary;
+    peers=new PeriodicPeers(dir,null,45,45);
+    var replica=restart();
+    var ingress=new PeriodicIngress(peers,replica.installation);
+    ingress.preflight();
+    peers.attest(ingress.compatibility());
+    peers.publishDecisions(ingress);
+    int limit=db.sql("select global_running_limit from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'")
+        .query(Integer.class).single();
+    try {
+      capacity(128);
+      discover();
+      replica.loop.tick();
+      var request=replica.slots.pending(schedule).orElseThrow();
+      var lot=request.required("lot");
+      now=Instant.now();
+      if(started)pollUntil(replica,()->journal(lot).at("/jobs/item-0").has("receipt"));
+      else{
+        peers.cut=GRANT;
+        crashAfterGrant(replica,dir.resolve(h(lot).substring(7)+".grant"));
+      }
+      int sent=started?1:0;
+      assertEquals(sent,peers.sent.size());
+      long left=Duration.between(Instant.now(),peers.proof.expiresAt()).toMillis();
+      assertTrue(left>0,"the first part must end within the grant");
+      Thread.sleep(left+5);
+      now=Instant.now();
+      advance(replica,6);
+      assertEquals(sent,peers.sent.size());
+      assertEquals(!started,journal(lot).isEmpty());
+      assertFalse(journal(lot).has("revoked") || attempt(request,"periodic-start").has("stop"));
+      for(var job:journal(lot).path("jobs"))assertFalse(job.has("stop"),job.toString());
+      peers.renew();
+      peers.deny=refused;
+      assertEquals(peers.proof.hash(),ingress.preflight());
+      assertEquals(peers.proof.expiresAt(),Instant.parse(str(ingress.compatibility(),"expiresAt")));
+      replica.loop.tick();
+      advance(replica,60);
+      if(refused){
+        assertEquals(1,peers.sent.size());
+        assertTrue(replica.installation.authority.revoked(peers.scope));
+        assertEquals(0,checkpoints());
+        assertTrue(peers.promotions.isEmpty());
+        return;
+      }
+      assertTrue(journal(lot).path("finished").asBoolean(),()->journal(lot).required("jobs").toString());
+      assertEquals(h(request),attempt(request,"periodic-close").path("done").asText());
+      assertEquals(4,peers.sent.size());
+      for(String key:peers.sent.keySet())assertEquals(1,peers.calls.get(key).intValue());
+      assertEquals(1,peers.grants.size());
+      assertEquals(1,checkpoints());
+    } finally {
+      capacity(limit);
+    }
+  }
+  /** Each pass finds due whatever was waiting. */
+  private void advance(Replica replica,int passes){
+    for(int i=0;i<passes;i++){
+      replica.worker.poll();
+      now=now.plusSeconds(60);
+    }
+  }
+
   private void reportSlot(JsonNode request){
     var lot=request.required("lot");
     var state=new LotJournal(dir,2000000).evidence(lot);
@@ -242,7 +313,7 @@ class PeriodicWorkersPostgresTest {
         .param("n",limit).update();
   }
 
-  private void claimRace(Replica stale) throws Exception {
+  private void discover(){
     // Let discovery publish the calendar first. Age it once before any worker can debit a claim.
     var discovery=restart();
     discovery.loop.configureSlots(null);
@@ -259,6 +330,10 @@ class PeriodicWorkersPostgresTest {
           where schedule_id=:id and periodic_attempts=0 and lease_owner is null
           """).param("id",schedule).update());
     });
+  }
+
+  private void claimRace(Replica stale) throws Exception {
+    discover();
     var crashed=restart();
     crashed.afterClaim=()->{throw new PeriodicPeers.Crash();};
     assertThrows(PeriodicPeers.Crash.class,crashed.loop::tick);

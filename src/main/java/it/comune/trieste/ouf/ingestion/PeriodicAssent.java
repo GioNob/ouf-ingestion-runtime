@@ -20,7 +20,7 @@ final class PeriodicAssent {
   static void bind(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
     boolean exchange=ExchangeScope.active();
     for(var e:p.body().properties()){
-      if(!"expiresAt".equals(e.getKey()) && !(exchange && "attestationExpiresAt".equals(e.getKey())))
+      if(!Set.of("expiresAt","attestationExpiresAt").contains(e.getKey()))
         require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
     }
     request.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
@@ -28,13 +28,11 @@ final class PeriodicAssent {
     require(value.matches(exchange && p.body().has("extensions")?"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"
         :"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,6})?Z"));
     var expiry=java.time.LocalDateTime.parse(value.substring(0,value.length()-1)).toInstant(java.time.ZoneOffset.UTC);
-    if(!exchange)require(!expiry.isAfter(p.expiresAt()));
-    else{
-      String attested=str(grant,"attestationExpiresAt");
-      require(attested.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"));
-      var ceiling=Instant.parse(attested);
-      require(!expiry.isAfter(ceiling) && !ceiling.isAfter(p.expiresAt()));
-    }
+    String attested=str(grant,"attestationExpiresAt");
+    require(attested.matches("[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"));
+    // A proof renewed later for the same mandate leaves the grant as it was issued.
+    var ceiling=Instant.parse(attested);
+    require(!expiry.isAfter(ceiling) && !ceiling.isAfter(p.expiresAt()));
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var stream=grant.required("events").required(owner);
       require(stream.isArray() && !stream.isEmpty());
@@ -42,7 +40,8 @@ final class PeriodicAssent {
       require(!at.isAfter(now) && !expiry.isAfter(at.plusSeconds(86400)));
     }
     // The binding is right but its time is over: wait for the owners, never close the lot.
-    if(!now.isBefore(expiry))throw new LotRuntime.Transient(null);
+    var end=grant instanceof MappingAuthority.Reissued renewed?renewed.until:expiry;
+    if(!now.isBefore(end))throw new LotRuntime.Transient(null);
   }
 
   static JsonNode validate(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
@@ -63,6 +62,9 @@ final class PeriodicAssent {
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
         && grant.isObject() && grant.size()==(p.body().has("extensions")?30:29)
         && grant.path("extensions").equals(p.body().path("extensions")) && grant.path("udpInstalled").booleanValue());
+    // A grant still valid was issued with the proof of now. The exchange profile can shorten this validity.
+    require(ExchangeScope.active() || !now.isBefore(Instant.parse(str(grant,"expiresAt")))
+        || grant.required("attestationExpiresAt").equals(p.body().required("attestationExpiresAt")));
     bind(p,request,grant,now);
     execution(p,grant,fetchScope,now);
     return grant;

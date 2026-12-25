@@ -36,7 +36,9 @@ final class PeriodicPeers {
   final String source="workers-"+UUID.randomUUID(), tenant;
   final String binding="gateway://sources/synthetic", collection="synthetic";
   final String endpoint="https://gateway.invalid";
-  final PeriodicPreflight proof;
+  PeriodicPreflight proof;
+  /** Since when the owners have been confirming again the expired grant. */
+  private Instant renewed;
   final MappingServiceIdentity identity;
   final X509Certificate gatewayCertificate,ingestionCertificate;
   final String ingestionFingerprint;
@@ -61,6 +63,9 @@ final class PeriodicPeers {
     this(dir,null);
   }
   PeriodicPeers(Path dir,String authenticatedTenant) throws Exception {
+    this(dir,authenticatedTenant,21600,18000);
+  }
+  PeriodicPeers(Path dir,String authenticatedTenant,int proofSeconds,int grantSeconds) throws Exception {
     tenant=authenticatedTenant==null?str(scope,"tenant"):authenticatedTenant;
     scope.put("tenant",tenant);
     this.dir=dir;
@@ -91,7 +96,7 @@ final class PeriodicPeers {
     candidate.set("mapping",mapping);
     candidate.set("evidence",doc);
     var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
-    String expiry=now.plusSeconds(21600).toString();
+    String expiry=now.plusSeconds(proofSeconds).toString();
     ObjectNode body=c8.required("P").deepCopy();
     body.set("scope",scope);
     body.put("expiresAt",expiry).put("attestationExpiresAt",expiry).put("generation",str(mapping,"generation"))
@@ -101,7 +106,7 @@ final class PeriodicPeers {
     identity=new MappingServiceIdentity(PeriodicIngress.DECODER,str(body,"onboardingClient"),PeriodicIngress.AUTHORIZATION,
         digest(gatewayCertificate.getEncoded()),tenant);
     template.setAll(body);
-    template.put("expiresAt",now.plusSeconds(18000).toString());
+    template.put("expiresAt",now.plusSeconds(grantSeconds).toString());
     template.withObject("/attestationRefs").put("INGESTION_RUNTIME","ingestion:"+h(candidate).substring(7));
     for (var stream:template.required("events"))
       ((ObjectNode)stream.required(0)).put("tenant",tenant).put("sourceId",source)
@@ -213,6 +218,12 @@ final class PeriodicPeers {
     }
   }
 
+  /** The owner proves again the same mandate. The published evidence and the grant stay as they were issued. */
+  void renew(){
+    renewed=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    proof=proof.until(renewed.plusSeconds(21600).toString());
+  }
+
   void attest(JsonNode local) {
     assertTrue(local.required("compatible").booleanValue());
     assertEquals("INGESTION_RUNTIME",str(local,"consumer"));
@@ -256,6 +267,8 @@ final class PeriodicPeers {
       decision.set("scope",scope);
       decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"))
           .put("effectiveAt",str(template.at("/events/ONBOARDING/0"),"effectiveAt"));
+      if(renewed!=null)decision.put("effectiveAt",renewed.toString()).put("expiresAt",renewed.plusSeconds(3600).toString())
+          .putNull("consentExpiresAt");
       if(auth && delayNextAuthorization.compareAndSet(true,false)){
         positive.countDown();
         try {assertTrue(release.await(15,TimeUnit.SECONDS));}

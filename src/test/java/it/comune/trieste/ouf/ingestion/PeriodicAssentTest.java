@@ -17,8 +17,12 @@ class PeriodicAssentTest {
     ObjectNode grant=first.required("grant").deepCopy();
     String shorter=NOW.plusSeconds(1).toString();
     grant.put("expiresAt",shorter).put("attestationExpiresAt",shorter);
-    rejects(()->PeriodicAssent.bind(p,request,grant,NOW));
-    ExchangeScope.run(true,()->{
+    // Received now, it must carry the proof of now. A proof renewed later leaves the binding of a saved grant.
+    var received=pair(request);
+    received.set("grant",grant);
+    rejects(()->PeriodicAssent.validate(p,request,received,"test.fetch",NOW));
+    for(boolean exchange:List.of(false,true))ExchangeScope.run(exchange,()->{
+      grant.put("attestationExpiresAt",shorter);
       PeriodicAssent.bind(p,request,grant,NOW);
       grant.put("attestationExpiresAt",p.expiresAt().plusSeconds(1).toString());
       rejects(()->PeriodicAssent.bind(p,request,grant,NOW));

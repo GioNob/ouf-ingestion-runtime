@@ -154,6 +154,17 @@ da `OPEN` a `DRAINING`. Il primo effetto parte sempre.
 * Dopo un arresto a metà blocco la presa scade e il blocco si ripete con le stesse
   chiavi e gli stessi contenuti.
 
+### Lotti periodici oltre le 24 ore
+
+Il grant di un lotto periodico vale al massimo 24 ore. Alla scadenza il lotto aspetta: non scrive,
+non ripete consegne e non si chiude. Riparte da solo quando Onboarding ha rinnovato lo stesso
+mandato in tre passi: PREFLIGHT con una scadenza più lontana, CHECK ripetuto, decisioni dei due
+titolari con dieci campi (`consentExpiresAt`, anche nullo).
+
+- Il grant, le prove pubblicate e le chiavi degli effetti non cambiano. Il CHECK ripetuto è la
+  stessa attestazione con un'altra scadenza, e vale per la coppia già pubblicata.
+- Manca uno dei tre passi: attesa. Un titolare rifiuta, o il consenso finisce: chiusura.
+
 ### Frequenza delle verifiche
 
 Onboarding e Authorization confermano in parallelo l'impronta dello stesso

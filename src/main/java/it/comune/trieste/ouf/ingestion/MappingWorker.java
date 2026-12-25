@@ -9,6 +9,7 @@ import java.io.IOException;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -611,7 +612,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     var slot=installation.slot(PeriodicAssent.id(lot,"ingestionRunId"));
     slot.checkJournal(state,assigned);
     require("RUNNING".equals(slot.state()) || slot.complete() && state.at("/jobs/checkpoint").isObject());
-    var grant=installation.authority.pinned(slot.request()).orElseThrow(LotJson::invalid).required("grant");
+    var pinned=installation.authority.pinned(slot.request()).orElseThrow(LotJson::invalid).required("grant");
+    // After its day the same grant works only with the validity that the owners give it now.
+    var grant=installation.authority.expired(Instant.parse(str(pinned,"expiresAt")))
+        ?call(()->installation.authority.run(lot,LotRuntime.READ)):pinned;
+    require(pinned.equals(grant));
     assigned.bind(state,grant);
     PeriodicAssent.bind(slot.preflight(),slot.request(),grant,Clock.systemUTC().instant());
     installation.authority.installed(lot,grant);

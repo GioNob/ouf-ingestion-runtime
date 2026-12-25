@@ -133,6 +133,7 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     var valid=proof;
     if(Instant.parse(str(grant,"attestationExpiresAt")).isAfter(proof.expiresAt()))
       valid=proof.until(str(grant,"attestationExpiresAt"));
+    issued(grant,valid);
     PeriodicAssent.bind(valid,request,grant,now);
     PeriodicAssent.execution(valid,grant,CONTENT,now);
     return grant;
