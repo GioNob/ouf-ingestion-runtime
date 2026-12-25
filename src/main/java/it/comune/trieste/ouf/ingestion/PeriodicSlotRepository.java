@@ -123,7 +123,7 @@ class PeriodicSlotRepository {
     var c=a.claim();
     int spentDelay=CodelistExchange.PROBE_SECONDS;
     PeriodicScheduleRepository.enableWorker(db);
-    db.sql("""
+    int affected=db.sql("""
         update ouf_ingestion.ing_schedule set lease_until=null,lease_owner=null,lock_version=lock_version+1,
           periodic_retry_at=case when :retry then clock_timestamp()+greatest(:delay,
             case when periodic_started_at<=clock_timestamp()-interval '24 hours' then :spent else 0 end)*interval '1 second' end,
@@ -132,6 +132,7 @@ class PeriodicSlotRepository {
         """).param("id",c.scheduleId()).param("worker",c.worker()).param("v",c.generation())
         .param("retry",!failure.definitive()).param("delay",failure.verificationDelay(a.number(),spentDelay))
         .param("spent",spentDelay).param("code",RunCoordinator.classify(error).code()).update();
+    if(affected==1)PeriodicScheduleRepository.recordFailure(db,c.tenantId(),c.sourceId(),c.publicationChecksum(),"SLOT",a.number(),error);
   }
 
   private static OffsetDateTime utc(Instant time) { return time.atOffset(ZoneOffset.UTC); }

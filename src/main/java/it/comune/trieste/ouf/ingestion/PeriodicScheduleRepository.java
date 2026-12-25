@@ -13,6 +13,7 @@ import static it.comune.trieste.ouf.ingestion.LotJson.*;
 
 @Repository
 class PeriodicScheduleRepository {
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(PeriodicScheduleRepository.class);
   private final JdbcClient db;
   private final ObjectMapper json;
 
@@ -24,6 +25,29 @@ class PeriodicScheduleRepository {
   static void enableWorker(JdbcClient db) {
     RunStateRepository.enableTimeZeroWorker(db);
     db.sql("select set_config('ouf_ingestion.periodic_worker','on',true)").query(String.class).single();
+  }
+
+  /** The key of the events of one reserved publication. Reads look it up with the tenant and the source they may see. */
+  static final String WAIT_KEY="'periodic:'||tenant_id||':'||source_id||':'||";
+
+  /** Visible at the first failure, not after a day of them: source, reason, attempt. Never a value of the data. */
+  static void recordFailure(JdbcClient db,String tenant,String source,String checksum,String operation,
+      int attempt,RuntimeException failure) {
+    boolean stopped=LotFailure.of(failure).definitive();
+    String code=RunCoordinator.classify(failure).code();
+    db.sql("""
+        insert into ouf_ingestion.operational_event(occurred_at,severity,event_type,correlation_id,source_id,
+          resource_type,resource_id,error_code,detail_json)
+        select clock_timestamp(),:severity,:event,%scast(:checksum as text),source_id,'PERIODIC_SOURCE',source_id,:code,
+          jsonb_build_object('operation',cast(:operation as text),'attempt',cast(:attempt as int))
+        from (select cast(:tenant as text) tenant_id,cast(:source as text) source_id) owner
+        """.formatted(WAIT_KEY)).param("severity",stopped?"ERROR":"WARN")
+        .param("event",stopped?"PERIODIC_STOPPED":"PERIODIC_RETRY_WAIT").param("checksum",checksum)
+        .param("code",code).param("operation",operation).param("attempt",attempt)
+        .param("tenant",tenant).param("source",source).update();
+    LOG.atWarn().addKeyValue("event",stopped?"INGESTION_PERIODIC_STOPPED":"INGESTION_PERIODIC_RETRY_WAIT")
+        .addKeyValue("sourceId",source).addKeyValue("operation",operation).addKeyValue("attempt",attempt)
+        .addKeyValue("errorCode",code).log("Ingestion periodic source did not advance");
   }
 
   @Transactional
@@ -160,7 +184,10 @@ class PeriodicScheduleRepository {
         .param("block",reason.definitive()?RunCoordinator.classify(failure).code():null)
         .param("name",PeriodicPreflight.name(proof.scope()))
         .param("generation",verification.generation()).update();
-    if(affected==1)suspendSchedule(observation);
+    if(affected==1){
+      recordFailure(db,observation.tenantId(),observation.sourceId(),proof.checksum(),"VERIFICATION",verification.attempt(),failure);
+      suspendSchedule(observation);
+    }
   }
 
   private void suspendSchedule(PublishedActivation observation) {

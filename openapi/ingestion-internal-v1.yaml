@@ -150,6 +150,13 @@ components:
             semanticId: {type: string}
             revisionId: {type: string, format: uuid}
         retryAt: {type: string, format: date-time, description: Persisted eligibility time for the next automatic action, subject to owner admission.}
+        optionalDecision:
+          type: string
+          enum: [RESUME_OR_ABORT]
+          description: Present when a paused run restarts by itself at retryAt. A person may anticipate or stop it with runId and expectedVersion, but nothing waits for that decision.
+        waitOperation: {type: string, enum: [PREFLIGHT, ATTESTATION, VERIFICATION, SLOT], description: What a periodic source is waiting for. The reason is error_code and no position is implied.}
+        waitAttempts: {type: integer, minimum: 0, description: Attempts of the awaited operation. They do not end after a number.}
+        waitSince: {type: string, format: date-time}
         decisionDeadline:
           type: string
           format: date-time

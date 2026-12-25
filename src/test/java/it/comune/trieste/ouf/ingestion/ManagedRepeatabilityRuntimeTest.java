@@ -938,6 +938,106 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(sessions()).containsExactly("ACTIVE:2");
   }
 
+  /** The same reads on an installation whose activation loop, and so the probe, is on. */
+  private OperationalAwarenessService probing(){return new OperationalAwarenessService(db,"PT6H",false,true,"PT1H");}
+  private Map<String,Object> explained(){
+    return new RuntimeIssueService(db,json,true,"PT1H").explain(
+        db.sql("select issue_id from ouf_ingestion.runtime_issue").query(UUID.class).single(),human);
+  }
+  private void assertRestartsAlone(Instant next,long version){
+    for(var row:List.of(probing().status(source,1,human).getFirst(),probing().history(source,null,1,human).getFirst())){
+      assertThat(row).containsEntry("runState","PAUSED").containsEntry("recoveryAction","AUTOMATIC_RETRY")
+          .containsEntry("retryAt",next.toString()).containsEntry("optionalDecision","RESUME_OR_ABORT")
+          .containsEntry("scheduleRecoveryAction",row.get("schedule_state")==null || "DISABLED".equals(row.get("schedule_state"))?"TERMINAL":"AUTOMATIC_RETRY")
+          .containsEntry("expectedVersion",version).doesNotContainKeys("decisionDeadline","scheduleDecisionDeadline","run_probe_at","schedule_incident_own");
+    }
+    assertThat(explained()).containsEntry("recommendedAction","WAIT_FOR_AUTOMATIC_RESTART").containsEntry("retryAt",next.toString());
+    assertThat(probing().incidents("OPEN",source,null,10,human)).singleElement()
+        .satisfies(i->assertThat(i).containsEntry("action_required",false));
+  }
+  private void assertNeedsAPerson(OperationalAwarenessService service){
+    assertThat(service.status(source,1,human).getFirst()).containsEntry("recoveryAction","HUMAN_RESUME_OR_ABORT")
+        .containsKey("decisionDeadline").doesNotContainKeys("retryAt","optionalDecision");
+    assertThat(service.incidents("OPEN",source,null,10,human)).singleElement()
+        .satisfies(i->assertThat(i).containsEntry("action_required",true));
+  }
+
+  @Test void aRunThatRestartsAloneSaysWhen(){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    spentAcquisition(run);
+    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()").update();
+    assertRestartsAlone(runPausedAt(run).plus(Duration.ofHours(1)),0);
+    assertNeedsAPerson(operations); // The activation loop is off here: nothing would restart it.
+    hourLater();
+    assertThat(probe()).contains(run);assertThat(acquire()).contains(run);
+    var debited=db.sql("select max(created_at) from ouf_ingestion.audit_event where event_type='RUN_RECOVERY_PROBED'")
+        .query(Timestamp.class).single().toInstant();
+    var paused=runPausedAt(run);
+    assertRestartsAlone((paused.isAfter(debited)?paused:debited).plus(Duration.ofHours(1)),1);
+    db.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp()+interval '3 hours' where source_id=:s").param("s",source).update();
+    assertRestartsAlone(db.sql("select retry_not_before from ouf_ingestion.source_health where source_id=:s").param("s",source)
+        .query(Timestamp.class).single().toInstant(),1);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"paused","refused"})
+  void aRunThatAPersonMustDecideNeverPromisesARestart(String decision){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    spentAcquisition(run);
+    db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()").update();
+    if(decision.equals("paused"))controls().pause(run,0,human,"stop");
+    else{
+      hourLater();
+      assertThat(probe(new RunLifecycleService(db,json,refs->{throw new IllegalArgumentException("ING_REFERENCE_REVOKED");},transactions))).contains(run);
+    }
+    assertNeedsAPerson(probing());
+    assertThat(explained()).containsEntry("recommendedAction","RESUME_OR_ABORT_RUN").doesNotContainKey("retryAt");
+  }
+
+  private long version(UUID run){
+    return db.sql("select control_version from ouf_ingestion.ing_run where run_id=:r").param("r",run).query(Long.class).single();
+  }
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void anInterruptionApprovedBeforeTheProbesStaysValid(boolean running){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    spentAcquisition(run);
+    for(int i=0;i<3;i++){
+      hourLater();
+      assertThat(probe()).contains(run);
+      if(!running || i<2)assertThat(acquire()).contains(run);
+    }
+    assertThat(state.run(run)).containsEntry("state",running?"RUNNING":"PAUSED");
+    assertThat(version(run)).isEqualTo(3);
+    controls().abort(run,0,human,"approved-before");
+    assertThat(state.run(run)).containsEntry("state","ABORTED");
+    assertThat(db.sql("select (detail_json->>'approvedVersion')||':'||(detail_json->>'version') from ouf_ingestion.audit_event where event_type='RUN_ABORTED'")
+        .query(String.class).single()).isEqualTo("0:3");
+  }
+
+  @Test void anInterruptionApprovedBeforeAProbeOfTheDeliveryStaysValid(){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();assertThat(acquire()).contains(run);
+    udp=(id,payload,key)->{throw new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);};
+    db.sql("update ouf_ingestion.handoff_outbox set attempts=127,delivery_started_at=clock_timestamp()-interval '2 hours'").update();
+    assertThat(deliver()).isTrue();
+    long approved=version(run);
+    assertThat(probing().status(source,1,human).getFirst()).containsEntry("recoveryAction","AUTOMATIC_RETRY").containsEntry("expectedVersion",approved);
+    hourLater();assertThat(probe()).contains(run);assertThat(deliver()).isTrue();
+    assertThat(version(run)).isGreaterThan(approved);
+    controls().abort(run,approved,human,"approved-before");
+    assertThat(state.run(run)).containsEntry("state","ABORTED");
+  }
+
+  @ParameterizedTest @ValueSource(strings={"resumed","paused","future"})
+  void anInterruptionIsAskedAgainAfterAnotherDecision(String decision){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    spentAcquisition(run);hourLater();
+    assertThat(probe()).contains(run);
+    if(!decision.equals("future"))controls().pause(run,1,human,"stop");
+    if(decision.equals("resumed"))controls().resume(run,2,human,"resume");
+    long approved=decision.equals("future")?9:0;
+    assertThatThrownBy(()->controls().abort(run,approved,human,"stale")).hasMessage("ING_RUN_STATE_CONFLICT");
+    assertThat(state.run(run)).extractingByKey("state").isNotEqualTo("ABORTED");
+  }
+
   @Test @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   void manyReplicasDebitOneProbeInAnInterval()throws Exception{
     var pool=java.util.concurrent.Executors.newFixedThreadPool(8);

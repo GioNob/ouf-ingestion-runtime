@@ -28,7 +28,7 @@ final class OperationalRecovery {
       s.state projected_schedule_state, s.activation_blocked schedule_blocked,
       schedule.retry_at schedule_retry_at,
       coalesce(r.paused_at,r.created_at) run_paused_at, pause_budget.deadline run_budget_deadline,
-      incident.started_at schedule_incident_at,
+      incident.started_at schedule_incident_at, incident.own schedule_incident_own, probe.next_at run_probe_at,
       s.paused_at schedule_paused_at,
       case when ack.confirmed then
         case when jsonb_typeof(snap.snapshot_json#>'{configuration,publishedBundle}')='object'
@@ -58,9 +58,11 @@ final class OperationalRecovery {
       and g.run_id=r.run_id and g.state='ACTIVE'
     left join lateral (%s where r.state='PAUSED') f on true
     left join lateral (
-      select min(coalesce(blocked.paused_at,blocked.created_at)) started_at
+      select min(coalesce(blocked.paused_at,blocked.created_at)) started_at,
+        bool_and(blocked.run_id is not distinct from r.run_id) own
       %s and %s
     ) incident on true
+    left join lateral (%s) probe on true
     left join lateral (
       select least(
         (select deadline_at from ouf_ingestion.run_recovery_session
@@ -111,7 +113,7 @@ final class OperationalRecovery {
         and h.acked_at is not null) confirmed
       from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and r.state in ('SUCCEEDED','COMPLETED_WITH_WARNINGS')
     ) ack on true
-    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
+    """.formatted(RESUME_FACTS, SCHEDULE_BLOCKERS, SCHEDULE_ACTIVE_STATE, NEXT_PROBE, PARTITION_DEADLINE, PARTITION_ATTEMPTS_LEFT,
       DELIVERY_HEAD, DELIVERY_SUPERSEDED,
       ACQUISITION_RETRY_AT, PENDING_LAKE_WRITE, SESSION_ADMITS, ACQUISITION_LANE,
       PENDING_LAKE_WRITE, BLOCKED_LAKE_WRITE, PARTITION_EXHAUSTED, ACQUISITION_RETRY_AT, PARTITION_DEADLINE,
@@ -124,7 +126,12 @@ final class OperationalRecovery {
     "handoff_renewable", "publication_required", "publication_current", "publication_fresh", "acquisition_retry_at",
     "lake_reconciling", "delivery_retry_at", "handoff_reconciling", "projected_schedule_state", "schedule_blocked",
     "schedule_incident_at", "schedule_retry_at", "run_paused_at", "run_budget_deadline",
-    "schedule_paused_at", "pinned_type", "handoff_confirmed");
+    "schedule_paused_at", "schedule_incident_own", "run_probe_at", "pinned_type", "handoff_confirmed");
+
+  /** The pace of the probe, or null where the activation loop is off and no run restarts by itself. */
+  static Long probeSeconds(boolean probing, String interval) {
+    return probing ? Duration.parse(interval).toSeconds() : null;
+  }
 
   private final Duration humanDecisionWindow;
 
@@ -152,6 +159,9 @@ final class OperationalRecovery {
     var scheduleRetryAt = instant(row.get("schedule_retry_at"));
     var run = runRecovery(state,row,scheduleRetryAt);
     var schedule = unknownRun ? RecoveryAction.NONE : scheduleAction(scheduleState,state,run.action(),row);
+    boolean restartsAlone = state == RecoveryAction.RunState.PAUSED && run.action() == RecoveryAction.AUTOMATIC_RETRY;
+    // The schedule waits for this run, which has its own time.
+    if (restartsAlone && schedule == RecoveryAction.AUTOMATIC_RETRY) scheduleRetryAt = run.retryAt();
     var recovery = stored == null ? new Decision(schedule,scheduleRetryAt) : run;
     boolean confirmed = RecoveryAction.flag(row,"handoff_confirmed");
     Object typeCode = row.get("pinned_type");
@@ -181,6 +191,8 @@ final class OperationalRecovery {
     if (state == RecoveryAction.RunState.PAUSED) {
       row.put("runId",row.get("job_ref"));
       row.put("expectedVersion",((Number) row.get("action_version")).longValue());
+      // A person may anticipate the probe or stop the run. Nobody has to.
+      if (restartsAlone) row.put("optionalDecision","RESUME_OR_ABORT");
     }
     Object streak=row.remove("retry_streak");
     if(streak!=null && row.containsKey("consecutive_failures"))row.put("consecutive_failures",streak);
@@ -222,7 +234,12 @@ final class OperationalRecovery {
     if (state == null) return new Decision(RecoveryAction.NONE);
     return switch (state) {
       case SUCCEEDED, COMPLETED_WITH_WARNINGS, FAILED, ABORTED -> new Decision(RecoveryAction.TERMINAL);
-      case PAUSED -> new Decision(RecoveryAction.paused(row));
+      case PAUSED -> {
+        var action = RecoveryAction.paused(row);
+        var probe = instant(row.get("run_probe_at"));
+        yield action == RecoveryAction.HUMAN_RESUME_OR_ABORT && probe != null
+          ? new Decision(RecoveryAction.AUTOMATIC_RETRY,probe) : new Decision(action);
+      }
       case READY -> new Decision(RecoveryAction.NONE);
       case PREFLIGHT -> scheduleRetryAt == null ? new Decision(RecoveryAction.NONE)
         : new Decision(RecoveryAction.AUTOMATIC_RETRY,scheduleRetryAt);
@@ -263,7 +280,10 @@ final class OperationalRecovery {
           ? RecoveryAction.NEW_PUBLICATION_REQUIRED : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
       }
       case "ACTIVE", "VERTICAL_ACTIVE" -> {
-        if (row.get("schedule_incident_at") != null) yield RecoveryAction.HUMAN_SCHEDULE_REVIEW;
+        if (row.get("schedule_incident_at") != null) {
+          yield state == RecoveryAction.RunState.PAUSED && run == RecoveryAction.AUTOMATIC_RETRY
+            && RecoveryAction.flag(row,"schedule_incident_own") ? run : RecoveryAction.HUMAN_SCHEDULE_REVIEW;
+        }
         yield row.get("schedule_retry_at") != null ? RecoveryAction.AUTOMATIC_RETRY : RecoveryAction.NONE;
       }
       default -> RecoveryAction.NONE;

@@ -73,13 +73,11 @@ class RunRecoveryProbe {
       var due=db.sql("""
           select r.run_id,r.control_version,r.tenant_id,r.correlation_id from ouf_ingestion.ing_run r
           where %s and coalesce(r.paused_at,r.updated_at)<=clock_timestamp()-:seconds*interval '1 second'
-            and not exists(select 1 from ouf_ingestion.audit_event a
+            and not %s and not exists(select 1 from ouf_ingestion.audit_event a
               where a.correlation_id=r.correlation_id and a.resource_type='RUN' and a.resource_id=r.run_id::text
-                and (a.event_type='RUN_RECOVERY_REFUSED' and %s
-                  or a.event_type='RUN_RECOVERY_PROBED'
-                  and a.created_at>clock_timestamp()-:seconds*interval '1 second'))
+                and a.event_type='RUN_RECOVERY_PROBED' and a.created_at>clock_timestamp()-:seconds*interval '1 second')
           order by r.paused_at,r.run_id limit 1 for update of r skip locked
-          """.formatted(RecoveryPredicates.PROBE_ELIGIBLE,RecoveryPredicates.SINCE_LAST_RESUME)).param("seconds",interval.toSeconds())
+          """.formatted(RecoveryPredicates.PROBE_ELIGIBLE,RecoveryPredicates.PROBE_REFUSED)).param("seconds",interval.toSeconds())
           .query((rs,n)->new Candidate(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3),rs.getString(4))).optional();
       if(due.isPresent() && probedLately(due.get()))return Optional.empty();
       due.ifPresent(c->audit("RUN_RECOVERY_PROBED",c,Map.of("version",c.version())));

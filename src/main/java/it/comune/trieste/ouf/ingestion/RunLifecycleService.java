@@ -148,7 +148,7 @@ public class RunLifecycleService {
   @Transactional public Map<String,Object> abort(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation){
     if(actor==null || !"HUMAN".equals(actor.actorType()) || !actor.capabilities().contains("ingestion.run.abort")
         || actor.decisionRef()==null || actor.decisionRef().isBlank())throw new SecurityException("ING_HUMAN_ABORT_AUTHORITY_REQUIRED");
-    Map<String,Object> current=locked(run,actor);expectVersion(current,version);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='ABORTED',failure_code='ING_OPERATOR_ABORTED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);
+    Map<String,Object> current=locked(run,actor);long approved=version;version=abortVersion(run,current,approved);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='ABORTED',failure_code='ING_OPERATOR_ABORTED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);
     var pending=sql.sql("""
       select count(*) filter(where pending) without_ack,count(*) filter(where delivering) in_flight from (
         select state<>'ACKED' pending,state='DELIVERING' delivering from ouf_ingestion.handoff_outbox where run_id=:r
@@ -178,7 +178,23 @@ public class RunLifecycleService {
         and not exists(select 1 from ouf_ingestion.api_cursor c where c.incident_id=runtime_issue.issue_id
           and c.block_code='API_DELIVERY_RECONCILIATION')
       """).param("actor",actor.subject()).param("decision",actor.decisionRef()).param("r",run).update();
-    audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
+    audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"approvedVersion",approved,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
+  /**
+   * An interruption approved by a person stays valid when only the scheduler has moved the run since: a probe resumes
+   * it, and a delivery that fails again stops it, each with a new version. Any other decision of a person asks again.
+   */
+  private long abortVersion(UUID run,Map<String,Object> current,long approved){
+    long actual=((Number)current.get("control_version")).longValue();
+    if(approved==actual)return actual;
+    boolean probesOnly=approved<actual && sql.sql("""
+        select count(*)>0 and bool_and(g.reason_code=:probe) and not exists(select 1 from ouf_ingestion.audit_event a
+            where a.event_type='RUN_PAUSED' and a.resource_type='RUN' and a.resource_id=cast(:r as text)
+              and (a.detail_json->>'version')::bigint>=:v)
+        from ouf_ingestion.run_recovery_session g where g.run_id=:r and g.expected_control_version>=:v
+        """).param("probe",RunRecoveryBudget.PROBE.reasonCode()).param("r",run).param("v",approved).query(Boolean.class).single();
+    if(!probesOnly)throw new IllegalStateException("ING_RUN_STATE_CONFLICT");
+    return actual;
+  }
   public Map<String,Object> view(UUID run,TrustedAuthorizationContext.Context actor){
     List<Map<String,Object>> rows=sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,ouf_ingestion.logical_run_state(state) state,phase,failure_code,control_version,created_at,updated_at,lake_cause_code,lake_next_action from ouf_ingestion.ing_run join ouf_ingestion.run_lake_recovery using(run_id) where run_id=:r and tenant_id=:t").param("r",run).param("t",actor.tenantId()).query().listOfRows();
     if(rows.isEmpty())throw new NoSuchElementException("ING_RUN_NOT_FOUND");
