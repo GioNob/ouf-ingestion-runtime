@@ -184,38 +184,32 @@ Il grant può avere una durata più breve di P, con
   vive solo in memoria. Un rifiuto, un ritiro o la fine del consenso chiudono
   il lavoro. La chiusura non abilita nuovi accessi.
 
-#### Qualifica e piano per la rotazione del Gateway
+#### Rotazione del Gateway
 
-`PeriodicContinuityTest` usa il vettore sintetico `row-periodic-continuity.json`
-di Onboarding. Mancano il candidato compilabile e le buste V62, quindi la prova
-fornisce il CHECK locale e costruisce le buste dagli eventi. Legge il terzo giorno
-con la relativa P, senza simulare la sostituzione del certificato in produzione.
-`PeriodicWorkersPostgresTest` usa un modello compilabile, giorni abbreviati e
-titolari simulati. La qualifica con i tre moduli e il Gateway resta da eseguire.
+La vista `periodic_preflight_state` distingue tre stati per H(P).
 
-La rotazione anticipata richiede una transizione tra generazioni anche su un
-lotto attivo. Oggi lo slot legge la P corrente e le verifiche di esecuzione
-confrontano il grant con quella P. Piano da completare prima dell'accensione:
+| Stato | Uso |
+| --- | --- |
+| `VERIFYING` | La nuova P attende il CHECK e la verifica della pubblicazione installata. |
+| `CURRENT` | Il lavoratore può chiedere le decisioni sul lotto ed eseguire gli effetti autorizzati. |
+| `PREVIOUS` | La risposta al duplicato e il riconoscimento del grant conservano le impronte originali. |
 
-1. In `MappingServiceIdentity` mantenere la verifica del certificato installato
-   sulla connessione e nel corpo di P, del client e della delega. Distinguere
-   in `PeriodicPreflight` ripetizione identica, rinnovo, rotazione autenticata
-   e conflitto. Confrontare tutti i campi del mandato e del candidato esclusi
-   tempi e impronta TLS. Prevedere anche il rinnovo anticipato delle sole rotte.
-2. In `PeriodicReservationRepository` conservare le P e le impronte per generazione.
-   Aggiornare la generazione corrente con confronto atomico sulla precedente,
-   invalidare le verifiche e le lease precedenti, conservare tentativi e attese.
-   Un duplicato storico non deve ripristinare la vecchia generazione. Richiedere
-   CHECK e verifica della pubblicazione prima di riaprire lo slot.
-3. Legare la richiesta immutabile e il grant fissato alle generazioni comprovate
-   dello stesso mandato. In `PeriodicAssent.bind` consentire l'impronta storica
-   solo su quella corrispondenza, anche per la risposta persa. Verificare la
-   generazione corrente in avvio, consegna, checkpoint e chiusura. Conservare
-   le chiavi degli effetti e riconciliare gli esiti incerti.
-4. Provare due repliche durante una rotazione anticipata, risposta tardiva,
-   riavvio e ritiro. Rifiutare il vecchio certificato sulla connessione, un
-   candidato diverso e il commit del lavoratore superato. Confermare con UDP
-   che la nuova generazione di CHECK renda disponibile la testa invariata.
+Il rinnovo anticipato delle rotte estende la validità. La rotazione usa il
+certificato installato sia sulla connessione sia nella nuova P. Mandato,
+fonte e candidato restano identici. La sostituzione archivia la P selezionata,
+invalida le lease e mette la nuova P in `VERIFYING` nella stessa transazione.
+Tentativi, attese e posizione del lotto restano invariati. Ogni ripetizione
+storica riceve la conferma sulla connessione corrente senza cambiare stato.
+
+Prima della POST si registra H(request) sulla generazione verificata. Anche
+dopo una risposta persa, solo la storia della stessa richiesta può identificare
+il certificato del grant. Ogni tentativo resta vincolato a H(P) corrente.
+Al cambio servono due nuove decisioni su H(grant). Le chiavi delle scritture,
+delle consegne e delle ricevute restano quelle del lotto originale.
+
+`PeriodicContinuityTest` legge i due rinnovi di Onboarding, comprese le buste
+V62 e le ricevute recuperate. `PeriodicWorkersPostgresTest` esercita le
+transizioni con PostgreSQL, due repliche e titolari sintetici.
 
 ### Frequenza delle verifiche
 

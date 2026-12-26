@@ -298,7 +298,85 @@
       },
       "effectiveAt": "2026-01-16T08:59:55Z",
       "expiresAt": "2026-01-17T08:59:55Z"
-    }
+    },
+    "renewals": [
+      {
+        "body": {
+          "eventId": "10000000-0000-4000-8000-000000000040",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "sequence": 2,
+          "version": "10000000-0000-4000-8000-000000000050",
+          "effectiveAt": "2026-01-16T08:59:55Z",
+          "producer": "ONBOARDING",
+          "operation": "PUBLISH",
+          "scope": "PUBLISH:bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "authorityVersion": 8,
+          "decisionRef": "10000000-0000-4000-8000-000000000051",
+          "allowed": true,
+          "configRevision": 1,
+          "withdrawalHead": 0,
+          "freshUntil": "2026-01-17T08:59:55Z"
+        },
+        "receipt": {
+          "eventId": "10000000-0000-4000-8000-000000000040",
+          "bodyHash": "sha256:6a351f72c149099d2f745b101dea4d1bfff7c4a4d1a58a1b676a592ed552d93a",
+          "receiptRef": "ingestion:6a351f72c149099d2f745b101dea4d1bfff7c4a4d1a58a1b676a592ed552d93a",
+          "duplicate": false
+        },
+        "lookup": {
+          "eventId": "10000000-0000-4000-8000-000000000040",
+          "bodyHash": "sha256:6a351f72c149099d2f745b101dea4d1bfff7c4a4d1a58a1b676a592ed552d93a",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a"
+        },
+        "recovered": {
+          "eventId": "10000000-0000-4000-8000-000000000040",
+          "bodyHash": "sha256:6a351f72c149099d2f745b101dea4d1bfff7c4a4d1a58a1b676a592ed552d93a",
+          "receiptRef": "ingestion:6a351f72c149099d2f745b101dea4d1bfff7c4a4d1a58a1b676a592ed552d93a",
+          "duplicate": true
+        }
+      },
+      {
+        "body": {
+          "eventId": "10000000-0000-4000-8000-000000000041",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "sequence": 2,
+          "version": "10000000-0000-4000-8000-000000000050",
+          "effectiveAt": "2026-01-16T08:59:55Z",
+          "producer": "AUTHORIZATION",
+          "operation": "MAPPING_READ",
+          "scope": "[\"MAPPING_READ\", \"bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e\", \"INGESTION_RUNTIME\"]",
+          "authorityVersion": 12,
+          "decisionRef": "read:10000000-0000-4000-8000-000000000041",
+          "allowed": true,
+          "configRevision": 1,
+          "withdrawalHead": 0,
+          "freshUntil": "2026-01-17T08:59:55Z"
+        },
+        "receipt": {
+          "eventId": "10000000-0000-4000-8000-000000000041",
+          "bodyHash": "sha256:2383d281d7e61a3e3289bbdd621d4189c11ad7276614ba3618df067bd8c47609",
+          "receiptRef": "ingestion:2383d281d7e61a3e3289bbdd621d4189c11ad7276614ba3618df067bd8c47609",
+          "duplicate": false
+        },
+        "lookup": {
+          "eventId": "10000000-0000-4000-8000-000000000041",
+          "bodyHash": "sha256:2383d281d7e61a3e3289bbdd621d4189c11ad7276614ba3618df067bd8c47609",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a"
+        },
+        "recovered": {
+          "eventId": "10000000-0000-4000-8000-000000000041",
+          "bodyHash": "sha256:2383d281d7e61a3e3289bbdd621d4189c11ad7276614ba3618df067bd8c47609",
+          "receiptRef": "ingestion:2383d281d7e61a3e3289bbdd621d4189c11ad7276614ba3618df067bd8c47609",
+          "duplicate": true
+        }
+      }
+    ]
   },
   "third": {
     "P": {
@@ -616,7 +694,85 @@
       },
       "effectiveAt": "2026-01-17T08:59:55Z",
       "expiresAt": "2026-01-18T08:59:55Z"
-    }
+    },
+    "renewals": [
+      {
+        "body": {
+          "eventId": "10000000-0000-4000-8000-000000000042",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "sequence": 3,
+          "version": "10000000-0000-4000-8000-000000000050",
+          "effectiveAt": "2026-01-17T08:59:55Z",
+          "producer": "ONBOARDING",
+          "operation": "PUBLISH",
+          "scope": "PUBLISH:bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "authorityVersion": 9,
+          "decisionRef": "10000000-0000-4000-8000-000000000051",
+          "allowed": true,
+          "configRevision": 1,
+          "withdrawalHead": 0,
+          "freshUntil": "2026-01-18T08:59:55Z"
+        },
+        "receipt": {
+          "eventId": "10000000-0000-4000-8000-000000000042",
+          "bodyHash": "sha256:5e1efe4e7a14716a5ddd657d652cdad5073048a42dae97c6435486067b32ccf0",
+          "receiptRef": "ingestion:5e1efe4e7a14716a5ddd657d652cdad5073048a42dae97c6435486067b32ccf0",
+          "duplicate": false
+        },
+        "lookup": {
+          "eventId": "10000000-0000-4000-8000-000000000042",
+          "bodyHash": "sha256:5e1efe4e7a14716a5ddd657d652cdad5073048a42dae97c6435486067b32ccf0",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a"
+        },
+        "recovered": {
+          "eventId": "10000000-0000-4000-8000-000000000042",
+          "bodyHash": "sha256:5e1efe4e7a14716a5ddd657d652cdad5073048a42dae97c6435486067b32ccf0",
+          "receiptRef": "ingestion:5e1efe4e7a14716a5ddd657d652cdad5073048a42dae97c6435486067b32ccf0",
+          "duplicate": true
+        }
+      },
+      {
+        "body": {
+          "eventId": "10000000-0000-4000-8000-000000000043",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "sequence": 3,
+          "version": "10000000-0000-4000-8000-000000000050",
+          "effectiveAt": "2026-01-17T08:59:55Z",
+          "producer": "AUTHORIZATION",
+          "operation": "MAPPING_READ",
+          "scope": "[\"MAPPING_READ\", \"bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e\", \"INGESTION_RUNTIME\"]",
+          "authorityVersion": 13,
+          "decisionRef": "read:10000000-0000-4000-8000-000000000043",
+          "allowed": true,
+          "configRevision": 1,
+          "withdrawalHead": 0,
+          "freshUntil": "2026-01-18T08:59:55Z"
+        },
+        "receipt": {
+          "eventId": "10000000-0000-4000-8000-000000000043",
+          "bodyHash": "sha256:77b56aeaa3e1ee515ee55ecdbba2f8cf7ff033c92631ac4d734a7aa312a384e4",
+          "receiptRef": "ingestion:77b56aeaa3e1ee515ee55ecdbba2f8cf7ff033c92631ac4d734a7aa312a384e4",
+          "duplicate": false
+        },
+        "lookup": {
+          "eventId": "10000000-0000-4000-8000-000000000043",
+          "bodyHash": "sha256:77b56aeaa3e1ee515ee55ecdbba2f8cf7ff033c92631ac4d734a7aa312a384e4",
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a"
+        },
+        "recovered": {
+          "eventId": "10000000-0000-4000-8000-000000000043",
+          "bodyHash": "sha256:77b56aeaa3e1ee515ee55ecdbba2f8cf7ff033c92631ac4d734a7aa312a384e4",
+          "receiptRef": "ingestion:77b56aeaa3e1ee515ee55ecdbba2f8cf7ff033c92631ac4d734a7aa312a384e4",
+          "duplicate": true
+        }
+      }
+    ]
   },
   "pins": {
     "installedQuery": "sha256:e9442349187f9d9a92e807015bdc15701a991f918a7638296b4487b157fa8463",
@@ -638,6 +794,8 @@
     "third.O": "sha256:881a85400fb0ffb2af6ec4dbb132f57d11b9216fb2fa05980d4b33405f2c63bc",
     "third.A": "sha256:672d6472023161284bb845783162ba6a8efdabdbf2685defa6f4960f370da106",
     "third.grant": "sha256:4d05c2683b2ce04709755674610f5d1e06529f4aba929f1c164322de3903d416",
-    "third.command": "sha256:7c77bdeb2aa50d3136f36ce0b6e36e2aa67fa769c92efc05f883d19e29bfa861"
+    "third.command": "sha256:7c77bdeb2aa50d3136f36ce0b6e36e2aa67fa769c92efc05f883d19e29bfa861",
+    "second.renewals": "sha256:64f8cb49461bf700b27f8be9e67ab3df96889ae16b7929c4356ff8596792ca38",
+    "third.renewals": "sha256:1234d971f11e6d67eec131ae5f03a24641be1934d82548879431b2692dd76841"
   }
 }

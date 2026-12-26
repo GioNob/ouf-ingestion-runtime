@@ -48,8 +48,19 @@ final class PeriodicPeers {
   final AtomicInteger asked=new AtomicInteger();
   /** The decisions as Onboarding writes them. Empty: the ones of this fixture. */
   JsonNode written=obj();
-  final MappingServiceIdentity identity;
-  final X509Certificate gatewayCertificate,ingestionCertificate;
+  MappingServiceIdentity identity;
+  X509Certificate gatewayCertificate;
+  final X509Certificate ingestionCertificate;
+  void rotate() throws Exception {
+    if(gatewayCertificate==ingestionCertificate){
+      gatewayCertificate=mock(X509Certificate.class);
+      when(gatewayCertificate.getEncoded()).thenReturn(canonical(arr().add("third gateway")));
+    }else gatewayCertificate=ingestionCertificate;
+    identity=new MappingServiceIdentity(PeriodicIngress.DECODER,identity.onboarding,PeriodicIngress.AUTHORIZATION,
+        digest(gatewayCertificate.getEncoded()),tenant);
+    proof=PeriodicPreflight.of(without(proof.body(),"gatewayCertificateSha256")
+        .put("gatewayCertificateSha256",identity.certificate)).until(proof.expiresAt().plusSeconds(3600).toString());
+  }
   final String ingestionFingerprint;
   final PeriodicProfile profile;
   final ObjectNode envelope=obj(), candidate=obj(), semantic=obj();
@@ -63,7 +74,7 @@ final class PeriodicPeers {
   final JsonNode records=LotVectors.fixture("lotto-sintetico").required("records");
   JsonNode evidence, head, grant, receipt;
   int discoveries, receiptCalls;
-  volatile boolean deny;
+  volatile boolean deny,consentEnded;
   final java.util.concurrent.atomic.AtomicBoolean delayNextAuthorization=new java.util.concurrent.atomic.AtomicBoolean();
   final CountDownLatch positive=new CountDownLatch(1), release=new CountDownLatch(1);
   final CountDownLatch requested=new CountDownLatch(1), requestRelease=new CountDownLatch(1);
@@ -320,6 +331,7 @@ final class PeriodicPeers {
         message.put("grantHash",h(grant)).put("effectiveAt",at.toString()).put("expiresAt",at.plus(validity).toString());
         message.set("sequence",event.required("sequence"));
         message.set("version",event.required("version"));
+        if(auth && consentEnded)message.put("consentExpiresAt",at.minusSeconds(1).toString());
         return message.put("allowed",!(auth && deny));
       }
       if(auth && delayNextAuthorization.compareAndSet(true,false)){
@@ -389,9 +401,11 @@ final class PeriodicPeers {
       }
       @Override java.util.function.Supplier<JsonNode> startRaw(JsonNode lot,String type,String object,byte[] bytes,
           String key,LotCredentials c,String capability){
+        c.dispatch().start(()->{});
         return ()->lotRaw(lot,type,object,bytes,key,c,capability);
       }
       @Override java.util.function.Supplier<JsonNode> startLot(String route,JsonNode doc,String key,LotCredentials c,String file){
+        c.dispatch().start(()->{});
         return ()->postLot(route,doc,key,c,file);
       }
       @Override JsonNode lotRaw(JsonNode lot,String type,String object,byte[] bytes,String key,LotCredentials c,String capability){

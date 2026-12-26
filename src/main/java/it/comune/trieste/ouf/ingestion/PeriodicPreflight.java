@@ -92,8 +92,20 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     return of(renewed);
   }
 
+  String certificate(){return str(body,"gatewayCertificateSha256");}
+
   boolean sameMandate(PeriodicPreflight other) {
-    return identity(body).equals(identity(other.body));
+    return without(identity(body),"gatewayCertificateSha256")
+        .equals(without(identity(other.body),"gatewayCertificateSha256"));
+  }
+
+  enum Change { REPEAT, RENEW, ROTATE, CONFLICT }
+
+  Change changeTo(PeriodicPreflight next) {
+    if(hash.equals(next.hash))return Change.REPEAT;
+    if(!sameMandate(next))return Change.CONFLICT;
+    if(!certificate().equals(next.certificate()))return Change.ROTATE;
+    return next.expiresAt.isAfter(expiresAt)?Change.RENEW:Change.CONFLICT;
   }
 
   // CSV renewals can carry a different producer. Keep both original documents and their hashes.

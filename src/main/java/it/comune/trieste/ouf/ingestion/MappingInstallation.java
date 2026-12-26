@@ -177,7 +177,26 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     return periodicEnabled || periodicConfigured && periodicRuns.closing(activation);
   }
 
-  PeriodicRunRepository.Slot slot(UUID run){return periodicRuns.read(run);}
+  PeriodicRunRepository.Slot slot(UUID run){
+    var slot=periodicRuns.read(run);
+    if(!local(slot.preflight()))throw new LotRuntime.Transient(null);
+    PeriodicAttempt.observe(slot);
+    return slot;
+  }
+
+  boolean local(PeriodicPreflight proof){
+    return periodicIdentity.certificate.equals(proof.certificate());
+  }
+
+  void current(Runnable write){periodicRuns.current(PeriodicAttempt.slot(),write);}
+
+  private LotCredentials periodicCredentials(PeriodicRunRepository.Slot slot,JsonNode grant){
+    return credentials.fenced(submit->{
+      Runnable start=()->periodicRuns.current(slot,submit);
+      if(grant==null)authority.preventive(slot.preflight(),start);
+      else authority.commit(grant,start);
+    });
+  }
 
   PeriodicPreflight periodicProof(JsonNode scope){
     require(periodicEnabled && periodicProfile.assigned(scope));
@@ -189,16 +208,19 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   JsonNode install(PeriodicRunRepository.Slot slot,Consumer<Runnable> fence){
     var lot=slot.lot();
     var proof=periodicProof(lot.required("scope"));
-    require(proof.hash().equals(slot.preflightHash()) && slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
+    if(!proof.hash().equals(slot.preflightHash()))throw new LotRuntime.Transient(null);
+    require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
     var previous=journal.read(LotJournal.partition(lot));
     PeriodicGeneration.next(slot.request(),previous);
     if(!slot.first())periodicRuns.provePrevious(previous);
     var pair=authority.pinned(slot.request()).orElseGet(()->{
       require("PREFLIGHT".equals(slot.state()));
-      return publications.grant(slot.request(),credentials);
+      periodicRuns.requesting(slot);
+      return publications.grant(slot.request(),periodicCredentials(slot,null));
     });
     require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
-    var grant=authority.project(proof,slot.request(),pair,fetchScope,fence);
+    var grant=authority.project(proof,slot.issuer(pair.required("grant")),slot.request(),pair,fetchScope,
+        write->fence.accept(()->periodicRuns.current(slot,write)));
     var plan=verify(lot);
     require(!plan.csv && plan.bundle.at("/model/revision").equals(lot.required("revision")));
     authority.installed(lot,grant);
@@ -241,10 +263,10 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
 
   JsonNode head(JsonNode lot){return publications.lotHead(lot.required("scope"),credentials);}
 
-  JsonNode receipt(PeriodicRunRepository.Slot slot){
+  JsonNode receipt(PeriodicRunRepository.Slot slot,JsonNode grant){
     if(!slot.first())return null;
     var receipt=PeriodicAssent.receipt(slot.request(),slot.checkpoint());
-    publications.receipt(str(slot.lot().required("scope"),"sourceId"),receipt,credentials);
+    publications.receipt(str(slot.lot().required("scope"),"sourceId"),receipt,periodicCredentials(slot,grant));
     return receipt;
   }
 
@@ -256,8 +278,8 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var scope=lot.required("scope");
     var slot=slot(PeriodicAssent.id(lot,"ingestionRunId"));
     var p=periodicProof(scope);
-    require(grant.has("dueAt") && str(grant,"sourceCapability").equals(fetchScope)
-        && p.hash().equals(slot.preflightHash()));
+    require(grant.has("dueAt") && str(grant,"sourceCapability").equals(fetchScope));
+    if(!p.hash().equals(slot.preflightHash()))throw new LotRuntime.Transient(null);
     authority.installed(lot,grant);
     periodicRuns.active(grant,reconciliation);
   }
@@ -327,6 +349,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
 
   boolean receive(PeriodicPreflight preflight){
     require(periodicEnabled && periodicProfile.assigned(preflight.scope()));
+    if(reservations.replay(preflight,periodicIdentity.certificate))return true;
     checkPeriodicAuthority(preflight);
     if(exchange(preflight.body()))return reservations.exchange(preflight,null,0);
     return reservations.receive(preflight);
@@ -430,12 +453,9 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=authority.attest(candidate,grant,dynamic,authorize);
-    if(periodic!=null){
-      if(exchange(grant))reservations.checkedExchange(periodic);
-      else reservations.checked(periodic);
-    }
-    else if(dynamic){
+    var attestation=periodic==null?authority.attest(candidate,grant,dynamic,authorize)
+        :reservations.attest(periodic,exchange(grant),()->authority.attestPeriodic(candidate,periodic));
+    if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
       authority.preflightFile(csv.proof(),authorize);
       authorize.run();
@@ -602,11 +622,8 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     }
     require("datalake.write".equals(str(grant,"lakeCapability")));
     authority.withdrawals.binding(scope,doc);
-    if(periodic!=null){
-      require(published.timeZeroReceipt()!=null && published.timeZeroReceipt().toString().equals(str(grant,"receiptId"))
-          && fetchScope.equals(str(grant,"sourceCapability")) && "ENABLED".equals(str(publication,"sourceStatus")));
-      require(!Instant.parse(str(grant,"expiresAt")).isAfter(authority.verifyPeriodicAttestations(doc,periodic)));
-    }
+    if(periodic!=null)require(published.timeZeroReceipt()!=null && published.timeZeroReceipt().toString().equals(str(grant,"receiptId"))
+        && fetchScope.equals(str(grant,"sourceCapability")) && "ENABLED".equals(str(publication,"sourceStatus")));
     var verified=check(published,mapping,archive,periodic,plan);
     if(periodic!=null)grant.required("listChanges").fieldNames().forEachRemaining(k->require(verified.fields.containsKey(k)));
     MappingAuthority.capability(grant,str(grant,"sourceCapability"));
@@ -628,7 +645,15 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       }
     }
     if(grant.has("base") && grant.has("fileProof"))requireCsvGrant(csv(scope),grant);
-    authority.verify(doc,grant,published.publicationId());
+    if(periodic!=null){
+      Runnable install=()->{
+        var until=authority.verifyPeriodicAttestations(doc,periodic);
+        require(PeriodicAttempt.historical(grant) || !Instant.parse(str(grant,"expiresAt")).isAfter(until));
+        authority.verify(doc,grant,published.publicationId());
+      };
+      if(PeriodicAttempt.generation()!=null)current(install);
+      else install.run();
+    }else authority.verify(doc,grant,published.publicationId());
     if(plan==null)inputs.compiled=new Compiled(approval,asset,archive,new SoftReference<>(verified));
     return verified;
   }
@@ -762,6 +787,11 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   LotCredentials executionCredentials(JsonNode grant,LotRuntime.Dispatch dispatch){
     boolean dynamic=grant.has("base") && grant.has("fileProof");
     if(dynamic)require(csvEnabled() && dispatch!=LotRuntime.Dispatch.DIRECT);
+    if(grant.has("dueAt")){
+      var slot=PeriodicAttempt.slot();
+      require(slot.lot().equals(grant.required("lot")));
+      return credentials.fenced(submit->authority.commit(grant,()->periodicRuns.current(slot,()->dispatch.start(submit))));
+    }
     if(dispatch==LotRuntime.Dispatch.DIRECT)return credentials;
     var selected=dynamic?csvCredentials:credentials;
     return selected.fenced(submit->authority.commit(grant,()->dispatch.start(submit)));

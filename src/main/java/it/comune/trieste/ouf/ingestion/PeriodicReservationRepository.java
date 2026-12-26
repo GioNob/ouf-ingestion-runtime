@@ -50,20 +50,7 @@ class PeriodicReservationRepository {
     CodelistV2Exchange.preflight(proof.body());
     RunStateRepository.lockAdmission(db);
     String name=PeriodicPreflight.name(proof.scope());
-    if(partition==null){
-      var current=db.sql("""
-          select preflight_json::text,preflight_hash
-          from ouf_ingestion.periodic_reservation
-          where preflight_name=:name and csv_partition is null and preflight_hash is not null for update
-          """).param("name",name).query((rs,n)->{
-            var old=PeriodicPreflight.of(parse(rs.getString(1).getBytes(StandardCharsets.UTF_8)),true);
-            require(old.hash().equals(rs.getString(2)));
-            return old;
-          }).optional();
-      if(current.isPresent() && !current.get().hash().equals(proof.hash())){
-        if(!current.get().sameMandate(proof) || !renew(name,current.get(),proof))return false;
-      }else if(!receive(proof))return false;
-    }else if(!receive(proof,partition,until))return false;
+    if(!receive(proof,partition,until))return false;
     db.sql("""
         insert into ouf_ingestion.codelist_emission(preflight_name,digest,body,ack)
         values(:name,:hash,cast(:body as jsonb),jsonb_build_object('preflightHash',cast(:hash as text)))
@@ -72,21 +59,72 @@ class PeriodicReservationRepository {
     return true;
   }
 
-  /** A later P of the same mandate replaces the expired one. Attempts, waits and the first instant survive. */
-  private boolean renew(String name,PeriodicPreflight old,PeriodicPreflight proof){
-    return proof.expiresAt().isAfter(old.expiresAt()) && db.sql("""
-        update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
-          expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1,
-          verification_block_code=null
-        where preflight_name=:name and preflight_hash=:old and expires_at<=clock_timestamp()
-          and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
-          and conflict_hash is null and not observed_disabled
-          and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
-            or verification_block_code ~ :recoverableBlock)
-          and coalesce(verification_until,'-infinity')<=clock_timestamp()
+  boolean replay(PeriodicPreflight proof,String installed){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.periodic_preflight_state h
+          join ouf_ingestion.periodic_reservation r using(preflight_name)
+          where h.state='PREVIOUS' and h.preflight_hash=:hash and h.preflight_name=:name
+            and h.preflight_json=cast(:body as jsonb) and r.preflight_json->>'gatewayCertificateSha256'=:installed)
+        """).param("name",PeriodicPreflight.name(proof.scope())).param("hash",proof.hash())
+        .param("body",proof.body().toString()).param("installed",installed).query(Boolean.class).single();
+  }
+
+  // The caller holds the admission lock and the reservation row. CURRENT or VERIFYING
+  // becomes PREVIOUS, and the replacement starts in VERIFYING. No retry clock moves.
+  private boolean replace(String name,PeriodicPreflight old,PeriodicPreflight proof){
+    if(proof.certificate().equals(old.certificate()) && replay(proof,old.certificate()))return true;
+    switch(old.changeTo(proof)){
+      case REPEAT -> {return true;}
+      case CONFLICT -> {return false;}
+      case ROTATE -> {
+        if(db.sql("""
+            select exists(select 1 from ouf_ingestion.periodic_preflight_history
+              where preflight_name=:name and preflight_json->>'gatewayCertificateSha256'=:cert)
+            """).param("name",name).param("cert",proof.certificate()).query(Boolean.class).single())return false;
+      }
+      case RENEW -> { }
+    }
+    int changed=db.sql("""
+        with previous as (
+          select preflight_name,preflight_hash,preflight_json,grant_request_hash
+          from ouf_ingestion.periodic_reservation where preflight_name=:name and preflight_hash=:old
+        ), changed as (
+          update ouf_ingestion.periodic_reservation set preflight_json=cast(:body as jsonb),preflight_hash=:hash,
+            expires_at=:expiry,checked_at=null,verification_generation=verification_generation+1,
+            verification_block_code=null,verification_until=null,grant_request_hash=null
+          where preflight_name=:name and preflight_hash=:old
+            and :expiry>clock_timestamp() and :expiry<=clock_timestamp()+interval '24 hours'
+            and conflict_hash is null and not observed_disabled
+            and (verification_block_code is null or verification_block_code='ING_PERIODIC_VERIFICATION_EXHAUSTED'
+              or verification_block_code ~ :recoverableBlock)
+          returning preflight_name
+        )
+        insert into ouf_ingestion.periodic_preflight_history(preflight_name,preflight_hash,preflight_json,request_hash)
+        select preflight_name,preflight_hash,preflight_json,grant_request_hash
+        from previous join changed using(preflight_name)
         """).param("recoverableBlock",RETRYABLE_BLOCK).param("name",name).param("old",old.hash()).param("hash",proof.hash())
         .param("body",new String(canonical(proof.body()),StandardCharsets.UTF_8))
-        .param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update()==1;
+        .param("expiry",proof.expiresAt().atOffset(ZoneOffset.UTC)).update();
+    if(changed==0)return false;
+    PeriodicScheduleRepository.enableWorker(db);
+    db.sql("""
+        with disabled as (
+          update ouf_ingestion.ing_schedule set publication_enabled=false,periodic_verified_until=null,
+            lease_owner=null,lease_until=null,lock_version=lock_version+1
+          where periodic_owned and tenant_id=:tenant and source_id=:source and publication_checksum=:checksum
+          returning schedule_id
+        ), active as (
+          select run_id from ouf_ingestion.periodic_slot join disabled using(schedule_id)
+          where reconciled_at is null
+        ), released as (
+          update ouf_ingestion.ing_partition set lease_until=clock_timestamp()
+          where run_id in (select run_id from active) and lease_until>clock_timestamp()
+        )
+        update ouf_ingestion.api_cursor set lease_until=clock_timestamp()
+        where writer_run in (select run_id from active) and lease_until>clock_timestamp()
+        """).param("tenant",str(proof.scope(),"tenant")).param("source",str(proof.scope(),"sourceId"))
+        .param("checksum",proof.checksum()).update();
+    return true;
   }
 
   @Transactional
@@ -105,7 +143,14 @@ class PeriodicReservationRepository {
           select not exists(select 1 from ouf_ingestion.periodic_reservation
             where tenant_id=:t and source_id=:s and csv_partition is null)
           """).param("t",tenant).param("s",source).query(Boolean.class).single());
-    }else require(!csvSource(tenant,source));
+    }else {
+      require(!csvSource(tenant,source));
+      if(db.sql("""
+          select exists(select 1 from ouf_ingestion.periodic_reservation
+            where tenant_id=:t and source_id=:s and checksum<>:checksum and preflight_hash is not null)
+          """).param("t",tenant).param("s",source).param("checksum",preflight.checksum()).query(Boolean.class).single())
+        return false;
+    }
     String name = PeriodicPreflight.name(scope);
     var current = db.sql("""
         select preflight_name,preflight_hash,preflight_json::text as body,conflict_hash,
@@ -120,6 +165,7 @@ class PeriodicReservationRepository {
       var row = current.orElseThrow();
       require(java.util.Objects.equals(partition,row.get("csv_partition")));
       if (row.get("conflict_hash") != null) return false;
+      if(partition==null && !name.equals(row.get("preflight_name")))return false;
       if (!name.equals(row.get("preflight_name")) || row.get("preflight_hash") != null) {
         if(partition!=null && name.equals(row.get("preflight_name")) && row.get("body")!=null
             && (row.get("renewal_hash")!=null || !preflight.hash().equals(row.get("preflight_hash")))){
@@ -159,8 +205,7 @@ class PeriodicReservationRepository {
         if(partition==null && name.equals(row.get("preflight_name")) && row.get("body")!=null){
           var original=PeriodicPreflight.of(parse(((String)row.get("body")).getBytes(StandardCharsets.UTF_8)),true);
           require(original.hash().equals(row.get("preflight_hash")));
-          // A new expiry of the same mandate is a new proof, not a conflict. Until the old one expires the owner waits.
-          if(original.sameMandate(preflight))return renew(name,original,preflight);
+          return replace(name,original,preflight);
         }
         db.sql("""
             update ouf_ingestion.periodic_reservation set conflict_hash=:conflict
@@ -229,6 +274,8 @@ class PeriodicReservationRepository {
         from ouf_ingestion.periodic_reservation r
         where preflight_name=:name and conflict_hash is null
           and coalesce(cast(to_jsonb(r)->>'csv_renewal_until' as timestamptz),expires_at)>clock_timestamp()
+          and (to_jsonb(r)->>'csv_partition' is not null or
+            not observed_disabled and verification_block_code is distinct from 'ING_PERIODIC_PUBLICATION_DISABLED')
           and (not :checked or checked_at is not null and
             (to_jsonb(r)->>'csv_renewal_hash' is null or to_jsonb(r)->>'csv_renewal_checked_at' is not null))
         """).param("name", PeriodicPreflight.name(scope)).param("checked", checked)
@@ -238,6 +285,15 @@ class PeriodicReservationRepository {
           return proof;
         }).optional()
         .orElseThrow(() -> new LotRuntime.Transient(null));
+  }
+
+  @Transactional
+  public JsonNode attest(PeriodicPreflight proof,boolean exchange,java.util.function.Supplier<JsonNode> write){
+    // Lock before the journal write. A crash before SQL commit leaves an idempotent CHECK to replay.
+    checked(proof);
+    var result=write.get();
+    if(exchange)markEmission(proof);
+    return result;
   }
 
   private void markEmission(PeriodicPreflight proof){

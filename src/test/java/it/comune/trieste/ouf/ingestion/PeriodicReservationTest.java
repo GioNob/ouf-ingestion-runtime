@@ -135,6 +135,7 @@ class PeriodicReservationTest {
     var off = new RunStateRepository(JdbcClient.create(ds),JSON);
     var on = new RunStateRepository(db,JSON);
     on.configurePeriodic(profile,true,true,true,true,true,true,true);
+    on.periodicIdentity(p.certificate());
 
     assertTrue(tx.execute(status -> discovery.reconcile(a)).booleanValue());
     assertTrue(r2.reserved(tenant,source,p.checksum()));
@@ -162,6 +163,7 @@ class PeriodicReservationTest {
     assertTrue(tx.execute(status -> off.claimPeriodicDue("disabled",LEASE)).isEmpty());
     var replica = new RunStateRepository(JdbcClient.create(ds),JSON);
     replica.configurePeriodic(profile,true,true,true,true,true,true,true);
+    replica.periodicIdentity(p.certificate());
     try(var threads=Executors.newFixedThreadPool(2)){
       var first=threads.submit(() -> tx.execute(status -> on.claimPeriodicDue("replica-1",LEASE)));
       var second=threads.submit(() -> tx.execute(status -> replica.claimPeriodicDue("replica-2",LEASE)));

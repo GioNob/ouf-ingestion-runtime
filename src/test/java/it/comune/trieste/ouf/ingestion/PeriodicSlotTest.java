@@ -243,6 +243,7 @@ class PeriodicSlotTest {
         .param("s",source).update();
     var runs = new RunStateRepository(db,JSON);
     runs.configurePeriodic(profile,true,true,true,true,true,true,true);
+    runs.periodicIdentity(p.certificate());
     var slots = new PeriodicSlotRepository(db,runs,JSON);
     var replica = new PeriodicSlotRepository(JdbcClient.create(ds),runs,JSON);
     for(int code:List.of(401,408,425,429,500,507,599,403,422)){
@@ -489,7 +490,7 @@ class PeriodicSlotTest {
     tx.executeWithoutResult(status -> {
       db.sql("update ouf_ingestion.ing_schedule set periodic_verified_until=clock_timestamp() where schedule_id=:id")
           .param("id",schedule).update();
-      assertThrows(IllegalArgumentException.class,() -> consumer.read(run));
+      assertThrows(LotRuntime.Transient.class,() -> consumer.read(run));
       status.setRollbackOnly();
     });
     f.elapse("periodic-start");

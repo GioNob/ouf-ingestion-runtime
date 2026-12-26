@@ -127,16 +127,16 @@ class PeriodicContinuityTest {
     }
   }
 
-  // The vector contains no compilable C, wire envelopes or checkpoint bodies. Supply the CHECK
-  // record and V62 envelopes locally. The P, pair, request, checks and decisions are unmodified.
+  // The initial C8 envelope and local CHECK record are synthetic. Read subsequent V62 messages verbatim.
   @Test void readsBothDaysFromOnboarding() throws Exception {
     var vectors=vectors();
     var prior=first.required("grant");
     var store=new LotJournal(dir,2000000);
-    controls(owner(original.expiresAt(),(o,s)->null),prior,original.expiresAt());
+    var initial=owner(original.expiresAt(),(o,s)->null);
+    controls(initial,prior,original.expiresAt(),str(vectors.at("/second/renewals/0/body"),"version"));
     for(String name:List.of("second","third")){
       var day=vectors.required(name);
-      for(String key:List.of("P","ack","request","pair","checks","O","A"))
+      for(String key:List.of("P","ack","request","pair","checks","O","A","renewals"))
         assertEquals(str(vectors.required("pins"),name+"."+key),h(day.required(key)));
       var proof=PeriodicPreflight.parseWire(canonical(day.required("P")));
       assertEquals(proof.hash(),str(day.required("ack"),"preflightHash"));
@@ -154,7 +154,14 @@ class PeriodicContinuityTest {
         for(int i=0;i<previous.size();i++)assertEquals(previous.get(i),history.get(i));
       }
       assertThrows(LotRuntime.Transient.class,()->a.withdrawals.check(proof.scope(),0,grant));
-      controls(a,grant,Instant.parse(str(grant,"expiresAt")));
+      assertEquals(2,day.required("renewals").size());
+      for(var renewal:day.required("renewals")){
+        var body=renewal.required("body");
+        var key=str(body,"eventId");
+        var producer=str(body,"producer");
+        assertEquals(renewal.required("receipt"),a.withdrawals.exchange(producer,true,false,body,key));
+        assertEquals(renewal.required("recovered"),a.withdrawals.exchange(producer,true,true,renewal.required("lookup"),key));
+      }
       a.withdrawals.check(proof.scope(),0,grant);
       new MappingDecisions(reader,Clock.fixed(now,ZoneOffset.UTC),store).check(grant);
       var local=day.at("/checks/0");

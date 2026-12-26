@@ -69,6 +69,11 @@ final class PeriodicAssent {
 
   // Receipt validates identity and the original interval. Only the live path may use that interval today.
   static Admission received(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
+    return received(p,p,request,pair,fetchScope,now);
+  }
+
+  static Admission received(PeriodicPreflight p,PeriodicPreflight issuer,JsonNode request,JsonNode pair,String fetchScope,Instant now){
+    require(p.sameMandate(issuer));
     var grant=pair.required("grant");
     var command=pair.required("command");
     var lot=request.required("lot");
@@ -86,7 +91,7 @@ final class PeriodicAssent {
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
         && grant.isObject() && grant.size()==(p.body().has("extensions")?30:29)
         && grant.path("extensions").equals(p.body().path("extensions")) && grant.path("udpInstalled").booleanValue());
-    var expiry=identity(p,request,grant,now);
+    var expiry=identity(issuer,request,grant,now);
     require(due.isBefore(expiry));
     execution(p,grant,fetchScope,now);
     for(var stream:grant.required("events"))

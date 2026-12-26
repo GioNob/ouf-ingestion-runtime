@@ -70,6 +70,7 @@ class PeriodicWorkersPostgresTest {
       };
       var state=new RunStateRepository(db,JSON);
       state.configurePeriodic(peers.profile,enabled,true,true,true,true,true,true);
+      state.periodicIdentity(peers.identity.certificate);
       slots=new PeriodicSlotRepository(db,state,JSON){
         @Override public Optional<Attempt> claim(String owner){
           var claimed=tx.execute(status->super.claim(owner));
@@ -317,7 +318,7 @@ class PeriodicWorkersPostgresTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
-  @org.junit.jupiter.params.provider.ValueSource(strings={"after","after, refused"})
+  @org.junit.jupiter.params.provider.ValueSource(strings={"after","after, refused","after, rotated","after, consent ended"})
   void r552TheReplyWithTheGrantIsLost(String kind,@TempDir Path temporary) throws Exception {
     var replica=longLot(temporary);
     var ingress=new PeriodicIngress(peers,replica.installation);
@@ -340,11 +341,28 @@ class PeriodicWorkersPostgresTest {
       advance(replica,6);
       waiting(request,0,0);
       peers.renew();
+      if(kind.endsWith("rotated") || kind.endsWith("ended")){
+        peers.rotate();
+        replica=restart();
+        ingress=new PeriodicIngress(peers,replica.installation);
+      }
       ingress.preflight();
       ingress.compatibility();
       replica.loop.tick();
       now=Instant.ofEpochSecond(attempt(request,"periodic-start").required("due").longValue());
       int before=peers.asked.get();
+      if(kind.endsWith("ended")){
+        peers.consentEnded=true;
+        replica.worker.poll();
+        peers.consentEnded=false;
+        advance(restart(),6);
+        assertEquals("EXPIRED",str(attempt(request,"periodic-start"),"reason"));
+        assertArrayEquals(canonical(peers.grant),Files.readAllBytes(dir.resolve(stem+".grant")));
+        assertTrue(Files.notExists(dir.resolve(stem+".activation")));
+        assertTrue(peers.pages.isEmpty() && peers.raw.isEmpty() && peers.sent.isEmpty());
+        assertEquals(0,checkpoints());
+        return;
+      }
       boolean refused=kind.endsWith("refused");
       peers.deny=refused;
       if(!refused){
@@ -401,6 +419,8 @@ class PeriodicWorkersPostgresTest {
         if(day>1){
           awaitExpiry();
           awaitDue();
+          var previous=replica;
+          if(day==3)peers.rotate();
           replica=restart();
           var ingress=new PeriodicIngress(peers,replica.installation);
           peers.nextDay();
@@ -412,6 +432,12 @@ class PeriodicWorkersPostgresTest {
           assertEquals(without(firstCheck,"expiresAt"),without(check,"expiresAt"));
           assertEquals(peers.proof.expiresAt(),Instant.parse(str(check,"expiresAt")));
           peers.publishDecisions(ingress);
+          if(day==3){
+            var discovery=restart();
+            discovery.loop.configureSlots(null);
+            discovery.loop.tick();
+            assertTrue(previous.slots.claim("retired").isEmpty());
+          }
         }
         replica.loop.tick();
         var request=replica.slots.pending(schedule).orElseThrow();
@@ -461,9 +487,254 @@ class PeriodicWorkersPostgresTest {
   }
 
   /** A source whose first day lasts 45 seconds, ready for its first lot. */
-  private Replica longLot(Path temporary) throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(180)
+  @org.junit.jupiter.params.provider.ValueSource(strings={"not started","started","committed","finished","lost","handoff","denied","withdrawn"})
+  void earlyRotationResumesOnlyTheSameLot(String point,@TempDir Path temporary) throws Exception {
+    var old=timedLot(temporary,3600);
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      JsonNode request;
+      if(point.equals("lost")){
+        discover();
+        old.loop.tick();
+        request=old.slots.pending(schedule).orElseThrow();
+        peers.loseGrantReply=true;
+        old.worker.poll();
+        peers.loseGrantReply=false;
+        assertTrue(old.installation.authority.pinned(request).isEmpty());
+      }else request=reach(old,Set.of("denied","withdrawn","handoff").contains(point)?"started":point);
+      if(point.equals("handoff")){
+        peers.cut=HANDOFF;
+        assertThrows(PeriodicPeers.Crash.class,old.worker::poll);
+        assertEquals(2,peers.sent.size());
+      }
+      var lot=request.required("lot");
+      var original=peers.proof;
+      var leaf=peers.gatewayCertificate;
+      var before=attempt(request,"periodic-start");
+      int sent=peers.sent.size(),promoted=peers.promotions.size();
+      peers.rotate();
+      var next=restart();
+      var http=new PeriodicIngress(peers,next.installation);
+      http.connection=leaf;
+      http.rejectPreflight(null);
+      http.connection=null;
+      http.rejectPreflight(PeriodicIngress.Fault.SOURCE);
+      for(String field:List.of("candidateHash","generation","evidenceHash")){
+        var changed=PeriodicPreflight.of(without(peers.proof.body(),field).put(field,h(arr().add("other"))));
+        http.preflight(changed,null,409);
+        assertEquals(original.hash(),reservations.read(peers.scope,true).hash());
+      }
+      ObjectNode differentScope=peers.proof.body().deepCopy();
+      differentScope.withObject("/scope").put("bundleRef","other:1:"+original.checksum());
+      http.preflight(PeriodicPreflight.of(differentScope),null,409);
+      assertEquals(original.hash(),reservations.read(peers.scope,true).hash());
+      http.preflight(original.until(peers.proof.expiresAt().toString()),null,403);
+      assertEquals(peers.proof.hash(),http.preflight());
+      assertEquals(before,attempt(request,"periodic-start"));
+      assertTrue(Instant.now().isBefore(original.expiresAt()));
+      assertThrows(LotRuntime.Transient.class,()->reservations.read(peers.scope,true));
+      if(old.lease!=null)assertFalse(old.cursors.liveLot(old.lease));
+      assertEquals(original.hash(),str(http.preflight(original,null,200),"preflightHash"));
+      assertEquals(peers.proof.hash(),reservations.read(peers.scope,false).hash());
+      now=Instant.now().plusSeconds(120);
+      var saved=journal(lot);
+      advance(old,2);
+      assertEquals(before,attempt(request,"periodic-start"));
+      assertEquals(saved,journal(lot));
+      waiting(request,sent,promoted);
+      http.compatibility();
+      advance(next,2);
+      waiting(request,sent,promoted);
+      // A second early replacement before any work can resume.
+      var middle=peers.proof;
+      if(point.equals("started")){
+        peers.rotate();
+        http=new PeriodicIngress(peers,restart().installation);
+      }else peers.proof=middle.until(middle.expiresAt().plusSeconds(600).toString());
+      assertEquals(peers.proof.hash(),http.preflight());
+      assertEquals(middle.hash(),str(http.preflight(middle,null,200),"preflightHash"));
+      assertEquals(peers.proof.expiresAt(),Instant.parse(str(http.compatibility(),"expiresAt")));
+      peers.deny=point.equals("denied");
+      if(point.equals("withdrawn")){
+        var withdrawal=obj().put("eventId",UUID.randomUUID().toString()).put("sequence",1)
+            .put("version",UUID.randomUUID().toString()).put("effectiveAt",Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString());
+        for(String key:List.of("tenant","sourceId","bundleRef"))withdrawal.set(key,peers.scope.required(key));
+        next.installation.authority.withdrawals.receive(withdrawal,str(withdrawal,"eventId"));
+      }
+      var live=restart();
+      live.loop.tick();
+      int asked=peers.asked.get();
+      if(!point.equals("withdrawn")){
+        advance(old,2);
+        waiting(request,sent,promoted);
+      }
+      advance(live,100);
+      if(peers.deny || point.equals("withdrawn")){
+        assertTrue(live.installation.authority.revoked(peers.scope));
+        assertEquals(sent,peers.sent.size());
+        assertEquals(0,checkpoints());
+        return;
+      }
+      assertTrue(peers.asked.get()>=asked+2);
+      assertEquals(h(request),str(attempt(request,"periodic-close"),"done"));
+      assertEquals(h(peers.grant),str(journal(lot),"grantHash"));
+      assertEquals(4,peers.sent.size());
+      assertEquals(4,peers.raw.size());
+      assertEquals(2,journal(lot).required("rows").size());
+      if(point.equals("handoff")){
+        requests.add(request);
+        audit(1);
+      }else for(String key:peers.sent.keySet())assertEquals(1,peers.calls.get(key).intValue());
+      assertEquals(point.equals("lost")?2:1,peers.calls.get(h(request)).intValue());
+      assertEquals(1,checkpoints());
+      assertEquals(1,runsCount());
+    } finally {capacity(limit);}
+  }
+
+  @Test @Timeout(120)
+  void aGenerationThatNeverRequestedTheGrantCannotIdentifyIt(@TempDir Path temporary) throws Exception {
+    var old=timedLot(temporary,3600);
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      discover();
+      old.loop.tick();
+      var request=old.slots.pending(schedule).orElseThrow();
+      peers.rotate();
+      var live=restart();
+      var http=new PeriodicIngress(peers,live.installation);
+      http.preflight();
+      http.compatibility();
+      live.loop.tick();
+      var slot=runs.read(id(request.required("lot"),"ingestionRunId"));
+      assertThrows(IllegalArgumentException.class,()->slot.issuer(peers.template));
+      peers.template.put("gatewayCertificateSha256",peers.identity.certificate);
+      now=Instant.now();
+      advance(live,80);
+      assertEquals(1,peers.calls.get(h(request)).intValue());
+      assertEquals(4,peers.sent.size());
+      assertEquals(1,checkpoints());
+    } finally {capacity(limit);}
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(120)
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void aDecisionInFlightCannotAuthorizeAnOlderReplica(boolean veto,@TempDir Path temporary) throws Exception {
+    var old=timedLot(temporary,3600);
+    int limit=runningLimit();
+    try(var pool=Executors.newSingleThreadExecutor()){
+      capacity(128);
+      var request=reach(old,"started");
+      var lot=request.required("lot");
+      var stale=runs.read(id(lot,"ingestionRunId"));
+      // A fresh worker has no cached decision. Allow it to take the previous lease.
+      expire(old.lease);
+      var other=restart();
+      peers.deny=veto;
+      peers.delayNextAuthorization.set(true);
+      var late=pool.submit(other.worker::poll);
+      try{
+        assertTrue(peers.positive.await(10,TimeUnit.SECONDS));
+        peers.rotate();
+        var next=restart();
+        var http=new PeriodicIngress(peers,next.installation);
+        http.preflight();
+        http.compatibility();
+        next.loop.tick();
+        assertEquals(peers.proof.hash(),runs.read(id(lot,"ingestionRunId")).preflightHash());
+        assertThrows(LotRuntime.Transient.class,()->runs.current(stale,()->fail("late write")));
+        try(var attempt=new PeriodicAttempt()){
+          PeriodicAttempt.observe(stale);
+          assertThrows(LotRuntime.Transient.class,()->runs.start(peers.grant));
+          assertThrows(LotRuntime.Transient.class,()->runs.reconcile(peers.grant,"late","late",null));
+        }
+      }finally{peers.release.countDown();}
+      late.get(15,TimeUnit.SECONDS);
+      if(veto){
+        peers.deny=false;
+        var live=restart();
+        advance(live,6);
+        assertTrue(live.installation.authority.revoked(peers.scope));
+        assertEquals(1,peers.sent.size());
+        assertEquals(0,checkpoints());
+        return;
+      }
+      waiting(request,1,0);
+      assertFalse(journal(lot).at("/jobs/item-1").has("receipt"));
+      advance(restart(),80);
+      assertEquals(4,peers.sent.size());
+      assertEquals(1,checkpoints());
+      assertEquals(h(request),str(attempt(request,"periodic-close"),"done"));
+    } finally {capacity(limit);}
+  }
+
+  @Test @Timeout(180)
+  void replacementRollsBackAtEveryWriteAndReplaysTheCheck(@TempDir Path temporary) throws Exception {
+    var old=timedLot(temporary,3600);
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      var request=reach(old,"started");
+      var run=id(request.required("lot"),"ingestionRunId");
+      var prior=runs.read(run);
+      var priorProof=peers.proof;
+      peers.rotate();
+      // Transaction-local fault injection. Table names are fixed by the test.
+      for(String table:List.of("periodic_reservation","periodic_preflight_history","ing_schedule","ing_partition","api_cursor")){
+        var operation=table.equals("periodic_preflight_history")?"insert":"update";
+        var failure=assertThrows(org.springframework.dao.DataAccessException.class,()->tx.executeWithoutResult(status->{
+          db.sql("""
+              create function ouf_ingestion.interrupt_rotation() returns trigger language plpgsql as $rotation$
+              begin raise exception 'rotation interrupted on %', TG_TABLE_NAME; end; $rotation$
+              """).update();
+          db.sql("create trigger interrupt_rotation after "+operation+" on ouf_ingestion."+table+
+              " for each row execute function ouf_ingestion.interrupt_rotation()").update();
+          reservations.receive(peers.proof);
+        }));
+        assertTrue(failure.getMostSpecificCause().getMessage().contains("rotation interrupted on "+table));
+        assertEquals(prior,runs.read(run));
+        assertTrue(old.cursors.liveLot(old.lease));
+        assertEquals("CURRENT",phase(priorProof));
+      }
+      var next=restart();
+      var ingress=new PeriodicIngress(peers,next.installation);
+      assertEquals(peers.proof.hash(),ingress.preflight());
+      assertEquals("PREVIOUS",phase(priorProof));
+      assertEquals("VERIFYING",phase(peers.proof));
+      assertFalse(reservations.receive(priorProof.until(peers.proof.expiresAt().plusSeconds(1).toString())));
+      assertThrows(PeriodicPeers.Crash.class,()->tx.executeWithoutResult(status->{
+        reservations.attest(peers.proof,false,()->{
+          next.installation.authority.attestPeriodic(peers.candidate,peers.proof);
+          throw new PeriodicPeers.Crash();
+        });
+      }));
+      assertThrows(LotRuntime.Transient.class,()->reservations.read(peers.scope,true));
+      var live=restart();
+      var replay=new PeriodicIngress(peers,live.installation);
+      replay.preflight();
+      replay.compatibility();
+      assertEquals("VERIFYING",phase(peers.proof));
+      live.loop.tick();
+      assertEquals("CURRENT",phase(peers.proof));
+      assertEquals(priorProof,runs.read(run).issuer(peers.grant));
+      assertEquals(1,live.installation.journal.control(peers.scope,s->s.path("previousAttestations").size()).intValue());
+      advance(live,70);
+      assertEquals(4,peers.sent.size());
+      assertEquals(1,checkpoints());
+    } finally {capacity(limit);}
+  }
+
+  private String phase(PeriodicPreflight proof){
+    return db.sql("select state from ouf_ingestion.periodic_preflight_state where preflight_hash=:hash")
+        .param("hash",proof.hash()).query(String.class).single();
+  }
+
+  private Replica longLot(Path temporary) throws Exception {return timedLot(temporary,45);}
+  private Replica timedLot(Path temporary,int seconds) throws Exception {
     dir=temporary;
-    peers=new PeriodicPeers(dir,null,45,45);
+    peers=new PeriodicPeers(dir,null,seconds,seconds);
     var replica=restart();
     var ingress=new PeriodicIngress(peers,replica.installation);
     ingress.preflight();

@@ -33,6 +33,7 @@ final class PeriodicActivation {
         PeriodicPreflight proof;
         try{proof=reservations.read(scope,true);}
         catch(LotRuntime.Transient missing){schedules.suspend(publication);return true;}
+        if(!installation.local(proof))return true;
         var claim=reservations.beginVerification(proof);
         if(claim.isEmpty())return true;
         var verification=claim.orElseThrow();

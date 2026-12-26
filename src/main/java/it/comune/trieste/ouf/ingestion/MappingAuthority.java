@@ -165,9 +165,13 @@ final class MappingAuthority {
   }
   JsonNode project(PeriodicPreflight preflight,JsonNode request,JsonNode pair,String fetchScope,
                    java.util.function.Consumer<Runnable> fence){
+    return project(preflight,preflight,request,pair,fetchScope,fence);
+  }
+  JsonNode project(PeriodicPreflight preflight,PeriodicPreflight issuer,JsonNode request,JsonNode pair,String fetchScope,
+                   java.util.function.Consumer<Runnable> fence){
     preventive(preflight);
     var issued=pair.required("grant");
-    var admission=PeriodicAssent.received(preflight,request,pair,fetchScope,clock.instant());
+    var admission=PeriodicAssent.received(preflight,issuer,request,pair,fetchScope,clock.instant());
     var lot=request.required("lot");
     var scope=preflight.scope();
     var previous=journal.read(LotJournal.partition(lot));
@@ -178,7 +182,7 @@ final class MappingAuthority {
           && checkpointMatches(previous,base));
     }else require(previous.isEmpty());
     var grant=switch(admission){
-      case CONFIRM_THEN_PIN -> verified(scope,issued,request);
+      case CONFIRM_THEN_PIN -> verified(scope,issued,request,fence);
       case PIN_THEN_RENEW -> {
         // A crash before the archive repeats the same POST. After it, overdue() can ask
         // the owners even if the reservation has expired again. Do not publish the command here.
@@ -190,7 +194,7 @@ final class MappingAuthority {
             return null;
           });
         });
-        yield verified(scope,issued,request);
+        yield verified(scope,issued,request,fence);
       }
     };
     // Never hold the attempt lock over a GET. A superseded worker cannot activate.
@@ -316,6 +320,9 @@ final class MappingAuthority {
     return verified(scope,grant,null);
   }
   private JsonNode verified(JsonNode scope,JsonNode grant,JsonNode request){
+    return verified(scope,grant,request,Runnable::run);
+  }
+  private JsonNode verified(JsonNode scope,JsonNode grant,JsonNode request,java.util.function.Consumer<Runnable> fence){
     require(scope.equals(grant.required("scope")));
     exactFields(grant.required("events"),"ONBOARDING","AUTHORIZATION");
     var keys=Set.of("scope","expiresAt","newPractice","policyVerified","historyVerified","reserved","generation",
@@ -331,7 +338,9 @@ final class MappingAuthority {
     boolean renew=(grant.has("dueAt") || request==null && grant.has("base") && grant.has("fileProof"))
         && expired(Instant.parse(str(grant,"expiresAt")));
     var until=decisions.check(grant,renew);
-    return pin(scope,renew?new Reissued(grant,until):grant,request,sourceSequence);
+    var confirmed=renew?new Reissued(grant,until):grant;
+    fence.accept(()->pin(scope,confirmed,request,sourceSequence));
+    return confirmed;
   }
   private JsonNode pin(JsonNode scope,JsonNode grant,JsonNode request,long sourceSequence){
     return pin(scope,grant,request,sourceSequence,MappingWithdrawals.Evidence.LIVE);
@@ -682,7 +691,13 @@ final class MappingAuthority {
     return attest(candidate,grant,false);
   }
   JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv){return attest(candidate,grant,csv,()->{});}
+  JsonNode attestPeriodic(JsonNode candidate,PeriodicPreflight proof){
+    return attest(candidate,proof.body(),false,()->{},true);
+  }
   JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv,Runnable authorize){
+    return attest(candidate,grant,csv,authorize,false);
+  }
+  private JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv,Runnable authorize,boolean periodic){
     String hash=h(candidate);
     require(hash.equals(str(grant,"candidateHash")));
     var doc=candidate.required("evidence");
@@ -699,9 +714,10 @@ final class MappingAuthority {
       require(!s.has("revoked"));
       if(s.has("attestation") && !a.equals(s.required("attestation"))){
         var prior=s.has("csvRenewal")?s.required("csvRenewal"):s.required("attestation");
-        // The same CHECK repeated with a later expiry, once the first has ended.
-        require((csv || !clock.instant().isBefore(Instant.parse(str(prior,"expiresAt")))) && without(a,"expiresAt").equals(without(prior,"expiresAt"))
-            && !Instant.parse(str(a,"expiresAt")).isBefore(Instant.parse(str(prior,"expiresAt"))));
+        // An authenticated periodic replacement already holds the SQL generation lock.
+        require(without(a,"expiresAt").equals(without(prior,"expiresAt"))
+            && (periodic || (csv || !clock.instant().isBefore(Instant.parse(str(prior,"expiresAt"))))
+                && !Instant.parse(str(a,"expiresAt")).isBefore(Instant.parse(str(prior,"expiresAt")))));
         if(!csv){
           s.withArray("previousAttestations").add(prior);
           s.set("attestation",a);
@@ -737,7 +753,8 @@ final class MappingAuthority {
       return;
     }
     var until=verifyAttestations(doc,str(grant,"candidateHash"),grant.required("attestationRefs"),publicationId,null,reissued);
-    if(grant.has("base") && !reissued)require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
+    if(grant.has("base") && !reissued && !PeriodicAttempt.historical(grant))
+      require(!Instant.parse(str(grant,"expiresAt")).isAfter(until));
   }
   Instant verifyPeriodicAttestations(JsonNode doc,PeriodicPreflight preflight){
     var refs=obj();
@@ -749,8 +766,8 @@ final class MappingAuthority {
     return verifyAttestations(doc,str(preflight.body(),"candidateHash"),refs,null,preflight.expiresAt(),false);
   }
   /**
-   * The published evidence keeps the attestations of the approval. After they expire the owner renews its reservation
-   * with both consumers and repeats the CHECK: the later expiry of this same attestation then holds for the pair.
+   * The published evidence keeps the attestations of the approval. A repeated CHECK on
+   * the same candidate supplies the current validity even during an early replacement.
    */
   private Optional<Instant> extended(JsonNode doc){
     return journal.control(doc.required("scope"),s->{
@@ -781,7 +798,7 @@ final class MappingAuthority {
     var extended=csv?Optional.<Instant>empty():extended(doc);
     for(var a:list){
       var expiry=Instant.parse(str(a,"expiresAt"));
-      if(expired(expiry))expiry=extended.orElse(expiry);
+      expiry=extended.orElse(expiry);
       require(a.size()==(exchange?8:7) && (!exchange || a.path("extensions").equals(doc.path("extensions"))) && a.path("compatible").booleanValue() && consumers.add(str(a,"consumer"))
           && str(a,"attestationRef").equals(str(refs,str(a,"consumer")))
           && (expiryLimit==null || !expiry.isAfter(expiryLimit)));
@@ -810,7 +827,8 @@ final class MappingAuthority {
         if("SCHEMA".equals(doc.at("/model/source/mode").textValue()) && s.has("installed")
             && !record.equals(s.required("installed"))){
           var prior=s.required("installed");
-          require(!clock.instant().isBefore(Instant.parse(str(prior,"expiresAt")))
+          require((extended.isPresent() || PeriodicAttempt.generation()!=null
+              || !clock.instant().isBefore(Instant.parse(str(prior,"expiresAt"))))
               && without(record,"expiresAt").equals(without(prior,"expiresAt"))
               && s.has("previousAttestations"));
           s.withArray("previousInstallations").add(prior);

@@ -36,6 +36,7 @@ final class PeriodicIngress {
   }
   private final PeriodicPeers peers;
   private final MockMvc http;
+  X509Certificate connection;
   boolean denyCsv;
   LocalAuthorization policy;
 
@@ -97,7 +98,8 @@ final class PeriodicIngress {
         .header("Authorization","Bearer "+bearer);
     for(String value:binding)request.header("X-OUF-Source-Binding",value);
     if(fault!=Fault.MISSING_CERTIFICATE){
-      var leaf=fault==Fault.WRONG_CERTIFICATE?peers.ingestionCertificate:peers.gatewayCertificate;
+      var leaf=fault==Fault.WRONG_CERTIFICATE?peers.ingestionCertificate:
+          connection==null?peers.gatewayCertificate:connection;
       request.requestAttr("jakarta.servlet.request.X509Certificate",new X509Certificate[]{leaf});
     }
     if(key!=null)request.header("Idempotency-Key",fault==Fault.KEY?h(obj()):key);
@@ -118,7 +120,10 @@ final class PeriodicIngress {
   }
 
   private JsonNode preflight(Fault fault,int expected) throws Exception {
-    return send("lot-preflights",peers.proof.body(),peers.proof.hash(),peers.identity.onboarding,
+    return preflight(peers.proof,fault,expected);
+  }
+  JsonNode preflight(PeriodicPreflight proof,Fault fault,int expected) throws Exception {
+    return send("lot-preflights",proof.body(),proof.hash(),peers.identity.onboarding,
         MappingAuthority.PREFLIGHT,fault,expected);
   }
   void rejectPreflight(Fault fault) throws Exception {preflight(fault,403);}

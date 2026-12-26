@@ -467,7 +467,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         fence.commit(check->installation.start(slot,grant,check));
         require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
         // SQL may have returned after expiry. Fence publication separately, including the journal write.
-        fence.commit(check->installation.authority.commit(grant,()->runtime.activatePeriodic(grant,check)));
+        fence.commit(check->installation.authority.commit(grant,
+            ()->installation.current(()->runtime.activatePeriodic(grant,check))));
         return;
       }
       require(state.path("periodic").booleanValue() && !state.has("revoked"));
@@ -478,7 +479,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       var slot=readSlot(request);
       require(slot.complete() && slot.outcome().equals(outcome));
       var grant=installation.closingGrant(slot,proof,state);
-      var receipt=installation.receipt(slot);
+      var receipt=installation.receipt(slot,grant);
       require(grant.equals(installation.authority.run(lot,LotRuntime.READ)));
       fence.commit(check->journal.update(LotJournal.partition(lot),current->{
         require(!current.has("revoked") && current.equals(state));
@@ -541,11 +542,12 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         if(controlled || opening && !s.has("codelistV1") && (s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS
             || now-s.path("start").asLong(now)>=RetryPolicy.SECONDS))s.put("codelistV1",true);
       }
+      if(request.has("dueAt") && !localReplica(request.required("lot")))return false;
       LotRetry.claim(s,token,now,90,enabled);
       return true;
     });
     if(!acquired)return;
-    try{
+    try(var generation=request.has("dueAt")?new PeriodicAttempt():null){
       // Grant requests have no extensions field. Select the policy from the
       // frozen slot, never from the (possibly missing) response.
       var slot=opening?readSlot(request):null;
@@ -579,7 +581,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
         boolean ambiguous=request.has("dueAt") && DatabaseFailure.classify(failure)!=DatabaseFailure.Kind.OTHER;
-        var verdict=opening?LotFailure.of(failure,()->closure(request.required("lot"))):LotFailure.of(failure);
+        var verdict=request.has("dueAt")?LotFailure.of(failure,()->closure(request.required("lot"))):LotFailure.of(failure);
         if(verdict.definitive())LotRetry.close(s,verdict.reason(),at);
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
@@ -604,6 +606,17 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
   @Override public boolean exchangesEnabled(){return installation.exchangesEnabled();}
   @Override public MappingDecisions.Round begin(String head){return installation.authority.begin(head);}
+  // A replica still using the retired leaf must not consume every due attempt.
+  // Expiry or a missing database still goes through the normal, charged renewal path.
+  @Override public boolean localReplica(JsonNode lot){
+    try{return installation.local(installation.reservations().read(lot.required("scope"),false));}
+    catch(LotRuntime.Transient | org.springframework.dao.DataAccessException unavailable){return true;}
+  }
+  @Override public LotJournal.Change<LotRuntime.Tick> periodicCommit(Supplier<LotJournal.Change<LotRuntime.Tick>> write){
+    var saved=new java.util.concurrent.atomic.AtomicReference<LotJournal.Change<LotRuntime.Tick>>();
+    installation.current(()->saved.set(write.get()));
+    return saved.get();
+  }
   @Override public void committed(String id,String before,String after){proofs.committed(id,before,after);}
   @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){verifyJournal(state,assigned,null);}
   // Reservation, approval, permission and withdrawal are checked at every job, whatever is proven of the journal.
@@ -647,7 +660,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         ?call(()->installation.authority.run(lot,LotRuntime.READ)):pinned;
     require(pinned.equals(grant));
     assigned.bind(state,grant);
-    PeriodicAssent.bind(slot.preflight(),slot.request(),grant,Clock.systemUTC().instant());
+    PeriodicAssent.bind(slot.issuer(grant),slot.request(),grant,Clock.systemUTC().instant());
     installation.authority.installed(lot,grant);
   }
 
@@ -722,14 +735,14 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
   @Override public long basePage(JsonNode lot){
     var lease=leases.get(LotJournal.partition(lot));
-    require(lease!=null && cursors.liveLot(lease));
+    if(lease==null || !cursors.liveLot(lease))throw new LotRuntime.Transient(null);
     return cursors.state(lease).confirmed();
   }
   @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String after,LotRuntime.Dispatch dispatch){
     var before=leases.get(LotJournal.partition(lot));
     var page=call(()->installation.page(lot,plan,after,dispatch));
     if(!plan.csv && installation.periodicScope(lot.required("scope"))){
-      require(before!=null && cursors.liveLot(before));
+      if(before==null || !cursors.liveLot(before))throw new LotRuntime.Transient(null);
       if(after==null)cursors.requireNewSnapshot(before,str(page.position().required("snapshot"),"snapshotId"));
     }
     return page;
@@ -749,7 +762,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     installation.authority.installed(lot,grant);
     return (document,key,fileHash,dispatch)->{
       require(lot.equals(document.required("lot")));
-      if(dispatch!=LotRuntime.Dispatch.DIRECT)require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
+      if(dispatch!=LotRuntime.Dispatch.DIRECT && !grant.has("dueAt"))require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
       var credentials=installation.executionCredentials(grant,dispatch);
       var reply=call(()->gateway.startLot(LotRuntime.HANDOFF,document,key,credentials,fileHash));
       return ()->call(reply);
@@ -777,7 +790,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       };
       var grant=call(()->installation.authority.run(lot,scope));
       installation.authority.installed(lot,grant);
-      if(LotRuntime.HANDOFF.equals(route))require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
+      if(LotRuntime.HANDOFF.equals(route) && !grant.has("dueAt"))require(str(grant.required("fileProof"),"fileHash").equals(fileHash));
       var credentials=installation.executionCredentials(grant,dispatch);
       return call(()->gateway.postLot(route,document,key,credentials,fileHash));
     }

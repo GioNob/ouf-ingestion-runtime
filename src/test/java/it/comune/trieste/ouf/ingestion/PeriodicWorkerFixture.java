@@ -115,6 +115,11 @@ final class PeriodicWorkerFixture {
       return new Slot(request,str(state,"state"),proof,state.path("outcome").textValue(),
           state.path("checkpoint").textValue(),0,null);
     }
+    @Override public void requesting(Slot expected){check(expected.equals(read(run)));}
+    @Override public void current(Slot expected,Runnable action){
+      check(expected.preflightHash().equals(read(run).preflightHash()));
+      action.run();
+    }
     @Override public void start(JsonNode g){
       check(grant.equals(g));
       store.control(dbKey,s->{

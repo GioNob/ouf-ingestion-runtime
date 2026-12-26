@@ -135,8 +135,7 @@ class CodelistPostgresTest {
         .beginVerification(first).isEmpty());
     // P lasts at most 24 hours. The owner issues the same mandate with a later expiry.
     var next=expiring(p,7200);
-    assertFalse(reservations.receive(next));
-    db.update("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second' where preflight_name=?",name(first));
+    assertTrue(reservations.receive(next),"an early route renewal preserves the outage clock");
     assertTrue(reservations.beginVerification(first).isEmpty());
     assertTrue(reservations.receive(next));
     assertTrue(reservations.receive(next));
@@ -256,7 +255,6 @@ class CodelistPostgresTest {
     assertTrue(reservations.exchange(first,null,0));
     String later=Instant.parse(until).plusSeconds(600).toString();
     var next=PeriodicPreflight.of(p.deepCopy().put("expiresAt",later).put("attestationExpiresAt",later));
-    assertFalse(reservations.exchange(next,null,0));
     String name=PeriodicPreflight.name(first.scope());
     db.update("""
         update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second',

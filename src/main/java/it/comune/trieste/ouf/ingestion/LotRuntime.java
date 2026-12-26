@@ -56,7 +56,9 @@ final class LotRuntime {
     default int maxOutcomeBytes(){return LotBulkSettings.SINGLE_BYTES;}
     /** Before the first page of a file: refuses a lot that could not end, when nothing has been written yet. */
     default void forecast(JsonNode state,MappingPlan plan,Dispatch dispatch){}
+    default boolean localReplica(JsonNode lot){return true;}
     default MappingDecisions.Round begin(String head){return null;}
+    default LotJournal.Change<Tick> periodicCommit(Supplier<LotJournal.Change<Tick>> write){return write.get();}
     void authorize(JsonNode lot,String capability);
     MappingPlan verify(JsonNode lot);
     Page read(JsonNode lot,MappingPlan plan,String after,Dispatch dispatch);
@@ -295,6 +297,7 @@ final class LotRuntime {
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
       if(LotRetry.state(job,now)!=LotRetry.State.READY)continue;
+      if(items.isEmpty() && s.path("periodic").asBoolean() && !owner.localReplica(s.required("lot")))return null;
       boolean item=name.startsWith("item-");
       if(!item){
         if("prepare".equals(name) && nextPart(s)!=null && (room=owner.available(true))<=0)continue;
@@ -363,7 +366,8 @@ final class LotRuntime {
     owner.committed(id,transition.before(),transition.after());
     var c=transition.value();
     if(c==null)return Tick.IDLE;
-    try(var round=owner.begin(transition.before())){
+    try(var attempt=c.snapshot.path("periodic").asBoolean()?new PeriodicAttempt():null;
+        var round=owner.begin(transition.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.name).path("codelistV1").asBoolean();
       return ExchangeScope.run(exchange,()->execute(id,c,transition.after(),verify,round));
     }
@@ -418,7 +422,7 @@ final class LotRuntime {
     final var verdict=verdict(c.snapshot,failure);
     final boolean invalidJournal=checkingJournal;
     LotJournal.Change<Tick> saved;
-    try{saved=store.transition(id,s->{
+    Supplier<LotJournal.Change<Tick>> write=()->store.transition(id,s->{
       if(failure==null)s.remove("full");
       if(failure==null && commit instanceof Deliveries block)return settle(s,c,block);
       if(failure==null && commit instanceof Receipt && c.snapshot.has("csvGrantHash")){
@@ -468,7 +472,8 @@ final class LotRuntime {
       if(paused || job.has("stop") || s.has("finished") || s.has("reconciliationRequired"))return Tick.YIELD;
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
       return Tick.CONTINUE;
-    });}
+    });
+    try{saved=failure==null && c.snapshot.path("periodic").asBoolean()?owner.periodicCommit(write):write.get();}
     catch(LotLog.Full full){saved=wait(id,c,full);}
     owner.committed(id,saved.before(),saved.after());
     if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
@@ -608,7 +613,8 @@ final class LotRuntime {
   // Owner checks can span a withdrawal or a lease takeover. Do not start a new
   // CSV effect with the snapshot taken before those checks.
   private Dispatch csvFence(Claim claim){
-    return claim.snapshot.path("vertical").booleanValue()?Dispatch.DIRECT:fence(claim,claim.name);
+    return claim.snapshot.path("vertical").booleanValue() && !claim.snapshot.path("periodic").asBoolean()
+        ?Dispatch.DIRECT:fence(claim,claim.name);
   }
   // Before each effect of a block, of a file or of an API: a withdrawal stops the ones that have not started.
   private Dispatch fence(Claim claim,String name){
@@ -618,7 +624,7 @@ final class LotRuntime {
       checkClaim(claim,name,lot,live);
       return null;
     });
-    if(claim.snapshot.path("vertical").booleanValue())return Dispatch.DIRECT;
+    if(claim.snapshot.path("vertical").booleanValue() && !claim.snapshot.path("periodic").asBoolean())return Dispatch.DIRECT;
     return submit->store.update(id,live->{
       checkClaim(claim,name,lot,live);
       submit.run();
@@ -635,7 +641,7 @@ final class LotRuntime {
   // records its veto independently, including when verification fails before the job is performed.
   private LotFailure verdict(JsonNode state,RuntimeException failure){
     if(failure==null)return LotFailure.of(null);
-    if(state.has("csvGrantHash"))return LotFailure.of(failure,()->owner.closure(state.required("lot")));
+    if(state.has("csvGrantHash") || state.path("periodic").asBoolean())return LotFailure.of(failure,()->owner.closure(state.required("lot")));
     var result=LotFailure.of(failure);
     if(!state.has("copy") || result.reason()==LotFailure.Reason.REVOKED)return result;
     try{

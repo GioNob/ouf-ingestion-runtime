@@ -19,7 +19,19 @@ class PeriodicRunRepository {
   PeriodicRunRepository(JdbcClient db){this.db=db;}
 
   record Slot(JsonNode request,String state,PeriodicPreflight preflight,String outcome,String checkpoint,
-              long basePage,String priorSnapshot) {
+              long basePage,String priorSnapshot,List<PeriodicPreflight> previous) {
+    Slot(JsonNode request,String state,PeriodicPreflight preflight,String outcome,String checkpoint,
+         long basePage,String priorSnapshot){
+      this(request,state,preflight,outcome,checkpoint,basePage,priorSnapshot,List.of());
+    }
+
+    // Only the SQL history of POSTs for this exact request can supply a historical identity.
+    PeriodicPreflight issuer(JsonNode grant){
+      String cert=str(grant,"gatewayCertificateSha256");
+      if(preflight.certificate().equals(cert))return preflight;
+      return previous.stream().filter(p->p.certificate().equals(cert) && p.sameMandate(preflight))
+          .max(Comparator.comparing(PeriodicPreflight::expiresAt)).orElseThrow(LotJson::invalid);
+    }
     void checkJournal(JsonNode journal,PeriodicGeneration assigned){
       require(lot().equals(journal.required("lot")) && assigned.basePage()==basePage
           && Objects.equals(priorSnapshot,journal.path("priorSnapshot").textValue())
@@ -74,6 +86,25 @@ class PeriodicRunRepository {
 
   Slot read(UUID run){return read(db,run,false,codelists);}
 
+  // Debited before the POST. A lost reply can belong to any generation that sent this request.
+  @Transactional
+  public void requesting(Slot expected){
+    current(expected,()->require(db.sql("""
+        update ouf_ingestion.periodic_reservation set grant_request_hash=:request
+        where preflight_name=:name and preflight_hash=:hash
+        """).param("name",PeriodicPreflight.name(expected.preflight.scope()))
+        .param("hash",expected.preflightHash()).param("request",h(expected.request)).update()==1));
+  }
+
+  // Only short local writes and asynchronous submission here. Never wait for the remote reply.
+  @Transactional
+  public void current(Slot expected,Runnable action){
+    var live=read(db,id(expected.lot(),"ingestionRunId"),true,codelists);
+    if(!live.preflightHash().equals(expected.preflightHash()) || !live.request.equals(expected.request))
+      throw new LotRuntime.Transient(null);
+    action.run();
+  }
+
   static void requireReady(boolean verified,Boolean discoveryFresh,OffsetDateTime retry){
     if(verified){
       // ActivationLoop may refresh after DB recovery. Missing evidence is not a stale observation.
@@ -92,11 +123,16 @@ class PeriodicRunRepository {
           l.sequence_no,l.due_at,l.tenant_id,l.source_id,l.type_code,l.partition_key,r.publication_id,
           z.receipt_id,z.publication_ref,r.state,pr.preflight_hash,l.outcome_hash,z.checkpoint_ref,
           pr.preflight_json::text,
+          (select g.state from ouf_ingestion.periodic_preflight_state g
+             where g.preflight_hash=pr.preflight_hash and g.preflight_name=pr.preflight_name) as proof_state,
           s.publication_enabled and s.periodic_verified_until>clock_timestamp() as verified,
           s.discovery_verified_at>clock_timestamp()-interval '5 minutes' as discovery_fresh,
           case when not s.publication_enabled and s.periodic_verified_until is null
             and pr.verification_attempts>0 then pr.verification_retry_at end as retry_at,
-          predecessor.applied_page,predecessor.snapshot_id
+          predecessor.applied_page,predecessor.snapshot_id,
+          (select coalesce(jsonb_object_agg(h.preflight_hash,h.preflight_json),'{}'::jsonb)::text
+             from ouf_ingestion.periodic_preflight_state h
+             where h.state='PREVIOUS' and h.request_hash=l.request_hash and h.preflight_name=pr.preflight_name) as history
         from ouf_ingestion.periodic_slot l
         join ouf_ingestion.ing_run r on r.run_id=l.run_id and r.schedule_id=l.schedule_id
           and r.schedule_due_at=l.due_at and r.source_id=l.source_id and r.tenant_id=l.tenant_id
@@ -151,16 +187,27 @@ class PeriodicRunRepository {
               && str(scope,"bundleRef").equals(rs.getString(15)));
           var proof=PeriodicPreflight.parseWire(rs.getString(20).getBytes(java.nio.charset.StandardCharsets.UTF_8),codelists);
           require(proof.hash().equals(rs.getString(17)) && proof.scope().equals(scope));
-          requireReady(rs.getBoolean("verified"),rs.getObject("discovery_fresh",Boolean.class),
-              rs.getObject("retry_at",OffsetDateTime.class));
+          var retry=rs.getObject("retry_at",OffsetDateTime.class);
+          boolean verified="CURRENT".equals(rs.getString("proof_state")) && rs.getBoolean("verified");
+          if(!verified && retry==null)throw new LotRuntime.Transient(null);
+          requireReady(verified,rs.getObject("discovery_fresh",Boolean.class),retry);
+          var history=parse(rs.getString("history").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          var previous=new ArrayList<PeriodicPreflight>();
+          for(var entry:history.properties()){
+            var old=PeriodicPreflight.of(entry.getValue(),codelists);
+            require(old.hash().equals(entry.getKey()) && proof.sameMandate(old));
+            previous.add(old);
+          }
           return new Slot(request,rs.getString(16),proof,rs.getString(18),rs.getString(19),
-              rs.getLong("applied_page"),rs.getString("snapshot_id"));
-        }).single();
+              rs.getLong("applied_page"),rs.getString("snapshot_id"),List.copyOf(previous));
+        }).optional().orElseThrow(()->new LotRuntime.Transient(null));
   }
 
   static Slot fence(JdbcClient db,JsonNode grant,boolean lock){
     var slot=read(db,id(grant.required("lot"),"ingestionRunId"),lock,ExchangeScope.active());
-    PeriodicAssent.bind(slot.preflight,slot.request,grant,Instant.now());
+    if(!slot.previous().isEmpty())PeriodicAttempt.slot();
+    PeriodicAttempt.observe(slot);
+    PeriodicAssent.bind(slot.issuer(grant),slot.request,grant,Instant.now());
     return slot;
   }
 

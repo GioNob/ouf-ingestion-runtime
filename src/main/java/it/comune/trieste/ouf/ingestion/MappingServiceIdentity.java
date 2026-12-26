@@ -37,8 +37,9 @@ final class MappingServiceIdentity {
         Map.of("bundleHash",str(preflight.body(),"bundleHash"),
             "bundleRef",str(preflight.scope(),"bundleRef"),"candidateHash",str(preflight.body(),"candidateHash")),false);
     if(profile==Profile.CSV)csvProof(preflight.scope(),preflight.body());
-    else MappingAuthority.service(preflight.scope(),preflight.body(),tenant,onboarding,
-        Set.of(MappingAuthority.PREFLIGHT),certificate,MappingAuthority.PREFLIGHT);
+    // The connection always uses the installed leaf. Only an exact archived P may
+    // have a different leaf in its body; the repository must prove that replay.
+    else if(!onboarding.equals(str(preflight.body(),"onboardingClient")))throw new SecurityException();
     return profile;
   }
   // The issuer of a historic proof is audit data. The authenticated request has its own authority.

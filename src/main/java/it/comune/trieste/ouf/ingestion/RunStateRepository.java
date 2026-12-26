@@ -19,6 +19,9 @@ public class RunStateRepository {
   private Duration probeInterval=Duration.ofHours(1);
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
   private boolean periodicEnabled;
+  private String periodicCertificate="";
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.gateway-certificate-sha256:}")
+  void periodicIdentity(String certificate){periodicCertificate=certificate;}
   public RunStateRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
 
   @org.springframework.beans.factory.annotation.Autowired
@@ -102,6 +105,7 @@ public class RunStateRepository {
             and exists(select 1 from ouf_ingestion.periodic_reservation pr
               where pr.tenant_id=s.tenant_id and pr.source_id=s.source_id and pr.checksum=s.publication_checksum
                 and pr.checked_at is not null and pr.conflict_hash is null and pr.expires_at>clock_timestamp()
+                and pr.preflight_json->>'gatewayCertificateSha256'=:leaf
                 and pr.verification_block_code is null and not pr.observed_disabled
                 and pr.observed_publication=s.publication_id and pr.observed_sequence=s.publication_sequence
                 and not exists(select 1 from ouf_ingestion.periodic_reservation other
@@ -137,6 +141,7 @@ public class RunStateRepository {
       returning s.schedule_id,s.tenant_id,s.source_id,s.interval_seconds,s.publication_id,s.publication_checksum,s.next_run_at,s.lock_version
       """.formatted(SCHEDULE_ACTIVE,SCHEDULE_INCIDENT,SCHEDULE_NO_ACTIVE_RUN))
       .param("periodic",periodic).param("periodic_tenant",periodicProfile.tenant()).param("periodic_sources",periodicProfile.assignments())
+      .param("leaf",periodicCertificate)
       .param("reserved",String.join(",",MappingReservation.checksums(mappingChecksums)))
       .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new ScheduleClaim(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getInt(4),worker,rs.getObject(5,UUID.class),rs.getString(6),rs.getObject(7,OffsetDateTime.class),rs.getLong(8))).optional();
     claimed.ifPresent(c->sql.sql("update ouf_ingestion.source_health set recovery_probe_owner=:w,recovery_probe_until=transaction_timestamp()+(:ms*interval '1 millisecond') where source_id=:s and status='PAUSED' and circuit_open_until<=transaction_timestamp() and (recovery_probe_until is null or recovery_probe_until<=transaction_timestamp())").param("w",worker).param("ms",lease.toMillis()).param("s",c.sourceId()).update());
