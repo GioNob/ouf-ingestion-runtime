@@ -320,6 +320,23 @@ class LotReadingTest {
     follow(5*3600,DAY);
     carried(at(5*3600));
   }
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void aCrashOnTheFirstRequestAfterAWaitKeepsTheNewInstant(boolean whole){
+    open(whole);
+    start();
+    lot.source.unavailablePage=new LotRuntime.Transient(null);
+    while(runtime(0).tick(lot.key)){}
+    assertTrue(saved().at("/jobs/read").has("reason"));
+    lot.source.unavailablePage=null;
+    lot.source.duringVerify=()->{throw new Crash();};
+    assertThrows(Crash.class,()->runtime(3600).tick(lot.key));
+    assertEquals(at(3600),acquired());
+    restart();
+    lot.source.duringVerify=()->{};
+    follow(5*3600,DAY);
+    carried(at(3600));
+  }
+
   @ParameterizedTest @ValueSource(strings={"wait","crash","crash at the first request"})
   void aResumedReadingKeepsItsInstant(String way)throws Exception{
     open(false);

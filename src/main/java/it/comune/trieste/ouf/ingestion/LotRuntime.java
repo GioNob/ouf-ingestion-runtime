@@ -343,9 +343,9 @@ final class LotRuntime {
       job.put("token",token).put("due",now+LEASE);
       return;
     }
-    // The first request after a wait begins another reading. After a crash, or on a later page, it is the same one.
+    // A wait clears the token. A crash leaves it alongside the last reason until this claim replaces it.
     if("read".equals(name) && s.path("periodic").asBoolean() && !s.has("incoming") && s.path("pages").isEmpty()
-        && job.has("reason"))begin(s);
+        && job.has("reason") && !job.has("token"))begin(s);
     warnings.claim(name,job,token,now,LEASE,owner.exchangesEnabled());
   }
   /** The instant of the reading that is delivered: every page carries it, and a resumed reading keeps it. */

@@ -216,13 +216,6 @@ class LotBulkGroupTest {
     var a=new Approved(new LotBulkFile.Source(lot,plan,position,fixture.at("/candidate/asset"),
         MappingInput.listChanges(fixture.at("/grant/grant")),"lake://"+new UUID(1,1)),
         str(fixture,"csv").getBytes(StandardCharsets.UTF_8),null);
-    // These archived examples give the same linked key to different records.
-    // The new ownership rule prevents even a partial delivery of that approval.
-    if(Set.of("keyed","nested","local-nested","open-local-nested").contains(name)){
-      var failure=assertThrows(CsvKeys.Difference.class,()->rows(a,0,true,null));
-      assertFalse(LotFailure.of(failure).definitive());
-      return;
-    }
     var measured=new LotQuality.Rows(plan.bundle,lot,true);
     int elements=0;
     for(var row:rows(a,0,true,null)){
@@ -249,6 +242,29 @@ class LotBulkGroupTest {
     }
     // Everything else, counts and anomalies included, is the same.
     assertEquals(new String(canonical(without(expected,"outcomeHash"))),new String(canonical(without(outcome,"outcomeHash"))));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"keyed","nested","local-nested","open-local-nested"})
+  void onlyAnActualLinkedKeyCollisionInvalidatesTheApproval(String name)throws Exception{
+    var fixture=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve(name+".json")));
+    var plan=CsvAgreementV3Test.plan(fixture);
+    var asset=fixture.at("/candidate/asset");
+    assertFalse(asset.has("version"));
+    var labels=asset.required("rowGroups");
+    var rows=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve("lots/"+name+".json"))).required("rows");
+    String field="keyed".equals(name)?"sede":"voce";
+    var first=rows.get(0);
+    var last=(ObjectNode)rows.get(rows.size()-1);
+    assertNotEquals(first.required("id_sede"),last.required("id_sede"));
+    assertNotEquals(first.required(field),last.required(field));
+    // Restore the old collision without altering a file hash or the two record keys.
+    last.set(field,first.required(field));
+    var keys=plan.csvKeys(asset);
+    for(int i=0;i<rows.size();i++)keys.add(i,rows.get(i),null,labels.get(i).textValue());
+    var result=keys.finish();
+    assertEquals("NODE_KEY_REPEATED",result.code());
+    var failure=assertThrows(CsvKeys.Difference.class,()->result.verify(labels));
+    assertFalse(LotFailure.of(failure).definitive());
   }
 
   @Test void itemsAreHashedAsTheirJson(){

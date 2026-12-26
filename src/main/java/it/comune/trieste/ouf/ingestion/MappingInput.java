@@ -86,13 +86,7 @@ final class MappingInput {
     long generation=LotFeed.position(grant.required("snapshotGeneration"));
     require(generation>0 && generation<=PeriodicSlot.MAX && (grant.has("dueAt") || generation==1));
     if(grant.has("dueAt"))require(grant.required("lot").equals(lot));
-    var parameters=new LinkedHashMap<String,Object>();
-    parameters.put("resource","ITEMS");
-    parameters.put("collection",profile.collection());
-    parameters.put("mode","SNAPSHOT");
-    parameters.put("limit",profile.pageSize());
-    parameters.put("fields",fields);
-    if(cursor!=null)parameters.put("cursor",cursor);
+    var parameters=snapshotParameters(profile.collection(),profile.pageSize(),fields,cursor);
     var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
     position.put("explicitDeletes",profile.explicit()).put("sourceHash",digest(result.body()));
     try{
@@ -127,6 +121,17 @@ final class MappingInput {
     }
   }
 
+  static Map<String,Object> snapshotParameters(String collection,int limit,List<String> fields,String cursor){
+    var parameters=new LinkedHashMap<String,Object>();
+    parameters.put("resource","ITEMS");
+    parameters.put("collection",collection);
+    parameters.put("mode","SNAPSHOT");
+    parameters.put("limit",limit);
+    parameters.put("fields",fields);
+    if(cursor!=null)parameters.put("cursor",cursor);
+    return parameters;
+  }
+
   static long declared(JsonNode page,int actual){
     for(String name:List.of("itemCount","count","numberReturned"))if(page.has(name)){
       var value=page.required(name);
@@ -153,6 +158,8 @@ final class MappingInput {
   }
   static String nextSnapshot(JsonNode page){
     String next=page.required("next").isNull()?null:str(page,"next");
+    // Retry this page instead of persisting a position Gateway can never accept.
+    require(next==null || ExecutionGatewayClient.validCursor(next));
     require(page.path("hasMore").isBoolean() && page.path("hasMore").booleanValue()==(next!=null)
         && page.path("snapshotComplete").isBoolean() && page.path("snapshotComplete").booleanValue()==(next==null));
     return next;

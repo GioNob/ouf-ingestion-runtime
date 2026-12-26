@@ -88,11 +88,34 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     if(binding==null||!binding.startsWith("gateway://"))throw new IllegalArgumentException("ING_GATEWAY_BINDING_REQUIRED");
     return exchange("/internal/sources/v1/fetch",Map.of("bindingRef",binding,"parameters",parameters,"correlationId",correlation),50_000_000,200);
   }
+  static Map<String,Object> sourceRequest(String binding,Map<String,Object> parameters,String correlation){
+    // Keep the projection in plan order and the token opaque. Only Gateway encodes them into a URL.
+    if(parameters.containsKey("fields") && (!"ITEMS".equals(parameters.get("resource"))
+        || !validFields(parameters.get("fields"))))
+      throw failure("ING_SOURCE_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    if(parameters.containsKey("cursor") && !validCursor(parameters.get("cursor")))
+      throw failure("ING_SOURCE_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);
+    return Map.of("bindingRef",binding,"parameters",parameters,"correlationId",correlation);
+  }
+  static boolean validCursor(Object value){
+    return value instanceof String cursor && cursor.matches("[A-Za-z0-9._~+/=-]{1,4096}");
+  }
+  private static boolean validFields(Object value){
+    if(!(value instanceof List<?> fields) || fields.isEmpty() || fields.size()>1024)return false;
+    var seen=new HashSet<String>();
+    for(Object field:fields){
+      if(!(field instanceof String name) || name.length()>256 || name.contains(",") || !seen.add(name)
+          || name.codePoints().allMatch(c->Character.isWhitespace(c) || Character.isSpaceChar(c))
+          || name.codePoints().anyMatch(c->Character.isISOControl(c) || Character.getType(c)==Character.SURROGATE))
+        return false;
+    }
+    return true;
+  }
   @Override public RuntimePorts.SourcePage fetchPage(String binding,Map<String,Object> parameters,String correlation,Duration timeout){
     if(binding==null || !binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"))
       throw failure("ING_GATEWAY_BINDING_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
-    var response=exchangeResponse("/internal/sources/v1/fetch",Map.of("bindingRef",binding,
-        "parameters",parameters,"correlationId",correlation),50_000_000,200,timeout,true);
+    var response=exchangeResponse("/internal/sources/v1/fetch",sourceRequest(binding,parameters,correlation),
+        50_000_000,200,timeout,true);
     return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
         response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
@@ -319,8 +342,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,LotCredentials credentials,String scope){
     LotJson.require(binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"));
-    var response=exchangeResponse("/internal/sources/v1/fetch",Map.of("bindingRef",binding,"parameters",parameters,
-        "correlationId",UUID.randomUUID().toString()),50_000_000,200,Duration.ofSeconds(10),true,null,credentials,scope);
+    var response=exchangeResponse("/internal/sources/v1/fetch",sourceRequest(binding,parameters,UUID.randomUUID().toString()),
+        50_000_000,200,Duration.ofSeconds(10),true,null,credentials,scope);
     return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
         response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
