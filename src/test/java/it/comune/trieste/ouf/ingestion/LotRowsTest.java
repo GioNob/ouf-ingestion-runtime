@@ -235,6 +235,18 @@ class LotRowsTest {
     checkHeld(finish(),0,0,0,0);
   }
 
+  /** Half of a pair of UTF-16 units has no fingerprint: neither a wrong row nor a good one may stop the lot. */
+  @Test void anIdentityThatIsNotUnicodeIsNotReadable(){
+    var broken=new ArrayList<byte[]>();
+    for(byte[] row:List.of(wrong(3,3),good(4)))
+      broken.add(new String(row,java.nio.charset.StandardCharsets.UTF_8).replaceAll("\"id\":\"A-[34]\"","\"id\":\"\\\\ud800\"")
+          .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    source.data=List.of(good(1),broken.get(0),broken.get(1));
+    var end=run();
+    assertEquals(List.of("","UNUSABLE_IDENTITY","UNUSABLE_IDENTITY"),causes(end));
+    checkHeld(end,2,2,0,0);
+  }
+
   @Test void malformedIdentitiesAndOnlyCountsOnCompletion(){
     source.data=List.of(good(1),"{\"id\":\"a\",\"id\":\"b\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
         canonical(obj().put("id",1)),canonical(obj().put("id","")),canonical(obj().put("id","a".repeat(257))),wrong(3,3));
@@ -380,13 +392,20 @@ class LotRowsTest {
   }
 
   /** A certain withdrawal stands even when the source writes it twice in two ways. */
-  @Test void aRepeatedWithdrawalIsStillAWithdrawal(){
-    source.whole=true;
-    for(String at:List.of("2026-01-01T00:00:00Z","2026-01-02T00:00:00Z"))
-      source.data.add(canonical(obj().put("op","DELETE").put("changedAt",at).put("revision",3).put("id","gone")));
+  @ParameterizedTest @ValueSource(strings={"copy","pages","later"})
+  void aRepeatedWithdrawalIsStillAWithdrawal(String where){
+    source.whole="copy".equals(where);
+    var first=canonical(obj().put("op","DELETE").put("changedAt","2026-01-01T00:00:00Z").put("revision",3).put("id","gone"));
+    var again=canonical(obj().put("op","DELETE").put("changedAt","2026-01-02T00:00:00Z")
+        .put("revision","later".equals(where)?4:3).put("id","gone"));
+    source.data.add(first);
+    if(source.whole)source.data.add(again);
+    else source.next.add(List.of(again,item("other",3,properties("M09","E09","Delta"))));
     var end=run();
     assertEquals(1,sent("gone"));
     assertEquals("DUPLICATE_OBJECT",end.at("/rows/3/quarantine").asText());
+    // Listed as held, the object would stay visible as long as the source repeats its withdrawal.
+    checkHeld(end,0,0,0,0);
   }
 
   /** The last page can hold one row only. If that row is wrong, the others must not wait for it for ever. */
