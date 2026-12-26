@@ -3,11 +3,13 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
+import java.nio.file.*;
+import java.time.Duration;
 import java.util.*;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.*;
@@ -63,18 +65,7 @@ class CsvListNumberedTest {
     result.verify(groups);
     assertEquals(entered,result.entered());
     assertEquals(0,Arrays.stream(result.labels()).filter("!IDENTICAL_COPY"::equals).count());
-    byte[] bytes=input.toString().getBytes(StandardCharsets.UTF_8);
-    String hash=digest(bytes);
-    asset.put("fileHash",hash);
-    model.withObject("/source/observed").put("fileHash",hash).put("rowCount",5);
-    model.withObject("/evidence/0").put("detail",hash);
-    model.withObject("/result/binding").put("profileHash",h(model.required("source")));
-    var runtime=c.withObject("/publication/extractionProfile/runtime").put("contentHash",hash);
-    runtime.withObject("/execution").put("expectedSize",bytes.length);
-    CsvColumnAccessTest.bind(c);
-    var csv=new CsvDispatchTest();
-    csv.dir=dir;
-    csv.setupCandidate(c,bytes);
+    var csv=approved(c,input.toString(),dir);
     var receiver=csv.new Lifecycle();
     csv.lifecycle=receiver;
     var worker=csv.worker(0);
@@ -92,6 +83,74 @@ class CsvListNumberedTest {
     for(var doc:receiver.effects.values())if(doc.has("item"))
       assertTrue(ordinals.add(doc.requiredAt("/payload/lotOccurrence/ordinal").intValue()));
     assertEquals(shortRow?Set.of(0,2,3,4):Set.of(0,1,2,3,4),ordinals);
+  }
+
+  private static CsvDispatchTest approved(ObjectNode c,String input,Path dir)throws Exception{
+    var model=c.withObject("/evidence/model");
+    byte[] bytes=input.getBytes(StandardCharsets.UTF_8);
+    String hash=digest(bytes);
+    var asset=c.withObject("/asset").put("fileHash",hash);
+    model.withObject("/source/observed").put("fileHash",hash).put("rowCount",asset.required("rowGroups").size());
+    model.withObject("/evidence/0").put("detail",hash);
+    model.withObject("/result/binding").put("profileHash",h(model.required("source")));
+    var runtime=c.withObject("/publication/extractionProfile/runtime").put("contentHash",hash);
+    runtime.withObject("/execution").put("expectedSize",bytes.length);
+    CsvColumnAccessTest.bind(c);
+    var csv=new CsvDispatchTest();
+    csv.dir=dir;
+    csv.setupCandidate(c,bytes);
+    return csv;
+  }
+
+  /** The labels are written by hand, as Onboarding approves them. Only the two rows that contradict each other wait. */
+  @Test void rowsThatShareALinkedObjectAreDelivered(@TempDir Path dir)throws Exception{
+    var c=numbered(CsvRepeatedPropertyTest.sample("urn:test:city","urn:test:name","V3"));
+    var plan=c.withObject(PLAN);
+    plan.withArray("/nodes/0/path/0/key").add(plan.at("/leaves/0/field"));
+    c.withObject("/mapping/projections/1").put("resolutionStrategy","CANONICAL_KEY").put("onNoMatch","QUARANTINE_RELATION");
+    CsvRepeatedPropertyTest.compile(c);
+    var header=CsvKeys.names(c.at("/evidence/model/source/projection/header"));
+    var input=new StringBuilder(String.join(";",header)+"\n");
+    var asset=c.withObject("/asset");
+    var hashes=asset.putArray("rowHashes");
+    var groups=asset.putArray("rowGroups");
+    String group=str(plan.at("/groups/0"),"id");
+    for(var line:List.of("A;X;1","A;Y;1","B;X;2","B;X;3","C;X;")){
+      input.append(line).append('\n');
+      var cells=line.split(";",-1);
+      var row=obj();
+      for(int i=0;i<cells.length;i++)row.put(header.get(i),cells[i].isEmpty()?null:cells[i]);
+      hashes.add(h(row));
+      groups.add(line.startsWith("B")?"!KEY_REPEATED":group);
+    }
+    var csv=approved(c,input.toString(),dir);
+    var receiver=csv.new Lifecycle();
+    csv.lifecycle=receiver;
+    var worker=csv.worker(0);
+    worker.poll();
+    for(int n=0;n<80 && !receiver.state().has("finished");n++)worker.poll();
+    assertTrue(receiver.state().path("finished").asBoolean());
+    assertEquals(3,receiver.handoffs);
+    assertEquals(3,receiver.outcome.required("represented").intValue());
+    assertEquals("!KEY_REPEATED",receiver.state().at("/rows/2/excluded").textValue());
+    assertEquals("!KEY_REPEATED",receiver.state().at("/rows/3/excluded").textValue());
+  }
+
+  /** Half of the objects are contradicted by their last row, and every object is named by many rows. */
+  @Test void hundredThousandRowsWithLinkedObjects()throws Exception{
+    int count=100_000,objects=25_000;
+    var plan=parse(Files.readAllBytes(Path.of("contracts/ouf.csv-linked-rows.v1/vectors.json"))).at("/plans/two-links");
+    assertTimeout(Duration.ofSeconds(20),()->{
+      var keys=new CsvKeys(plan,count,true);
+      for(int i=0;i<count;i++){
+        int k=i%objects;
+        String value=i>=count-objects && k%2==0?"other":"same";
+        keys.add(i,obj().put("R","row "+i).put("K","A"+k).put("V",value).put("J","B"+k).put("U","same"),null,null);
+      }
+      var result=keys.finish();
+      assertNull(result.code());
+      assertEquals(count/2,result.entered());
+    });
   }
 
   @Test void resolutionMatchesTheKindOfPlan(){
@@ -185,6 +244,34 @@ class CsvListNumberedTest {
     CsvRepeatedPropertyTest.compile(c);
     policy.put("label",openKey?"RESTRICTED":"OPEN");
     assertThrows(IllegalArgumentException.class,()->CsvRepeatedPropertyTest.compile(c));
+  }
+
+  /** Shared with Onboarding: the label given here to every row must be the one that was approved. */
+  @TestFactory List<DynamicTest> linkedRowsOfTheSharedTable()throws Exception{
+    byte[] bytes=Files.readAllBytes(Path.of("contracts/ouf.csv-linked-rows.v1/vectors.json"));
+    assertEquals("sha256:3f5a5e4407df672d7d3f0450279b6b72c713b0e78045e4dc2e2b68fee70da89c",digest(bytes));
+    var doc=parse(bytes);
+    var tests=new ArrayList<DynamicTest>();
+    for(var c:doc.required("cases"))for(boolean reverse:List.of(false,true))
+      tests.add(DynamicTest.dynamicTest(str(c,"id")+(reverse?" reversed":""),()->linkedRows(doc,c,reverse)));
+    return tests;
+  }
+
+  private static void linkedRows(JsonNode doc,JsonNode c,boolean reverse){
+    var header=doc.at("/conventions/header");
+    var rows=c.required("rows");
+    var labels=c.at("/expect/labels");
+    var check=new CsvKeys(doc.required("plans").required(str(c,"plan")),rows.size(),false);
+    for(int n=0;n<rows.size();n++){
+      int i=reverse?rows.size()-1-n:n;
+      boolean broken=has(c.path("unreadable"),IntNode.valueOf(i));
+      var row=obj();
+      for(int j=0;j<header.size();j++)row.put(header.get(j).asText(),broken?null:rows.get(i).path(j).asText(null));
+      check.add(i,row,broken?"!COLUMN_COUNT":null,labels.get(i).textValue());
+    }
+    var result=check.finish();
+    assertEquals(labels,JSON.valueToTree(result.labels()));
+    assertEquals(c.at("/expect/issues"),JSON.valueToTree(result.issues()));
   }
 
   private static long measure(ObjectNode plan,int count){

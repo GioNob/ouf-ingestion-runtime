@@ -11,15 +11,9 @@ final class CsvKeyPlan {
   static boolean numbered(JsonNode model){
     if(!"CSV".equals(model.at("/source/mode").textValue()))return false;
     var plan=model.path("plan");
-    boolean keyed=false,keyless=false;
-    for(var group:plan.path("groups")){
-      if(!"INCLUDE".equals(group.path("action").textValue()))continue;
-      var key=group.path("key");
-      if(key.isArray() && key.isEmpty())keyless=true;
-      else keyed=true;
-    }
-    if(!keyless)return false;
-    if(keyed)throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_MIXED");
+    var keyless=keyless(plan);
+    if(!keyless.contains(true))return false;
+    if(keyless.contains(false))throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_MIXED");
     boolean property=false;
     for(var leaf:plan.path("leaves")){
       if(!"INCLUDE".equals(leaf.path("action").textValue()))continue;
@@ -33,6 +27,14 @@ final class CsvKeyPlan {
       if(hop.has("recordGroup"))throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_USAGE");
     if(!property)throw new CsvLocalKey.Refusal("CSV_RECORD_PROPERTY_REQUIRED");
     return true;
+  }
+
+  /** Whether the groups that enter are without a key: true and false together are a mixed plan. */
+  static Set<Boolean> keyless(JsonNode plan){
+    var found=new HashSet<Boolean>();
+    for(var group:plan.path("groups"))if("INCLUDE".equals(group.path("action").textValue()))
+      found.add(group.path("key").isArray() && group.path("key").isEmpty());
+    return found;
   }
 
   private static void require(boolean valid,String code){

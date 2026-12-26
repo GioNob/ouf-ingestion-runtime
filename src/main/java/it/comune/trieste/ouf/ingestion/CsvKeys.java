@@ -71,10 +71,61 @@ final class CsvKeys {
     final boolean optional;
     final Map<Tuple,Object> owners=new HashMap<>();
     boolean conflict;
+    // Only for rows without a code, and only for the last step of a path. The steps before it have no values.
+    Shared shared;
     Step(JsonNode step){
       key=names(step.path("key"));
       target=step.path("recordGroup").textValue();
       optional=target==null && step.path("optionalKey").asBoolean();
+    }
+  }
+
+  /**
+   * Rows without a code share the object that they name with the same key, as in UDP. It is one object only if they all
+   * say the same of it: otherwise nobody knows which row is right, and all of them wait. Onboarding uses the same rule.
+   */
+  private static final class Shared {
+    private static final class Said {
+      final String hash;
+      int last;
+      boolean contradicted;
+      Said(String hash,int row){this.hash=hash;last=row;}
+    }
+    final List<JsonNode> columns;
+    final Map<Tuple,Said> objects=new HashMap<>();
+    // For each row, the row before it that names the same object.
+    final int[] previous;
+    Shared(List<JsonNode> columns,int count){
+      this.columns=columns;
+      previous=new int[count];
+    }
+    void add(Tuple key,int i,JsonNode row){
+      String hash=content(row);
+      var said=objects.putIfAbsent(key,new Said(hash,i));
+      previous[i]=said==null?-1:said.last;
+      if(said==null)return;
+      said.last=i;
+      said.contradicted |= !said.hash.equals(hash);
+    }
+    void hold(String[] labels){
+      for(var said:objects.values())if(said.contradicted)
+        for(int i=said.last;i>=0;i=previous[i])labels[i]="!KEY_REPEATED";
+    }
+    /** What these columns publish. A value that comes from a list also depends on the columns that the list reads. */
+    private String content(JsonNode row){
+      var values=arr();
+      for(var leaf:columns){
+        var cell=row.path(str(leaf,"field"));
+        String reader=leaf.path("reader").asText("IDENTITY");
+        if(leaf.has("constructor")){
+          for(var input:leaf.at("/constructor/inputs"))
+            values.add(CsvKeyPart.published(row.path(str(input,"fieldName")),str(input,"reader"),MissingNode.getInstance()));
+        }else if(leaf.has("codelist") || leaf.has("valueMapRef") || leaf.has("nativeList") || reader.startsWith("VALUE_MAP_")){
+          values.add(cell.textValue());
+          for(var other:leaf.path("dependsOn"))values.add(row.path(other.asText()).textValue());
+        }else values.add(CsvKeyPart.published(cell,reader,leaf.path("transformations")));
+      }
+      return h(values);
     }
   }
   private record Group(String id,List<String> key,Population population){}
@@ -83,6 +134,7 @@ final class CsvKeys {
   private final Map<String,String> readers=new LinkedHashMap<>();
   private final Map<String,JsonNode> leaves=new HashMap<>();
   private final List<Step> steps=new ArrayList<>();
+  private final boolean numbered;
   private final Map<String,Set<Tuple>> destinations=new HashMap<>();
   private final Set<String> components=new HashSet<>(),invalid=new HashSet<>();
   private final Set<List<String>> guaranteed=new HashSet<>();
@@ -132,11 +184,15 @@ final class CsvKeys {
       if(scope!=null)components.addAll(key);
       groups.put(str(g,"id"),new Group(str(g,"id"),key,scope));
     }
+    // MappingPlan has already refused the plans that cannot be numbered.
+    numbered=CsvKeyPlan.keyless(plan).equals(Set.of(true));
     for(var node:plan.path("nodes"))for(var path:node.path("path")){
       var step=new Step(path);
       if(step.key.isEmpty())continue;
       components.addAll(step.key);
       steps.add(step);
+      if(numbered && path==node.path("path").get(node.path("path").size()-1))step.shared=new Shared(leaves.values().stream()
+          .filter(leaf->node.path("id").equals(leaf.at("/target/node"))).toList(),count);
       if(step.target!=null)destinations.computeIfAbsent(step.target,k->new HashSet<>());
     }
     leaves.forEach((f,leaf)->{
@@ -242,6 +298,10 @@ final class CsvKeys {
     for(var step:steps){
       var value=tuple(row,step.key,readers,invalid);
       if(value==null)continue;
+      if(numbered){
+        if(step.shared!=null)step.shared.add(value,i,row);
+        continue;
+      }
       var prior=step.owners.putIfAbsent(value,owner);
       if(prior!=null && prior!=owner)step.conflict=true;
     }
@@ -273,6 +333,7 @@ final class CsvKeys {
       for(int i=next[first];i>=0;i=next[i])
         labels[i]=labels[first].startsWith("!")?labels[first]:"!IDENTICAL_COPY";
     }
+    for(var step:steps)if(step.shared!=null && Collections.disjoint(step.key,invalid))step.shared.hold(labels);
     int entered=0;
     for(String label:labels){
       var g=groups.get(label);

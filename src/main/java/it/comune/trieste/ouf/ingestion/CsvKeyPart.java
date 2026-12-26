@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.TextNode;
 import java.math.*;
 import java.text.Normalizer;
 import java.time.*;
@@ -42,6 +43,19 @@ final class CsvKeyPart {
     String text=CellWhitespace.trim(cell.textValue());
     try { return read(text,reader); }
     catch (DateTimeException | NumberFormatException unreadable) { return null; }
+  }
+
+  /**
+   * What UDP keeps of a cell that is not part of a key, or null when it keeps nothing. Unlike a key, plain text stays
+   * as it is written, spaces included. The text is comparable only with other cells of the same column.
+   */
+  static String published(JsonNode cell,String reader,JsonNode transformations) {
+    if (blank(cell)) return null;
+    String text=cell.textValue();
+    if (transformations.isArray()) text=LotCells.transform(CellWhitespace.trim(text),transformations);
+    if ("IDENTITY".equals(reader)) return text;
+    var value=of(TextNode.valueOf(text),reader);
+    return value==null?null:value.toString();
   }
 
   // Each reader produces just one comparable type. Decimals are normalized before comparison.
