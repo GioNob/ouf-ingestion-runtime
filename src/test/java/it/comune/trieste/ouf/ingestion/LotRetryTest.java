@@ -347,7 +347,7 @@ class LotRetryTest {
     assertEquals(2,journal().control(key,s->s.path("issueDelivery").size()).intValue());
     var first=LotRecovery.clock(0);
     LotNotice.deliverIssue(journal(),scope,first,e->{throw new IllegalStateException();});
-    LotNotice.deliverIssue(journal(),scope,first,e->fail("early retry"));
+    LotNotice.deliverIssue(journal(),scope,first,e->org.junit.jupiter.api.Assertions.fail("early retry"));
     var delivered=new java.util.ArrayList<String>();
     for(int i=0;i<3;i++)LotNotice.deliverIssue(journal(),scope,LotRecovery.clock(3),
         event->delivered.add(str(event,"state")));
