@@ -299,7 +299,7 @@ class OutboundFaultTest {
           LotRetry.claim(job,"worker",1,90);
           if(failure.definitive())LotRetry.close(job,failure.reason(),1);
           else LotRetry.pause(job,failure,1);
-          long due=1+Math.max(3600,failure.after()==null?0:RetryPolicy.seconds(failure.after()));
+          long due=1+Math.max(900,failure.after()==null?0:RetryPolicy.seconds(failure.after()));
           assertEquals(refusal?LotRetry.State.CLOSED:LotRetry.State.WAITING,LotRetry.state(job,due-1),label);
           assertEquals(refusal?LotRetry.State.CLOSED:LotRetry.State.READY,LotRetry.state(job,due),label);
         }

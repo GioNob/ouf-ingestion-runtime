@@ -230,7 +230,7 @@ class PeriodicSlotTest {
       schedules.failed(publication,p,last,new LotRuntime.Transient(null));
       assertTrue(db.sql("""
           select verification_attempts=128 and verification_block_code is null
-            and verification_retry_at between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+            and verification_retry_at between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
           from ouf_ingestion.periodic_reservation where source_id=:s
           """).param("s",source).query(Boolean.class).single());
       db.sql("update ouf_ingestion.periodic_reservation set verification_retry_at=now() where source_id=:s")
@@ -267,7 +267,7 @@ class PeriodicSlotTest {
         var claim=reservations.beginVerification(p).orElseThrow();
         var after=Duration.ofSeconds(30);
         schedules.failed(publication,p,claim,new LotRuntime.Transient(after));
-        long expected=3600;
+        long expected=900;
         assertTrue(db.sql("""
             select verification_retry_at between now()+:seconds*interval '1 second'
               and clock_timestamp()+:seconds*interval '1 second'

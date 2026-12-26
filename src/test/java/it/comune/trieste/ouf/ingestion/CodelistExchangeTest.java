@@ -278,14 +278,14 @@ class CodelistExchangeTest {
     verify(update).param("block",null);
   }
 
-  @Test void exchangeVerificationWaitsOneHourAtExhaustion(){
+  @Test void exchangeVerificationWaitsFifteenMinutesAtExhaustion(){
     var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
     var update=mock(org.springframework.jdbc.core.simple.JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(contains("verification_retry_at"))).thenReturn(update);
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     new PeriodicScheduleRepository(db,JSON).failed(mock(PublishedActivation.class),proof,
         new PeriodicReservationRepository.Verification(3,128),new LotRuntime.Transient(null));
-    verify(update).param("delay",3600L);
+    verify(update).param("delay",900L);
   }
 
   @Test void bothSidesOfEveryIngestionExchange(){

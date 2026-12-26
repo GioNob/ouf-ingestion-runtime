@@ -89,6 +89,8 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
           new LotFailure(refused.reason(),refused.after,refused.soon());
       case FrozenContractValidator.ContractViolation invalid -> new LotFailure(Reason.INVALID,null);
       case java.time.DateTimeException invalid -> new LotFailure(Reason.INVALID,null);
+      // The modules of this installation do not write decisions in the same way. The next readable one ends the wait.
+      case MappingWithdrawals.Unreadable decision -> new LotFailure(Reason.CONFIGURATION,null);
       case MappingDecisions.CsvDenial denied -> new LotFailure(Reason.REVOKED,null);
       case MappingDecisions.ConsentExpired expired -> new LotFailure(Reason.EXPIRED,null);
       case LotRuntime.Transient wait when wait.getCause() instanceof RuntimePorts.GatewayFailure cause ->

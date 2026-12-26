@@ -76,7 +76,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
   MappingWorker(MappingInstallation installation,ExecutionGatewayClient gateway,VerticalCursorRepository cursors,
       boolean vertical,Clock clock,int maxTicks,long maxWorkMs,LotBlock block){
-    require(maxTicks>0 && maxWorkMs>0);
+    positive("ouf.ingestion.mapping-bundle.max-ticks-per-poll",maxTicks);
+    positive("ouf.ingestion.mapping-bundle.max-work-ms",maxWorkMs);
     this.maxTicks=maxTicks;
     passNanos=Math.multiplyExact(maxWorkMs,1_000_000L);
     this.clock=clock;
@@ -86,6 +87,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     runtime=new LotRuntime(journal,this,clock,true,vertical,block);
     bulk=new LotBulkRuntime(journal,this,clock,installation.bulk);
     admissions=admissions(1,Runnable::run);
+  }
+  // At the start, by name: found during a pass, a wrong value would stop every lot without saying why.
+  private static void positive(String property,long value){
+    if(value<=0)throw new IllegalArgumentException(property+" must be greater than zero, found "+value);
   }
   private CsvAdmissions admissions(int places,Executor executor){
     return new CsvAdmissions(new CsvAdmissions.Owner(){
@@ -117,7 +122,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   private ExecutorService admitting;
   private ScheduledExecutorService listing;
   @Override public void configureTasks(ScheduledTaskRegistrar registrar){
-    require(pollMs>0);
+    positive("ouf.ingestion.mapping-bundle.poll-ms",pollMs);
+    positive("ouf.ingestion.vertical.copy.withdrawal-ms",withdrawalMs);
     if(beside)admitBeside();
     // Resubmit through Spring after each bounded pass so other scheduled work can run.
     registrar.addTriggerTask(()->pass(System::nanoTime,!beside),context->{
@@ -265,7 +271,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       more|=ticks>0 && !ready.isEmpty();
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
   }
-  // At most one for each pass, before its time starts: owners that do not answer never keep the lots at work waiting.
+  // At most one for each pass, before its time starts: owners that do not answer hold a pass for the time of one question.
   private void withdraw(){
     if(watch==null)watch=new LotWatch(withdrawalMs);
     try{watch.next(clock.millis()).ifPresent(runtime::withdrawal);}
@@ -299,10 +305,16 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       });
     }catch(RuntimeException failure){
       admission.failed(failure,()->installation.authority.admissionClosure(scope));
+      if(failure instanceof MappingWithdrawals.Unreadable)tell(scope);
       throw failure;
     }
   }
 
+  // This wait asks the owners nothing, so no check carries its notice.
+  private void tell(JsonNode scope){
+    try{LotNotice.tell(journal,scope,()->installation.authority.announce(scope));}
+    catch(RuntimeException unsent){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
+  }
   // A closed lot performs no further check. Repeat its state, so that a lost message does not hide the stop.
   private void repeat(JsonNode scope){
     if(LotNotice.repeat(journal,scope,clock.instant().getEpochSecond()))installation.announce(scope);
@@ -604,7 +616,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
-          LotRetry.pause(s,verdict,at,enabled);
+          LotRetry.pause(s,verdict,at);
         }
         if(request.has("dueAt"))reportCommand(request,s);
         return null;

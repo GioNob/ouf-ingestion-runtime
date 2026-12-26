@@ -19,7 +19,7 @@ final class LotRetry {
   enum State { READY, RUNNING, WAITING, CLOSED, DONE }
   static final String EXHAUSTED="EXHAUSTED";
   private static final String STREAK="consecutiveFailures",STOP="INTERVENTION_REQUIRED";
-  private static final long MAX_WAIT=900;
+  private static final long MAX_WAIT=CodelistExchange.PROBE_SECONDS;
   private static final long[] EARLY={1,2,4,8};
   private static final String SOON="earlyWaits";
   private LotRetry(){}
@@ -54,7 +54,7 @@ final class LotRetry {
   static boolean claim(ObjectNode job,String token,long now,long lease){
     return claim(job,token,now,lease,true);
   }
-  static boolean claim(ObjectNode job,String token,long now,long lease,boolean hourly){
+  static boolean claim(ObjectNode job,String token,long now,long lease,boolean probe){
     initialize(job);
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
@@ -69,8 +69,7 @@ final class LotRetry {
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
-      if(job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
-      else if(hourly)job.put("probeAfter",now+CodelistExchange.PROBE_SECONDS);
+      if(probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
       return first;
     }
     if(spent){
@@ -104,29 +103,26 @@ final class LotRetry {
   static boolean failing(com.fasterxml.jackson.databind.JsonNode job){return job.path(STREAK).asInt()>0;}
 
   /** The next operation begins from the object that stopped the previous block. A refusal does not wait: it is judged at once. */
-  static void stopped(ObjectNode job,LotFailure failure,long now,boolean hourly){
+  static void stopped(ObjectNode job,LotFailure failure,long now){
     initialize(job);
     if(failure.definitive())job.put(STREAK,1);
-    else pause(job,failure,now,hourly);
+    else pause(job,failure,now);
   }
 
   /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
   static void pause(ObjectNode job,LotFailure failure,long now){
-    pause(job,failure,now,true);
-  }
-  static void pause(ObjectNode job,LotFailure failure,long now,boolean hourly){
     if(!job.path("periodic").asBoolean() && early(job,failure,now)){
       int step=job.path(SOON).asInt();
       long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
       job.put(SOON,step+1).put(STREAK,1).put("attempts",Math.max(1,job.path("attempts").asInt()-1));
       if(failure.after()!=null)delay=Math.max(delay,seconds(failure.after()));
-      pause(job,failure.reason(),now,delay,failure.after(),hourly);
+      pause(job,failure.reason(),now,delay,failure.after());
       return;
     }
     int streak=Math.incrementExact(job.required(STREAK).intValue());
     job.put(STREAK,streak);
-    pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after(),hourly);
+    pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after());
   }
 
   // Only from the first failure, one after the other. A source that asks for more time has its own pace.
@@ -136,19 +132,18 @@ final class LotRetry {
         && (failure.after()==null || seconds(failure.after())<=EARLY[EARLY.length-1]);
   }
 
-  static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after,boolean hourly){
+  static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
-    boolean periodic=job.path("periodic").asBoolean();
-    boolean exact=periodic || job.path("codelistV1").asBoolean();
-    if(exact && spent(job,now)){
+    delay=Math.min(delay,MAX_WAIT);
+    if((job.path("periodic").asBoolean() || job.path("codelistV1").asBoolean()) && spent(job,now)){
       job.put("alert",EXHAUSTED);
-      delay=Math.max(!periodic && hourly && !job.path("codelistV2").asBoolean()?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
+      delay=MAX_WAIT;
     }
     if(after!=null){
-      long floor=Math.min(Long.MAX_VALUE-now,exact?RetryPolicy.seconds(after):seconds(after));
-      delay=Math.max(delay,floor);
-      job.put("notBefore",now+floor);
+      long requested=Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after));
+      job.put("notBefore",now+requested);
+      delay=Math.max(delay,requested);
     }
     job.put("reason",reason.name()).put("due",now+delay);
   }

@@ -30,18 +30,18 @@ class DisabledExchangeTest {
     var job=obj().put("codelistV1",true).put("attempts",128).put("start",1);
     LotRetry.claim(job,"worker",2,90,false);
     assertFalse(job.has("probeAfter"));
-    LotRetry.pause(job,LotFailure.of(null),3,false);
+    LotRetry.pause(job,LotFailure.of(null),3);
     assertEquals(903,job.path("due").asLong());
   }
 
-  /** The periodic clocks no longer depend on the exchange: one hourly probe, without a block, also when it is off. */
+  /** The periodic clocks no longer depend on the exchange: a probe every 15 minutes, without a block, also when it is off. */
   @Test void slotWaitsWithoutABlockAndKeepsTheRequestedPause(){
     var slots=new PeriodicSlotRepository(db,null,JSON);
     var update=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(db.sql(contains("periodic_retry_at"))).thenReturn(update);
     slots.failed(attempt,RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",507,null,null));
     verify(update).param("retry",true);
-    verify(update).param("delay",3600L);
+    verify(update).param("delay",900L);
     slots.failed(attempt,new LotRuntime.Transient(Duration.ofHours(30)));
     verify(update).param("delay",108000L);
     slots.failed(attempt,new IllegalArgumentException("ING_CONTENT_DRIFT"));

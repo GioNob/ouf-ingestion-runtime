@@ -14,10 +14,15 @@ final class VerticalCopyCleaner {
   VerticalCopyCleaner(VerticalCursorRepository cursors){this.cursors=cursors;}
   @Scheduled(fixedDelayString="${ouf.ingestion.vertical.copy.clean-ms:60000}")
   void clean(){
-    try{
-      for(var scope:cursors.withdrawnCopies())cursors.withdrawCopies(scope);
-      cursors.expireCopies();
-    }catch(org.springframework.dao.DataAccessException unavailable){
+    deferred(()->{
+      // One copy that cannot be deleted now does not keep the others.
+      for(var scope:cursors.withdrawnCopies())deferred(()->cursors.withdrawCopies(scope));
+    });
+    deferred(cursors::expireCopies);
+  }
+  private static void deferred(Runnable step){
+    try{step.run();}
+    catch(org.springframework.dao.DataAccessException unavailable){
       LOG.warn("ING_VERTICAL_COPY_CLEAN_DEFERRED"); // The next round reads the same facts.
     }
   }

@@ -249,7 +249,7 @@ public class VerticalCursorRepository {
         update ouf_ingestion.api_cursor set codelist_v1=true,retry_attempts=retry_attempts+1,
           %sretry_started_at=coalesce(retry_started_at,clock_timestamp())
         where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp())
-        """.formatted(codelists?"retry_at=case when retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp() then clock_timestamp()+interval '1 hour' end,":""))
+        """.formatted(codelists?"retry_at=case when retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp() then clock_timestamp()+interval '900 seconds' end,":""))
           .param("s",l.scope).update()==1;
     }
     int changed=db.sql("""
@@ -271,7 +271,7 @@ public class VerticalCursorRepository {
         select retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
         from ouf_ingestion.api_cursor where scope_id=:s
         """).param("s",l.scope).query(Boolean.class).single();
-      long backoff=Math.max(spent?(codelists?CodelistExchange.PROBE_SECONDS:900):LotRetry.delay(attempts,null),wait==null?0:RetryPolicy.seconds(wait));
+      long backoff=Math.max(spent?CodelistExchange.PROBE_SECONDS:LotRetry.delay(attempts,null),wait==null?0:RetryPolicy.seconds(wait));
       db.sql("""
         update ouf_ingestion.api_cursor set retry_run=:r,retry_at=clock_timestamp()+:d*interval '1 second',
           incident_id=coalesce(incident_id,:i) where scope_id=:s

@@ -70,6 +70,32 @@ un riavvio si ricostruisce dal database e dal journal.
   secondi. Un'altra replica riceve come prima un guasto temporaneo.
 - Allo spegnimento non ne partono altre. Quelle in corso hanno 10 secondi per finire.
 
+## Decisioni che questa versione non sa leggere
+
+L'API verifica identità e competenza prima di registrare una decisione. Se riconosce
+la fonte ma non riesce a leggere la decisione, salva il messaggio e l'attesa insieme
+e risponde 503. Il journal segue le stesse regole (`MappingWithdrawals.Inbox`).
+
+| Stato | Evento | Diventa |
+|---|---|---|
+| Aperta | Decisione illeggibile della fonte | Tutte le mappature della fonte aspettano in `CONFIGURATION` |
+| In attesa | Sì per un altro evento, anche successivo | Rimane in attesa |
+| In attesa | Stesso evento leggibile | Vale la decisione ricevuta. Rimangono le eventuali altre attese |
+| Qualsiasi | Ritiro o rifiuto leggibile per la mappatura | La mappatura è revocata anche nei turni periodici |
+
+- La correzione deve conservare titolare, `eventId` e ogni dato riconoscibile fra tenant,
+  fonte, mappatura, numero, tipo di evento e lettore. La forma precedente resta in
+  `superseded`. Il lookup risponde `ABSENT` finché manca la correzione e continua
+  a rispondere `ABSENT` per l'impronta illeggibile.
+- Il registro riceve `ING_DECISION_UNREADABLE` prima che il journal confermi la
+  segnalazione. Se il processo si interrompe, la lettura successiva può ripeterla.
+- Se manca la fonte non si può dire chi fermare: resta l'avviso `ING_DECISION_SOURCE_UNKNOWN`
+  e nessuna fonte si ferma.
+
+Le riserve si leggono a blocchi di 1.000 anche se manca un solo risultato. Per
+`ING_RESERVATION_UNREADABLE` il processo conserva un campione di 64 nomi al massimo.
+Una lettura di lista illeggibile (`ING_CODELIST_READ_UNREADABLE`) riprova dopo 900 secondi.
+
 ## Attesa e chiusura di ammissioni, lotti e comandi
 
 `LotFailure` è l'unica classificazione degli errori, `LotRetry` l'unica macchina

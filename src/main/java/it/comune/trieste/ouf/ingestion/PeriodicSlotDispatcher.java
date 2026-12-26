@@ -28,13 +28,14 @@ record PeriodicSlotDispatcher(PeriodicProfile profile, PeriodicReservationReposi
       if(!profile.matches(activation,scope))throw new LotRuntime.Transient(null);
       var proof = reservations.read(scope,true);
       var journal = installation.journal;
-      String before = journal.inbox(root -> sourceEvidence(root,scope));
+      var withdrawals = installation.authority.withdrawals;
+      String before = withdrawals.open(scope,root -> sourceEvidence(root,scope));
       var verified = gateway.verifySlot(activation,proof,installation,() -> slots.renew(attempt,proof));
       // Same lock order as MappingAuthority.commit. The transaction commits before
       // releasing the inbox, so a late positive cannot race a local veto.
       return journal.control(scope,control -> {
         require(!control.has("revoked"));
-        return journal.inbox(root -> {
+        return withdrawals.open(scope,root -> {
           if(!before.equals(sourceEvidence(root,scope)))throw new LotRuntime.Transient(null);
           return Optional.of(slots.prepare(attempt,proof,verified));
         });
@@ -53,9 +54,10 @@ record PeriodicSlotDispatcher(PeriodicProfile profile, PeriodicReservationReposi
     var events = obj();
     for (String owner : List.of("ONBOARDING","AUTHORIZATION")) {
       var stream = events.putObject(owner);
-      for (var event : root.path(owner)) {
-        if (tenant.equals(str(event,"tenant")) && source.equals(str(event,"sourceId")))
-          stream.set(str(event,"eventId"),event);
+      // The key of the inbox, not the fields: an event that cannot be read never fails the other sources.
+      for (var event : root.path(owner).properties()) {
+        if (tenant.equals(event.getValue().path("tenant").asText()) && source.equals(event.getValue().path("sourceId").asText()))
+          stream.set(event.getKey(),event.getValue());
       }
     }
     return h(events);

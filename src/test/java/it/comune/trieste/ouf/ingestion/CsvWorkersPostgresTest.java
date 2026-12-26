@@ -22,6 +22,7 @@ import org.springframework.test.context.*;
 class CsvWorkersPostgresTest {
   @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
   @Autowired PeriodicReservationRepository reservations;
+  @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
   @TempDir Path dir;
 
   static String apiDirectory(Path dir){
@@ -262,6 +263,19 @@ class CsvWorkersPostgresTest {
         .put("version",UUID.randomUUID().toString()),true));
     first.worker.poll();
     assertEquals(0,owners.requests);
+    // Reservations that this version cannot read, before and after the good one in the list.
+    String unique=UUID.randomUUID().toString().replace("-","");
+    for(String name:List.of("0".repeat(32)+unique+".preflight","f".repeat(32)+unique+".preflight"))
+      assertEquals(1,db.sql("""
+          insert into ouf_ingestion.periodic_reservation(tenant_id,source_id,checksum,preflight_name,preflight_json,
+            preflight_hash,expires_at,checked_at,csv_partition,csv_binding,csv_owner_hash)
+          select tenant_id,:name,checksum,:name,'{"scope":{"tenant":1}}'::jsonb,preflight_hash,expires_at,checked_at,
+            csv_partition,csv_binding,csv_owner_hash from ouf_ingestion.periodic_reservation where preflight_name=:good
+          """).param("name",name).param("good",PeriodicPreflight.name(scope)).update());
+    assertEquals(List.of(scope),reservations.waitingCsv(tenant,"",1));
+    assertEquals(List.of(scope),reservations.waitingCsv(tenant,"",1000));
+    assertEquals(2,db.sql("delete from ouf_ingestion.periodic_reservation where source_id like :unique")
+        .param("unique","%"+unique+"%").update());
     MappingExchange.project(first.installation.authority,template,owners.evidence);
     try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
       var pending=pool.submit(first.worker::poll);

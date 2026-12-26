@@ -53,8 +53,10 @@ final class MappingControlApi {
         Map.of("recipient","INGESTION_RUNTIME","eventId",str(body,"eventId")),iam);
     String owner=iam?"AUTHORIZATION":"ONBOARDING";
     String source=str(body,"sourceId");
+    require(profile!=null);
     boolean csv=profile==MappingServiceIdentity.Profile.CSV;
     require(csv==reservations.csvSource(identity.tenant,source));
+    boolean decision=route.endsWith("decisions");
     var saved=controls.saved(owner,body);
     if(!saved.isMissingNode()){
       require(identity.tenant.equals(str(saved,"tenant")));
@@ -66,17 +68,18 @@ final class MappingControlApi {
       require(!periodic.contains(identity.tenant,source));
       if(!lookup || !saved.isMissingNode()){
         var event=lookup?saved:body;
-        var proof=reservations.control(event,!lookup && event.path("allowed").booleanValue());
+        var proof=reservations.control(event,!lookup && MappingWithdrawals.positive(owner,decision,event));
         identity.csvProof(proof.scope(),proof.body());
       }else require(reservations.confirmedSource(identity.tenant,source));
     }
-    var result=controls.exchange(owner,route.endsWith("decisions"),lookup,body,keys.getFirst(),saved,
+    var result=controls.exchange(owner,decision,lookup,body,keys.getFirst(),saved,
         ()->{if(csv)MappingServiceIdentity.current(request);});
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Void> refused(Exception failure,HttpServletRequest request){
-    int fallback=failure instanceof MappingWithdrawals.Collision?409:failure instanceof IllegalStateException?503:403;
+    int fallback=failure instanceof MappingWithdrawals.Collision?409:
+        failure instanceof IllegalStateException || failure instanceof MappingWithdrawals.Unreadable?503:403;
     return MappingApi.failureResponse(failure,fallback,MappingServiceIdentity.csvRequest(request)).build();
   }
 }

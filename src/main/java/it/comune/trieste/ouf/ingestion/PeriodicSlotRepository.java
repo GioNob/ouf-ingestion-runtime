@@ -29,8 +29,8 @@ class PeriodicSlotRepository {
 
   /**
    * Debit before I/O, including attempts interrupted by process death.
-   * WAITING -> RUNNING -> reserved | WAITING | blocked. After 128 attempts or 24 hours the waits last at least
-   * one hour. Only a definitive refusal blocks, and only a fresh fenced reconciliation reopens an old block.
+   * WAITING -> RUNNING -> reserved | WAITING | blocked. After 128 attempts or 24 hours the wait is 900 seconds
+   * unless the peer requests longer. Only a definitive refusal blocks, and only a fresh fenced reconciliation reopens an old block.
    */
   @Transactional
   public Optional<Attempt> claim(String worker) {

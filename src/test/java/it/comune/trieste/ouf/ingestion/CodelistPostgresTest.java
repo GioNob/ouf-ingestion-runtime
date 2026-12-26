@@ -38,11 +38,11 @@ class CodelistPostgresTest {
     var last=store.claim("RECOVERY").orElseThrow();
     assertEquals(128,last.attempts());
     store.pause(last,new LotRuntime.Transient(null));
-    assertHourly(tenant,key);
+    assertQuarterHour(tenant,key);
     db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
     var lost=store.claim("RECOVERY").orElseThrow();
     assertTrue(lost.spent());
-    assertHourly(tenant,key);
+    assertQuarterHour(tenant,key);
     db.update("update ouf_ingestion.codelist_work set lease_until=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
     var restarted=new CodelistRecoveryRepository(db,tx,2);
     var worker=new CodelistRecoveryWorker(restarted,cache,owner);
@@ -54,7 +54,7 @@ class CodelistPostgresTest {
     worker.tick();
     worker.tick();
     verify(owner).probe(eq("READ"),any(),isNull(),anyLong());
-    assertHourly(tenant,key);
+    assertQuarterHour(tenant,key);
     db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
     worker.tick();
     verify(owner,times(2)).probe(eq("READ"),any(),isNull(),anyLong());
@@ -65,9 +65,9 @@ class CodelistPostgresTest {
     restarted.finish(resumed,obj());
   }
 
-  private void assertHourly(String tenant,String key){
+  private void assertQuarterHour(String tenant,String key){
     assertTrue(db.queryForObject("""
-        select incident_open and spent and due between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        select incident_open and spent and due between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
         from ouf_ingestion.codelist_work where tenant=? and work_key=?
         """,Boolean.class,tenant,key));
   }
@@ -130,7 +130,7 @@ class CodelistPostgresTest {
     var last=reservations.beginVerification(first).orElseThrow();
     schedules.failed(activation,first,last,new LotRuntime.Transient(null));
     assertProbing(first);
-    // Before the hour ends a restart or another replica cannot ask again.
+    // Before the next probe is due a restart or another replica cannot ask again.
     assertTrue(new PeriodicReservationRepository(org.springframework.jdbc.core.simple.JdbcClient.create(db))
         .beginVerification(first).isEmpty());
     // P lasts at most 24 hours. The owner issues the same mandate with a later expiry.
@@ -205,7 +205,7 @@ class CodelistPostgresTest {
   private void assertProbing(PeriodicPreflight p){
     assertTrue(db.queryForObject("""
         select verification_block_code is null
-          and verification_retry_at between clock_timestamp()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+          and verification_retry_at between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
         from ouf_ingestion.periodic_reservation where preflight_name=?
         """,Boolean.class,name(p)));
     assertEquals(1,db.queryForObject("""
@@ -324,6 +324,43 @@ class CodelistPostgresTest {
     // The owner answered: the mandate is no longer current.
     store.pause(again,new CodelistExchange.Refusal(403));
     assertEquals(403,assertThrows(CodelistExchange.Refusal.class,()->store.result(mandate)).status);
+  }
+
+  /** The first of the queue cannot be understood: the next one is read all the same. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"partial","truncated","invalidUtf8"})
+  void anUnreadableReadGoesBehindTheOthers(String damage)throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    when(gateway.post(anyString(),any())).thenThrow(new LotRuntime.Transient(null));
+    assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping));
+    String profile=CodelistV2.PROFILE;
+    db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where retry_tenant=?",tenant);
+    // V42 classifies a legacy row without making a call under the disabled profile.
+    assertTrue(db.update("update ouf_ingestion.codelist_read set retry_profile=null where retry_tenant=? and retry_profile=?",
+        tenant,profile)>0);
+    client.resumeV2(false,true,pin->fail("v2 disabled"));
+    assertTrue(db.queryForObject("""
+        select bool_and(retry_profile=? and due<now()) from ouf_ingestion.codelist_read where retry_tenant=?
+        """,Boolean.class,profile,tenant));
+    String bad="unreadable-"+tenant;
+    db.update("insert into ouf_ingestion.codelist_read(read_key,fence,due,retry_tenant,retry_v2) values(?,1,now()-interval '1 hour',?,?)",
+        bad,tenant,switch(damage){
+          case "truncated" -> new byte[]{'{'};
+          case "invalidUtf8" -> new byte[]{(byte)0xff};
+          default -> canonical(obj().set("request",obj().set("extensions",arr().add(profile))));
+        });
+    clearInvocations(gateway);
+    client.resumeV2(true,false,pin->{});
+    verify(gateway,never()).post(anyString(),any());
+    assertTrue(db.queryForObject("""
+        select incident_open and due>now()+interval '10 minutes' from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,bad));
+    client.resumeV2(true,false,pin->{});
+    verify(gateway,atLeastOnce()).post(anyString(),any());
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -571,7 +608,7 @@ class CodelistPostgresTest {
     verify(gateway,times(2)).post(eq("PAGE_I"),any());
     assertEquals(1,db.update("""
         update ouf_ingestion.codelist_read set due=now()-interval '1 minute'
-        where read_key=? and incident_open and due between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        where read_key=? and incident_open and due between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
         """,key));
     restarted.stage(mapping);
     clearInvocations(gateway);

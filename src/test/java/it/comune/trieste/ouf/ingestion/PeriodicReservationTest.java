@@ -25,6 +25,57 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class PeriodicReservationTest {
+  @Test void sparsePageCostsOneQueryPerBlockEvenWithJustOnePlaceLeft()throws Exception{
+    var db=mock(JdbcClient.class);
+    var query=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    when(db.sql(anyString())).thenReturn(query);
+    var rows=new TreeMap<String,String>();
+    for(int i=0;i<1000;i++){
+      var scope=obj().put("tenant","tenant").put("sourceId","s-"+i).put("bundleRef","b");
+      rows.put(PeriodicPreflight.name(scope),scope.toString());
+    }
+    var last=rows.lastEntry();
+    String prefix=rows.lowerKey(last.getKey());
+    var rs=mock(java.sql.ResultSet.class,withSettings().stubOnly());
+    var current=new String[2];
+    when(rs.getString(1)).thenAnswer(i->current[0]);
+    when(rs.getString(2)).thenAnswer(i->current[1]);
+    var cursor=new String[]{""};
+    var counts=new int[2];
+    when(query.param(eq("after"),anyString())).thenAnswer(i->{cursor[0]=i.getArgument(1);return query;});
+    when(query.param(eq("size"),anyInt())).thenAnswer(i->{counts[0]=i.getArgument(1);return query;});
+    doAnswer(i->{
+      if(++counts[1]>101)fail("Too many queries");
+      org.springframework.jdbc.core.RowMapper<?> mapper=i.getArgument(0);
+      var page=new ArrayList<Object>();
+      for(var entry:rows.tailMap(cursor[0],false).entrySet()){
+        if(entry.getKey().equals(last.getKey())){
+          int start=cursor[0].startsWith(prefix) && cursor[0].length()>prefix.length()
+              ?Integer.parseInt(cursor[0].substring(prefix.length()))+1:100000;
+          for(int k=start;k<199000 && page.size()<counts[0];k++){
+            current[0]=prefix+k;
+            current[1]=null;
+            page.add(mapper.mapRow(rs,page.size()));
+          }
+        }
+        if(page.size()==counts[0])break;
+        current[0]=entry.getKey();
+        current[1]=entry.getValue();
+        page.add(mapper.mapRow(rs,page.size()));
+      }
+      var result=mock(JdbcClient.MappedQuerySpec.class);
+      when(result.list()).thenReturn(page);
+      return result;
+    }).when(query).query(any(org.springframework.jdbc.core.RowMapper.class));
+    var repository=new PeriodicReservationRepository(db);
+    var result=repository.waitingCsv("tenant","",1000);
+    var reported=(Set<?>)org.springframework.test.util.ReflectionTestUtils.getField(repository,"unreadableNames");
+    assertTrue(reported.size()<=64);
+    assertEquals(1000,result.size());
+    assertEquals(last.getKey(),PeriodicPreflight.name(result.getLast()));
+    assertEquals(100,counts[1]);
+  }
+
   private static final Duration LEASE = Duration.ofMinutes(2);
 
   private static JsonNode vector() throws Exception {

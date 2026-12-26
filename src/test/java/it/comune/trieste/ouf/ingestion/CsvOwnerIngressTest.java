@@ -357,6 +357,16 @@ class CsvOwnerIngressTest {
     when(repository.control(event,false)).thenReturn(proof);
     api.sendFor(source,route,event,id,client,cap,null,403,Map.of(),"OWNER");
     api.sendFor(source,route,event,id,auth,cap,null,403);
+    var unreadable=event.deepCopy().put("extra",true);
+    when(repository.control(unreadable,false)).thenReturn(proof);
+    api.sendFor(source,route,unreadable,id,client,cap,null,403,Map.of(),"OWNER");
+    installation.authority.withdrawals.check(proof.scope(),0);
+    api.sendFor(source,route,unreadable,id,auth,cap,null,503,Map.of(),"OWNER");
+    assertThrows(MappingWithdrawals.Unreadable.class,()->installation.authority.withdrawals.check(proof.scope(),0));
+    when(repository.confirmedSource(peers.tenant,source)).thenReturn(true);
+    var question=obj().put("eventId",id).put("tenant",peers.tenant).put("sourceId",source).put("bodyHash",h(unreadable));
+    var absent=api.sendFor(source,route+"/lookup",question,id,auth,cap,null,200,Map.of(),"OWNER");
+    assertEquals("ABSENT",str(absent,"status"));
     api.sendFor(source,route,event,id,auth,cap,null,200,Map.of(),"OWNER");
     var positive=event.deepCopy().put("sequence",1).put("authorityVersion",1).put("allowed",true)
         .put("eventId",UUID.randomUUID().toString());

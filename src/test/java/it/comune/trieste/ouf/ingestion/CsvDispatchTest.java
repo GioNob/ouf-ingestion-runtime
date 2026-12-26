@@ -289,6 +289,38 @@ class CsvDispatchTest {
     assertEquals(2,admission().required("attempts").asInt());
   }
 
+  private void leave(JsonNode event){
+    installation.journal.inbox(root->root.withObject("/AUTHORIZATION").set(str(event,"eventId"),event.deepCopy()));
+  }
+  /** The admissions of the service, with a decision that only another version can read. */
+  @Test void anUnreadableDecisionOfAnotherSourceDoesNotStopThisFile(){
+    var other=(ObjectNode)installation.journal.inbox(root->root.path("AUTHORIZATION").iterator().next().deepCopy());
+    leave(other.put("eventId",UUID.randomUUID().toString()).put("sourceId","another-source")
+        .put("scope",arr().add("MAPPING_READ").add(str(other,"bundleRef")).add("a-client").toString()));
+    worker(0).poll();
+    assertTrue(admission().has("done"));
+  }
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void anUnreadableDecisionOfThisFileMakesItWaitUntilTheRightOneArrives(boolean refusal){
+    var right=(ObjectNode)installation.journal.inbox(root->root.path("AUTHORIZATION").iterator().next().deepCopy());
+    leave(right.deepCopy().put("scope",arr().add("MAPPING_READ").add(str(right,"bundleRef")).add("a-client").toString()));
+    owners.grant=template; // The owner answers, and the answer is ignored.
+    for(int second:List.of(0,1,30,31,200,2000,4000))worker(second).poll(); // Each one is a restart.
+    var waiting=admission();
+    assertEquals("PAUSED",str(waiting,"state"));
+    assertEquals("CONFIGURATION",str(waiting,"reason"));
+    assertFalse(waiting.has("stop"));
+    assertEquals(List.of("WAITINGCONFIGURATION"),notices); // Told once, not at every attempt.
+    assertEquals(0,posts+heads);
+    owners.grant=null;
+    if(refusal)right.put("allowed",false);
+    replica().authority.withdrawals.exchange("AUTHORIZATION",true,false,right,str(right,"eventId"));
+    worker(8000).poll();
+    assertEquals(refusal,admission().path("stop").asText().equals("INTERVENTION_REQUIRED"));
+    assertEquals(refusal?"REVOKED":"",admission().path("reason").asText());
+    assertEquals(!refusal,admission().has("done"));
+  }
+
   @Test void staleActivationCannotStopOrRunTheSuccessorsLot(){
     var completed=new AtomicReference<ObjectNode>();
     var snapshot=new AtomicReference<ObjectNode>();
