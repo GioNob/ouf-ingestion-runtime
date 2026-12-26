@@ -46,6 +46,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   private final LotRuntime runtime;
   private final LotBulkRuntime bulk;
   private final LotRest rest=new LotRest();
+  @Value("${ouf.ingestion.vertical.copy.withdrawal-ms:300000}") private long withdrawalMs=300000;
+  private LotWatch watch;
   private final LotProofs proofs=new LotProofs(16);
   private int next,command,sourceIndex;
   private CsvAdmissions admissions;
@@ -186,6 +188,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         }
       }
     }catch(IOException|RuntimeException refused){LOG.warn("ING_LOT_COMMAND_UNAVAILABLE");}
+    withdraw();
     // Run discovery, periodic work and commands once per pass. Rotate after
     // every claim, including the last one before a time or tick boundary.
     long started=nanos.getAsLong();
@@ -217,6 +220,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
           boolean csv=state.has("csvGrantHash");
           if(csv && admissions.busy(state.at("/lot/scope")))continue;
           if(state.path("finished").asBoolean()){
+            watch.idle(id,state,clock.millis());
             if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id,state);
             continue;
           }
@@ -228,7 +232,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
             if(!state.has("revoked") && !CsvAdmission.completed(journal,state.required("lot"))
                 && !admissions.resume(state.at("/lot/scope")))continue;
           }
-          if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state)))continue;
+          if(state.path("periodic").booleanValue() && (!installation.periodicEnabled() || pendingCheckpoint(state))){
+            watch.idle(id,state,clock.millis());
+            continue;
+          }
           if(Thread.currentThread().isInterrupted() || !guaranteed && nanos.getAsLong()-started>=passNanos){
             next=index; // Selected but not served: it opens the next pass.
             more=ticks>0;
@@ -241,6 +248,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
             ticks++; // The claim may have run even if its result could not be saved.
             throw unsaved;
           }
+          if(result==LotRuntime.Tick.IDLE)watch.idle(id,state,clock.millis());
           if(result!=LotRuntime.Tick.IDLE)ticks++;
           else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
               clock.instant().getEpochSecond()))release(id,state);
@@ -256,6 +264,12 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       }
       more|=ticks>0 && !ready.isEmpty();
     }catch(IOException unavailable){LOG.warn("ING_LOT_STORE_UNAVAILABLE");}
+  }
+  // At most one for each pass, before its time starts: owners that do not answer never keep the lots at work waiting.
+  private void withdraw(){
+    if(watch==null)watch=new LotWatch(withdrawalMs);
+    try{watch.next(clock.millis()).ifPresent(runtime::withdrawal);}
+    catch(RuntimeException unknown){LOG.warn("ING_LOT_WITHDRAWAL_UNAVAILABLE");}
   }
   // Only a new commit can move this lot again: keep nothing of it in memory.
   private void release(String id,JsonNode state){

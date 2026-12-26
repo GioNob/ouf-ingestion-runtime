@@ -187,6 +187,35 @@ final class LotRuntime {
       return null;
     });
   }
+  /** Still has source data that a withdrawal must remove. A finished lot keeps its rows as evidence. */
+  static boolean withdrawable(JsonNode s){
+    return s.has("copy") && !s.has("revoked") && !s.path("finished").asBoolean();
+  }
+  /**
+   * For a lot at rest, stopped or waiting for any reason: it performs no operation that could find the withdrawal.
+   * Asks the owners, and removes the data only for a recorded withdrawal. No job is reopened. True when removed.
+   */
+  boolean withdrawal(JsonNode lot){
+    if(!enabled || !withdrawn(lot))return false;
+    String id=LotJournal.partition(lot);
+    var removed=store.always(id,s->{
+      if(!lot.equals(s.path("lot")) || !withdrawable(s))return false;
+      // Another replica is at work: its result finds the withdrawal, or its lease ends.
+      for(var job:s.path("jobs"))if(job.has("token") && job.path("due").asLong()>now())return false;
+      withdrawCopy(s);
+      owner.report(s);
+      return true;
+    });
+    owner.committed(id,removed.before(),removed.after());
+    return removed.value();
+  }
+  private boolean withdrawn(JsonNode lot){
+    if(owner.closure(lot)==LotFailure.Reason.REVOKED)return true;
+    // A live veto is recorded while it is read. Any other failure proves nothing about the mandate.
+    try{owner.authorize(lot,READ);}
+    catch(RuntimeException unproved){LOG.debug("ING_LOT_WITHDRAWAL_UNPROVED");}
+    return owner.closure(lot)==LotFailure.Reason.REVOKED;
+  }
   private static void withdrawCopy(ObjectNode s){
     if(!s.has("copy"))return;
     s.put("revoked",true);

@@ -159,6 +159,61 @@ class MappingWorkerPacingTest {
     assertTrue(store.read(ids.getFirst()).at("/jobs/verify").has("receipt"));
   }
 
+  /**
+   * A stopped lot with a whole copy is not read again, but a withdrawal must still reach it: also with the periodic
+   * route switched off, where no operation of the lot runs.
+   */
+  @Test void aStoppedCopyIsWithdrawnWithoutReadingItsJournalMeanwhile()throws Exception{
+    var store=spy(new LotJournal(dir,2000000));
+    var time=new AtomicLong(Instant.now().getEpochSecond());
+    var worker=twoPartitions(store,16,30000,new Clock(){
+      public ZoneId getZone(){return ZoneOffset.UTC;}
+      public Clock withZone(ZoneId zone){return this;}
+      public Instant instant(){return Instant.ofEpochSecond(time.get());}
+    });
+    var ids=store.partitions();
+    for(String id:ids)store.update(id,s->{
+      s.putObject("copy").put("state","COMPLETE");
+      s.withArray("rows").addObject().put("raw","synthetic");
+      LotRetry.close((ObjectNode)s.at("/jobs/verify"),LotFailure.Reason.INVALID,time.get());
+      if(id.equals(ids.getLast()))s.put("periodic",true);
+      return null;
+    });
+    worker.poll();
+    clearInvocations(store,instance);
+    for(int i=0;i<5;i++)worker.poll();
+    verify(store,never()).read(ids.getFirst());
+    verify(instance.authority,never()).closure(any(),any());
+    // Only the owners are asked, one lot for each pass, and again only after the interval.
+    doThrow(new LotRuntime.Transient(null)).when(instance).authorize(any(),any());
+    time.addAndGet(300);
+    for(int i=0;i<5;i++)worker.poll();
+    verify(store,never()).read(ids.getFirst());
+    verify(instance,times(2)).authorize(any(),eq(LotRuntime.READ));
+    for(String id:ids)assertEquals(1,store.read(id).path("rows").size());
+
+    // A veto that nobody has announced: it is recorded while the owners are asked, and the question itself fails.
+    doAnswer(call->{
+      when(instance.authority.closure(any(),any())).thenReturn(LotFailure.Reason.REVOKED);
+      throw new IllegalArgumentException("fixture veto");
+    }).when(instance).authorize(any(),any());
+    time.addAndGet(300);
+    worker.poll();
+    worker.poll();
+    for(String id:ids){
+      assertEquals("WITHDRAWN",store.read(id).at("/copy/state").asText());
+      assertTrue(store.read(id).path("rows").isEmpty());
+      assertTrue(store.read(id).at("/jobs/verify").has("stop"));
+    }
+    worker.poll();
+    clearInvocations(store,instance.authority);
+    time.addAndGet(600);
+    worker.poll();
+    worker.poll();
+    verify(store,never()).read(ids.getFirst());
+    verify(instance.authority,never()).closure(any(),any());
+  }
+
   @Test void waitingPartitionIsReadWhenItsTimeComes()throws Exception{
     var store=spy(new LotJournal(dir,2000000));
     var time=new AtomicLong(Instant.now().getEpochSecond());

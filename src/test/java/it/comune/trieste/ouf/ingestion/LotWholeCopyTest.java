@@ -26,7 +26,11 @@ class LotWholeCopyTest {
       if(closureUnavailable)throw new LotRuntime.Transient(null);
       return LotRuntime.READ.equals(forbidden)?LotFailure.Reason.REVOKED:null;
     }
-    RuntimeException atCheckpoint;
+    RuntimeException atCheckpoint,atJournal;
+    @Override public void verifyJournal(JsonNode state,PeriodicGeneration assigned){
+      if(atJournal!=null)throw atJournal;
+      super.verifyJournal(state,assigned);
+    }
     int checkpointCalls;
     @Override public void checkpoint(JsonNode state,String proof){
       checkpointCalls++;
@@ -220,6 +224,124 @@ class LotWholeCopyTest {
     LotRecovery.drain(at(source,0),partition);
     assertTrue(onDisk(directory,revRaw(source)));
     assertEquals(1,store().read(partition).path("rows").size());
+  }
+
+  /** Every way in which a lot stops without a withdrawal, and a long wait. */
+  private void halt(Source source,String cause){
+    switch(cause){
+      case "INVALID" -> source.atCheckpoint=new IllegalArgumentException("fixture refusal");
+      case "EXPIRED" -> source.atCheckpoint=new MappingDecisions.ConsentExpired();
+      case "DISCARDED" -> source.atCheckpoint=new LotRuntime.Transient(java.time.Duration.ofHours(1));
+      case "JOURNAL" -> source.atJournal=new IllegalArgumentException("fixture journal");
+      case "WAITING" -> source.onRead=number->{if(number==2)throw new LotRuntime.Transient(java.time.Duration.ofHours(6));};
+      default -> throw new AssertionError(cause);
+    }
+    if("JOURNAL".equals(cause)){
+      var journal=source.atJournal;
+      source.atJournal=null;
+      firstPage(source);
+      source.atJournal=journal;
+    }else at(source,0).activate(lot);
+    for(int hours=0;hours<("WAITING".equals(cause)?1:40);hours+=4)LotRecovery.drain(at(source,hours),partition);
+    if("DISCARDED".equals(cause))store().update(partition,s->{
+      LotRetry.close((ObjectNode)s.at("/jobs/checkpoint"),LotFailure.Reason.DISCARDED,0);
+      return null;
+    });
+    var state=store().read(partition);
+    assertFalse(state.has("revoked") || state.has("finished"));
+    if("JOURNAL".equals(cause))assertTrue(state.has("reconciliationRequired"));
+    else assertEquals(!"WAITING".equals(cause),state.path("jobs").valueStream().anyMatch(job->job.has("stop")));
+  }
+  /** What the worker does with a lot at rest: no operation is ready, then the owners are asked. */
+  private boolean rest(Source source,int hours){
+    LotRecovery.drain(at(source,hours),partition);
+    return at(source,hours).withdrawal(lot);
+  }
+  private static int waited(String cause){return "WAITING".equals(cause)?1:44;}
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"INVALID","EXPIRED","DISCARDED","JOURNAL","WAITING"})
+  void aWithdrawalReachesALotAlreadyStopped(String cause)throws Exception{
+    var source=new Source();
+    halt(source,cause);
+    var before=store().read(partition);
+    int reads=source.reads,posts=source.posts,checkpoints=source.checkpointCalls;
+    // Nobody has withdrawn, the service refuses the question, or the answer cannot be read: the lot keeps its rows.
+    assertFalse(rest(source,waited(cause)));
+    source.client=false;
+    assertFalse(rest(source,waited(cause)));
+    source.closureUnavailable=true;
+    assertThrows(RuntimeException.class,()->rest(source,waited(cause)));
+    source.client=true;
+    source.closureUnavailable=false;
+    assertEquals(before,store().read(partition));
+    assertTrue(onDisk(directory,revRaw(source)));
+
+    source.forbidden=LotRuntime.READ;
+    assertTrue(rest(source,waited(cause)));
+    var end=store().read(partition);
+    assertTrue(end.has("revoked"));
+    assertEquals("WITHDRAWN",end.at("/copy/state").asText());
+    for(String part:List.of("rows","pages","handoffs"))assertTrue(end.path(part).isEmpty(),part);
+    assertFalse(onDisk(directory,revRaw(source)));
+    // Receipts, reasons and progress stay as they were.
+    for(String part:List.of("jobs","prefix","after","lot"))assertEquals(before.path(part),end.path(part),part);
+
+    // Another replica, or the next day: nothing starts again and nothing else is written.
+    String head=store().head(partition);
+    source.forbidden="";
+    assertFalse(rest(source,waited(cause)+48));
+    assertEquals(head,store().head(partition));
+    assertEquals(List.of(reads,posts,checkpoints),List.of(source.reads,source.posts,source.checkpointCalls));
+  }
+
+  @Test void aRestartDuringTheWithdrawalOfAStoppedLotCompletesIt()throws Exception{
+    var source=new Source();
+    halt(source,"INVALID");
+    source.forbidden=LotRuntime.READ;
+    var interrupted=new LotJournal(directory,2000000,n->{throw new AssertionError("interrupted rewrite");});
+    var runtime=new LotRuntime(interrupted,source,LotRecovery.clock(44),true,true,LotBlock.STANDARD);
+    assertThrows(AssertionError.class,()->runtime.withdrawal(lot));
+    rest(source,44);
+    assertEquals("WITHDRAWN",store().read(partition).at("/copy/state").asText());
+    assertFalse(onDisk(directory,revRaw(source)));
+  }
+
+  /** The replica that is working finds the withdrawal by itself, and the other does not touch its lot. */
+  @Test void aSecondReplicaLeavesTheWithdrawalToTheOneAtWork()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    source.onRead=number->{
+      source.forbidden=LotRuntime.READ;
+      String head=store().head(partition);
+      assertFalse(rest(source,0));
+      assertEquals(head,store().head(partition));
+    };
+    LotRecovery.drain(at(source,0),partition);
+    var end=store().read(partition);
+    assertEquals("REVOKED",end.at("/jobs/read/reason").asText());
+    assertFalse(onDisk(directory,revRaw(source)));
+  }
+
+  @Test void withoutTheCopyOrOnceFinishedAStoppedLotDoesNotChange(@TempDir Path other)throws Exception{
+    var source=new Source();
+    source.whole=false;
+    halt(source,"INVALID");
+    String head=store().head(partition);
+    source.forbidden=LotRuntime.READ;
+    assertFalse(rest(source,44));
+    assertEquals(head,store().head(partition));
+
+    var done=new Source();
+    var journal=new LotJournal(other,2000000);
+    new LotRuntime(journal,done,LotRecovery.clock(0),true,true,LotBlock.STANDARD).activate(lot);
+    for(int hours=0;hours<32;hours+=4)
+      LotRecovery.drain(new LotRuntime(journal,done,LotRecovery.clock(hours),true,true,LotBlock.STANDARD),partition);
+    assertTrue(journal.read(partition).path("finished").asBoolean());
+    head=journal.head(partition);
+    done.forbidden=LotRuntime.READ;
+    assertFalse(new LotRuntime(journal,done,LotRecovery.clock(44),true,true,LotBlock.STANDARD).withdrawal(lot));
+    assertEquals(head,journal.head(partition));
   }
 
   @Test void interruptedRewriteResumesFromTheWithdrawnState()throws Exception{

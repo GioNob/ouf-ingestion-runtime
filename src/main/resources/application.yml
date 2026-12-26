@@ -90,5 +90,6 @@ ouf.ingestion.vertical:
     reserve-bytes: ${OUF_INGESTION_VERTICAL_COPY_RESERVE_BYTES:67108864}
     retention: ${OUF_INGESTION_VERTICAL_COPY_RETENTION:P7D}
     clean-ms: ${OUF_INGESTION_VERTICAL_COPY_CLEAN_MS:60000}
+    withdrawal-ms: ${OUF_INGESTION_VERTICAL_COPY_WITHDRAWAL_MS:300000}
 
 ouf.ingestion.codelist-semantic-enabled: false
