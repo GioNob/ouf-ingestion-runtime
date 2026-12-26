@@ -598,7 +598,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
-          LotRetry.pause(s,verdict,at,enabled);
+          LotRetry.pause(s,verdict,at);
         }
         return null;
       });

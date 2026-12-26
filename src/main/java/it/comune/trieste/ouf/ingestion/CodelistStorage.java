@@ -254,36 +254,57 @@ final class CodelistStorage {
   private void release(String source,String name,String condition){
     tx.executeWithoutResult(status->{
       lock();
+      // Only the references about to disappear can leave orphans. Avoid a tenant scan per withdrawal.
+      String digests=db.queryForObject("""
+          select string_agg(digest,',') from ouf_ingestion.codelist_reference
+          where tenant=? and source_id=? and practice=?
+          """,String.class,tenant,source,name);
       if(db.update("delete from ouf_ingestion.codelist_practice p where p.tenant=? and p.source_id=? and p.practice=?"+condition,
-          tenant,source,name)==0)return;
+          tenant,source,name)==0 || digests==null)return;
       db.update("""
-          delete from ouf_ingestion.codelist_content c where c.tenant=? and not exists(
+          delete from ouf_ingestion.codelist_content c where c.tenant=? and c.digest=any(string_to_array(?,',')) and not exists(
             select 1 from ouf_ingestion.codelist_reference r where r.tenant=c.tenant and r.digest=c.digest)
-          """,tenant);
+          """,tenant,digests);
     });
   }
 
-  private record Held(String source,String name,List<JsonNode> scopes,boolean abandoned){}
-  /**
-   * Releases what was withdrawn and closes the waits nobody will resume. It starts from the durable withdrawals,
-   * so it also completes what a dead process left undone.
-   */
-  void sweep(Function<Collection<JsonNode>,Set<JsonNode>> withdrawn){
-    var held=db.query("""
-        select p.source_id,p.practice,case when p.practice<>'' then jsonb_build_array(p.scope) else (select coalesce(jsonb_agg(r.preflight_json->'scope'),'[]')
-            from ouf_ingestion.periodic_reservation r where r.tenant_id=p.tenant and r.source_id=p.source_id) end::text,
+  private record Held(String source,String name,String scope,boolean abandoned){}
+  /** One snapshot of the vetoes for the whole sweep. Only one page of practices is resident. */
+  void sweep(Predicate<JsonNode> withdrawn){
+    String source="",name="";
+    while(true){
+      var held=db.query("""
+          select p.source_id,p.practice,p.scope::text,
           """+EMPTY+" and "+UNNEEDED+"""
-         from ouf_ingestion.codelist_practice p where p.tenant=?
-        """,(rs,i)->{
-          var scopes=parse(rs.getString(3).getBytes(StandardCharsets.UTF_8)).valueStream().toList();
-          return new Held(rs.getString(1),rs.getString(2),scopes,rs.getBoolean(4));
-        },tenant);
-    if(held.isEmpty())return;
-    var gone=withdrawn.apply(held.stream().flatMap(one->one.scopes.stream()).filter(JsonNode::isObject).toList());
-    for(var one:held){
-      if(!one.scopes.isEmpty() && gone.containsAll(one.scopes))release(one.source,one.name,"");
-      // A CHECK may have started again meanwhile: the condition is read once more under the lock.
-      else if(one.abandoned)release(one.source,one.name," and "+EMPTY+" and "+UNNEEDED);
+          from ouf_ingestion.codelist_practice p where p.tenant=? and (p.source_id,p.practice)>(?,?)
+          order by p.source_id,p.practice limit 1000
+          """,(rs,i)->new Held(rs.getString(1),rs.getString(2),rs.getString(3),rs.getBoolean(4)),tenant,source,name);
+      for(var one:held){
+        source=one.source;
+        name=one.name;
+        boolean gone=name.isEmpty()?legacyWithdrawn(source,withdrawn)
+            :withdrawn.test(parse(one.scope.getBytes(StandardCharsets.UTF_8)));
+        if(gone)release(source,name,"");
+        // A CHECK may have started again meanwhile. Recheck under the lock.
+        else if(one.abandoned)release(source,name," and "+EMPTY+" and "+UNNEEDED);
+      }
+      if(held.size()<1000)return;
+    }
+  }
+
+  // Old practices name only the source. Keep them until every reservation has a veto.
+  private boolean legacyWithdrawn(String source,Predicate<JsonNode> withdrawn){
+    String after="";
+    while(true){
+      var rows=db.query("""
+          select preflight_name,(preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
+          where tenant_id=? and source_id=? and preflight_name>? order by preflight_name limit 1000
+          """,(rs,i)->new Held(source,rs.getString(1),rs.getString(2),false),tenant,source,after);
+      for(var row:rows){
+        if(row.scope==null || !withdrawn.test(parse(row.scope.getBytes(StandardCharsets.UTF_8))))return false;
+        after=row.name;
+      }
+      if(rows.size()<1000)return !after.isEmpty();
     }
   }
 }

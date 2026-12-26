@@ -9,7 +9,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
+import java.util.HashSet;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -396,12 +396,10 @@ class PeriodicReservationRepository {
   List<JsonNode> waitingCsv(String tenant,String after,int size){
     var found=new ArrayList<JsonNode>();
     // A full page as long as there are others: a reservation that cannot be read does not hide those after it.
-    boolean more=true;
-    while(more && found.size()<size){
-      int missing=size-found.size();
-      var rows=waitingRows(tenant,after,missing);
-      more=rows.size()==missing;
+    while(found.size()<size){
+      var rows=waitingRows(tenant,after,CsvAdmissions.PAGE);
       for(var row:rows){
+        after=row.name;
         try{
           var scope=parse(row.scope.getBytes(StandardCharsets.UTF_8));
           str(scope,"tenant");
@@ -409,19 +407,23 @@ class PeriodicReservationRepository {
           str(scope,"bundleRef");
           require(PeriodicPreflight.name(scope).equals(row.name));
           found.add(scope);
+          if(found.size()==size)return found;
         }catch(IllegalArgumentException | NullPointerException unreadable){
-          if(unreadableNames.add(row.name))
+          if(firstWarning(row.name))
             LOG.atError().addKeyValue("event","ING_RESERVATION_UNREADABLE").addKeyValue("reservation",row.name)
                 .log("A reservation cannot be read: it is not admitted, the others go on");
         }
       }
-      if(!rows.isEmpty())after=rows.getLast().name;
+      if(rows.size()<CsvAdmissions.PAGE)break;
     }
     return found;
   }
   private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(PeriodicReservationRepository.class);
-  /** Already reported by this process. */
-  private final Set<String> unreadableNames=java.util.concurrent.ConcurrentHashMap.newKeySet();
+  // Keep a bounded sample even when the entire backlog is malformed.
+  private final HashSet<String> unreadableNames=new HashSet<>();
+  private synchronized boolean firstWarning(String name){
+    return unreadableNames.size()<64 && unreadableNames.add(name);
+  }
   private record Waiting(String name,String scope){}
   private List<Waiting> waitingRows(String tenant,String after,int size){
     return db.sql("""
@@ -464,7 +466,7 @@ class PeriodicReservationRepository {
 
   /**
    * One attempt, debited before I/O. The frozen P is the time ceiling of the attempt, never of the retries:
-   * after 128 attempts or 24 hours each claim is one hourly probe, until an answer or a definitive refusal.
+   * after 128 attempts or 24 hours each claim is a probe every 15 minutes, until an answer or a definitive refusal.
    */
   Optional<Verification> beginVerification(PeriodicPreflight preflight) {
     return db.sql("""

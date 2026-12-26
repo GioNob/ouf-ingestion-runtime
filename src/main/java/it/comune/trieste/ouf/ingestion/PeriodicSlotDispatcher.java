@@ -28,14 +28,14 @@ record PeriodicSlotDispatcher(PeriodicProfile profile, PeriodicReservationReposi
       if(!profile.matches(activation,scope))throw new LotRuntime.Transient(null);
       var proof = reservations.read(scope,true);
       var journal = installation.journal;
-      String before = journal.inbox(root -> sourceEvidence(root,scope));
-      installation.authority.withdrawals.open(scope); // One that arrives later changes the evidence.
+      var withdrawals = installation.authority.withdrawals;
+      String before = withdrawals.open(scope,root -> sourceEvidence(root,scope));
       var verified = gateway.verifySlot(activation,proof,installation,() -> slots.renew(attempt,proof));
       // Same lock order as MappingAuthority.commit. The transaction commits before
       // releasing the inbox, so a late positive cannot race a local veto.
       return journal.control(scope,control -> {
         require(!control.has("revoked"));
-        return journal.inbox(root -> {
+        return withdrawals.open(scope,root -> {
           if(!before.equals(sourceEvidence(root,scope)))throw new LotRuntime.Transient(null);
           return Optional.of(slots.prepare(attempt,proof,verified));
         });

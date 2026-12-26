@@ -128,7 +128,7 @@ final class CodelistRecoveryRepository {
         )
         update ouf_ingestion.codelist_work w set fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
           due=case when spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
-            then clock_timestamp()+interval '1 hour' else due end,
+            then clock_timestamp()+interval '900 seconds' else due end,
           incident_open=incident_open or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false),
           started_at=coalesce(started_at,clock_timestamp()),attempts=attempts+1,cumulative=cumulative+1,
           spent=spent or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false)

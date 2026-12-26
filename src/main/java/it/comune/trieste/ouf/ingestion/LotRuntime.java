@@ -490,7 +490,7 @@ final class LotRuntime {
       LotRetry.pause(room,LotFailure.of(full),now());
       for(var name:c.items.isEmpty()?Set.of(c.name):c.items.keySet())
         if(current(s,c,name))
-          LotRetry.pause((ObjectNode)s.path("jobs").get(name),LotFailure.of(full),now(),ExchangeScope.active());
+          LotRetry.pause((ObjectNode)s.path("jobs").get(name),LotFailure.of(full),now());
       owner.report(s);
       return Tick.YIELD;
     });
@@ -603,7 +603,7 @@ final class LotRuntime {
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
-    LotRetry.pause(job,verdict,at,ExchangeScope.active());
+    LotRetry.pause(job,verdict,at);
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))
@@ -830,7 +830,7 @@ final class LotRuntime {
       // instead of giving up early. Never before the wait asked by the server.
       long floor=Math.max(5,pending.after==null?0:LotRetry.seconds(pending.after));
       if(left>60)delay=Math.min(delay,Math.max(floor,left-60));
-      LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after,ExchangeScope.active());
+      LotRetry.pause(job,LotFailure.Reason.PENDING,at,delay,pending.after);
     };
   }
   private Commit receipt(JsonNode ack,long sent){
@@ -961,7 +961,7 @@ final class LotRuntime {
       state.putArray("rows");
       state.putArray("pages");
       state.remove("cursor");
-      LotRetry.pause(job,LotFailure.Reason.SERVICE,now(),LotRetry.delay(times,null),null,ExchangeScope.active());
+      LotRetry.pause(job,LotFailure.Reason.SERVICE,now(),LotRetry.delay(times,null),null);
     };
   }
   private static boolean cursorExpired(RuntimeException failure){
@@ -1089,7 +1089,7 @@ final class LotRuntime {
       if(stopped==null)return;
       if(state.path("journalVersion").asInt()==2)next.put("codelistV1",true);
       if(state.path("codelistV2").asBoolean())next.put("codelistV2",true);
-      LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
+      LotRetry.stopped(next,LotFailure.of(stopped),now());
     };
   }
   private static JsonNode pageOf(JsonNode s,Part part){
@@ -1131,7 +1131,7 @@ final class LotRuntime {
           if("TERMINAL_DISCARD".equals(str(conclusion,"disposition")))target.set("discard",conclusion);
           else target.set("conclusion",conclusion);
         }
-        LotRetry.pause(feed,LotFailure.of(null),now(),ExchangeScope.active());
+        LotRetry.pause(feed,LotFailure.of(null),now());
         // No feed position, no definitive. A discarded HELD lot remains isolated.
       };
     }
@@ -1155,7 +1155,7 @@ final class LotRuntime {
           if(observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
             state.withObject("/jobs/"+key).set("discard",observed);
             LotRetry.close(job,LotFailure.Reason.DISCARDED,now());
-          }else LotRetry.pause(job,LotFailure.of(null),now(),ExchangeScope.active());
+          }else LotRetry.pause(job,LotFailure.of(null),now());
         };
       }
       return (state,job)->{

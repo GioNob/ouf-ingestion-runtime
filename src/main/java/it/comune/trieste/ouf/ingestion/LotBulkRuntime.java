@@ -192,7 +192,7 @@ final class LotBulkRuntime {
       if(round!=null && step.receipts!=Step.NONE)round.consumed();
       var tick=Tick.YIELD;
       try{
-        var saved=settle(id,c,step,exchange);
+        var saved=settle(id,c,step);
         tick=saved.value();
         if(round!=null && tick==Tick.CONTINUE)round.advance(saved.after());
         return tick;
@@ -203,7 +203,7 @@ final class LotBulkRuntime {
     }
   }
 
-  private LotJournal.Change<Tick> settle(String id,Claim c,Step step,boolean exchange){
+  private LotJournal.Change<Tick> settle(String id,Claim c,Step step){
     var failure=step.failure;
     var lot=c.snapshot.required("lot");
     var verdict=failure==null?null:LotFailure.of(failure,()->owner.closure(lot));
@@ -232,7 +232,7 @@ final class LotBulkRuntime {
         }else{
           if(received)LotRetry.progress(job);
           describe(job,failure);
-          LotRetry.pause(job,reason,at,exchange);
+          LotRetry.pause(job,reason,at);
         }
         owner.report(s);
         return Tick.YIELD;

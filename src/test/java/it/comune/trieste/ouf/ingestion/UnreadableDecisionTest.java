@@ -129,22 +129,146 @@ class UnreadableDecisionTest {
     assertEquals(1,new LotJournal(dir,8000000).inbox(root->root.at("/unreadable/AUTHORIZATION").size()).intValue());
   }
 
-  /** The owner may write it again with another identifier, and may ask first what has arrived. */
-  @ParameterizedTest @ValueSource(booleans={false,true})
-  void theRightDecisionMayComeWithAnotherIdentifier(boolean same){
+  @Test void onlyAnAuthenticatedDeliveryCanPauseAndOnlyItsCorrectionCanResume()throws Exception{
+    var identity=spy(new MappingServiceIdentity(null,"owner","issuer","certificate",TENANT));
+    var reservations=mock(PeriodicReservationRepository.class);
+    var api=new MappingControlApi(identity,reservations,PeriodicProfile.empty(),dir.toString(),8000000,"reader-i","reader-u");
     var scope=scope("source");
-    var old=spoiled(decision(scope,1,true),"OLD_READER");
-    leave(old);
-    unreadable(()->replica().check(scope,0));
-    var right=decision(scope,1,true);
-    if(same)right.put("eventId",str(old,"eventId"));
-    var question=obj().put("eventId",str(right,"eventId")).put("tenant",TENANT).put("sourceId","source").put("bodyHash",h(right));
-    assertEquals("ABSENT",str(replica().exchange("AUTHORIZATION",true,true,question,str(right,"eventId")),"status"));
-    unreadable(()->replica().check(scope,0));
-    send(right);
-    assertTrue(replica().exchange("AUTHORIZATION",true,true,question,str(right,"eventId")).path("duplicate").asBoolean());
+    send(decision(scope,1,true));
+    var right=decision(scope,2,true);
+    var bad=spoiled(right,"NEW_FIELD");
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions");
+    request.addHeader("Idempotency-Key",str(right,"eventId"));
+    doThrow(new SecurityException()).doReturn(MappingServiceIdentity.Profile.API)
+        .when(identity).verify(eq(request),eq(bad),eq("ouf.ingestion.authorization.decisions.write"),anyMap(),eq(true));
+    request.setContent(canonical(bad));
+    assertThrows(SecurityException.class,()->api.control(request));
     replica().check(scope,0);
+    when(reservations.csvSource(TENANT,"source")).thenReturn(true,false);
+    request.setContent(canonical(bad));
+    assertThrows(IllegalArgumentException.class,()->api.control(request));
+    replica().check(scope,0);
+    request.setContent(canonical(bad));
+    var wait=assertThrows(MappingWithdrawals.Unreadable.class,()->api.control(request));
+    assertEquals(503,api.refused(wait,request).getStatusCode().value());
+    unreadable(()->replica().check(scope,0));
+    replica().check(scope("other"),0);
+    unreadable(()->send(bad));
     assertEquals(1,log.list.size());
+    send(right);
+    replica().check(scope,0);
+  }
+
+  @Test void anUnverifiedOrExpiredSenderCannotLeaveAnyDecision(){
+    var scope=scope("source");
+    var event=decision(scope,1,false);
+    var bad=spoiled(event,"NEW_FIELD");
+    assertThrows(SecurityException.class,()->replica().exchange("AUTHORIZATION",true,false,bad,str(bad,"eventId"),
+        null,()->{throw new SecurityException();}));
+    assertThrows(IllegalArgumentException.class,()->send(bad.put("producer","ONBOARDING")));
+    replica().check(scope,0);
+    assertTrue(log.list.isEmpty());
+  }
+
+  @Test void eachWaitNeedsItsOwnCorrectionEvenAfterRestart(){
+    var first=scope("source","one");
+    var second=scope("source","two");
+    var a=decision(first,1,true);
+    var b=decision(second,1,true);
+    unreadable(()->send(spoiled(a,"NEW_FIELD")));
+    unreadable(()->send(spoiled(b,"NEW_FIELD")));
+    send(a);
+    now=now.plusSeconds(90000);
+    unreadable(()->replica().check(first,0));
+    unreadable(()->replica().check(second,0));
+    send(b);
+    replica().check(first,0);
+    replica().check(second,0);
+    assertEquals(2,log.list.size());
+  }
+
+  @Test void aPreviousYesWithTheSameIdDoesNotHideANewUnreadableDelivery(){
+    var scope=scope("source");
+    var yes=decision(scope,1,true);
+    send(yes);
+    var no=yes.deepCopy().put("allowed",false);
+    unreadable(()->send(spoiled(no,"NEW_FIELD")));
+    unreadable(()->replica().check(scope,0));
+    send(no);
+    assertTrue(replica().withdrawn(scope));
+    assertThrows(MappingWithdrawals.Collision.class,()->send(spoiled(yes,"NEW_FIELD")));
+    assertTrue(replica().withdrawn(scope));
+  }
+
+  @Test void neitherHashAcknowledgesTheUnreadableForm(){
+    var scope=scope("source");
+    var right=decision(scope,1,true);
+    var old=spoiled(right,"OLD_READER");
+    leave(old);
+    String id=str(right,"eventId");
+    var question=obj().put("eventId",id).put("tenant",TENANT).put("sourceId","source");
+    for(var body:List.of(old,right)){
+      question.put("bodyHash",h(body));
+      assertEquals("ABSENT",str(replica().exchange("AUTHORIZATION",true,true,question,id),"status"));
+      unreadable(()->replica().check(scope,0));
+    }
+    send(right);
+    assertTrue(replica().exchange("AUTHORIZATION",true,true,question,id).path("duplicate").asBoolean());
+    question.put("bodyHash",h(old));
+    assertEquals("ABSENT",str(replica().exchange("AUTHORIZATION",true,true,question,id),"status"));
+    replica().check(scope,0);
+  }
+
+  @Test void markerWithoutDeliveryIsReportedEvenWhenTheNextReadFindsARefusal(){
+    var scope=scope("source");
+    send(decision(scope,1,false));
+    var old=spoiled(decision(scope,2,true),"NEW_FIELD");
+    leave(old);
+    new LotJournal(dir,8000000).inbox(root->root.withObject("/unreadable/AUTHORIZATION")
+        .putObject(str(old,"eventId")).put("since",now.toString()));
+    for(int i=0;i<2;i++)assertThrows(IllegalArgumentException.class,()->replica().open(scope));
+    assertEquals(1,log.list.size());
+  }
+
+  @Test void sameIdentifierCannotChangeTheBundleSequenceOrReader(){
+    var scope=scope("source");
+    send(decision(scope,1,true));
+    var no=decision(scope,2,false);
+    leave(spoiled(no,"NEW_FIELD"));
+    for(var wrong:List.of(decision(scope("source","another"),2,true),decision(scope,3,true),
+        decision(scope,2,true).put("scope",arr().add("MAPPING_READ").add(str(scope,"bundleRef")).add("UDP").toString()))){
+      wrong.put("eventId",str(no,"eventId"));
+      assertThrows(MappingWithdrawals.Collision.class,()->send(wrong));
+      unreadable(()->replica().check(scope,0));
+    }
+    send(no);
+    assertTrue(replica().withdrawn(scope));
+  }
+
+  @Test void aWithdrawalCannotBecomeAPublication(){
+    var scope=scope("source");
+    var yes=decision(scope,1,true).put("producer","ONBOARDING").put("operation","PUBLISH")
+        .put("scope","PUBLISH:"+str(scope,"bundleRef"));
+    var withdrawal=yes.deepCopy();
+    withdrawal.retain("eventId","sequence","version","bundleRef","tenant","sourceId","effectiveAt");
+    var id=str(yes,"eventId");
+    new LotJournal(dir,8000000).inbox(root->root.withObject("/ONBOARDING").set(id,spoiled(withdrawal,"NEW_FIELD")));
+    assertThrows(MappingWithdrawals.Collision.class,()->replica().exchange("ONBOARDING",true,false,yes,id));
+    unreadable(()->replica().open(scope));
+    replica().receive(withdrawal,id);
+    assertThrows(IllegalArgumentException.class,()->replica().open(scope));
+  }
+
+  @Test void anotherIdentifierAtTheSameNumberCannotClearAPossibleRefusal(){
+    var scope=scope("source");
+    var no=decision(scope,1,false);
+    leave(spoiled(no,"NEW_FIELD"));
+    var yes=decision(scope,1,true);
+    assertThrows(MappingWithdrawals.Collision.class,()->send(yes));
+    unreadable(()->replica().check(scope,0));
+    send(no);
+    assertTrue(replica().withdrawn(scope));
   }
 
   /** A decision that is not the missing one does not open: the unreadable one could have been a refusal. */
@@ -162,38 +286,60 @@ class UnreadableDecisionTest {
     assertEquals("ING_MAPPING_BUNDLE_INVALID",assertThrows(IllegalArgumentException.class,()->replica().check(scope,0)).getMessage());
   }
 
-  /** What it concerned cannot be read at all: only a decision taken after it was found is surely a later one. */
-  @Test void withoutAPlaceOnlyALaterDecisionOpens(){
+  @Test void laterDecisionsNeverClearTheWaitEvenWithoutASequence(){
     var scope=scope("source");
-    leave(spoiled(decision(scope,1,false),"NO_PLACE"));
-    var before=decision(scope,1,true);
-    now=now.plusSeconds(5);
+    var right=decision(scope,1,true);
+    leave(spoiled(right,"NO_PLACE"));
     unreadable(()->replica().check(scope,0));
-    send(before);
-    unreadable(()->replica().check(scope,0));
-    now=now.plusSeconds(5);
+    now=now.plusSeconds(90000);
     send(decision(scope,2,true));
+    unreadable(()->replica().check(scope,0));
+    send(right);
     replica().check(scope,0);
   }
 
-  @Test void theWholeSourceWaitsForOneReadableDecisionAndARefusalIsNotOne(){
+  @Test void everyBundleWaitsUntilTheExactCorrection(){
     var one=scope("source","bundle-1");
     var two=scope("source","bundle-2");
-    var three=scope("source","bundle-3");
+    var right=decision(two,1,true);
+    leave(spoiled(right,"NEW_FIELD"));
     send(decision(one,1,true));
-    send(decision(two,1,true));
-    leave(spoiled(decision(two,2,true),"NEW_FIELD"));
     unreadable(()->replica().check(one,0));
     unreadable(()->replica().check(two,0));
-    send(decision(three,1,false));
-    unreadable(()->replica().check(one,0));
-    send(decision(one,2,true));
+    send(right);
     replica().check(one,0);
-    unreadable(()->replica().check(two,0)); // Its own decision is still missing.
-    // Nor does the gap it leaves in its stream stop the others.
-    send(decision(two,3,true));
-    replica().check(one,0);
-    unreadable(()->replica().check(two,0));
+    replica().check(two,0);
+  }
+
+  @Test void withdrawalsVisitOneHundredThousandPracticesOnlyOnce(){
+    var journal=new LotJournal(dir,16000000);
+    journal.inbox(root->{
+      var events=root.withObject("/AUTHORIZATION");
+      for(int i=0;i<10000;i++){
+        var no=decision(scope("source-"+i),1,false);
+        events.set(str(no,"eventId"),no);
+      }
+      return null;
+    });
+    var comparisons=new java.util.concurrent.atomic.AtomicInteger();
+    var practices=new AbstractList<JsonNode>(){
+      public int size(){return 100000;}
+      public JsonNode get(int i){
+        var practice=new ObjectNode(JSON.getNodeFactory()){
+          @Override public JsonNode path(String field){
+            if("sourceId".equals(field) && comparisons.incrementAndGet()>100000)fail("Repeated comparison");
+            return super.path(field);
+          }
+        };
+        if(i==10000)return practice.setAll(scope("source-0","other"));
+        if(i==10001)return practice.setAll(scope("source-0").put("tenant","other"));
+        return practice.setAll(scope("source-"+i));
+      }
+    };
+    var inbox=new MappingWithdrawals(journal,Clock.systemUTC(),TENANT,"reader-i","reader-u");
+    var gone=inbox.withdrawn(practices);
+    assertEquals(10000,gone.size());
+    assertEquals(practices.size(),comparisons.get());
   }
 
   @Test void aReadableRefusalCountsBesideAnUnreadableDecision(){
@@ -221,6 +367,40 @@ class UnreadableDecisionTest {
     var moved=decision(scope("source-2"),1,true).put("eventId",str(old,"eventId"));
     assertThrows(MappingWithdrawals.Collision.class,()->send(moved));
     unreadable(()->replica().check(scope("source-1"),0));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void periodicDispatchHonorsAVetoEvenDuringAWait(boolean withdrawal){
+    var scope=scope("source");
+    var installation=spy(CodelistV2ExchangeTest.installation(dir,TENANT));
+    doReturn(true).when(installation).periodicEnabled();
+    var providers=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+    providers.addBean("installation",installation);
+    var profile=mock(PeriodicProfile.class);
+    var slots=mock(PeriodicSlotRepository.class);
+    var attempt=mock(PeriodicSlotRepository.Attempt.class);
+    var activation=mock(PublishedActivation.class);
+    when(activation.sourceId()).thenReturn("source");
+    when(activation.tenantId()).thenReturn(TENANT);
+    when(profile.contains(TENANT,"source")).thenReturn(true);
+    when(profile.scope(activation)).thenReturn(scope);
+    when(profile.matches(activation,scope)).thenReturn(true);
+    when(slots.claim("worker")).thenReturn(Optional.of(attempt));
+    when(slots.publication(attempt)).thenReturn(activation);
+    var gateway=mock(PublicationGatewayClient.class);
+    var dispatcher=new PeriodicSlotDispatcher(profile,mock(PeriodicReservationRepository.class),slots,gateway,
+        providers.getBeanProvider(MappingInstallation.class));
+    leave(spoiled(decision(scope,2,true),"NEW_FIELD"));
+    assertTrue(dispatcher.dispatch("worker").isEmpty());
+    verify(slots).failed(eq(attempt),isA(MappingWithdrawals.Unreadable.class));
+    var veto=decision(scope,1,false);
+    if(withdrawal){
+      veto.retain("eventId","sequence","version","bundleRef","tenant","sourceId","effectiveAt");
+      replica().receive(veto,str(veto,"eventId"));
+    }else send(veto);
+    assertTrue(dispatcher.dispatch("worker").isEmpty());
+    verify(slots).failed(eq(attempt),isA(IllegalArgumentException.class));
+    verifyNoInteractions(gateway);
   }
 
   @Test void theEvidenceOfAnotherSourceDoesNotReadIt(){

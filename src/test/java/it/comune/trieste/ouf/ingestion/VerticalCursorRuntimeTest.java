@@ -1019,7 +1019,7 @@ class VerticalCursorRuntimeTest {
         .param("h",handoff).query(String.class).single()).isEqualTo("CONFLICT");
   }
 
-  @Test void spentCodelistCursorKeepsItsHourlyDeadlineAcrossClaims(){
+  @Test void spentCodelistCursorKeepsItsQuarterHourDeadlineAcrossClaims(){
     var b=bundle();
     var claim=newRun();
     var lease=cursors.acquire(claim,b,VerticalSourceAdapter.profile(b)).orElseThrow();
@@ -1035,7 +1035,7 @@ class VerticalCursorRuntimeTest {
       assertThat(enabled.transientFailure(lease,"ING_CODELIST_DEPENDENCY",null)).isTrue();
     });
     assertThat(db.sql("""
-        select retry_at between now()+interval '59 minutes' and clock_timestamp()+interval '1 hour'
+        select retry_at between now()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
         from ouf_ingestion.api_cursor where scope_id=:s
         """).param("s",lease.scope()).query(Boolean.class).single()).isTrue();
     cursors.release(lease);

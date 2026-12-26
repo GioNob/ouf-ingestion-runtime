@@ -307,11 +307,11 @@ class LotRetryTest {
     assertEquals(128,saved.path("attempts").asInt());
     boolean closed=code==422; // A 403 of the service is a wait (D-155).
     assertEquals(closed,saved.has("stop"));
-    if(!closed)assertTrue(saved.path("due").asLong()>=saved.path("start").asLong()+3600);
-    peer.elapsed+=1800;
+    if(!closed)assertEquals(saved.required("since").asLong()+900,saved.required("due").asLong());
+    peer.elapsed+=840;
     peer.poll(true);
     assertEquals(1,peer.grants);
-    peer.elapsed+=1810;
+    peer.elapsed+=70;
     peer.poll(true);
     assertEquals(closed?1:2,peer.grants);
     assertFalse(peer.db().has("starts"));

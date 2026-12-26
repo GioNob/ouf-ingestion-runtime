@@ -72,28 +72,29 @@ un riavvio si ricostruisce dal database e dal journal.
 
 ## Decisioni che questa versione non sa leggere
 
-L'inbox può contenere una decisione scritta in una forma che questa versione non accetta:
-un titolare inatteso, un campo in più o in meno. Non decide mai per le altre fonti e non vale
-mai come un sì. Macchina a stati di una fonte (`MappingWithdrawals.Inbox`):
+L'API verifica identità e competenza prima di registrare una decisione. Se riconosce
+la fonte ma non riesce a leggere la decisione, salva il messaggio e l'attesa insieme
+e risponde 503. Il journal segue le stesse regole (`MappingWithdrawals.Inbox`).
 
 | Stato | Evento | Diventa |
 |---|---|---|
-| Aperta | Trovata una sua decisione non leggibile | Ferma: ammissioni e lotti in attesa `CONFIGURATION`, un solo avviso `ING_DECISION_UNREADABLE` nel registro |
-| Ferma | Arriva la stessa decisione in forma leggibile | Vale quella decisione, sì o no |
-| Ferma, si sa a quale mappatura e a quale numero si riferiva | Arriva una decisione leggibile con lo stesso numero | Vale quella decisione, sì o no |
-| Ferma, non si sa a che cosa si riferiva | Arriva un sì deciso dopo la scoperta | Aperta |
-| Ferma | Ritiro o rifiuto leggibile | Chiusa `REVOKED`, come sempre |
+| Aperta | Decisione illeggibile della fonte | Tutte le mappature della fonte aspettano in `CONFIGURATION` |
+| In attesa | Sì per un altro evento, anche successivo | Rimane in attesa |
+| In attesa | Stesso evento leggibile | Vale la decisione ricevuta. Rimangono le eventuali altre attese |
+| Qualsiasi | Ritiro o rifiuto leggibile per la mappatura | La mappatura è revocata anche nei turni periodici |
 
-- Le altre mappature della stessa fonte ripartono con il primo sì leggibile arrivato dopo la
-  scoperta. Quella interessata aspetta la sua decisione.
-- La decisione giusta può arrivare con lo stesso `eventId` o con uno nuovo. Alla domanda
-  «è arrivata?» si risponde di no, così il titolare la rimanda. La forma vecchia resta
-  nell'inbox sotto `superseded`. Nessun intervento sul database.
+- La correzione deve conservare titolare, `eventId` e ogni dato riconoscibile fra tenant,
+  fonte, mappatura, numero, tipo di evento e lettore. La forma precedente resta in
+  `superseded`. Il lookup risponde `ABSENT` finché manca la correzione e continua
+  a rispondere `ABSENT` per l'impronta illeggibile.
+- Il registro riceve `ING_DECISION_UNREADABLE` prima che il journal confermi la
+  segnalazione. Se il processo si interrompe, la lettura successiva può ripeterla.
 - Se manca la fonte non si può dire chi fermare: resta l'avviso `ING_DECISION_SOURCE_UNKNOWN`
   e nessuna fonte si ferma.
 
-Anche una riserva illeggibile (`ING_RESERVATION_UNREADABLE`) e una lettura di lista
-illeggibile (`ING_CODELIST_READ_UNREADABLE`) aspettano da sole.
+Le riserve si leggono a blocchi di 1.000 anche se manca un solo risultato. Per
+`ING_RESERVATION_UNREADABLE` il processo conserva un campione di 64 nomi al massimo.
+Una lettura di lista illeggibile (`ING_CODELIST_READ_UNREADABLE`) riprova dopo 900 secondi.
 
 ## Attesa e chiusura di ammissioni, lotti e comandi
 
