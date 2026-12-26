@@ -176,6 +176,54 @@ class CsvLotVersionTest {
     assertEquals(1,quality(plan,rows,version).path("duplicateRows").asInt());
   }
 
+  private static CsvKeys.Result judged(String plan,String[][] rows,ArrayNode approved,JsonNode version)throws Exception{
+    var model=obj().set("plan",parse(Files.readAllBytes(Path.of("contracts/ouf.csv-key.v1/vectors.json"))).at("/plans/"+plan));
+    var check=version==null?CsvKeys.forFile(model,approved):CsvKeys.forFile(model,approved,version);
+    for(int i=0;i<rows.length;i++)
+      check.add(i,obj().put("G",rows[i][0]).put("X",rows[i][1]).put("Y",rows[i][2]),null,approved.get(i).textValue());
+    return check.finish();
+  }
+  private static ArrayNode labels(String... labels){return JSON.valueToTree(labels);}
+
+  @Test void anAmbiguousRowIsAcceptedOnlyWhereTheKeyWouldLetItIn()throws Exception{
+    var version=obj().put("mode","NEW");
+    String held=CsvVersion.AMBIGUOUS;
+    var rows=new String[][]{{"A","1","a"},{"A","2","b"},{"A","3","c"}};
+    judged("roles-separate",rows,labels(held,"A","A"),version).verify(labels(held,"A","A"));
+    assertThrows(CsvKeys.Difference.class,()->judged("roles-separate",rows,labels(held,"A","A"),null).verify(labels(held,"A","A")));
+    // The key already holds these rows, for a reason of its own.
+    var missing=new String[][]{{"A",null,"a"},{"A","2","b"},{"A","3","c"}};
+    judged("roles-separate",missing,labels("!KEY_MISSING","A","A"),version).verify(labels("!KEY_MISSING","A","A"));
+    assertThrows(CsvKeys.Difference.class,()->judged("roles-separate",missing,labels(held,"A","A"),version).verify(labels(held,"A","A")));
+    // The copies follow the first row, and only of a confirmed key.
+    var copies=new String[][]{{"A","1","a"},{"A","1","a"},{"A","3","c"}};
+    judged("roles-separate",copies,labels(held,held,"A"),version).verify(labels(held,held,"A"));
+    for(var wrong:List.of(labels(held,"!IDENTICAL_COPY","A"),labels("A",held,"A")))
+      assertThrows(CsvKeys.Difference.class,()->judged("roles-separate",copies,wrong,version).verify(wrong));
+  }
+
+  @Test void aRowThatIsNoDataDoesNotExcuseAUselessColumnAndAnInheritedKeyStaysValid()throws Exception{
+    var rows=new String[][]{{"A","1","a"},{"A","2","a"},{"B","3","b"}};
+    var approved=labels("A","A","!NOT_A_RECORD");
+    for(String mode:List.of("NEW","REPLACE")){
+      var version=obj().put("mode",mode);
+      assertEquals("NEW".equals(mode)?"KEY_NOT_MINIMAL":null,judged("blank",rows,approved,version).code());
+    }
+    var plan=LotVectors.plan("decimali");
+    ((ObjectNode)plan.bundle.at("/groups/0")).putArray("key").add("sigla").add("peso");
+    var version=vector("01-new").withObject("/asset/version");
+    var traces=arr();
+    for(String code:List.of("A","B"))
+      traces.add(new LotCells(plan,Map.of()).read(canonical(obj().put("sigla",code).put("peso","1").put("titolo","X"))));
+    traces.addObject().put("group","!NOT_A_RECORD").put("excluded","!NOT_A_RECORD");
+    assertEquals("BLOCKED",quality(plan,traces,version).path("status").asText());
+    assertEquals("COMPLETE",quality(plan,traces,version.deepCopy().put("mode","REPLACE")).path("status").asText());
+    // A row held in the same scope may be the reason why both columns are needed.
+    var scope=plan.bundle.at("/groups/0/scope");
+    ((ObjectNode)traces.get(2)).put("group",CsvVersion.AMBIGUOUS).put("excluded",CsvVersion.AMBIGUOUS).set("recordScope",scope);
+    assertEquals("COMPLETE",quality(plan,traces,version).path("status").asText());
+  }
+
   private static JsonNode quality(MappingPlan plan,JsonNode rows,JsonNode version){
     return LotQuality.measure(plan.bundle,CsvVectors.lot(plan),rows,arr(),
         new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj(),version);

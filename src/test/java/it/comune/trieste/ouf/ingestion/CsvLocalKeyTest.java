@@ -222,14 +222,16 @@ class CsvLocalKeyTest {
     assertEquals(rows.get(0).required("keyHash"),rows.get(1).required("keyHash"));
     var lot=CsvVectors.lot(p);
     var outcome=measure(p.bundle,lot,rows,arr());
-    assertEquals("COMPLETE",str(outcome,"status"));
+    assertEquals(1,outcome.required("duplicateRows").intValue());
+    assertTrue(rows.valueStream().noneMatch(row->row.has("block")));
+    assertEquals("BLOCKED",str(outcome,"status"));
     assertEquals(1,outcome.at("/measures/0/missing").intValue());
     assertEquals(1,outcome.at("/measures/1/missing").intValue());
-    assertEquals("COMPLETE",str(measure(p.bundle,lot,arr().add(rows.get(1)).add(rows.get(0)),arr()),"status"));
+    assertEquals("BLOCKED",str(measure(p.bundle,lot,arr().add(rows.get(1)).add(rows.get(0)),arr()),"status"));
     var repeated=((ObjectNode)rows.get(0).deepCopy()).put("keyHash","stale");
     var saved=(ArrayNode)parse(canonical(rows));
     var resumed=measure(p.bundle,lot,saved.add(repeated),arr());
-    assertEquals(1,resumed.required("duplicateRows").intValue());
+    assertEquals(2,resumed.required("duplicateRows").intValue());
   }
 
   @Test void mixedTupleKeepsOnlyTheVerifiedProperty(){

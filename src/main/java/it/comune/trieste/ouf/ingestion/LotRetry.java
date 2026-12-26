@@ -50,6 +50,23 @@ final class LotRetry {
     if(!job.has(STREAK))job.put(STREAK,job.path("attempts").asInt());
   }
 
+  // Both transitions run under the journal fence. The durable alert lasts until progress.
+  static void claimLot(String operation,ObjectNode job,String token,long now,long lease,boolean probe){
+    boolean alerted=spent(job);
+    claim(job,token,now,lease,probe);
+    if(!alerted && spent(job))warn(operation,job);
+  }
+  static void pauseLot(String operation,ObjectNode job,LotFailure failure,long now){
+    boolean alerted=spent(job);
+    pause(job,failure,now);
+    if(!alerted && spent(job))warn(operation,job);
+  }
+  private static void warn(String operation,ObjectNode job){
+    org.slf4j.LoggerFactory.getLogger(LotRuntime.class).atWarn()
+        .addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",operation)
+        .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
+  }
+
   /** READY -> RUNNING. True when the previous window ended without an answer. */
   static boolean claim(ObjectNode job,String token,long now,long lease){
     return claim(job,token,now,lease,true);
@@ -66,10 +83,10 @@ final class LotRetry {
           .put("due",now+lease).put("probeAfter",now+MAX_WAIT);
       return first;
     }
-    if(spent && job.path("codelistV1").asBoolean()){
+    if(spent && (job.path("codelistV1").asBoolean() || mismatch(job))){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
-      if(probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
+      if(mismatch(job) || probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
       return first;
     }
     if(spent){
@@ -87,6 +104,10 @@ final class LotRetry {
   // Periodic runs and versioned lists never open a second window: once spent, one slow probe at a time.
   private static boolean oneWindow(ObjectNode job){
     return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean();
+  }
+
+  private static boolean mismatch(ObjectNode job){
+    return LotFailure.Reason.CSV_APPROVAL_MISMATCH.name().equals(job.path("reason").textValue());
   }
 
   private static boolean spent(ObjectNode job,long now){
@@ -141,7 +162,7 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if((oneWindow(job) || job.path("codelistV1").asBoolean()) && spent(job,now)){
+    if((oneWindow(job) || job.path("codelistV1").asBoolean() || reason==LotFailure.Reason.CSV_APPROVAL_MISMATCH) && spent(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
     }

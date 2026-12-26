@@ -15,7 +15,6 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   private enum CsvMode { HISTORICAL, V2 }
   private final CsvMode csvMode;
   private final JsonNode rowGroups;
-  private final boolean versioned;
   public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this(objects,CsvMode.HISTORICAL,null);}
   static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects){
     return csvV2(objects,null);
@@ -23,14 +22,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects,JsonNode rowGroups){
     return new ManagedTabularAdapter(objects,CsvMode.V2,rowGroups);
   }
-  static ManagedTabularAdapter csvVersion(RuntimePorts.ManagedObjectPort objects,JsonNode asset){
-    return new ManagedTabularAdapter(objects,CsvMode.V2,asset.required("rowGroups"),asset.has("version"));
-  }
   private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode,JsonNode rowGroups){
-    this(objects,mode,rowGroups,false);
-  }
-  private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode,JsonNode rowGroups,boolean versioned){
-    this.versioned=versioned;
     this.objects=Objects.requireNonNull(objects);
     this.csvMode=mode;
     this.rowGroups=rowGroups;
@@ -57,7 +49,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
           && asset.required("rowGroups").size()==plan.source.at("/observed/rowCount").intValue());
     }
     <T> T run(java.util.function.Supplier<T> action){
-      if(ACTIVE.get()!=null)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      if(ACTIVE.get()!=null)throw new CsvKeys.Difference();
       ACTIVE.set(this);
       try{return action.get();}finally{ACTIVE.remove();}
     }
@@ -67,12 +59,12 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     }
     private void observe(ExecutionBundle bundle,SourceRecord record){
       if(!plan.execution.equals(bundle) || record.ordinal()!=end+1L)
-        throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+        throw new CsvKeys.Difference();
       if(ManagedTabularAdapter.unreadable(record))unreadable.set(end-start);
       end++;
     }
     boolean unreadable(int ordinal){
-      if(ordinal<start || ordinal>=end)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      if(ordinal<start || ordinal>=end)throw new CsvKeys.Difference();
       return unreadable.get(ordinal-start);
     }
     int last(){return end-1;}
@@ -103,6 +95,11 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   // all-file admission behavior without retaining the full table in the heap.
   private RecordCursor csvCursor(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,long resume){
     var evidenceFields=Set.copyOf(RowProvenance.compile(b.configuration()).fields().values());
+    var reading=csvMode==CsvMode.V2?Reading.ACTIVE.get():null;
+    var labels=reading==null?null:reading.asset.required("rowGroups");
+    var judgment=reading==null?null:reading.plan.csvKeys(reading.asset);
+    // Lot identity comes from the approved group. The adapter only addresses file ordinals.
+    if(reading!=null)keys=List.of();
     long count=0;Set<String> ids=new HashSet<>();
     try(CSVParser parser=csvParser(b,bytes,limits)){
       int headers=parser.getHeaderNames().size();
@@ -111,10 +108,26 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       while((record=nextRecord(records,headers))!=null){
         if(count>=limits.rows)throw error("ING_MANAGED_TOO_MANY_ROWS",ErrorClass.DATA);
         SourceRecord row=csvRecord(b,record,headers,keys,limits,evidenceFields,count+1);
-        if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
+        if(judgment!=null){
+          int i=Math.toIntExact(count);
+          if(i>=labels.size())throw new CsvKeys.Difference();
+          var selected=MappingInput.selected(reading.plan.fields.keySet(),row.payload());
+          if(!LotJson.digest(selected).equals(reading.asset.path("rowHashes").path(i).textValue()))
+            throw new CsvKeys.Difference();
+          String problem=unreadable(row)?(record.size()<headers || !emptyFrom(record,headers)
+              ?"!COLUMN_COUNT":"!HEADER_REPEATED"):null;
+          var cells=LotJson.obj();
+          record.toMap().forEach((field,value)->cells.put(field,"".equals(value)?null:value));
+          judgment.add(i,cells,problem,labels.get(i).textValue());
+        }else if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         count++;
       }
-    }catch(AdapterException e){throw e;}catch(IOException|RuntimeException e){throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);}
+    }catch(CsvKeys.Difference | AdapterException e){throw e;}
+    catch(IOException|RuntimeException e){
+      if(judgment!=null)throw new CsvKeys.Difference();
+      throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);
+    }
+    if(judgment!=null)judgment.finish().verify(labels);
     if(resume>count)throw error("ING_CHECKPOINT_OUT_OF_RANGE",ErrorClass.CONFIGURATION);
     return new CsvCursor(b,bytes,keys,limits,evidenceFields,resume);
   }
@@ -174,9 +187,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     if(csvMode==CsvMode.V2 && !keys.isEmpty()){
       var reading=Reading.ACTIVE.get();
       var labels=reading==null?rowGroups:reading.asset.required("rowGroups");
-      String label=unreadable || labels==null?"":labels.required(Math.toIntExact(ordinal-1)).asText();
-      if(unreadable || MappingAuthority.csvCode(label) || CsvVersion.AMBIGUOUS.equals(label)
-          && (reading==null?versioned:reading.asset.has("version")))
+      if(unreadable || labels!=null && MappingAuthority.csvCode(labels.required(Math.toIntExact(ordinal-1)).asText()))
         keys=List.of(); // Only incoming records take part in the configured identity check.
     }
     String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys,

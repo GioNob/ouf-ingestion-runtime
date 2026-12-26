@@ -94,7 +94,7 @@ class CsvLotTest {
       assertFalse(row.has("block") || row.has("contributions"));
     }
     asset.putArray("rowHashes").add(h(obj()));
-    assertThrows(IllegalArgumentException.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,false));
+    assertThrows(CsvKeys.Difference.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,false));
   }
 
   @Test void disabledMappingContextHasNoWorker(){
@@ -180,6 +180,9 @@ class CsvLotTest {
     var p=LotVectors.plan("decimali");
     ((ObjectNode)p.fields.get("peso").required("target")).put("role","IDENTITY");
     var data=obj().put("sigla","M01").put("titolo","Luce").put("peso","abc");
+    // A role alone does not make this field a key of the current group.
+    assertFalse(new LotCells(p,Map.of()).read(canonical(data)).has("block"));
+    ((ObjectNode)p.bundle).withArray("nodes").addObject().putArray("path").addObject().putArray("key").add("peso");
     var row=new LotCells(p,Map.of()).read(canonical(data));
     assertEquals("UNUSABLE_IDENTITY",row.path("block").asText());
     assertFalse(row.has("contributions"));

@@ -145,7 +145,7 @@ class LotBulkGroupTest {
     var labels=asset.withArray("rowGroups");
     var codes=List.of("!NOT_A_RECORD","!NO_GROUP","!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING","!IDENTICAL_COPY");
     int last=labels.size()-1;
-    for(int i=0;i<codes.size();i++)labels.set(i==codes.size()-1?last:i==0?0:i+2,codes.get(i));
+    for(int i:List.of(0,3,4,5,6,last))labels.set(i,"!NOT_A_RECORD");
     var changed=new Approved(new LotBulkFile.Source(s.lot(),s.plan(),s.position(),asset,s.changes(),s.reference()),a.csv,a.vector);
     var all=rows(changed,0,true,null);
     var expected=groups(all,9,8_388_608).stream().map(LotBulkGroup::declared).toList();
@@ -165,6 +165,12 @@ class LotBulkGroupTest {
       var resumed=new ArrayList<>(all.subList(0,from));
       resumed.addAll(rows(changed,from,false,null));
       assertEquals(expected,groups(resumed,9,8_388_608).stream().map(LotBulkGroup::declared).toList());
+    }
+    // An approved exclusion is a human choice. A mechanical verdict must be reproducible,
+    // even if the altered row precedes the requested restart position.
+    for(String code:codes.subList(1,codes.size())){
+      labels.set(3,code);
+      assertThrows(CsvKeys.Difference.class,()->rows(changed,last,false,null),code);
     }
     labels.set(3,"!COLUMN_COUNT");
     var mismatch=assertThrows(IllegalStateException.class,()->rows(changed,0,true,null));
@@ -210,6 +216,13 @@ class LotBulkGroupTest {
     var a=new Approved(new LotBulkFile.Source(lot,plan,position,fixture.at("/candidate/asset"),
         MappingInput.listChanges(fixture.at("/grant/grant")),"lake://"+new UUID(1,1)),
         str(fixture,"csv").getBytes(StandardCharsets.UTF_8),null);
+    // These archived examples give the same linked key to different records.
+    // The new ownership rule prevents even a partial delivery of that approval.
+    if(Set.of("keyed","nested","local-nested","open-local-nested").contains(name)){
+      var failure=assertThrows(CsvKeys.Difference.class,()->rows(a,0,true,null));
+      assertFalse(LotFailure.of(failure).definitive());
+      return;
+    }
     var measured=new LotQuality.Rows(plan.bundle,lot,true);
     int elements=0;
     for(var row:rows(a,0,true,null)){

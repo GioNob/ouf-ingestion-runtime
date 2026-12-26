@@ -200,43 +200,6 @@ final class CsvVersion {
     require(i==definition.required("key").size());
   }
 
-  /** One Rows instance is confined to one tenant and source. Component names and classes are not identities.
-   * Different widths cannot be equal. Compare projections of the same width for minimality. */
-  static final class Keys {
-    private final Map<String,JsonNode> keys=new HashMap<>();
-    private final Map<String,String> populations=new HashMap<>();
-    final boolean inherited;
-
-    Keys(JsonNode version){
-      inherited="REPLACE".equals(str(version,"mode"));
-      var first=new HashMap<List<String>,String>();
-      for(var group:version.at("/identityPlan/groups")){
-        String id=str(group,"group");
-        var key=group.required("key");
-        keys.put(id,key);
-        var scope=List.of(str(group,"roleRef"),str(group,"scope"),Integer.toString(key.size()));
-        populations.put(id,first.computeIfAbsent(scope,k->id));
-      }
-    }
-    String population(String group){return populations.get(group);}
-    ArrayNode typed(String group,ArrayNode raw){
-      var key=keys.get(group);
-      require(key!=null && key.size()==raw.size());
-      var parts=arr();
-      for(int i=0;i<key.size();i++){
-        String reader=str(key.get(i),"reader");
-        String text=raw.get(i).textValue();
-        Object value=switch(reader){
-          case "IDENTITY","VALUE_MAP_V1","VALUE_MAP_V2" -> text;
-          default -> ConfiguredValueTransform.resolve(reader).apply(text,0);
-        };
-        require(value!=null);
-        parts.addObject().put("reader",reader).set("value",JSON.valueToTree(value));
-      }
-      return parts;
-    }
-  }
-
   private static Map<String,String> renames(JsonNode plan){
     var changes=new HashMap<String,String>();
     var targets=new HashSet<String>();

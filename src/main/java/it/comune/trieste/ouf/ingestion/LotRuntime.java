@@ -338,9 +338,7 @@ final class LotRuntime {
       job.put("token",token).put("due",now+LEASE);
       return;
     }
-    if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
-      LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
-          .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
+    LotRetry.claimLot(name,job,token,now,LEASE,owner.exchangesEnabled());
   }
   private static final int LEASE=90;
   // The previous version stopped a CSV lot for an expired token, a service 403 or a closed connection, and
@@ -644,7 +642,7 @@ final class LotRuntime {
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
-    LotRetry.pause(job,verdict,at);
+    LotRetry.pauseLot(c.name,job,verdict,at);
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))

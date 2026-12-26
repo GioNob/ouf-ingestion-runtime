@@ -26,7 +26,7 @@ final class LotCells {
   }
   static ObjectNode blocked(String code){return obj().put("block",code);}
 
-  // Only Onboarding classifies the row. Readability is known before projecting out any columns.
+  // CsvKeys verified the approval on the whole file before this projection. Replay uses that same ordinal.
   ObjectNode csv(byte[] raw,String acquired,JsonNode asset,int ordinal,boolean unreadable){
     require(plan.csv);
     String approved=asset.required("rowGroups").required(ordinal).textValue();
@@ -34,11 +34,11 @@ final class LotCells {
         || asset.has("version") && CsvVersion.AMBIGUOUS.equals(approved));
     require(approved!=null && (!approved.startsWith("!") || coded));
     if(unreadable!=MappingAuthority.unreadable(approved))
-      throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
-    var trace=read(raw,false,acquired,coded?approved:null,asset.has("version"));
+      throw new CsvKeys.Difference();
+    var trace=read(raw,false,acquired,coded?approved:null);
     if(trace.has("original")){
-      require(trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
-          && approved.equals(str(trace,"group")));
+      if(!trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
+          || !approved.equals(trace.path("group").textValue()))throw new CsvKeys.Difference();
       if(unreadable)trace.put("unreadable",true);
       if(!coded && asset.has("version"))for(var link:asset.at("/version/identityPlan/nodes")){
         if(!link.has("singlePerParent") || link.path("singlePerParent").booleanValue())continue;
@@ -58,9 +58,9 @@ final class LotCells {
     // The single-delivery forecast converts each record immediately after cursor.next().
     var reading=plan.csv?ManagedTabularAdapter.Reading.current(plan):null;
     if(reading!=null)return csv(raw,acquired,reading.asset,reading.last(),reading.unreadable(reading.last()));
-    return read(raw,apiItem,acquired,null,false);
+    return read(raw,apiItem,acquired,null);
   }
-  private ObjectNode read(byte[] raw,boolean apiItem,String acquired,String code,boolean versioned){
+  private ObjectNode read(byte[] raw,boolean apiItem,String acquired,String code){
     observedAt=acquired;
     try(var parser=JSON.createParser(raw)){
       require(parser.nextToken()==JsonToken.START_OBJECT);
@@ -106,24 +106,24 @@ final class LotCells {
       }
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
+      CsvKeys.Attribution attribution=null;
+      if(plan.csv && !"!NOT_A_RECORD".equals(code)){
+        attribution=CsvKeys.attribute(plan.bundle.path("groups"),input,plan.fields.keySet(),MappingAuthority.unreadable(code));
+        if(attribution.global())row.put("unattributed",true);
+        else if(code!=null)row.put("recordScope",attribution.group().path("scope").asText());
+      }
       if(code!=null)return row.put("group",code).put("excluded",code);
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
-      JsonNode group=null,residual=null;
-      for(var g:plan.bundle.path("groups")){
-        if(plan.csv && g.required("when").isEmpty()){
-          require(residual==null);
-          residual=g;
-          continue;
-        }
+      JsonNode group=plan.csv?attribution.group():null;
+      if(!plan.csv)for(var g:plan.bundle.path("groups")){
         boolean matches=true;
         for(var test:g.path("when"))matches&=has(test.path("in"),get(str(test,"field"),List.of()));
         if(matches){require(group==null);group=g;}
       }
-      if(group==null)group=residual;
       require(group!=null);
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
-      var identity=plan.csv?csvIdentity(group.path("key"),versioned?List.of():plan.fields.values()):Set.<String>of();
+      var identity=plan.csv?csvIdentity(group,plan.bundle.path("nodes"),input):Set.<String>of();
       for(String f:plan.fields.keySet()){
         for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index,identity.contains(f));
       }
@@ -211,10 +211,14 @@ final class LotCells {
     return indexes;
   }
   // A complete original tuple is not proof that UDP will receive all typed properties.
-  static Set<String> csvIdentity(JsonNode key,Iterable<JsonNode> leaves){
-    var required=new HashSet<String>();
-    for(var name:key)required.add(name.asText());
-    for(var leaf:leaves)if("IDENTITY".equals(leaf.path("target").path("role").asText()))required.add(str(leaf,"field"));
+  static Set<String> csvIdentity(JsonNode group,JsonNode nodes,JsonNode input){
+    var required=new HashSet<>(CsvKeys.names(group.path("key")));
+    for(var node:nodes)for(var step:node.path("path")){
+      var fields=CsvKeys.names(step.path("key"));
+      if(step.path("optionalKey").asBoolean() && !step.has("recordGroup")
+          && fields.stream().allMatch(f->CsvKeyPart.blank(input.path(f))))continue;
+      required.addAll(fields);
+    }
     return required;
   }
   static boolean usableIdentity(JsonNode cells,Set<String> identity){
@@ -232,22 +236,6 @@ final class LotCells {
       if(!value.isEmpty())values.add(value);
     }
     return values;
-  }
-  // Compare after the reader alone, before value maps or property transformations (as in Semantic).
-  static ArrayNode csvComparison(ArrayNode raw,JsonNode fields,Map<String,String> readers){
-    var typed=raw;
-    for(int i=0;i<fields.size();i++){
-      String reader=readers.get(fields.get(i).textValue());
-      if(reader==null)continue;
-      try{
-        var value=readValue(reader,raw.get(i));
-        if(typed==raw)typed=arr().addAll(raw);
-        typed.set(i,value);
-      }catch(IllegalArgumentException | ArithmeticException invalid){
-        // The cell already reports the format error. Keep its spelling for diagnostics.
-      }
-    }
-    return typed;
   }
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();
@@ -293,7 +281,7 @@ final class LotCells {
         if(node!=null){
           var part=node.path("path").get(step-1);
           var key=key(part.path("key"),index);
-          if(key.size()!=part.path("key").size() && !(key.isEmpty() && part.path("optionalKey").asBoolean())){
+          if(key.size()!=part.path("key").size() && !(key.isEmpty() && part.path("optionalKey").asBoolean() && !(plan.csv && part.has("recordGroup")))){
             row.put("block","UNUSABLE_IDENTITY");
             projections.removeAll();
             return;

@@ -1,0 +1,666 @@
+{
+  "contract": "ouf.csv-key.v1",
+  "conventions": {
+    "header": [
+      "G",
+      "X",
+      "Y",
+      "Z"
+    ],
+    "rows": "Original cells in header order, trailing columns may be omitted. Null means missing.",
+    "indexes": "Zero-based. Ignore notRecords before classification. held lists record rows. issues lists one code per failing step or field.",
+    "plan": "Use the named plan verbatim. file is observed CSV evidence. attestation is an ATTESTED proof for the explicit scope. change has no continuity proof.",
+    "outcome": "REJECT for a key violation, HELD if every record is held (Onboarding admission code NO_RECORD_GROUP), PASS otherwise. code is null on PASS. KEY_NOT_MINIMAL maps to KEY_UNIQUENESS_OR_MINIMALITY in Onboarding."
+  },
+  "plans": {
+    "shared": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "group-in-identity": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["G","X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["G","X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "integer": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "text": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "reader-tags": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"INTEGER_GROUP_DOT_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "column-and-class-ignored": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "different-scopes": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"T","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "blank": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "bad-value-in-repetition": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "roles-separate": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":["Y"]}]}
+      ],
+      "valueMaps": []
+    },
+    "wrong-reference-scope": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["attestation"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A","identityScope":"T"}]}
+      ],
+      "valueMaps": []
+    },
+    "technical-condition": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"LOT","key":["G"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"LOCAL_KEY"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "removable": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "previous-no-proof": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": [],
+      "change": {"event":"CHANGES_REQUESTED","channel":"THS","previousRevision":1,"previousBasisHash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","kind":"UNKNOWN","answer":"fixture","source":"fixture","question":"fixture","fields":["X","Y"],"recheck":["G","X","Y","Z"],"newCollisions":[]}
+    },
+    "same-pair": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":["Y"]}]}
+      ],
+      "valueMaps": []
+    },
+    "one-each": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":["Y"]},{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":["Z"]}]}
+      ],
+      "valueMaps": []
+    },
+    "swapped": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y","X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "swapped-reverse": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y","X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"},
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "simple-unchanged": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "other-held": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"},
+        {"action":"INCLUDE","id":"C","scope":"T","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["C"]}],"classIri":"urn:class:C"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "same-held": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"},
+        {"action":"INCLUDE","id":"C","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["C"]}],"classIri":"urn:class:C"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "excluded": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"EXCLUDE","id":"B","reason":"fixture","when":[{"field":"G","in":["B"]}]}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "raw-condition": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"g7","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["7"]}],"classIri":"urn:class:g7"},
+        {"action":"INCLUDE","id":"g07","scope":"T","key":["X"],"reason":"fixture","when":[{"field":"G","in":["07"]}],"classIri":"urn:class:g07"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "effective-scope-FORWARD": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["attestation"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A","identityScope":"S"},{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":[]}]},
+        {"id":"n1","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"},{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":[]}]}
+      ],
+      "valueMaps": []
+    },
+    "effective-scope-INVERSE": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["attestation"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A","identityScope":"S"},{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":[]}]},
+        {"id":"n1","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"},{"direction":"INVERSE","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":[]}]}
+      ],
+      "valueMaps": []
+    },
+    "decimal": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"DECIMAL_DOT_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "nfc": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"TEXT_NFC_TRIM_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "optional-absent": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":true,"propertyIri":"urn:link","classIri":"urn:linked","key":["Y"]}]}
+      ],
+      "valueMaps": []
+    },
+    "other-incomplete": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X","Y"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"T","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
+    "same-key-different-owners": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"T","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:linked","key":["Y"]}]}
+      ],
+      "valueMaps": []
+    },
+    "missing-destination": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]}
+      ],
+      "valueMaps": []
+    },
+    "optional-reference": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":true,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]}
+      ],
+      "valueMaps": []
+    },
+    "missing-across-steps": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]},
+        {"id":"n1","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Z"],"recordGroup":"A"}]}
+      ],
+      "valueMaps": []
+    },
+    "missing-across-groups": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]},
+        {"id":"n1","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:B","key":["Z"],"recordGroup":"B"}]}
+      ],
+      "valueMaps": []
+    },
+    "wrong-group-destination": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]}
+      ],
+      "valueMaps": []
+    },
+    "normalized-destination": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [
+        {"id":"n0","parent":"record","reason":"fixture","portion":"","evidenceRefs":["file"],"path":[{"direction":"FORWARD","optionalKey":false,"propertyIri":"urn:link","classIri":"urn:class:A","key":["Y"],"recordGroup":"A"}]}
+      ],
+      "valueMaps": []
+    }
+  },
+  "cases": [
+    {"id":"shared","rows":[["A","1"],["A","2"],["B","1"],["B","2"]],"expect":{"held":[0,1,2,3],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"shared"},
+    {"id":"group-in-identity","rows":[["A","1"],["A","2"],["B","1"],["B","2"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"group-in-identity"},
+    {"id":"integer","rows":[["A","7"],["A","07"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"integer"},
+    {"id":"text","rows":[["A","7"],["A","07"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"text"},
+    {"id":"reader-tags","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"reader-tags"},
+    {"id":"column-and-class-ignored","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"column-and-class-ignored"},
+    {"id":"different-scopes","rows":[["A","7"],["B","7"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"different-scopes"},
+    {"id":"three-times","rows":[["A","1"],["B","1"],["A","1"],["A","2"]],"expect":{"held":[0,1,2],"issues":[],"outcome":"PASS","code":null},"plan":"shared"},
+    {"id":"blank","rows":[["A","1",null],["A","2","a"]],"expect":{"held":[0],"issues":[],"outcome":"PASS","code":null},"plan":"blank"},
+    {"id":"bad-value-in-repetition","rows":[["A","1","4"],["B","1","bad"],["A","3","7"]],"expect":{"held":[0,1],"issues":["TARGET_VALUES_INVALID"],"outcome":"REJECT","code":"TARGET_VALUES_INVALID"},"plan":"bad-value-in-repetition"},
+    {"id":"bad-key-no-fallback","rows":[["A","bad"],["A","bad"],["A","7"]],"expect":{"held":[],"issues":["TARGET_VALUES_INVALID"],"outcome":"REJECT","code":"TARGET_VALUES_INVALID"},"plan":"integer"},
+    {"id":"roles-separate","rows":[["A","1","1"],["A","2","2"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"roles-separate"},
+    {"id":"wrong-reference-scope","rows":[["A","1","1"]],"expect":{"held":[],"issues":["RECORD_GROUP_REF"],"outcome":"REJECT","code":"RECORD_GROUP_REF"},"plan":"wrong-reference-scope"},
+    {"id":"technical-condition","rows":[["A","1"]],"expect":{"held":[],"issues":["CSV_LOCAL_KEY_USAGE"],"outcome":"REJECT","code":"CSV_LOCAL_KEY_USAGE"},"plan":"technical-condition"},
+    {"id":"removable","rows":[["A","1","a"],["A","2","a"],["B","3","b"],["B","4","b"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"removable"},
+    {"id":"previous-no-proof","rows":[["A","1","a"],["A","2","a"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"previous-no-proof"},
+    {"id":"same-pair","rows":[["A","x","1"],["B","x","1"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"same-pair"},
+    {"id":"owners-012","rows":[["A","x","1"],["B","x","2"],["A","y","2"]],"expect":{"held":[0,1],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"owners-021","rows":[["A","x","1"],["A","y","2"],["B","x","2"]],"expect":{"held":[0,2],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"owners-102","rows":[["B","x","2"],["A","x","1"],["A","y","2"]],"expect":{"held":[0,1],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"owners-120","rows":[["B","x","2"],["A","y","2"],["A","x","1"]],"expect":{"held":[0,2],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"owners-201","rows":[["A","y","2"],["A","x","1"],["B","x","2"]],"expect":{"held":[1,2],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"owners-210","rows":[["A","y","2"],["B","x","2"],["A","x","1"]],"expect":{"held":[1,2],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-pair"},
+    {"id":"once-per-step","rows":[["A","x","1"],["A","y","1"],["A","z","1"],["A","w","1"]],"expect":{"held":[],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"roles-separate"},
+    {"id":"one-each","rows":[["A","x","1","a"],["A","y","1","a"],["A","z","1","a"]],"expect":{"held":[],"issues":["NODE_KEY_REPEATED","NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"one-each"},
+    {"id":"swapped","rows":[["A","1","a"],["A","2","a"],["B","3","a"],["B","4","a"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"swapped"},
+    {"id":"swapped-reverse","rows":[["A","1","a"],["A","2","a"],["B","3","a"],["B","4","a"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"swapped-reverse"},
+    {"id":"simple-unchanged","rows":[["A","1","a"],["A","2","a"],["B",null,"1"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"simple-unchanged"},
+    {"id":"other-held","rows":[["A","7",null],["B","7",null],["C","1","a"],["C","2","a"]],"expect":{"held":[0,1],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"other-held"},
+    {"id":"same-held","rows":[["A","7",null],["B","7",null],["C","1","a"],["C","2","a"]],"expect":{"held":[0,1],"issues":[],"outcome":"PASS","code":null},"plan":"same-held"},
+    {"id":"same-incomplete","rows":[["A","1","a"],["A","2","a"],["B",null,"a"]],"expect":{"held":[2],"issues":[],"outcome":"PASS","code":null},"plan":"removable"},
+    {"id":"unknown-group","rows":[["A","1","a"],["A","2","a"],["B","3","b"]],"expect":{"held":[2],"issues":[],"outcome":"PASS","code":null},"plan":"blank"},
+    {"id":"not-data","notRecords":[2],"rows":[["A","1","a"],["A","2","a"],["B","3","b"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"blank"},
+    {"id":"excluded","rows":[["A","1","a"],["A","2","a"],["B","3","b"]],"expect":{"held":[],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"excluded"},
+    {"id":"raw-condition","rows":[["7","1"],["07","1"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"raw-condition"},
+    {"id":"effective-scope-FORWARD","rows":[["A","1","1"]],"expect":{"held":[],"issues":["NODE_SCOPE"],"outcome":"REJECT","code":"NODE_SCOPE"},"plan":"effective-scope-FORWARD"},
+    {"id":"effective-scope-INVERSE","rows":[["A","1","1"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"effective-scope-INVERSE"},
+    {"id":"decimal","rows":[["A","1.0"],["A","1.00"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"decimal"},
+    {"id":"nfc","rows":[["A","é"],["A","é"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"nfc"},
+    {"id":"optional-absent","rows":[["A","1",null],["A","2",null]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"optional-absent"},
+    {"id":"other-incomplete","rows":[["A","1","a"],["A","2","a"],["B",null,"b"]],"expect":{"held":[2],"issues":["KEY_NOT_MINIMAL"],"outcome":"REJECT","code":"KEY_NOT_MINIMAL"},"plan":"other-incomplete"},
+    {"id":"same-key-different-owners","rows":[["A","1","1"],["B","1","1"]],"expect":{"held":[],"issues":["NODE_KEY_REPEATED"],"outcome":"REJECT","code":"NODE_KEY_REPEATED"},"plan":"same-key-different-owners"},
+    {"id":"missing-destination","rows":[["A","1","2"],["A","2","9"]],"expect":{"held":[],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"plan":"missing-destination"},
+    {"id":"optional-reference","rows":[["A","1","2"],["A","2","1"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"optional-reference"},
+    {"id":"optional-reference-empty","rows":[["A","1","2"],["A","2",null]],"expect":{"held":[1],"issues":[],"outcome":"PASS","code":null},"plan":"optional-reference"},
+    {"id":"missing-twice","rows":[["A","1","9"],["A","2","9"],["B","3","4"]],"expect":{"held":[2],"issues":[],"outcome":"PASS","code":null},"plan":"missing-destination"},
+    {"id":"missing-across-steps","rows":[["A","1","9","8"],["A","2","1","1"],["B","3","4","5"]],"expect":{"held":[2],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"plan":"missing-across-steps"},
+    {"id":"missing-across-groups","rows":[["A","1","9","9"],["B","2","1","2"],["C","3","4","5"]],"expect":{"held":[2],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"plan":"missing-across-groups"},
+    {"id":"wrong-group-destination","rows":[["A","1","2"],["B","2","1"]],"expect":{"held":[],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"plan":"wrong-group-destination"},
+    {"id":"not-data-no-allowance","rows":[["A","1","2"],["A","2","1"]],"expect":{"held":[],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"notRecords":[1],"plan":"missing-destination"},
+    {"id":"normalized-destination","rows":[["A","1","02"],["A","2","01"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"normalized-destination"},
+    {"id":"incomplete-destination","rows":[["A","1","2"],["A","2",null],["A","3","9"]],"expect":{"held":[1],"issues":["RECORD_REFERENCE_UNRESOLVED"],"outcome":"REJECT","code":"RECORD_REFERENCE_UNRESOLVED"},"plan":"missing-destination"},
+    {"id":"held-destination","rows":[["A","1","2"],["A","2","8"],["A","2","9"]],"expect":{"held":[1,2],"issues":[],"outcome":"PASS","code":null},"plan":"missing-destination"}
+  ]
+}

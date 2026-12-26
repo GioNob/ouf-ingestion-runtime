@@ -166,22 +166,6 @@ final class LotQuality {
     }
   }
 
-  // As in UDP, each component must be necessary to distinguish at least one pair.
-  private static boolean minimal(Set<ArrayNode> tuples){
-    int width=tuples.iterator().next().size();
-    if(width==1)return true;
-    for(int i=0;i<width;i++){
-      var reduced=new HashSet<ArrayNode>();
-      for(var tuple:tuples){
-        var subset=arr().addAll(tuple);
-        subset.remove(i);
-        if(!reduced.add(subset))break;
-      }
-      if(reduced.size()==tuples.size())return false;
-    }
-    return true;
-  }
-
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence){
     return measure(bundle,lot,rows,handoffs,refs,evidence,null);
   }
@@ -208,19 +192,22 @@ final class LotQuality {
     private final Map<String,JsonNode> groups=new HashMap<>();
     private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
     private final Map<String,String> keyIssues=new HashMap<>();
-    private final Map<String,Set<String>> identities=new HashMap<>();
     private final Map<String,String> readers=new HashMap<>();
-    private final Map<String,Set<ArrayNode>> csvKeys=new HashMap<>();
-    private final CsvVersion.Keys versionKeys;
+    private final Map<String,CsvKeys.Population> csvKeys=new HashMap<>();
+    // The proof that every component is necessary passes to the next edition of the list.
+    private final boolean inherited;
     private final Set<String> blocks=new TreeSet<>();
     private int rows,duplicates,represented;
-    private boolean cardinality=true;
+    private boolean cardinality=true,unattributed;
+    private CsvKeys.Population population(JsonNode group){
+      return csvKeys.computeIfAbsent(group.path("scope").asText(),k->new CsvKeys.Population());
+    }
 
     Rows(JsonNode bundle,JsonNode lot){this(bundle,lot,false);}
     /** @param brief for the bulk delivery of a file: UDP compares the counts with the rows, and needs no list */
     Rows(JsonNode bundle,JsonNode lot,boolean brief){this(bundle,lot,brief,null);}
     Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version){
-      versionKeys=version==null?null:new CsvVersion.Keys(version);
+      inherited=version!=null && "REPLACE".equals(str(version,"mode"));
       this.bundle=bundle;
       this.lot=lot;
       require(lot.required("scope").equals(bundle.required("scope"))
@@ -231,12 +218,10 @@ final class LotQuality {
       local=csv && CsvLocalKey.present(bundle.path("include"));
       if(csv)for(var leaf:bundle.required("include")){
         String reader=leaf.path("reader").asText("IDENTITY");
-        if(!"IDENTITY".equals(reader) && !leaf.has("valueMapRef") && !leaf.has("codelist"))
-          readers.put(str(leaf,"field"),reader);
+        readers.put(str(leaf,"field"),reader);
       }
       if(csv)for(var group:bundle.required("groups")){
         groups.put(str(group,"id"),group);
-        identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),versionKeys==null?bundle.required("include"):List.of()));
       }
     }
     /** Different values that the outcome lists one by one, over all the columns. */
@@ -246,6 +231,11 @@ final class LotQuality {
       rows++;
       // v1 balances positions without a delivery in excluded. Keep source quarantine distinct from plan rules.
       if(!csv && row.has("quarantine")){excluded.merge(LotRows.PREFIX+str(row,"quarantine"),1,Integer::sum);return;}
+      if(csv){
+        unattributed |= row.path("unattributed").asBoolean();
+        if(row.has("recordScope"))
+          csvKeys.computeIfAbsent(row.required("recordScope").asText(),k->new CsvKeys.Population()).observe(str(row,"group"));
+      }
       if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);return;}
       represented++;
       if(row.has("block"))blocks.add(str(row,"block"));
@@ -256,7 +246,8 @@ final class LotQuality {
         var definition=groups.get(group);
         require(definition!=null);
         var names=definition.path("key");
-        if(!LotCells.usableIdentity(row.path("cells"),identities.get(group))){
+        var identity=LotCells.csvIdentity(definition,bundle.path("nodes"),row.path("original"));
+        if(!LotCells.usableIdentity(row.path("cells"),identity)){
           blocks.add("UNUSABLE_IDENTITY");
           if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
         }
@@ -274,15 +265,11 @@ final class LotQuality {
                 keyIssues.put(group,"CSV_LOCAL_KEY_MISMATCH");
               }
             }
-            ArrayNode typed;
-            if(versionKeys==null)typed=LotCells.csvComparison(tuple,names,readers);
-            else try{typed=versionKeys.typed(group,tuple);}
-            catch(IllegalArgumentException | ArithmeticException invalid){
-              blocks.add("UNUSABLE_IDENTITY");
-              typed=null;
-            }
-            String population=versionKeys==null?group:versionKeys.population(group);
-            if(typed!=null && !csvKeys.computeIfAbsent(population,k->new HashSet<>()).add(typed)){
+            var fields=CsvKeys.names(names);
+            var typed=CsvKeys.tuple(row.required("original"),fields,readers,new HashSet<>());
+            var population=population(definition);
+            if(typed==null)blocks.add("UNUSABLE_IDENTITY");
+            else if(population.index.putIfAbsent(typed,new CsvKeys.Origin(fields,rows,null))!=null){
               duplicates++;
               if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
             }
@@ -299,14 +286,14 @@ final class LotQuality {
       out.set("lot",lot);
       for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
       if(local && represented==0)blocks.add("QUALITY_FAILED");
-      // A held row may be the only witness that a key component is necessary.
-      boolean completeSample=versionKeys!=null
-          ?!versionKeys.inherited && excluded.keySet().stream().noneMatch(reason->reason.startsWith("!"))
-          :!csv || excluded.keySet().stream().noneMatch(MappingAuthority::csvCode);
-      if(completeSample && duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
-        if(!minimal(entry.getValue())){
+      // Only a genuinely unattributed record leaves every scope uncertain.
+      if(!inherited && !unattributed && duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
+        if(!entry.getValue().minimal()){
           blocks.add("QUALITY_FAILED");
-          if(local)keyIssues.put(entry.getKey(),"KEY_NOT_MINIMAL");
+          if(local)groups.forEach((id,g)->{
+            if(entry.getKey().equals(g.path("scope").asText()) && g.path("key").size()>1)
+              keyIssues.put(id,"KEY_NOT_MINIMAL");
+          });
         }
       }
       out.put("represented",represented).put("duplicateRows",duplicates);
