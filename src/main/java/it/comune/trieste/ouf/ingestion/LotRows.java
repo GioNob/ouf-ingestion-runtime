@@ -28,6 +28,7 @@ final class LotRows {
           .put("baseVerified",input.baseVerified()).put("schemaHash",input.schemaHash());
       if(!input.listChanges().isEmpty())entry.set("listChanges",JSON.valueToTree(input.listChanges()));
     }
+    if(state.path("periodic").asBoolean() && inputs.size()>=16)saved.set("inputs",LotRowBlocks.pack(inputs));
     return saved.put("fingerprint",fingerprint(saved,hashes));
   }
 
@@ -49,6 +50,7 @@ final class LotRows {
     if(pending!=null || !state.path("pages").isEmpty())record(state,pending,reason,restart);
     if(restart){
       state.putArray("rows");
+      state.remove("rowBlocks");
       state.putArray("pages");
       state.remove(List.of("cursor","uncertainDelete"));
     }
@@ -83,12 +85,13 @@ final class LotRows {
   record Classification(ArrayNode rows,Map<Integer,ObjectNode> earlier,String common,String content){}
   static Classification classify(JsonNode state,MappingPlan plan){
     var page=state.required("incoming");
+    var inputs=LotRowBlocks.unpack(page.required("inputs"));
     int number=state.required("pages").size(),start=state.required("rows").size();
     require(page.required("page").intValue()==number && page.required("start").intValue()==start
-        && page.required("inputs").size()==page.required("actual").intValue());
+        && inputs.size()==page.required("actual").intValue());
     var hashes=arr();
     var rows=arr();
-    for(var input:page.required("inputs")){
+    for(var input:inputs){
       hashes.add(str(input,"rawHash"));
       var row=map(plan,page.required("position"),input);
       if(row.has("block")){
@@ -112,7 +115,7 @@ final class LotRows {
   /** A usable row of the lot shows that the source answers as agreed. */
   static boolean usable(JsonNode state,Map<Integer,ObjectNode> earlier){
     for(var row:state.required("rows"))
-      if(!row.has("quarantine") && !earlier.containsKey(row.required("ordinal").intValue()))return true;
+      if(row.isObject() && !row.has("quarantine") && !earlier.containsKey(row.required("ordinal").intValue()))return true;
     return false;
   }
 
@@ -122,7 +125,7 @@ final class LotRows {
    * right answer here: none of them is used, whatever their order. A withdrawal has nothing to choose from.
    */
   private static final class Repeats {
-    private static final String KEY="key:",DELETE="delete:",RIVALS="rivals";
+    private static final String KEY="key:",RIVALS="rivals";
     private final JsonNode state;
     private final ArrayNode rows;
     private final int start;
@@ -135,6 +138,7 @@ final class LotRows {
     Map<Integer,ObjectNode> settle(){
       var groups=new LinkedHashMap<String,List<Integer>>();
       for(var row:rows)for(String name:names(row))groups.putIfAbsent(name,new ArrayList<>());
+      if(groups.isEmpty())return earlier;
       // Every page looks at all the rows before it: most of them are passed over without building a name.
       var wanted=new HashSet<String>();
       for(String name:groups.keySet())wanted.add(name.substring(name.indexOf(':')+1));
@@ -146,21 +150,21 @@ final class LotRows {
       groups.forEach((name,all)->{if(all.size()>1 && name.startsWith(KEY))key(name,all);});
       return earlier;
     }
-    private static void collect(Map<String,List<Integer>> groups,JsonNode row){
+    private void collect(Map<String,List<Integer>> groups,JsonNode row){
       for(String name:names(row)){
         var all=groups.get(name);
         if(all!=null)all.add(row.required("ordinal").intValue());
       }
     }
     /** The object first, then its key. A row set aside for a repetition still counts for the next ones. */
-    private static List<String> names(JsonNode row){
+    private List<String> names(JsonNode row){
       if(row.has(RIVALS)){
         var names=new ArrayList<String>();
         for(var name:row.path(RIVALS))names.add(name.textValue());
         return names;
       }
       if(row.has("quarantine") || row.has("excluded"))return List.of();
-      String object=(row.has("tombstone")?DELETE:"presence:")+str(row,"rootId");
+      String object=(state.path("periodic").asBoolean()?"object:":row.has("tombstone")?"delete:":"presence:")+str(row,"rootId");
       return row.has("keyHash")?List.of(object,KEY+str(row,"keyHash")):List.of(object);
     }
     private JsonNode row(int ordinal){
@@ -186,7 +190,7 @@ final class LotRows {
         if(revision>latest){latest=revision;current.clear();}
         if(revision==latest)current.add(i);
       }
-      boolean withdrawal=name.startsWith(DELETE);
+      boolean withdrawal=current.stream().allMatch(i->"DELETE".equals(Held.original(row(i)).path("op").asText()));
       boolean same=withdrawal || current.stream().map(versions::get).distinct().count()==1;
       Integer kept=sent.orElse(!same?null:current.stream().filter(this::live).findFirst().orElse(null));
       for(int i:all){
@@ -245,7 +249,7 @@ final class LotRows {
 
   /** Do not infer completion from an ACK or count multiple handoffs as multiple rows. */
   static String result(JsonNode state,JsonNode row){
-    if(row.has("quarantine"))return "QUARANTINED";
+    if(row.isIntegralNumber() || row.has("quarantine"))return "QUARANTINED";
     if(row.has("excluded"))return "EXCLUDED";
     if(row.path("items").isEmpty() || row.path("items").size()!=row.path("contributions").size())return "PENDING";
     String result="CONCLUDED";
@@ -284,26 +288,61 @@ final class LotRows {
     return h(positions);
   }
 
-  /** One pass over staged API rows. Only the identity and ordering evidence survive this pass. */
+  /** Resolve the deliverable identities first. Ordinary holds need only a bounded sorted prefix. */
   static final class Held {
     private static final int MAX_IDS=10_000;
     private final JsonNode scope;
     private final boolean fromTime;
-    private final Map<String,Long> held=new HashMap<>(),deleted=new HashMap<>();
-    private final Set<String> present=new HashSet<>(),excluded=new HashSet<>();
+    private enum Decision { UNRESOLVED, EXCLUDED, PRESENT, DELETED, WITHDRAWN }
+    private static final class Identity {
+      Decision decision=Decision.UNRESOLVED;
+      boolean olderPresence;
+      long deletion,hold;
+      void older(){
+        olderPresence=true;
+        if(decision==Decision.DELETED)decision=Decision.WITHDRAWN;
+      }
+      void delete(long revision){
+        deletion=Math.max(deletion,revision);
+        // A valid older presence and the winning tombstone settle the order even if a later row is bad.
+        decision=olderPresence?Decision.WITHDRAWN:Decision.DELETED;
+      }
+    }
+    private final Map<String,Identity> decisions=new HashMap<>();
+    private final TreeMap<String,Long> others=new TreeMap<>();
+    private boolean indexed;
     private int rows,withoutId;
 
     Held(JsonNode scope,boolean fromTime){this.scope=scope;this.fromTime=fromTime;}
 
-    void add(JsonNode row){
-      if(!row.has("quarantine")){
-        String id=row.path("rootId").textValue();
-        if(id==null)return; // A projection alone carries no source identity.
-        if(row.has("excluded"))excluded.add(id);
-        else if(row.has("tombstone"))deleted.put(id,LotSource.revision(original(row),fromTime));
-        else present.add(id);
+    void index(JsonNode positions){
+      for(var row:positions)if(row.isObject())decide(row);
+      indexed=true;
+    }
+
+    private void decide(JsonNode row){
+      if(row.has("quarantine")){
+        if("OLDER_OBJECT".equals(str(row,"quarantine"))){
+          var item=original(row);
+          if("UPSERT".equals(str(item,"op")))decisions.computeIfAbsent(str(item,"id"),k->new Identity()).older();
+        }
         return;
       }
+      String id=row.path("rootId").textValue();
+      if(id==null)return;
+      var identity=decisions.computeIfAbsent(id,k->new Identity());
+      if(!others.isEmpty()){
+        Long prior=others.remove(fingerprint(id));
+        if(prior!=null)identity.hold=Math.max(identity.hold,prior);
+      }
+      if(row.has("tombstone"))identity.delete(LotSource.revision(original(row),fromTime));
+      else if(!row.has("excluded"))identity.decision=Decision.PRESENT;
+      else if(identity.decision==Decision.UNRESOLVED)identity.decision=Decision.EXCLUDED;
+    }
+
+    void add(JsonNode row){
+      if(!indexed)decide(row);
+      if(!row.has("quarantine"))return;
       String reason=str(row,"quarantine");
       if("DUPLICATE_OBJECT".equals(reason) || "OLDER_OBJECT".equals(reason))return;
       rows++;
@@ -317,7 +356,15 @@ final class LotRows {
         long value=fromTime?LotSource.revision(item,true):item.has("revision")?LotFeed.position(item.get("revision")):0;
         if(value>0)revision=value;
       }catch(IllegalArgumentException|DateTimeException|ArithmeticException unknown){ /* keep */ }
-      held.merge(str(item,"id"),revision,Math::max);
+      String id=str(item,"id");
+      var identity=decisions.get(id);
+      if(identity==null)ordinary(fingerprint(id),revision);
+      else identity.hold=Math.max(identity.hold,revision);
+    }
+
+    private void ordinary(String hash,long revision){
+      others.merge(hash,revision,Math::max);
+      if(others.size()>MAX_IDS+1)others.pollLastEntry();
     }
 
     private static JsonNode original(JsonNode row){
@@ -333,19 +380,31 @@ final class LotRows {
       if(candidates.size()>MAX_IDS+1)candidates.pollLast();
     }
 
+    private ObjectNode minimum(boolean complete){
+      var result=obj().put("contract","ouf.held-rows.v1").put("rows",rows).put("withoutId",withoutId).put("complete",complete);
+      result.putArray("ids");
+      result.putArray("excludedIds");
+      return result;
+    }
+
+    boolean fitsMinimum(ObjectNode outcome,int limit){
+      var wire=shallow(outcome);
+      wire.put("outcomeHash","sha256:"+"0".repeat(64));
+      wire.set("heldRows",minimum(false));
+      return canonical(wire).length<=limit;
+    }
+
     /** Size the canonical wire document, including the final fixed-width hash and both array delimiters. */
     ObjectNode render(JsonNode outcome,int limit){
       var priority=new TreeSet<String>();
-      var others=new TreeSet<String>();
-      held.forEach((id,revision)->{
-        if(present.contains(id))return;
-        Long deletion=deleted.get(id);
-        if(deletion==null)offer(others,fingerprint(id));
-        else if(revision>=deletion)offer(priority,fingerprint(id));
+      decisions.forEach((id,value)->{
+        if(value.decision==Decision.DELETED && value.hold>=value.deletion)offer(priority,fingerprint(id));
+        if((value.decision==Decision.EXCLUDED || value.decision==Decision.UNRESOLVED) && value.hold>0)
+          ordinary(fingerprint(id),value.hold);
       });
-      var result=obj().put("contract","ouf.held-rows.v1").put("rows",rows).put("withoutId",withoutId);
-      var ids=result.putArray("ids");
-      var exceptions=result.putArray("excludedIds");
+      var result=minimum(true);
+      var ids=result.withArray("ids");
+      var exceptions=result.withArray("excludedIds");
       var wire=shallow(outcome);
       wire.put("outcomeHash","sha256:"+"0".repeat(64));
       wire.set("heldRows",result.put("complete",true));
@@ -354,8 +413,9 @@ final class LotRows {
       boolean complete=rows<100_000 && count<=MAX_IDS && bytes(count)<=remaining;
       var rules=new TreeSet<String>();
       if(!complete || withoutId>0){
-        for(String id:excluded)if(!held.containsKey(id) && !present.contains(id) && !deleted.containsKey(id))
-          offer(rules,fingerprint(id));
+        decisions.forEach((id,value)->{
+          if(value.decision==Decision.EXCLUDED && value.hold==0)offer(rules,fingerprint(id));
+        });
         complete &= count+rules.size()<=MAX_IDS && bytes(count)+bytes(rules.size())<=remaining;
       }
       if(!complete){
@@ -372,7 +432,7 @@ final class LotRows {
         if(!budget.take(exceptions.isEmpty()))break;
         exceptions.add(hash);
       }
-      for(String hash:others){
+      for(String hash:others.keySet()){
         if(!budget.take(chosen.isEmpty()))break;
         chosen.add(hash);
       }
@@ -401,14 +461,16 @@ final class LotRows {
     int ordinal=0,number=0;
     var reasons=new TreeMap<String,Integer>();
     var held=new Held(state.at("/lot/scope"),state.at("/pages/0/position/snapshot/revisionFromTime").asBoolean());
+    held.index(state.required("rows"));
     for(var page:state.required("pages")){
       int start=ordinal;
       require(page.required("page").intValue()==number && page.required("start").intValue()==start
           && page.required("declared").longValue()==page.required("actual").intValue()
           && page.required("end").intValue()-start==page.required("actual").intValue());
       var hashes=arr();
+      var pageRows=LotRowBlocks.page(state,page);
       for(;ordinal<page.required("end").intValue();ordinal++){
-        var row=state.required("rows").required(ordinal);
+        var row=pageRows.required(ordinal-start);
         require(row.required("page").intValue()==number && row.required("offset").intValue()==ordinal-start);
         hashes.add(str(row,"rawHash"));
         held.add(row);
@@ -419,7 +481,7 @@ final class LotRows {
         }else if(row.has("excluded"))reasons.merge(str(row,"excluded"),1,Integer::sum);
       }
       require(fingerprint(page,hashes).equals(str(page,"fingerprint"))
-          && classification(state.required("rows"),start,ordinal).equals(str(page,"classification")));
+          && classification(pageRows,0,pageRows.size()).equals(str(page,"classification")));
       number++;
     }
     var outcome=state.required("outcome");

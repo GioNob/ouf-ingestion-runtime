@@ -1326,7 +1326,6 @@ public class VerticalCursorRepository {
     var started=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
     LotJson.require(started.generation==generation && started.applied==base);
     int offset=0,pageNumber=0;
-    var recorded=new HashSet<String>();
     for(var saved:pages){
       int first=offset;
       pageNumber++;
@@ -1351,8 +1350,9 @@ public class VerticalCursorRepository {
       long absolute=PeriodicGeneration.page(base,pageNumber-1);
       long end=LotFeed.position(saved.required("end"));
       LotJson.require(end>=offset && end<=state.required("rows").size());
+      var pageRows=LotRowBlocks.page(state,saved);
       for(;offset<end;offset++){
-        var row=state.required("rows").required(offset);
+        var row=pageRows.required(offset-first);
         String result=LotRows.result(state,row);
         if("QUARANTINED".equals(result) || "CONFLICT".equals(result)){
           reasons.add(row.path("quarantine").asText(rowReason(state,row)));
@@ -1367,8 +1367,7 @@ public class VerticalCursorRepository {
           item=null;
         }
         if(item!=null && LotSource.usableId(item)){
-          String object=LotJson.str(item,"id");
-          if(recorded.add(object))seen.add(object);
+          seen.add(LotJson.str(item,"id"));
         }else LotJson.require(row.has("quarantine"));
         items.add(item);
       }
@@ -1383,10 +1382,7 @@ public class VerticalCursorRepository {
           """).param("run",run).param("correlation",run.toString()).param("reasons",reasons.toArray(String[]::new))
           .param("positions",positions.toArray(String[]::new)).update()==reasons.size());
       LotJson.require(state(l).last==absolute);
-      for(int ordinal=first;ordinal<offset;ordinal++){
-        lotEvent(l,state,bundle,profile,pageNumber-1,ordinal,ordinal-first,proof,absolute,generation);
-        advanceLotPosition(l,absolute,ordinal-first,generation);
-      }
+      finishPage(l,state,bundle,profile,pageNumber-1,first,offset,proof,absolute,generation);
     }
     LotJson.require(offset==state.path("rows").size() && state(l).last==last);
     unexpired(grant);
@@ -1399,24 +1395,36 @@ public class VerticalCursorRepository {
         .param("receipt",encode(receipt)).update();
     fence(l);
     unexpired(grant);
-    if(state.at("/jobs/checkpoint").has("due"))
-      LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
+    if(state.at("/jobs/checkpoint").has("due"))requireCheckpointLease(state);
     if(periodic){
       PeriodicRunRepository.checkpoint(db,grant,outcome,last);
       fence(l);
       runs.completePeriodic(l.claim);
-      LotJson.require(db.sql("""
+      if(db.sql("""
           update ouf_ingestion.api_cursor set writer_run=null,lease_until=null
           where scope_id=:s and generation=:g and writer_run=:r and lease_until>clock_timestamp()
             and confirmed_page=:last and last_page=:last and snapshot_generation=:generation
           """).param("s",l.scope).param("g",l.generation).param("r",run).param("last",last)
-          .param("generation",generation).update()==1);
+          .param("generation",generation).update()!=1)throw lost();
       unexpired(grant);
-      LotJson.require(java.time.Instant.now().getEpochSecond()<LotFeed.position(state.at("/jobs/checkpoint/due")));
+      requireCheckpointLease(state);
     }else{
       runs.inputExhausted(l.claim);
       release(l);
     }
+  }
+
+  private static void requireCheckpointLease(JsonNode state){
+    if(java.time.Instant.now().getEpochSecond()>=LotFeed.position(state.at("/jobs/checkpoint/due")))throw lost();
+  }
+
+  void finishPage(Lease l,JsonNode state,ExecutionBundle bundle,VerticalSourceAdapter.Profile profile,
+                  int relative,int first,int end,String proof,long absolute,long generation){
+    for(int ordinal=first;ordinal<end;ordinal++){
+      if(state.required("rows").required(ordinal).isIntegralNumber())continue;
+      lotEvent(l,state,bundle,profile,relative,ordinal,ordinal-first,proof,absolute,generation);
+    }
+    advanceLotPosition(l,absolute,end-first,generation);
   }
 
   // Keep the native root identity. All child proofs belong to this same position,
@@ -1524,13 +1532,20 @@ public class VerticalCursorRepository {
     return "UDP_"+LotRows.result(state,row);
   }
 
-  private void advanceLotPosition(Lease l,long absolute,int index,long generation){
-    LotJson.require(db.sql("""
-        update ouf_ingestion.api_page set next_index=next_index+1 where scope_id=:s and run_id=:r
-          and page_no=:n and next_index=:i and snapshot_generation=:generation and position_mode='SNAPSHOT'
-          and next_index<item_count and not cancelled and quarantine_id is null
-        """).param("s",l.scope).param("r",l.claim.runId()).param("n",absolute).param("i",index)
-        .param("generation",generation).update()==1);
+  private void advanceLotPosition(Lease l,long absolute,int count,long generation){
+    if(db.sql("""
+        update ouf_ingestion.api_page p set next_index=item_count where scope_id=:s and run_id=:r
+          and page_no=:n and next_index=0 and item_count=:count and snapshot_generation=:generation
+          and position_mode='SNAPSHOT' and not cancelled and quarantine_id is null and confirmed_at is null
+          and exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_partition part
+            on part.run_id=c.writer_run and part.partition_key=:pk
+            where c.scope_id=p.scope_id and part.lease_generation=:lease and part.lease_owner=:owner
+            and part.state='RUNNING' and part.lease_until>clock_timestamp()
+            and c.generation=:writer and c.writer_run=p.run_id and c.lease_until>clock_timestamp()
+            and c.snapshot_generation=p.snapshot_generation and c.last_page=p.page_no)
+        """).param("s",l.scope).param("r",l.claim.runId()).param("n",absolute).param("count",count).param("writer",l.generation)
+        .param("pk",l.claim.partitionKey()).param("lease",l.claim.generation()).param("owner",l.claim.worker())
+        .param("generation",generation).update()!=1)throw lost();
   }
 
   @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
@@ -1597,19 +1612,23 @@ public class VerticalCursorRepository {
           and :g>n.frozen_generation and jsonb_exists(n.payload,'reason'))
       """).param("s",l.scope).param("page",s.last+1).param("g",snapshot.generation).param("recovery",snapshot.recovery)
         .param("pub",snapshot.publication).update();
-    for(String value:seen){
-      int inserted=db.sql("""
-        insert into ouf_ingestion.api_snapshot_seen(scope_id,generation,source_object_id)
-        values(:s,:g,:id) on conflict do nothing
-        """).param("s",l.scope).param("g",snapshot.generation).param("id",value).update();
-      if(inserted!=1)throw VerticalSourceAdapter.badPage();
-    }
+    remember(l,snapshot.generation,seen,journaled);
     db.sql("update ouf_ingestion.api_snapshot set snapshot_id=:id,snapshot_at=:at,cursor=:c where scope_id=:s and generation=:g")
       .param("s",l.scope).param("g",snapshot.generation).param("id",id).param("at",at).param("c",next).update();
     if(next==null)validateSnapshot(l,snapshot,page,profile,id,at);
     if(next==null && page.copied()!=null)copies.applied(l.scope);
     return true;
   }
+  void remember(Lease l,long generation,List<String> seen,boolean journaled){
+    if(seen.isEmpty())return;
+    // The generation's primary key deduplicates across pages, including repeated held identities.
+    int inserted=db.sql("""
+      insert into ouf_ingestion.api_snapshot_seen(scope_id,generation,source_object_id)
+      select :s,:g,x.id from unnest(cast(:ids as text[])) x(id) on conflict do nothing
+      """).param("s",l.scope).param("g",generation).param("ids",seen.toArray(String[]::new)).update();
+    if(!journaled && inserted!=seen.size())throw VerticalSourceAdapter.badPage();
+  }
+
   private void validateSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile,String id,String at){
     var resume=page.body().path("resume");

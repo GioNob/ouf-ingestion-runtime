@@ -167,7 +167,7 @@ final class LotRuntime {
         s.set("csvBase",grant.required("base"));
         for(String name:List.of("csvVersion","csvHeader","csvAssetHash"))s.set(name,csv.binding().required(name));
       }
-      if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
+      if(periodic)s.put("periodic",true).put("acquiredAt",clock.instant().toString()).put("scopeId",assigned.scopeId().toString())
           .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       var verify=s.putObject("jobs").putObject("verify");
       if(grant!=null && grant.has("extensions")){
@@ -760,7 +760,7 @@ final class LotRuntime {
         var refs=owner.evidence(lot);
         int limit=owner.maxOutcomeBytes();
         var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof,s.get("csvVersion"),
-            s.at("/pages/0/position/snapshot/revisionFromTime").asBoolean(),limit);
+            s.at("/pages/0/position/snapshot/revisionFromTime").asBoolean(),limit,s);
         LotForecast.outcome(canonical(outcome).length,limit);
         return (state,job)->{
           if(outcome.has("heldRows"))state.put("outcomeLimit",limit);
@@ -957,11 +957,15 @@ final class LotRuntime {
       if(!plan.csv && cursorExpired(failure)){
         // Without a position nothing can be lost: ask again later.
         if(from==null)throw new Transient(null);
-        if(copying)return downloadAgain("CURSOR_EXPIRED");
+        if(copying || s.path("periodic").asBoolean())return downloadAgain("CURSOR_EXPIRED");
       }
       throw failure;
     }
-    if(!plan.csv)return new Received(LotRows.receive(s,page),now());
+    if(!plan.csv){
+      if(s.path("periodic").asBoolean())
+        page=new Page(page.records,page.next,page.closed,shallow(page.position).put("acquiredAt",str(s,"acquiredAt")));
+      return new Received(LotRows.receive(s,page),now());
+    }
     require(page.closed ? page.next==null : page.next!=null && !page.next.isBlank() && !page.next.equals(from));
     if(page.next!=null)for(var prior:s.path("pages"))require(!page.next.equals(prior.path("next").textValue()));
     if(!s.path("pages").isEmpty() && !s.at("/pages/0/position/snapshot").equals(page.position.path("snapshot")))
@@ -1007,7 +1011,8 @@ final class LotRuntime {
     if(position.path("unreadable").asBoolean())return retryPage("UNREADABLE_PAGE");
     if(saved.required("declared").longValue()!=saved.required("actual").intValue())return retryPage("PAGE_COUNT_MISMATCH");
     if(position.path("incompatible").asBoolean())return retryPage("SOURCE_SCHEMA_CHANGED");
-    if(!sameReading(s,page))return s.has("copy")?downloadAgain("SNAPSHOT_CHANGED"):retryPage("SNAPSHOT_CHANGED");
+    if(!sameReading(s,page))return s.has("copy") || s.path("periodic").asBoolean()
+        ?downloadAgain("SNAPSHOT_CHANGED"):retryPage("SNAPSHOT_CHANGED");
     if(s.path("periodic").booleanValue()){
       var assigned=PeriodicGeneration.saved(s);
       assigned.header(position.required("snapshot"));
@@ -1020,10 +1025,12 @@ final class LotRuntime {
     if(page.closed?page.next!=null:page.next==null || page.next.isBlank() || page.next.equals(s.path("cursor").textValue()))
       return retryPage("UNREADABLE_PAGE");
     var classified=LotRows.classify(s,plan);
-    // A page without a usable row is asked again: it may be a fault of the source. The same rows a second time, in a lot
-    // where others are good, are wrong rows and nothing else.
-    if(classified.common()!=null && !(classified.content().equals(s.at("/jobs/read/unusable").textValue())
-        && LotRows.usable(s,classified.earlier())))
+    // Confirm a common fault once. Only the end of the snapshot can establish that no row is usable.
+    boolean confirmed=classified.content().equals(s.at("/jobs/read/unusable").textValue());
+    boolean unusable=page.closed && classified.common()!=null && !LotRows.usable(s,classified.earlier());
+    if(unusable && confirmed && !s.path("pages").isEmpty() && s.path("periodic").asBoolean())
+      return downloadAgain("ALL_ROWS_UNUSABLE");
+    if(classified.common()!=null && (!confirmed || unusable))
       return (state,job)->{
         retryPage("ALL_ROWS_"+classified.common()).apply(state,job);
         job.put("unusable",classified.content());
@@ -1038,30 +1045,33 @@ final class LotRuntime {
       classified.earlier().forEach((ordinal,row)->state.withArray("rows").set(ordinal,row));
       for(int number:classified.earlier().values().stream().map(row->row.required("page").intValue()).distinct().toList()){
         var earlier=(ObjectNode)state.required("pages").required(number);
-        earlier.put("classification",LotRows.classification(state.required("rows"),
-            earlier.required("start").intValue(),earlier.required("end").intValue()));
+        var prior=LotRowBlocks.page(state,earlier);
+        earlier.put("classification",LotRows.classification(prior,0,prior.size()));
       }
-      state.withArray("rows").addAll(classified.rows());
+      LotRowBlocks.append(state,classified.rows());
       state.withArray("pages").add(receipt);
       for(var row:classified.rows())if("UNCERTAIN_DELETE".equals(row.path("quarantine").textValue()))
         state.put("uncertainDelete",true);
       job.remove(List.of("detail","unusable"));
       job.put("receipt","STAGED");
       boolean copying=state.has("copy");
-      if(copying && !page.closed){
+      // Periodic withdrawals and presences compete across the full reading. Freeze no RAW or handoff early.
+      boolean periodic=state.path("periodic").asBoolean();
+      if((copying || periodic) && !page.closed){
         state.put("cursor",page.next);
         var next=state.withObject("/jobs").putObject("read");
         // Crossing the first page again is not recovery from repeated cursor loss.
-        if(job.path("periodic").asBoolean() && state.at("/copy/restarts").asInt()>0 && job.has("alert")){
+        if(job.path("periodic").asBoolean() && state.path(copying?"copy":"reading").path("restarts").asInt()>0 && job.has("alert")){
+          var recovery=state.path(copying?"copy":"reading");
           next.put("periodic",true).put("alert",LotRetry.EXHAUSTED).put("reason","SERVICE")
-              .put("detail",state.at("/copy/restartReason").asText()).put("since",state.at("/copy/since").asLong())
-              .put("start",state.at("/copy/since").asLong()).put("attempts",job.path("attempts").asInt());
+              .put("detail",recovery.path("restartReason").asText()).put("since",recovery.path("since").asLong())
+              .put("start",recovery.path("since").asLong()).put("attempts",job.path("attempts").asInt());
         }
         return;
       }
       if(copying)state.withObject("/copy").put("state","COMPLETE").put("pages",state.path("pages").size())
           .put("rows",state.path("rows").size()).put("completedAt",now());
-      state.withObject("/jobs").putObject("prepare").put("row",copying?0:start).put("contribution",0);
+      state.withObject("/jobs").putObject("prepare").put("row",copying || periodic?0:start).put("contribution",0);
     };
   }
 
@@ -1076,7 +1086,8 @@ final class LotRuntime {
   /** Restarting the unused copy does not restart its incident or the retry ladder. */
   private Commit downloadAgain(String reason){
     return (state,job)->{
-      var copy=state.withObject("/copy");
+      var copy=state.withObject(state.has("copy")?"/copy":"/reading");
+      job.remove("unusable");
       int times=Math.incrementExact(copy.path("restarts").asInt());
       if(!copy.has("since"))copy.set("since",job.required("start"));
       copy.put("restarts",times).put("restartReason",reason);
@@ -1314,10 +1325,11 @@ final class LotRuntime {
     for(var page:s.required("pages"))require(page.path("prepared").asBoolean() && !page.path("blocked").asBoolean());
     int ordinal=0;
     for(var row:s.required("rows")){
+      // LotRows.prove has bound the original and reason of each packed position to its page.
+      if(row.isIntegralNumber() && s.has("readCount")){ordinal++;continue;}
       require(LotFeed.position(row.required("ordinal"))==ordinal++);
       require(!row.has("block") && row.required("items").size()==row.path("contributions").size()
           && (row.has("excluded") || row.has("quarantine") && s.has("readCount") || !row.path("items").isEmpty()));
-      if(row.has("quarantine"))entries.add(arr().add(row.required("ordinal")).add(row.required("rawHash")).add(row.required("quarantine")));
       if(s.path("periodic").booleanValue() && row.has("excluded"))entries.add(PeriodicGeneration.exclusion(s,row));
       int contribution=0;
       for(var id:row.required("items")){
@@ -1380,7 +1392,8 @@ final class LotRuntime {
     }
     while(prefix<s.path("rows").size()){
       var row=s.path("rows").get(prefix);
-      if(row.has("block") || !s.path("pages").get(row.path("page").intValue()).path("prepared").asBoolean())break;
+      int number=row.isIntegralNumber()?row.intValue():row.path("page").intValue();
+      if(row.has("block") || !s.path("pages").get(number).path("prepared").asBoolean())break;
       for(var i:row.path("items")){
         var job=jobs.path("item-"+i.asInt());
         if(!job.has("receipt"))return;

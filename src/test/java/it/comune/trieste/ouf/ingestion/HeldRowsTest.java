@@ -116,6 +116,64 @@ class HeldRowsTest {
     assertEquals(1,summary.required("ids").size());
   }
 
+  @Test void reserveMinimumWithoutLosingBuckets(){
+    var plan=LotVectors.plan("attesa");
+    var lot=LotVectors.fixture("esempi/esito").required("lot");
+    var rows=arr().add(drift("held")).add(drift("held2")).add(drift("held3"));
+    for(int i=0;i<20;i++){
+      var row=rows.addObject().put("rootId","live"+i);
+      row.putArray("cells").addObject().put("field","/nome").put("comparison","name"+i);
+    }
+    String base="ingestion:"+h(lot).substring(7)+":";
+    var refs=new LotQuality.Evidence(base+"trace",base+"measure",base+"duplicate",base+"original",base+"distinct");
+    var full=LotQuality.measure(plan.bundle,lot,rows,arr(),refs,obj());
+    int limit=canonical(without(full,"heldRows")).length+50;
+    var out=LotQuality.measure(plan.bundle,lot,rows,arr(),refs,obj(),null,false,limit);
+    assertTrue(canonical(out).length<=limit);
+    assertEquals(full.required("measures"),out.required("measures"));
+    assertEquals(3,out.at("/heldRows/rows").asInt());
+    assertFalse(out.at("/heldRows/complete").asBoolean());
+    assertEquals(20,out.required("measures").valueStream().mapToInt(m->m.path("distinct").asInt()).sum());
+  }
+
+  @Test void fiftyBytesLeftAtTwoMiB(){
+    var plan=LotVectors.plan("attesa");
+    var lot=LotVectors.fixture("esempi/esito").required("lot");
+    String base="ingestion:"+h(lot).substring(7)+":";
+    var refs=new LotQuality.Evidence(base+"trace",base+"measure",base+"duplicate",base+"original",base+"distinct");
+    var measured=new LotQuality.Rows(plan.bundle,lot,false,null,false,LIMIT);
+    for(int i=0;i<3;i++)measured.add(drift("held-"+i));
+    for(int i=0;i<6400;i++){
+      var row=obj();
+      var cells=row.putArray("cells");
+      for(String field:List.of("/sigla","/codice","/nome"))cells.addObject().put("field",field).put("comparison","v"+i);
+      measured.add(row);
+    }
+    // One new bucket costs its canonical bytes plus a comma. A count going from 1 to 10 costs one byte.
+    var sample=measured.finish(0,h(arr()),refs,obj());
+    int extra=LIMIT-50-canonical(without(sample,"heldRows")).length;
+    int cost=canonical(sample.at("/measures/0/distribution/0")).length+1;
+    for(int i=0;i<extra/cost;i++)addName(measured,"extra"+i);
+    for(int i=0;i<extra%cost;i++)for(int j=0;j<9;j++)addName(measured,"v"+i);
+    var out=measured.finish(0,h(arr()),refs,obj());
+    assertTrue(canonical(out).length<=LIMIT);
+    assertFalse(out.at("/heldRows/complete").asBoolean());
+    var previous=without(out,"heldRows");
+    for(var result:previous.required("results"))((ObjectNode)result).put("evidenceRef",refs.measure());
+    assertEquals(LIMIT-50,canonical(previous).length);
+    for(var field:out.required("measures")){
+      var buckets=field.required("distribution");
+      assertEquals(field.required("distinct").asInt(),buckets.size());
+      assertEquals(field.required("observations").asInt(),buckets.valueStream().mapToInt(b->b.required("count").asInt()).sum());
+    }
+  }
+
+  private static void addName(LotQuality.Rows measured,String name){
+    var row=obj();
+    row.putArray("cells").addObject().put("field","/nome").put("comparison",name);
+    measured.add(row);
+  }
+
   @Test void csvMatchesTheOriginalCanonicalDocument(){
     var plan=LotVectors.plan("liste");
     var lot=CsvVectors.lot(plan);

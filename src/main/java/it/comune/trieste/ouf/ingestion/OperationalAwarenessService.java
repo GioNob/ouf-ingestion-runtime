@@ -86,7 +86,7 @@ public class OperationalAwarenessService {
             and s.discovery_verified_at>clock_timestamp()-interval '5 minutes'
             and pr.observed_sequence=s.publication_sequence and pr.checked_at is not null
             and pr.conflict_hash is null and pr.verification_block_code is null as permitted,
-          h.checkpoint_json->>'page' as page,l.scope_id,
+          h.checkpoint_json->>'page' as page,h.checkpoint_json->>'head' as head,l.scope_id,
           l.reconciled_at is not null and l.outcome_hash=h.checkpoint_json#>>'{head,outcomeHash}'
             and h.checkpoint_json#>>'{head,ingestionRunId}'=l.run_id::text
             and h.checkpoint_json#>>'{head,lotId}'=l.lot_id::text
@@ -132,9 +132,7 @@ public class OperationalAwarenessService {
       if(active){
         var grant=installation.authority.valid(p.scope());
         var lot=grant.required("lot");
-        var current=journal.read(LotJournal.partition(lot));
-        LotJson.require(!current.has("revoked"));
-        applyJournal(row,lot,current);
+        applyReading(row,lot,journal);
       }else LotJson.require(row.get("job_ref")==null || "PREFLIGHT".equals(row.get("run_state")));
       if(row.get("request_hash") instanceof String hash){
         for(String stage:List.of("periodic-start","periodic-close")){
@@ -230,6 +228,30 @@ public class OperationalAwarenessService {
     if(RecoveryAction.refused(result.get("error_code")))result.put("personMessage",RecoveryAction.NOT_AUTHORIZED);
     decision(result,"POLL",!delta && Boolean.TRUE.equals(row.get("first"))?"SOURCE_API_TIME_ZERO_RUNNING":"SOURCE_API_DELTA_RUNNING");
     return result;
+  }
+
+  static void applyReading(Map<String,Object> row,JsonNode lot,LotJournal journal){
+    var current=journal.read(LotJournal.partition(lot));
+    LotJson.require(!current.has("revoked"));
+    if(Boolean.TRUE.equals(row.get("confirmed")) && !PeriodicAssent.id(lot,"ingestionRunId").equals(row.get("job_ref"))){
+      var head=LotJson.parse(((String)row.get("head")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      LotJson.require(lot.required("scope").equals(head.required("scope"))
+          && lot.required("partitionKey").equals(head.required("partitionKey"))
+          && PeriodicAssent.id(head,"ingestionRunId").equals(row.get("job_ref"))
+          && LotFeed.position(head.required("sequenceNo"))==((Number)row.get("sequence_no")).longValue());
+      var archived=journal.promoted(head);
+      var prior=archived.required("lot");
+      var outcome=archived.required("outcome");
+      String hash=LotJson.str(outcome,"outcomeHash");
+      LotJson.require(archived.path("finished").asBoolean() && !archived.has("revoked")
+          && archived.path("periodic").asBoolean() && PeriodicAssent.id(archived,"scopeId").equals(row.get("scope_id"))
+          && prior.equals(outcome.required("lot")) && "COMPLETE".equals(LotJson.str(outcome,"status"))
+          && hash.equals(LotJson.h(LotJson.without(outcome,"outcomeHash")))
+          && PeriodicAssent.result(prior,hash).equals(head));
+      applyJournal(row,prior,archived);
+      return;
+    }
+    applyJournal(row,lot,current);
   }
 
   static void applyJournal(Map<String,Object> row,JsonNode lot,JsonNode current){

@@ -76,6 +76,7 @@ final class PeriodicPeers {
   JsonNode evidence, head, grant, receipt;
   int discoveries, receiptCalls;
   boolean mixedPage;
+  final boolean volume;
   volatile boolean deny,consentEnded;
   final java.util.concurrent.atomic.AtomicBoolean delayNextAuthorization=new java.util.concurrent.atomic.AtomicBoolean();
   final CountDownLatch positive=new CountDownLatch(1), release=new CountDownLatch(1);
@@ -88,6 +89,10 @@ final class PeriodicPeers {
     this(dir,authenticatedTenant,21600,18000);
   }
   PeriodicPeers(Path dir,String authenticatedTenant,int proofSeconds,int grantSeconds) throws Exception {
+    this(dir,authenticatedTenant,proofSeconds,grantSeconds,false);
+  }
+  PeriodicPeers(Path dir,String authenticatedTenant,int proofSeconds,int grantSeconds,boolean volume) throws Exception {
+    this.volume=volume;
     tenant=authenticatedTenant==null?str(scope,"tenant"):authenticatedTenant;
     scope.put("tenant",tenant);
     this.dir=dir;
@@ -153,14 +158,14 @@ final class PeriodicPeers {
         .put("configurationHash",str(mapping,"configurationHash"));
     b.putObject("source").put("sourceId",source).put("sourceKind","EXTERNAL_API").put("acquisitionMode","PULL");
     var sync=b.putObject("syncProfile").put("pollInterval","PT1M").put("bootstrap","FULL_SNAPSHOT")
-        .put("incremental","SNAPSHOT_DIFF").put("pageSize",10).put("retryBackoffSeconds",5);
+        .put("incremental","SNAPSHOT_DIFF").put("pageSize",volume?1000:10).put("retryBackoffSeconds",5);
     sync.putObject("operationalPolicy").put("timeZone","UTC").put("misfireToleranceSeconds",60)
         .put("sourceTimeoutSeconds",20).put("maxRetryAttempts",10).put("maxRetryElapsedSeconds",3600)
         .put("incidentDedupWindowSeconds",300).put("operationalRetentionDays",30)
         .put("operationalVisibilityClass","TENANT_OPERATIONAL");
     var extraction=b.putObject("extractionProfile");
     extraction.putObject("sync").put("epoch","synthetic").put("mode","SNAPSHOT").put("bootstrap","SNAPSHOT")
-        .put("deletions","EXPLICIT").put("retention","PT6H").put("maxLateness","PT1M").put("pageSize",10)
+        .put("deletions","EXPLICIT").put("retention","PT6H").put("maxLateness","PT1M").put("pageSize",volume?1000:10)
         .putArray("deltaModes").add("SNAPSHOT");
     var runtime=extraction.putObject("runtime");
     String type=str(scope,"typeCode"), schema=str(mapping.required("source"),"sourceSchemaRef");
@@ -170,7 +175,7 @@ final class PeriodicPeers {
         .put("sourceSchemaRef",schema).put("sourceSchemaId","synthetic").put("sourceSchemaVersion","1")
         .put("adapterProfileRef","adapter://vertical-source/1").put("observationPolicy","PROVENANCE_OBSERVED_AT")
         .put("semanticPublicationSetRef","synthetic:catalog").put("authorityPolicyRef",policy);
-    exec.putObject("readParameters").putObject("api").put("collection",collection).put("pageSize",10)
+    exec.putObject("readParameters").putObject("api").put("collection",collection).put("pageSize",volume?1000:10)
         .put("schemaVersion",str(mapping.required("source"),"schemaVersion")).put("deltaMode","SNAPSHOT")
         .put("fieldsSha256",VerticalCanonicalJson.hash(arr()));
     b.putArray("objectTypes").addObject().put("typeCode",type).put("schemaRef",schema);
@@ -394,16 +399,30 @@ final class PeriodicPeers {
         assertEquals(grant.required("base"),head);
         int n=grant.required("snapshotGeneration").intValue();
         int i=parameters.containsKey("cursor")?1:0;
-        if(i==1)assertEquals("next-"+n,parameters.get("cursor"));
+        if(volume)i=Integer.parseInt(parameters.getOrDefault("cursor","0").toString());
+        else if(i==1)assertEquals("next-"+n,parameters.get("cursor"));
+        boolean last=i==(volume?100:1);
         var body=obj().put("mode","SNAPSHOT").put("collection",collection).put("epoch","synthetic")
             .put("schemaVersion",str(mapping.required("source"),"schemaVersion"))
             .put("fieldsSha256",VerticalCanonicalJson.hash(arr())).put("snapshotId","snapshot-"+n)
-            .put("snapshotAt","2026-01-0"+n+"T00:00:00Z").put("snapshotComplete",i==1).put("hasMore",i==0);
-        if(i==0)body.put("next","next-"+n);
+            .put("snapshotAt","2026-01-0"+n+"T00:00:00Z").put("snapshotComplete",last).put("hasMore",!last);
+        if(!last)body.put("next",volume?Integer.toString(i+1):"next-"+n);
         else body.putNull("next").putObject("resume").set("snapshotAt",body.required("snapshotAt"));
-        body.putArray("items").add(parse(MappingExchange.item(records.required(i),i)));
-        if(mixedPage && i==0)body.withArray("items").addNull();
-        assertNull(pages.putIfAbsent(n+"/"+i,body));
+        var items=body.putArray("items");
+        if(volume){
+          if(i==0){
+            for(int j=0;j<2;j++)items.add(parse(MappingExchange.item(records.required(j),j)));
+          }else for(int j=0;j<1000;j++){
+            var item=items.addObject().put("id","held-"+(i*1000+j)).put("revision",7)
+                .put("op","UPSERT").put("changedAt","2026-01-01T00:00:00Z");
+            if(j==0)item.put("properties","bad-value");
+            else item.set("properties",LotRowsTest.properties("M03","E03","Alfa").put("nome",123));
+          }
+        }else{
+          items.add(parse(MappingExchange.item(records.required(i),i)));
+          if(mixedPage && i==0)items.addNull();
+          assertNull(pages.putIfAbsent(n+"/"+i,body));
+        }
         return new RuntimePorts.SourcePage(canonical(body),str(body,"schemaVersion"),str(body,"epoch"));
       }
       @Override java.util.function.Supplier<JsonNode> startRaw(JsonNode lot,String type,String object,byte[] bytes,

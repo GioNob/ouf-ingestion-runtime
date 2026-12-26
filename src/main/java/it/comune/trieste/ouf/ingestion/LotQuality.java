@@ -175,14 +175,21 @@ final class LotQuality {
   }
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence,
                             JsonNode version,boolean fromTime,int limit){
+    return measure(bundle,lot,rows,handoffs,refs,evidence,version,fromTime,limit,null);
+  }
+  static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence,
+                            JsonNode version,boolean fromTime,int limit,JsonNode state){
     var measured=new Rows(bundle,lot,false,version,fromTime,limit);
+    if(!measured.csv)measured.held.index(rows);
     var manifest=new TreeMap<String,JsonNode>();
     for(var msg:handoffs){
       var item=msg.required("item");
       require(lot.equals(msg.required("lot")) && h(msg.required("payload")).equals(str(item,"payloadHash"))
           && manifest.put(str(item,"handoffId"),item)==null);
     }
-    for(var row:rows)measured.add(row);
+    if(state!=null && state.has("rowBlocks")){
+      for(var page:state.required("pages"))for(var row:LotRowBlocks.page(state,page))measured.add(row);
+    }else for(var row:rows)measured.add(row);
     return measured.finish(manifest.size(),h(JSON.valueToTree(manifest.values())),refs,evidence);
   }
 
@@ -349,7 +356,19 @@ final class LotQuality {
       if(controlled)out.putObject("pendingSummary")
           .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
           .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.third?m.rows.doubt:m.unmatchedRows).sum());
-      if(!csv)out.set("heldRows",held.render(out,limit));
+      if(!csv){
+        // UDP requires every bucket. Only shorten repeated evidence addresses, relative to
+        // the protected journal of this lot. The full values remain in its references object.
+        if(!held.fitsMinimum(out,limit)){
+          for(String section:List.of("results","blocks","anomalies"))for(var entry:out.required(section)){
+            String ref=str(entry,"evidenceRef");
+            String key=section.equals("results")?"measure":ref.equals(refs.duplicate)?"duplicate":"trace";
+            String pointer="#/references/"+key;
+            if(pointer.length()<ref.length())((ObjectNode)entry).put("evidenceRef",pointer);
+          }
+        }
+        out.set("heldRows",held.render(out,limit));
+      }
       out.put("outcomeHash",h(out));
       if(fields.values().stream().anyMatch(m->m.third))CodelistV3.validateOutcome(out);
       else CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":

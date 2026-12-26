@@ -28,6 +28,8 @@ class LotRowsTest {
     int declared=-1;
     String result;
     int repeatedReports;
+    int hour;
+    RuntimeException unavailablePage;
     @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,Dispatch dispatch){
       if(reports.containsKey(route)){
         assertTrue(Arrays.equals(canonical(reports.get(route)),canonical(document)));
@@ -46,7 +48,9 @@ class LotRowsTest {
     @Override public void verifyJournal(JsonNode s,PeriodicGeneration g){g.bind(s,grant);}
     @Override public Page read(JsonNode l,MappingPlan p,String after,Dispatch dispatch){
       reads++;
+      if(unavailablePage!=null)throw unavailablePage;
       var pos=MappingExchange.position(p,l).put("explicitDeletes",true);
+      pos.put("acquiredAt",LotRecovery.clock(hour).instant().toString());
       pos.withObject("/snapshot").put("snapshotId","snapshot-"+l.required("sequenceNo").asInt())
           .put("scopeId",str(grant,"scopeId")).put("generation",grant.required("snapshotGeneration").asInt())
           .put("revisionFromTime",false);
@@ -225,6 +229,33 @@ class LotRowsTest {
     assertEquals(1,source.checkpoints.size());
   }
 
+  @Test void countsFollowTheConfirmedReading(){
+    source.data=List.of(good(1),wrong(3,3),canonical(obj()));
+    var first=run();
+    var next=lot.deepCopy().put("lotId",UUID.randomUUID().toString())
+        .put("ingestionRunId",UUID.randomUUID().toString()).put("sequenceNo",2);
+    journal().update(key,s->{
+      journal().archive(s,next);
+      s.removeAll();
+      s.set("lot",next);
+      return null;
+    });
+    var row=new HashMap<String,Object>();
+    row.put("job_ref",PeriodicAssent.id(lot,"ingestionRunId"));
+    row.put("scope_id",PeriodicAssent.id(grant,"scopeId"));
+    row.put("sequence_no",1L);
+    row.put("confirmed",true);
+    row.put("head",canonicalText(PeriodicAssent.result(lot,str(first.required("outcome"),"outcomeHash"))));
+    OperationalAwarenessService.applyReading(row,next,journal());
+    assertEquals(2L,row.get("quarantinedRows"));
+    assertEquals(1L,row.get("unidentifiedRows"));
+    row.put("job_ref",UUID.randomUUID());
+    assertThrows(IllegalArgumentException.class,()->OperationalAwarenessService.applyReading(row,next,journal()));
+  }
+  private static String canonicalText(JsonNode node){
+    return new String(canonical(node),java.nio.charset.StandardCharsets.UTF_8);
+  }
+
   @Test void mixedFaultsWithoutUsableRowsRetryUntilTheSourceRecovers(){
     source.data=List.of(wrong(3,3),canonical(obj()));
     stage();
@@ -288,7 +319,10 @@ class LotRowsTest {
         assertTrue(reading.state().has("finished"));
         total=writes[0];
         assertTrue(total>0);
-      }catch(Interrupted crash){assertEquals(cut,writes[0]);}
+      }catch(Interrupted crash){
+        assertEquals(cut,writes[0]);
+        reading.source.hour=4;
+      }
       var end=reading.finish();
       reading.checkHeld(end,1,0,3,0);
       if(expected==null)expected=canonical(end.required("outcome"));
@@ -297,6 +331,80 @@ class LotRowsTest {
       assertTrue(reading.source.repeatedReports>0);
       assertEquals(1,reading.source.checkpoints.size());
     }
+  }
+
+  private static byte[] removeAt(int revision){
+    return canonical(((ObjectNode)LotSource.tree(deletion(3))).put("revision",revision));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void newestWithdrawalAcrossPages(boolean whole){
+    source.whole=whole;
+    source.data=List.of(good(1),removeAt(3),wrong(3,4));
+    source.next.add(List.of(removeAt(5),good(2)));
+    checkHeld(run(),1,0,0,0);
+    assertEquals(1,sent("A-3"));
+    assertTrue(source.committed.values().stream().anyMatch(doc->
+        "5".equals(doc.at("/payload/sourceIdentity/sourceRevision").asText())));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void withdrawalAfterPresenceBeforeHold(boolean whole){
+    source.whole=whole;
+    source.data=List.of(item("A-3",5,properties("M03","E03","Gamma")),wrong(3,7));
+    source.next.add(List.of(good(1),removeAt(6)));
+    checkHeld(run(),1,0,0,0);
+    assertEquals(1,sent("A-3"));
+    assertTrue(source.committed.values().stream().anyMatch(doc->"TOMBSTONE".equals(doc.at("/payload/operation").asText())));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void confirmedBadFirstPage(boolean whole){
+    source.whole=whole;
+    source.data=List.of(wrong(3,4));
+    source.next.add(List.of(good(1)));
+    checkHeld(run(),1,0,3,0);
+    assertEquals(3,source.reads);
+  }
+
+  @Test void authenticatedWithdrawalIgnoresPresenceRules(){
+    PeriodicWorkerFixture.excludeSecond(source.plan);
+    source.data=List.of(good(1),deletion(2));
+    checkHeld(run(),0,0,0,0);
+    assertEquals(1,sent("A-2"));
+  }
+
+  @Test void badPagesAreReadFromTheBeginningWhenOnlyTheFirstRecovers(){
+    source.data=List.of(wrong(3,4));
+    source.next.add(List.of(wrong(4,4)));
+    runtime(0).activatePeriodic(grant,()->{});
+    for(int hour=0;hour<4;hour++)LotRecovery.drain(runtime(hour),key);
+    assertTrue(state().path("pages").isEmpty());
+    assertTrue(source.reports.isEmpty());
+    assertEquals(0,source.rawWrites);
+    source.data=List.of(good(1));
+    checkHeld(finish(),1,0,4,0);
+  }
+
+  @Test void periodicReadSurvivesTransportFailuresAndExhaustion(){
+    runtime(0).activatePeriodic(grant,()->{});
+    assertTrue(runtime(0).tick(key));
+    int hour=0;
+    for(int status:new int[]{429,500,502,503,504,599,0}){
+      source.unavailablePage=status==0?new IllegalStateException(new java.net.SocketException()):
+          RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,java.time.Duration.ofHours(2),null);
+      runtime(hour).tick(key);
+      var job=state().at("/jobs/read");
+      assertFalse(job.has("stop"));
+      assertTrue(job.path("due").asLong()>LotRecovery.clock(hour).instant().getEpochSecond());
+      assertFalse(runtime(hour).tick(key));
+      hour+=5;
+    }
+    assertTrue(state().at("/jobs/read").has("alert"));
+    source.unavailablePage=null;
+    for(;hour<=50;hour+=5)LotRecovery.drain(runtime(hour),key);
+    assertTrue(state().has("finished"));
+    assertEquals(1,source.checkpoints.size());
   }
 
   @Test void duplicateIsNotAnotherWrite(){
@@ -381,14 +489,14 @@ class LotRowsTest {
     assertEquals(2,end.at("/outcome/heldRows/ids").size());
   }
 
-  /** Without a whole copy the first page has left before the second is read. The later row waits for a person. */
-  @Test void aRowAlreadySentIsNotWithdrawnByTheNextPage(){
+  /** A periodic reading without a copy also settles conflicting versions before the first write. */
+  @Test void conflictingPagesDoNotPublishAnArbitraryWinner(){
     source.data.add(item("x",3,properties("M03","E03","Alfa")));
     source.next.add(List.of(item("x",3,properties("M03","E03","Beta")),item("y",3,properties("M04","E04","Gamma"))));
     var end=run();
-    assertEquals(1,sent("x"));
-    assertEquals(List.of("","","","CONFLICTING_OBJECT",""),causes(end));
-    checkHeld(end,1,0,0,0);
+    assertEquals(0,sent("x"));
+    assertEquals(List.of("","","CONFLICTING_OBJECT","CONFLICTING_OBJECT",""),causes(end));
+    assertEquals(1,end.at("/outcome/heldRows/ids").size());
   }
 
   /** A certain withdrawal stands even when the source writes it twice in two ways. */
@@ -403,7 +511,8 @@ class LotRowsTest {
     else source.next.add(List.of(again,item("other",3,properties("M09","E09","Delta"))));
     var end=run();
     assertEquals(1,sent("gone"));
-    assertEquals("DUPLICATE_OBJECT",end.at("/rows/3/quarantine").asText());
+    if("later".equals(where))assertEquals("OLDER_OBJECT",end.at("/rows/2/quarantine").asText());
+    else assertEquals("DUPLICATE_OBJECT",end.at("/rows/3/quarantine").asText());
     // Listed as held, the object would stay visible as long as the source repeats its withdrawal.
     checkHeld(end,0,0,0,0);
   }

@@ -54,13 +54,15 @@ class PeriodicWorkersPostgresTest {
     PeriodicSlotRepository.Attempt attempt;
     VerticalCursorRepository.Lease lease;
     Runnable afterClaim=()->{};
+    int sqlCalls;
+    long checkpointMillis;
 
     Replica(boolean enabled,String fetch){this(PeriodicWorkersPostgresTest.this.peers,enabled,fetch);}
     Replica(PeriodicPeers peers,boolean enabled,String fetch){
       var gateway=peers.gateway();
       var execution=peers.execution();
       String root=peers.dir.toString();
-      installation=new MappingInstallation(gateway,execution,root,2000000,root,root,peers.ingestionFingerprint,"",
+      installation=new MappingInstallation(gateway,execution,root,peers.volume?32*1024*1024:2000000,root,root,peers.ingestionFingerprint,"",
           peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
           "/api/internal/v1/authorization/ingestion-decision",true);
       installation.configurePeriodic(peers.profile,reservations,peers.identity,runs,fetch,enabled,true,true);
@@ -94,13 +96,19 @@ class PeriodicWorkersPostgresTest {
       loop=new ActivationLoop(gateway,legacy,coordinator);
       loop.configurePeriodic(new PeriodicActivation(peers.profile,reservations,schedules,provider));
       loop.configureSlots(new PeriodicSlotDispatcher(peers.profile,reservations,slots,gateway,provider));
-      cursors=new VerticalCursorRepository(db,null,null,JSON,new RunExecutionRepository(db,JSON)){
+      var calls=new java.util.concurrent.atomic.AtomicInteger();
+      JdbcClient measured=peers.volume?sql->{calls.incrementAndGet();return db.sql(sql);}:db;
+      cursors=new VerticalCursorRepository(measured,null,null,JSON,new RunExecutionRepository(measured,JSON)){
         @Override public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String owner,Lease prior){
           lease=tx.execute(status->super.claimLot(lot,grant,bundle,owner,prior));
           return lease;
         }
         @Override public void commitLot(JsonNode journal,JsonNode grant,ExecutionBundle bundle,String hash,Lease current){
+          int before=calls.get();
+          long start=System.nanoTime();
           tx.executeWithoutResult(status->super.commitLot(journal,grant,bundle,hash,current));
+          checkpointMillis=(System.nanoTime()-start)/1_000_000;
+          sqlCalls=calls.get()-before;
           commits++;
           peers.interrupt(COMMIT);
         }
@@ -776,6 +784,38 @@ class PeriodicWorkersPostgresTest {
       assertEquals(1,count(events));
       assertEquals(1,count(events+" and status='RESOLVED'"));
     } finally {capacity(limit);}
+  }
+
+  @Test @Timeout(600)
+  @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="lot.volume",matches="true")
+  void hundredThousandRowsThroughPostgres(@TempDir Path temporary)throws Exception{
+    dir=temporary;
+    peers=new PeriodicPeers(dir,null,3600,3600,true);
+    var replica=restart();
+    var ingress=new PeriodicIngress(peers,replica.installation);
+    ingress.preflight();
+    peers.attest(ingress.compatibility());
+    peers.publishDecisions(ingress);
+    int limit=runningLimit();
+    try{
+      capacity(128);
+      discover();
+      replica.loop.tick();
+      var request=replica.slots.pending(schedule).orElseThrow();
+      for(int pass=0;pass<400 && commits==0;pass++){
+        now=Instant.now();
+        replica.worker.poll();
+      }
+      assertEquals(1,checkpoints());
+      assertEquals(100000,count("""
+          select count(*) from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r using(run_id)
+          where r.source_id=:s and not q.blocking
+          """));
+      assertEquals(100000,replica.installation.journal.evidence(request.required("lot")).at("/outcome/heldRows/rows").asInt());
+      System.out.printf("100k PostgreSQL checkpoint SQL=%d ms=%d%n",replica.sqlCalls,replica.checkpointMillis);
+      assertTrue(replica.sqlCalls>0 && replica.sqlCalls<5000);
+      assertTrue(replica.checkpointMillis<90000);
+    }finally{capacity(limit);}
   }
 
   private Replica longLot(Path temporary) throws Exception {return timedLot(temporary,45);}

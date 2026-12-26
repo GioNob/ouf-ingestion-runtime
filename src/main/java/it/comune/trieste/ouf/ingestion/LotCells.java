@@ -80,12 +80,14 @@ final class LotCells {
           var item=input;
           if("DELETE".equals(str(item,"op"))){
             row.put("tombstone",true);
+            // The occurrence requires a stable group label. A delete has no presence predicates.
             var groups=plan.bundle.required("groups");
-            require(groups.size()==1 && "INCLUDE".equals(str(groups.get(0),"action")));
-            row.put("group",str(groups.get(0),"id")).put("rootId",str(item,"id"))
+            String label=groups.valueStream().filter(g->"INCLUDE".equals(str(g,"action")))
+                .map(g->str(g,"id")).min(String::compareTo).orElseGet(()->str(groups.required(0),"id"));
+            row.put("group",label).put("rootId",str(item,"id"))
                 .put("rawHash",digest(raw)).put("raw",Base64.getEncoder().encodeToString(raw));
             var contributions=row.putArray("contributions");
-            for(var p:plan.bundle.path("projections"))if("record".equals(str(p,"node"))){
+            for(var p:plan.bundle.path("projections"))if("record".equals(str(p,"node")) && p.required("step").asInt()==0){
               var c=contributions.addObject();
               c.set("projection",p);
               c.putArray("index");

@@ -87,8 +87,7 @@ record PeriodicGeneration(UUID scopeId, long generation, long basePage) {
     int end=0;
     String cursor=null;
     boolean closed=false;
-    // The pages of a whole copy follow one another before any of them is prepared.
-    boolean copying=state.has("copy");
+    // All periodic pages must compete for the same identities before preparation.
     for(int i=0;i<pages.size();i++){
       var page=pages.required(i);
       var snapshot=page.at("/position/snapshot");
@@ -96,21 +95,26 @@ record PeriodicGeneration(UUID scopeId, long generation, long basePage) {
       boolean prepared=page.path("prepared").booleanValue();
       boolean last=i==pages.size()-1;
       require(page.required("closed").isBoolean() && page.required("blocked").isBoolean()
-          && (last || (prepared || copying) && !page.path("closed").booleanValue()));
+          && (last || !page.path("closed").booleanValue()));
       if(!page.path("closed").booleanValue()){
         var nextCursor=str(page,"next");
-        if(prepared || copying)cursor=nextCursor;
+        cursor=nextCursor;
       }else{
         require(page.path("blocked").booleanValue() || page.required("next").isNull());
         closed=prepared;
       }
-      require(snapshot.equals(pages.at("/0/position/snapshot"))
+      require(str(state,"acquiredAt").equals(str(page.required("position"),"acquiredAt"))
+          && snapshot.equals(pages.at("/0/position/snapshot"))
           && !str(snapshot,"snapshotId").equals(state.path("priorSnapshot").textValue()));
       page(assigned.basePage,i);
       int next=Math.toIntExact(LotFeed.position(page.required("end")));
       require(next>=end && next<=state.required("rows").size());
       for(int n=end;n<next;n++){
         var row=state.required("rows").required(n);
+        if(row.isIntegralNumber()){
+          require(row.longValue()==i && state.path("rowBlocks").has(Integer.toString(i)));
+          continue;
+        }
         require(LotFeed.position(row.required("ordinal"))==n && LotFeed.position(row.required("page"))==i
             && LotFeed.position(row.required("offset"))==n-end);
       }
