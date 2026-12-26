@@ -23,6 +23,28 @@ class PeriodicReservationRepository {
 
   PeriodicReservationRepository(JdbcClient db) { this.db = db; }
 
+  // SQL can wait for another writer. Recheck the live member inside the transaction after the wait,
+  // so a policy change rolls the effects back, including an emission or a conflict.
+  @Transactional
+  public boolean receiveCsv(PeriodicPreflight proof,String partition,long until,boolean exchange,Runnable authorize){
+    boolean accepted=exchange?exchange(proof,partition,until):receive(proof,partition,until);
+    authorize.run();
+    return accepted;
+  }
+
+  @Transactional
+  public void checkedCsv(CsvPublication csv,long until,boolean exchange,Runnable authorize){
+    if(exchange)checkedExchange(csv,until);
+    else checked(csv,until);
+    authorize.run();
+  }
+
+  @Transactional
+  public void activateCsv(CsvPublication csv,Runnable authorize){
+    activated(csv);
+    authorize.run();
+  }
+
   @Transactional
   public boolean exchange(PeriodicPreflight proof,String partition,long until){
     CodelistV2Exchange.preflight(proof.body());
@@ -103,7 +125,7 @@ class PeriodicReservationRepository {
             && (row.get("renewal_hash")!=null || !preflight.hash().equals(row.get("preflight_hash")))){
           var original=PeriodicPreflight.of(parse(((String)row.get("body")).getBytes(StandardCharsets.UTF_8)),codelists);
           require(original.hash().equals(row.get("preflight_hash")));
-          if(original.sameMandate(preflight)){
+          if(original.sameCsvMandate(preflight)){
             // Before the first CHECK there is no frozen binding. Afterwards the
             // command, the activation and all receipts still refer to the first hash.
             return db.sql("""

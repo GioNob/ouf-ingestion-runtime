@@ -19,6 +19,22 @@ class CsvIngressPostgresTest {
 
   @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
 
+  @Test void failedPolicyCheckAtCommitRollsBackTheReservation()throws Exception{
+    var candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());
+    var body=without(MappingExchange.grant(candidate,Instant.now().plusSeconds(3600)
+        .truncatedTo(ChronoUnit.SECONDS).toString()),"events").put("gatewayCertificateSha256",h(candidate));
+    var scope=body.withObject("/scope").put("sourceId",UUID.randomUUID().toString());
+    var proof=PeriodicPreflight.of(body);
+    long until=System.currentTimeMillis()+25000;
+    assertThrows(SecurityException.class,()->reservations.receiveCsv(proof,"part-0",until,false,()->{
+      assertTrue(reservations.csvReserved(scope));
+      throw new SecurityException("STALE_POLICY_BUNDLE");
+    }));
+    assertFalse(reservations.csvReserved(scope));
+    assertTrue(reservations.receiveCsv(proof,"part-0",until,false,()->{}));
+    assertEquals(proof,reservations.read(scope,false));
+  }
+
   @Test void technicalCheckIsFencedAndKeepsActivatedBinding()throws Exception{
     var candidate=CsvWorkersPostgresTest.candidate(CsvWorkersPostgresTest.csvBytes());
     var now=Instant.now().truncatedTo(ChronoUnit.SECONDS);

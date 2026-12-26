@@ -202,7 +202,8 @@ class CodelistMemoryTest {
     assertFalse(installation.journal.<Boolean>control(scope,s->s.has("attestation")));
     assertFalse(Files.exists(dir.resolve(PeriodicPreflight.name(scope))));
     org.mockito.Mockito.verify(reservations,org.mockito.Mockito.never())
-        .checkedExchange(org.mockito.ArgumentMatchers.any(CsvPublication.class),org.mockito.ArgumentMatchers.anyLong());
+        .checkedCsv(org.mockito.ArgumentMatchers.any(CsvPublication.class),org.mockito.ArgumentMatchers.anyLong(),
+            org.mockito.ArgumentMatchers.anyBoolean(),org.mockito.ArgumentMatchers.any());
   }
 
   @Test void theLimitFollowsTheHeapAndTheInstallationOnlyLowersIt(){

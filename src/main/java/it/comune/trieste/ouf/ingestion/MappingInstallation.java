@@ -19,7 +19,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.enabled","ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
-class MappingInstallation implements MappingWorker.Installation {
+class MappingInstallation implements MappingWorker.Installation,org.springframework.web.context.ServletContextAware {
   private static final UUID UNPUBLISHED=new UUID(0,0);
   private final PublicationGatewayClient publications;
   // Share the fetch and what derives from its content alone, never the caller's validation.
@@ -66,7 +66,10 @@ class MappingInstallation implements MappingWorker.Installation {
   private PeriodicRunRepository periodicRuns;
   private String csvPartition;
   private LotCredentials csvCredentials;
-  private final String tenant,reader;
+  private final String tenant;
+  private jakarta.servlet.ServletContext context;
+  @Override public void setServletContext(jakarta.servlet.ServletContext context){this.context=context;}
+  Runnable csvReader(){return csvCredentials.reader();}
   PeriodicReservationRepository reservations(){return reservations;}
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
@@ -95,7 +98,7 @@ class MappingInstallation implements MappingWorker.Installation {
     if(!exchange.isBlank())gateway.configureExchange(exchange);
     if(directory.isBlank())return;
     require(!exchange.isBlank() && gateway!=null);
-    csvCredentials=LotCredentials.csv(Path.of(directory),credentials,tenant,reader);
+    csvCredentials=LotCredentials.csv(Path.of(directory),credentials,tenant,()->CsvServicePolicy.engine(context));
     require(!partition.isBlank());
     csvPartition=partition;
   }
@@ -122,7 +125,7 @@ class MappingInstallation implements MappingWorker.Installation {
   /** For an admission in progress, also under its control: it always needs a proof that is valid now. */
   CsvPublication admitting(JsonNode scope){
     var csv=reserved(scope);
-    checkPeriodicAuthority(live(csv));
+    checkCsvAuthority(live(csv));
     return csv;
   }
   /** For a lot. Once admitted, it goes on after the end of its technical proof. */
@@ -130,17 +133,16 @@ class MappingInstallation implements MappingWorker.Installation {
     var csv=reserved(scope);
     var lot=journal.control(CsvPublication.commandKey(scope),s->s.at("/request/lot"));
     if(authority.expired(csv.proof().expiresAt()) && !lot.isMissingNode() && CsvAdmission.completed(journal,lot)){
-      MappingAuthority.service(scope,csv.proof().body(),periodicIdentity.tenant,periodicIdentity.onboarding,
-          Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
+      periodicIdentity.csvProof(scope,csv.proof().body());
       require(journal.control(scope,s->!s.has("revoked") && csv.proof().hash().equals(str(s,"csvPreflight"))));
-    }else checkPeriodicAuthority(live(csv));
+    }else checkCsvAuthority(live(csv));
     return csv;
   }
   /** The proof that is valid now. The first one stays the identity of the file, a renewal only gives it time. */
   PeriodicPreflight live(CsvPublication csv){
     if(!authority.expired(csv.proof().expiresAt()))return csv.proof();
     var renewal=reservations.read(csv.proof().scope(),true);
-    require(csv.proof().sameMandate(renewal));
+    require(csv.proof().sameCsvMandate(renewal));
     return renewal;
   }
 
@@ -152,7 +154,11 @@ class MappingInstallation implements MappingWorker.Installation {
     return authority.pinned(request).orElseGet(()->publications.grant(request,csvCredentials.fenced(dispatch)));
   }
 
-  void activated(CsvPublication csv){reservations.activated(csv);}
+  void activated(CsvPublication csv){
+    var reader=csvReader();
+    reader.run();
+    reservations.activateCsv(csv,reader);
+  }
 
   List<PeriodicProfile.Source> periodicSources(){
     return periodicSources;
@@ -272,7 +278,6 @@ class MappingInstallation implements MappingWorker.Installation {
     this.publications=publications;this.gateway=gateway;this.vertical=vertical;this.checksums=checksums;
     journal=new LotJournal(Path.of(directory),limit);
     this.tenant=tenant;
-    this.reader=ingestionReader;
     credentials=new LotCredentials(Path.of(tokens),cert);
     authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,ingestionReader,udpReader,
         MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath),
@@ -300,14 +305,19 @@ class MappingInstallation implements MappingWorker.Installation {
 
   boolean periodicEnabled(){return periodicEnabled;}
 
-  boolean receiveCsv(PeriodicPreflight preflight){
+  private void checkCsvAuthority(PeriodicPreflight proof){
+    periodicIdentity.csvProof(proof.scope(),proof.body());
+    authority.preventive(proof);
+  }
+  boolean receiveCsv(PeriodicPreflight preflight){return receiveCsv(preflight,()->{});}
+  boolean receiveCsv(PeriodicPreflight preflight,Runnable authorize){
     require(csvEnabled() && !periodicSource(preflight.scope())
         && !MappingReservation.reserved(checksums,preflight.checksum()));
-    checkPeriodicAuthority(preflight);
+    checkCsvAuthority(preflight);
     long until=CsvPublication.confirm(preflight,publications,csvCredentials);
-    checkPeriodicAuthority(preflight);
-    if(exchange(preflight.body()))return reservations.exchange(preflight,csvPartition,until);
-    return reservations.receive(preflight,csvPartition,until);
+    checkCsvAuthority(preflight);
+    authorize.run();
+    return reservations.receiveCsv(preflight,csvPartition,until,exchange(preflight.body()),authorize);
   }
 
   boolean v3Enabled(){return exchangesEnabled() && codelists.v3;}
@@ -339,7 +349,7 @@ class MappingInstallation implements MappingWorker.Installation {
     if(csvScope(scope)){
       require(csvEnabled() && !periodicScope(scope) && reservations.confirmed(scope));
       var proof=reservations.read(scope,false);
-      checkPeriodicAuthority(proof);
+      checkCsvAuthority(proof);
       return proof.body();
     }
     if(!periodicScope(scope))return authority.preventive(scope);
@@ -361,6 +371,7 @@ class MappingInstallation implements MappingWorker.Installation {
       require(dynamic==grant.has("base"));
       if(dynamic)requireCsvGrant(csv(scope),grant);
       if(dynamic || !LotRuntime.READ.equals(capability))authority.installed(lot,grant);
+      if(dynamic)csvReader().run();
     }
   }
   private static void requireCsvGrant(CsvPublication csv,JsonNode grant){
@@ -382,7 +393,8 @@ class MappingInstallation implements MappingWorker.Installation {
     int most=(gateway==null || gateway.files==null?FileReadSettings.DEFAULT:gateway.files).maxBytes();
     return rows>LotBulkSettings.SINGLE_ROWS?Math.min(most,bulk.maxOriginalBytes()):most;
   }
-  JsonNode compatibility(JsonNode candidate,JsonNode grant){
+  JsonNode compatibility(JsonNode candidate,JsonNode grant){return compatibility(candidate,grant,()->{});}
+  JsonNode compatibility(JsonNode candidate,JsonNode grant,Runnable authorize){
     boolean v2=CodelistV2Exchange.check(candidate,v2Enabled(),v3Enabled());
     if(v2 || CodelistV2Exchange.selected(grant))CodelistV2Exchange.supported(v2 && grant.path("extensions").equals(candidate.at("/evidence/extensions")));
     var scope=candidate.at("/mapping/scope");
@@ -418,20 +430,21 @@ class MappingInstallation implements MappingWorker.Installation {
       FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=authority.attest(candidate,grant,dynamic);
+    var attestation=authority.attest(candidate,grant,dynamic,authorize);
     if(periodic!=null){
       if(exchange(grant))reservations.checkedExchange(periodic);
       else reservations.checked(periodic);
     }
     else if(dynamic){
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
-      authority.preflightFile(csv.proof());
-      if(exchange(grant))reservations.checkedExchange(csv,until);
-      else reservations.checked(csv,until);
-      checkPeriodicAuthority(csv.proof());
+      authority.preflightFile(csv.proof(),authorize);
+      authorize.run();
+      reservations.checkedCsv(csv,until,exchange(grant),authorize);
+      checkCsvAuthority(csv.proof());
       require(System.currentTimeMillis()<until);
     }
     if(controlled)codelists.remember(plan.bundle);
+    authorize.run();
     return attestation;
   }
   private LotCredentials csvCredentialsFor(JsonNode scope){

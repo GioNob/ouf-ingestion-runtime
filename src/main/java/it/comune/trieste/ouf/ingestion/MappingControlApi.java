@@ -67,11 +67,11 @@ final class MappingControlApi {
       if(!lookup || !saved.isMissingNode()){
         var event=lookup?saved:body;
         var proof=reservations.control(event,!lookup && event.path("allowed").booleanValue());
-        MappingAuthority.service(proof.scope(),proof.body(),identity.tenant,identity.onboarding,
-            Set.of(MappingAuthority.PREFLIGHT),identity.certificate,MappingAuthority.PREFLIGHT);
+        identity.csvProof(proof.scope(),proof.body());
       }else require(reservations.confirmedSource(identity.tenant,source));
     }
-    var result=controls.exchange(owner,route.endsWith("decisions"),lookup,body,keys.getFirst(),saved);
+    var result=controls.exchange(owner,route.endsWith("decisions"),lookup,body,keys.getFirst(),saved,
+        ()->{if(csv)MappingServiceIdentity.current(request);});
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})

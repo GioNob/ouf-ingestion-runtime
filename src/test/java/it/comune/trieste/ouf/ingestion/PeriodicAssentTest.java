@@ -117,7 +117,7 @@ class PeriodicAssentTest {
       boolean publish="ONBOARDING".equals(producer);
       var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
           .put("operation",publish?"PUBLISH":"MAPPING_READ")
-          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("reader-i").toString())
+          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("INGESTION_RUNTIME").toString())
           .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
           .put("version","20000000-0000-4000-8000-000000000001").put("configRevision",1)
           .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",fresh.toString());

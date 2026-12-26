@@ -96,6 +96,18 @@ record PeriodicPreflight(JsonNode body, JsonNode scope, String checksum, String 
     return identity(body).equals(identity(other.body));
   }
 
+  // CSV renewals can carry a different producer. Keep both original documents and their hashes.
+  boolean sameCsvMandate(PeriodicPreflight other) {
+    return without(identity(body),"onboardingClient").equals(without(identity(other.body),"onboardingClient"));
+  }
+
+  void checkCsvGrant(JsonNode grant){
+    str(grant,"onboardingClient");
+    for(var field:body.properties())
+      if(!java.util.Set.of("expiresAt","attestationExpiresAt","onboardingClient").contains(field.getKey()))
+        require(field.getValue().equals(grant.required(field.getKey())));
+  }
+
   private static JsonNode identity(JsonNode body) {
     return without(without(body,"expiresAt"),"attestationExpiresAt");
   }

@@ -309,6 +309,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       fence.apply(Event.ABSENT);
       return false;
     }
+    var reader=installation.csvReader();
+    reader.run();
     var intent=obj().put("publicationId",publication.get().toString()).put("preflightHash",csv.proof().hash());
     fence.apply(Event.PUBLISHED,intent);
     var commandKey=CsvPublication.commandKey(scope);
@@ -328,6 +330,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       fence.commit(check->journal.control(commandKey,s->{
         require(saved.equals(s));
         check.run();
+        reader.run();
         CsvPublication.transition(s,Stage.REQUESTED);
         s.put("requestHash",h(request)).set("intent",intent);
         s.set("request",request);
@@ -356,6 +359,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     var projected=authority.projectCsv(csv,live,request,pair,action->fence.commit(check->{
       require(csv.equals(installation.admitting(scope)));
       check.run();
+      reader.run();
       action.run();
       advanceCsv(request,Stage.PROJECTED,check);
     }));
@@ -368,7 +372,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     boolean groups=bulk.chosen(plan);
     fence.commit(check->{
       require(csv.equals(installation.admitting(scope)));
-      authority.commit(grant,()->runtime.activateCsv(csv,grant,groups,check));
+      authority.commit(grant,()->runtime.activateCsv(csv,grant,groups,()->{check.run();reader.run();}));
     });
     round.consumed();
     completeCsv(csv,request,fence);
@@ -385,7 +389,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
 
   private void completeCsv(CsvPublication csv,JsonNode request,CsvAdmission fence){
-    fence.commit(check->advanceCsv(request,Stage.ACTIVE,check));
+    var reader=installation.csvReader();
+    fence.commit(check->advanceCsv(request,Stage.ACTIVE,()->{check.run();reader.run();}));
     fence.apply(Event.ACTIVE,request);
     // Same conditional update on replay. COALESCE preserves the original activation.
     var lot=request.required("lot");
@@ -623,6 +628,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
 
   private JsonNode csvGrant(CsvPublication csv,JsonNode state){
+    installation.csvReader().run();
     var lot=state.required("lot");
     var request=journal.control(CsvPublication.commandKey(lot.required("scope")),s->s.required("request"));
     require(lot.equals(request.required("lot")) && !state.path("vertical").booleanValue());

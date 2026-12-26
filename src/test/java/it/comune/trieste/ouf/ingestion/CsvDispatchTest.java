@@ -41,6 +41,12 @@ class CsvDispatchTest {
   ObjectNode template;
   JsonNode checkedCandidate;
   private String tenant;
+  private String reader="reader-i",udpReader="reader-u",producer="owner";
+  private final org.springframework.mock.web.MockServletContext context=new org.springframework.mock.web.MockServletContext();
+  private void policy(String... readers)throws Exception{
+    context.setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+        CsvRoleTest.readers(tenant,udpReader,readers));
+  }
   int headStatus=200,grantStatus=200,heads,posts;
   IOException lost;
   private boolean bodyFailure,grantPending;
@@ -74,7 +80,7 @@ class CsvDispatchTest {
   private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
   private String token(String name,Map<String,Object> extra,Instant exp)throws Exception{
     var claims=new HashMap<String,Object>(extra);
-    claims.put("client_id","reader-i");
+    claims.putIfAbsent("client_id",reader);
     return IngestionIamHttpBoundaryTest.token(IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,
         "synthetic",tenant,"SERVICE",name,
         exp,claims);
@@ -91,7 +97,8 @@ class CsvDispatchTest {
         CsvLocalKeyTest.candidate(vector.required("revision2"));
     scope=c.at("/mapping/scope");
     tenant=str(scope,"tenant");
-    for(String name:List.of("ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
+    policy(reader);
+    for(String name:List.of(LotRuntime.READ,"ouf.udp.lot.ingestion.head.read","ouf.onboarding.lot-grant.request","datalake.write",
         LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE))
       Files.writeString(Path.of(CsvWorkersPostgresTest.csvDirectory(dir)).resolve(name),token(name,Map.of()));
     Files.writeString(Path.of(CsvWorkersPostgresTest.apiDirectory(dir)).resolve(LotRuntime.WRITE),"synthetic");
@@ -149,7 +156,7 @@ class CsvDispatchTest {
       CsvPublication csv=call.getArgument(0);
       if(reservations.csv(scope,partition)==null)when(reservations.csv(scope,partition)).thenReturn(csv);
       return null;
-    }).when(reservations).checked(any(CsvPublication.class),anyLong());
+    }).when(reservations).checkedCsv(any(CsvPublication.class),anyLong(),anyBoolean(),any());
     execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused",new GatewayPacing(key->null),false,files){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
         downloads++;
@@ -228,9 +235,10 @@ class CsvDispatchTest {
   FileReadSettings files=FileReadSettings.DEFAULT;
   MappingInstallation replica(){
     var i=new MappingInstallation(owners,execution,dir.toString(),journalBytes,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),cert,"",
-        tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
+        tenant,reader,udpReader,"/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",false);
-    i.configurePeriodic(PeriodicProfile.empty(),repository==null?reservations:repository,new MappingServiceIdentity(null,"owner","other",cert,tenant),
+    i.setServletContext(context);
+    i.configurePeriodic(PeriodicProfile.empty(),repository==null?reservations:repository,new MappingServiceIdentity(null,producer,"other",cert,tenant),
         null,"",false,true,true);
     i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     i.csvLocalKeyEnabled=localKeyEnabled;
@@ -289,7 +297,7 @@ class CsvDispatchTest {
         throw database("42501");
       }
       return null;
-    }).when(reservations).activated(any());
+    }).when(reservations).activateCsv(any(),any());
     worker(0).poll();
     assertTrue(completed.get().has("done"));
     assertTrue(snapshot.get().at("/jobs/verify").has("receipt"));
@@ -299,7 +307,7 @@ class CsvDispatchTest {
   }
 
   @Test void spentActivationBudgetKeepsRetryingWhenDiscoveryNoLongerReturnsTheScope(){
-    doThrow(database("57P03")).doNothing().when(reservations).activated(any());
+    doThrow(database("57P03")).doNothing().when(reservations).activateCsv(any(),any());
     worker(0).poll();
     doReturn(List.of()).when(reservations).waitingCsv(anyString(),anyString(),anyInt());
     installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",128));
@@ -308,7 +316,7 @@ class CsvDispatchTest {
     assertFalse(admission().has("stop"));
     assertEquals(now.getEpochSecond()+240,admission().path("start").asLong());
     assertEquals(127,admission().path("cumulative").asInt());
-    verify(reservations,times(2)).activated(any());
+    verify(reservations,times(2)).activateCsv(any(),any());
   }
 
   @ParameterizedTest @ValueSource(strings={"57P03","42501"})
@@ -338,7 +346,7 @@ class CsvDispatchTest {
       if(committed)doReturn(List.of()).when(reservations).waitingCsv(anyString(),anyString(),anyInt());
       if(fault.equals("crash"))throw new PeriodicPeers.Crash();
       throw database(committed?"57P03":fault);
-    }).doNothing().when(reservations).activated(any());
+    }).doNothing().when(reservations).activateCsv(any(),any());
     if(fault.equals("crash"))assertThrows(PeriodicPeers.Crash.class,()->worker(0).poll());
     else worker(0).poll();
     var original=command();
@@ -824,6 +832,80 @@ class CsvDispatchTest {
     assertTrue(admission().has("stop"));
   }
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void restartWithNewReadersResumesOneLostGrant(boolean back)throws Exception{
+    var first=reader;
+    var inbox=installation.authority.withdrawals;
+    ObjectNode other=inbox.saved("AUTHORIZATION",template.at("/events/AUTHORIZATION/0")).deepCopy();
+    other.put("eventId",UUID.randomUUID().toString()).put("allowed",false)
+        .put("scope",arr().add("MAPPING_READ").add(str(scope,"bundleRef")).add("UDP").toString());
+    inbox.exchange("AUTHORIZATION",true,false,other,str(other,"eventId"));
+    lost=new EOFException();
+    worker(0).poll();
+    assertEquals(1,posts);
+    var request=command().required("request");
+    assertTrue(admission().path("reconciling").asBoolean());
+    String second=UUID.randomUUID().toString();
+    udpReader=UUID.randomUUID().toString();
+    producer=UUID.randomUUID().toString();
+    reader=second;
+    policy(second);
+    // Old projections cannot send, even after a restart with the new configuration.
+    worker(15).poll();
+    assertEquals(1,posts);
+    assertFalse(admission().has("stop"));
+    assertEquals(request,command().required("request"));
+    reader=back?first:UUID.randomUUID().toString();
+    policy(second,reader);
+    for(String name:List.of(LotRuntime.READ,"ouf.onboarding.lot-grant.request"))
+      Files.writeString(dir.resolve("csv").resolve(name),token(name,Map.of("jti",UUID.randomUUID().toString())));
+    worker(120).poll();
+    assertEquals("ACTIVE",str(command(),"stage"));
+    assertTrue(admission().has("done"));
+    assertEquals(1,heads);
+    assertEquals(2,posts);
+    assertEquals(request,command().required("request"));
+    assertEquals(committed,installation.authority.pinned(request).orElseThrow());
+  }
+
+  @Test void revokedBetweenRowsWaitsForNewCredentialsWithoutRepeatingAnEffect()throws Exception{
+    lifecycle=new Lifecycle();
+    for(int i=0;i<16 && lifecycle.effects.isEmpty();i++)worker(0).poll();
+    assertEquals(1,lifecycle.effects.size());
+    var lot=lifecycle.state().required("lot");
+    var next=UUID.randomUUID().toString();
+    policy(next);
+    for(int i=0;i<5;i++)worker(i*60L).poll();
+    assertEquals(1,lifecycle.effects.size());
+    assertFalse(lifecycle.state().has("hold"));
+    assertFalse(lifecycle.state().has("revoked"));
+    for(String name:List.of(LotRuntime.READ,"ouf.udp.lot.ingestion.head.read","datalake.write",
+        LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE))
+      Files.writeString(dir.resolve("csv").resolve(name),token(name,Map.of("client_id",next)));
+    finishOnce(1500);
+    assertEquals(lot,lifecycle.state().required("lot"));
+  }
+
+  @Test void roleIsVerifiedInsideTheDispatchFence()throws Exception{
+    var csv=reservations.csv(scope,partition);
+    var active=CsvRoleTest.readers(tenant,udpReader,reader);
+    var key=it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME;
+    context.setAttribute(key,active);
+    var credentials=LotCredentials.csv(dir.resolve("csv"),installation.credentials,tenant,()->active)
+        .fenced(send->{active.refreshFailure("BUNDLE_LOAD_FAILED");send.run();});
+    assertThrows(RuntimePorts.GatewayFailure.class,()->owners.lotHead(scope,partition,credentials));
+    assertEquals(0,heads);
+    for(var policy:List.of(CsvRoleTest.readers(tenant,reader),CsvRoleTest.readers(tenant,udpReader),
+        CsvRoleTest.readers(tenant,reader,reader))){
+      context.setAttribute(key,policy);
+      assertThrows(RuntimePorts.GatewayFailure.class,()->installation.csvHead(csv));
+      assertEquals(0,heads);
+    }
+    policy(reader);
+    assertEquals(base,installation.csvHead(csv));
+    assertEquals(1,heads);
+  }
+
   @Test void contentHasDistinctOAuthScope(){
     worker(0).poll();
     worker(0).poll();
@@ -833,10 +915,12 @@ class CsvDispatchTest {
 
   @Test void candidateAndFileUseRotatingScopeCredentialsOnly()throws Exception{
     String candidate="ouf.onboarding.lot-candidate.read";
-    var creds=LotCredentials.csv(dir.resolve("csv"),installation.credentials,tenant,"reader-i");
+    var creds=LotCredentials.csv(dir.resolve("csv"),installation.credentials,tenant,()->CsvServicePolicy.engine(context));
     var file=creds.directory().resolve(candidate);
     var first=token(candidate,Map.of("jti","first"));
-    var second=token(candidate,Map.of("jti","second"));
+    var successor=UUID.randomUUID().toString();
+    var second=token(candidate,Map.of("jti","second","client_id",successor));
+    policy(reader,successor);
     var requests=new ArrayList<HttpRequest>();
     var owner=new PublicationGatewayClient(JSON,"https://internal.invalid","unused",tenant,(request,handler)->{
       requests.add(request);
@@ -858,6 +942,7 @@ class CsvDispatchTest {
       assertTrue(requests.getLast().headers().firstValue("Authorization").orElseThrow().equals("Bearer "+jwt));
     }
     for(var invalid:List.of(token(candidate,Map.of("source_id",str(scope,"sourceId"))),
+        token(candidate,Map.of("azp",successor)),
         token(candidate+" extra",Map.of()),token(CsvPublication.CONTENT,Map.of()))){
       Files.writeString(file,invalid);
       assertEquals("ING_WORKLOAD_TOKEN_INVALID",assertThrows(RuntimePorts.GatewayFailure.class,

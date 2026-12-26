@@ -49,7 +49,7 @@ class CsvOwnerIngressTest {
     source=str(proof.scope(),"sourceId");
     install(gateway,tenant!=null);
     when(repository.receive(peers.proof)).thenReturn(true);
-    when(repository.receive(eq(proof),eq("part-0"),anyLong())).thenReturn(true);
+    when(repository.receiveCsv(eq(proof),eq("part-0"),anyLong(),eq(false),any())).thenReturn(true);
     doAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0))).when(gateway).candidate(any(),any());
   }
 
@@ -57,6 +57,11 @@ class CsvOwnerIngressTest {
     installation=new MappingInstallation(publications,mock(ExecutionGatewayClient.class),dir.toString(),2000000,dir.toString(),CsvWorkersPostgresTest.apiDirectory(dir),
         peers.ingestionFingerprint,"",peers.tenant,"reader-i","reader-u","/api/internal/v1/onboarding/ingestion-decision",
         "/api/internal/v1/authorization/ingestion-decision",periodic);
+    var context=new org.springframework.mock.web.MockServletContext();
+    try{context.setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+        CsvRoleTest.readers(peers.tenant,"reader-u","reader-i"));}
+    catch(Exception failure){throw new AssertionError(failure);}
+    installation.setServletContext(context);
     installation.configureCsv("part-0",CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     installation.configurePeriodic(peers.profile,repository,peers.identity,mock(PeriodicRunRepository.class),"fetch",periodic,true,true);
     api=new PeriodicIngress(peers,installation);
@@ -76,7 +81,7 @@ class CsvOwnerIngressTest {
     });
     preflight(200,Map.of(),"OWNER");
     assertEquals(peers.proof.hash(),api.preflight());
-    verify(repository).receive(eq(proof),eq("part-0"),anyLong());
+    verify(repository).receiveCsv(eq(proof),eq("part-0"),anyLong(),eq(false),any());
     verify(repository).receive(peers.proof);
   }
 
@@ -202,7 +207,8 @@ class CsvOwnerIngressTest {
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({"403,403","409,403","500,503","501,503","503,503","599,503"})
   void csvOwnerResponses(int status,int expected)throws Exception{
-    var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,"reader-i");
+    var policy=CsvRoleTest.readers(peers.tenant,"reader-u","reader-i");
+    var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,()->policy);
     for(String scope:List.of("ouf.onboarding.lot-candidate.read",LotRuntime.ONBOARDING_WRITE,LotRuntime.UDP_WRITE,
         "ouf.authorization.ingestion-decision.read","ouf.udp.lot.ingestion.head.read",CsvPublication.CONTENT_SCOPE,"datalake.write"))
       Files.writeString(csv.directory().resolve(scope),IngestionIamHttpBoundaryTest.token(
@@ -246,7 +252,7 @@ class CsvOwnerIngressTest {
     api.sendFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,expected,Map.of(),"OWNER");
     verify(gateway,times(2)).candidate(any(),any());
     assertAll(()->semanticCheck(reply,expected,false),()->semanticCheck(reply,expected,true));
-    verify(repository,never()).checked(any(CsvPublication.class),anyLong());
+    verify(repository,never()).checkedCsv(any(CsvPublication.class),anyLong(),anyBoolean(),any());
     if(status==500){
       var historical=assertThrows(RuntimePorts.GatewayFailure.class,
           ()->owner.lotHead(peers.scope,new LotCredentials(dir,peers.ingestionFingerprint)));
@@ -312,7 +318,7 @@ class CsvOwnerIngressTest {
     doThrow(new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE))
         .when(gateway).candidate(any(),any());
     api.sendFor(source,route,candidate,null,client,MappingAuthority.CHECK,null,503,Map.of(),"OWNER");
-    verify(repository,never()).checked(any(CsvPublication.class),anyLong());
+    verify(repository,never()).checkedCsv(any(CsvPublication.class),anyLong(),anyBoolean(),any());
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -320,7 +326,7 @@ class CsvOwnerIngressTest {
   void databaseFailureIsNeverAPreflightDenial(String state,int status)throws Exception{
     var error=new org.springframework.transaction.CannotCreateTransactionException("tx",
         new org.springframework.jdbc.CannotGetJdbcConnectionException("db",new java.sql.SQLException("fixture",state)));
-    doThrow(error).when(repository).receive(eq(proof),eq("part-0"),anyLong());
+    doThrow(error).when(repository).receiveCsv(eq(proof),eq("part-0"),anyLong(),eq(false),any());
     preflight(status,Map.of(),"OWNER");
   }
 
@@ -328,7 +334,7 @@ class CsvOwnerIngressTest {
     preflight(200,Map.of(),"OWNER");
     var order=inOrder(gateway,repository);
     order.verify(gateway).candidate(any(),any());
-    order.verify(repository).receive(eq(proof),eq("part-0"),anyLong());
+    order.verify(repository).receiveCsv(eq(proof),eq("part-0"),anyLong(),eq(false),any());
   }
 
   @Test void apiSourceCannotBeRelabelledCsv()throws Exception{
@@ -344,7 +350,7 @@ class CsvOwnerIngressTest {
         .put("sequence",2).put("authorityVersion",2).put("effectiveAt",Instant.now().minusSeconds(1).toString())
         .put("freshUntil",Instant.now().plusSeconds(120).toString()).put("configRevision",1).put("allowed",false)
         .put("producer","AUTHORIZATION").put("operation","MAPPING_READ").put("withdrawalHead",0)
-        .put("scope",arr().add("MAPPING_READ").add(ref).add("reader-i").toString()).put("decisionRef","test");
+        .put("scope",arr().add("MAPPING_READ").add(ref).add("INGESTION_RUNTIME").toString()).put("decisionRef","test");
     String id=str(event,"eventId"),route="row-model/authorization/decisions",cap="ouf.ingestion.authorization.decisions.write";
     String auth=PeriodicIngress.AUTHORIZATION;
     when(repository.csvSource(peers.tenant,source)).thenReturn(true);
@@ -362,6 +368,48 @@ class CsvOwnerIngressTest {
     var collision=event.deepCopy().put("decisionRef","changed");
     when(repository.control(collision,false)).thenReturn(proof);
     api.sendFor(source,route,collision,id,auth,cap,null,409,Map.of(),"OWNER");
+  }
+
+  @Test void newProducerKeepsTheOriginalPreflightAndRechecksBeforeReservation()throws Exception{
+    String original=str(proof.body(),"onboardingClient");
+    client=UUID.randomUUID().toString();
+    doAnswer(call->{
+      api.policy.refreshFailure("BUNDLE_LOAD_FAILED");
+      return CsvWorkersPostgresTest.approved(call.getArgument(0));
+    }).when(gateway).candidate(any(),any());
+    preflight(503,Map.of(),"OWNER");
+    verifyNoInteractions(repository);
+    doAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0))).when(gateway).candidate(any(),any());
+    preflight(200,Map.of(),"OWNER");
+    verify(repository).receiveCsv(eq(proof),eq("part-0"),anyLong(),eq(false),any());
+    assertEquals(original,str(proof.body(),"onboardingClient"));
+    assertEquals(proof.hash(),h(proof.body()));
+  }
+
+  @Test void revokeAfterAuthenticationBeforeInboxWriteThenLookupWithSuccessor()throws Exception{
+    var event=obj().put("eventId",UUID.randomUUID().toString()).put("tenant",peers.tenant)
+        .put("sourceId",source).put("bundleRef",str(proof.scope(),"bundleRef"))
+        .put("version",UUID.randomUUID().toString()).put("sequence",1).put("effectiveAt",Instant.now().toString());
+    String id=str(event,"eventId"),route="row-model/onboarding/withdrawals",cap="ouf.ingestion.onboarding.withdrawals.write";
+    var lookup=obj().put("eventId",id).put("tenant",peers.tenant).put("sourceId",source).put("bodyHash",h(event));
+    when(repository.csvSource(peers.tenant,source)).thenReturn(true);
+    when(repository.confirmedSource(peers.tenant,source)).thenReturn(true);
+    when(repository.control(event,false)).thenAnswer(call->{
+      var active=api.policy.currentSnapshot().bundle();
+      it.comune.trieste.ouf.authorization.TestAuthorization.install(api.policy,
+          new it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle(
+              active.bundleId(),2,Instant.now(),active.capabilities(),List.of()));
+      return proof;
+    }).thenReturn(proof);
+    api.sendFor(source,route,event,id,client,cap,null,403,Map.of(),"OWNER");
+    String next=UUID.randomUUID().toString();
+    var absent=api.sendFor(source,route+"/lookup",lookup,id,next,cap,null,200,Map.of(),"OWNER");
+    assertEquals("ABSENT",str(absent,"status"));
+    var ack=api.sendFor(source,route,event,id,next,cap,null,200,Map.of(),"OWNER");
+    assertFalse(ack.required("duplicate").asBoolean());
+    var found=api.sendFor(source,route+"/lookup",lookup,id,UUID.randomUUID().toString(),cap,null,200,Map.of(),"OWNER");
+    assertTrue(found.required("duplicate").asBoolean());
+    assertEquals(without(ack,"duplicate"),without(found,"duplicate"));
   }
 
   @Test void earlyDenialRequiresReservationAndIsDurable()throws Exception{

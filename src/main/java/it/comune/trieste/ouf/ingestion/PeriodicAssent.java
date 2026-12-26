@@ -18,11 +18,15 @@ final class PeriodicAssent {
   }
 
   static void bind(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
-    boolean exchange=ExchangeScope.active();
     for(var e:p.body().properties()){
       if(!Set.of("expiresAt","attestationExpiresAt").contains(e.getKey()))
         require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
     }
+    bindRequest(p,request,grant,now);
+  }
+
+  static void bindRequest(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
+    boolean exchange=ExchangeScope.active();
     request.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
     String value=str(grant,"expiresAt");
     require(value.matches(exchange && p.body().has("extensions")?"[0-9-]{10}T[0-9:]{8}([.][0-9]{1,9})?Z"

@@ -163,7 +163,7 @@ Il consumatore usa V32 senza variazioni di schema. Restano necessari i controlli
 | PostgreSQL V33, `periodic_reservation` | `csv_partition`, `csv_binding` con revisione del modello, revisione di configurazione e prova del file, `csv_activated_at` per terminare la selezione. Restano in vigore i blocchi V31 anche dopo scadenza. | Conservare riserve e conflitti insieme al journal. Non alimentare il calendario API. Il checksum viene dal riferimento nativo e viene verificato sul candidato. |
 | `directory`, `authority-directory` | Un volume protetto condiviso dai worker con lock e sostituzione atomica. Il runtime deve poter scrivere anche nella directory delle prove. File `.control` per inbox, tentativi e richiesta, `.preflight`, `.grant`, `.json`, `.activation`, `.lot` e `.history` per esecuzione e ricevute. | Drenare i worker e acquisire insieme DB e volumi. Proteggere dati e decisioni. Ripristinare gli stessi UUID, scadenze, impronte, veti e budget. In caso di discordanza fermare la partizione e riconciliare. I token restano fuori dai volumi delle prove. |
 | PostgreSQL V34, `periodic_reservation` | `csv_owner_hash` vincola la riserva al preflight confermato. Il CHECK fissa anche `stagingHash` in `csv_binding`. | Nessuna conversione automatica delle riserve V33. Ripetere il preflight identico per una riserva ancora priva di CHECK. Riconciliare quelle già verificate prima di riattivare. |
-| `ouf.ingestion.mapping-bundle.csv-token-directory` (`OUF_INGESTION_MAPPINGBUNDLE_CSVTOKENDIRECTORY`, alias `OUF_INGESTION_MAPPING_BUNDLE_CSV_TOKEN_DIRECTORY`) | Directory assoluta RO aggiornabile, separata da `token-directory` del percorso API e dai volumi delle prove. Senza directory il percorso CSV dinamico è chiuso. | Un JWT SERVICE per scope esatto, senza claim `source_id`, riletto a ogni richiesta. Client `ingestion-reader`, tenant di activation, mTLS e rinnovo governati. |
+| `ouf.ingestion.mapping-bundle.csv-token-directory` (`OUF_INGESTION_MAPPINGBUNDLE_CSVTOKENDIRECTORY`, alias `OUF_INGESTION_MAPPING_BUNDLE_CSV_TOKEN_DIRECTORY`) | Directory assoluta RO aggiornabile, separata da `token-directory` del percorso API e dai volumi delle prove. Senza directory il percorso CSV dinamico è chiuso. | Un JWT SERVICE per scope esatto, senza claim `source_id`, riletto a ogni richiesta. Client autorizzato nel ruolo Ingestion dalla policy attiva del tenant di activation, mTLS e rinnovo governati. |
 | `ouf.ingestion.mapping-bundle.exchange-gateway-url` (`OUF_INGESTION_MAPPINGBUNDLE_EXCHANGEGATEWAYURL`, alias `OUF_INGESTION_MAPPING_BUNDLE_EXCHANGE_GATEWAY_URL`) | Origine HTTPS di `gateway.rowModel.exchangeHost`, con host distinto dal Gateway interno. Obbligatoria per il profilo CSV. Solo la GET v2 delle conclusioni usa questa origine. | Senza origine la GET v2 è negata. Il feed resta sull'host interno. Le conclusioni storiche mantengono il binding originario. |
 | `ouf.ingestion.lot-bulk.enabled` (`OUF_INGESTION_LOT_BULK_ENABLED`) | Consegna massiva dei file (`ouf.lot-bulk.v1`), valore iniziale `false`. | Accendere dopo UDP e Gateway, spegnere prima. I lotti già cominciati in gruppi finiscono in gruppi. |
 | `ouf.ingestion.lot-bulk.max-rows`, `max-original-bytes`, `max-check-bytes` (`OUF_INGESTION_LOT_BULK_MAX_ROWS`, `_MAX_ORIGINAL_BYTES`, `_MAX_CHECK_BYTES`) | Righe ammesse al CHECK (100000, al massimo 1000000), byte del file (10485760, massimo del contratto) e byte del corpo del CHECK (16777216), che elenca ogni riga. Da spenta valgono 10000 righe e 2097152 byte. | Alzare insieme ai limiti di Onboarding e del Gateway. |
@@ -180,6 +180,34 @@ I nomi dei file nella directory CSV sono gli scope OAuth.
 - Per le decisioni e i documenti servono `ouf.onboarding.ingestion-decision.read`, `ouf.authorization.ingestion-decision.read`, `ouf.onboarding.configuration.read` e `ouf.onboarding.mapping-evidence.read`.
 - Per il contenuto serve `ouf.internal.object-storage.read`. Il grant mantiene la capability `ouf.object-storage.content.read`. La GET invia il solo parametro `ref` verificato sul lavoro locale.
 - Per le consegne servono `datalake.write`, `udp.candidate.write`, `ouf.udp.lot-outcome.write` e `ouf.onboarding.lot-outcome.write`.
+
+### Cambiare un client per i CSV con vincolo OWNER
+
+Avviare UDP, Ingestion e Onboarding insieme nel laboratorio vuoto. Nel messaggio `MAPPING_READ` il terzo campo è
+`UDP` o `INGESTION_RUNTIME`. Ogni ruolo continua la propria sequenza per la pubblicazione. Conservare le ricevute
+e il client effettivo nell'audit. Non occorre elencare i vecchi client in configurazione.
+
+1. Aggiungere il nuovo client allo stesso ruolo nella policy del tenant. Lasciare attivo il precedente durante il passaggio.
+   Mantenere anche i permessi per le singole operazioni. Verificare che ogni replica abbia ricevuto la policy.
+2. Aggiornare le credenziali e la configurazione del servizio. In Ingestion aggiornare i token per tutti gli scope
+   della directory CSV e i riferimenti correnti `ingestion-reader`, `udp-reader` e `onboarding-client` interessati.
+   Verificare issuer, audience e certificati. Lasciare invariati il preflight originale e il grant già emesso.
+3. Leggere con il nuovo client dati già pubblicati e controllare una consegna. Spostare il traffico sulle nuove repliche,
+   poi togliere il vecchio client dalla policy. Verificare che abbia perso l'accesso e che le righe siano ancora leggibili.
+4. Se manca una risposta, cercare prima la ricevuta con lo stesso identificativo e la stessa impronta. Per le decisioni
+   usare `/lookup`. Riutilizzare il numero solo dopo conferma dell'assenza. Per il grant Ingestion cerca la coppia
+   salvata e, se manca, ripete la richiesta identica con la stessa chiave presso Onboarding, che la deduplica.
+   Con HTTP 503 rispettare `Retry-After`. Un 403 di servizio lascia la consegna in attesa. La ripresa è automatica.
+
+Ingestion cerca il permesso CSV `ouf.onboarding.configuration.read` sulla risorsa `published-configuration` per il ruolo
+`ingestion`. Il client non può avere anche il ruolo `udp`. Per distinguere due lettori dello stesso ruolo riconosce l'ID
+`csv-execution-v2:<UUID del tenant>:<ruolo>:<capacità>` e lo stesso ID con suffisso `:2`. Verificare questa convenzione
+con chi pubblica la policy prima dell'attivazione.
+
+**Se il client è compromesso**, revocarlo subito indicando da quando. Bloccarne il traffico anche al Gateway durante
+la propagazione della policy. Ingestion verifica la copia attiva locale a ogni invio e sospende l'operazione se
+l'aggiornamento fallisce. Una revoca esterna ancora in transito resta sconosciuta a Ingestion. Onboarding decide se
+chiudere la fonte in base alla decorrenza della revoca e all'ultima sostituzione. Una fonte chiusa richiede una nuova approvazione.
 
 ### Continuità degli snapshot periodici
 

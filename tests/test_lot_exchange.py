@@ -31,9 +31,9 @@ def h(value):
 
 
 PINS = {
-    "withdrawals": "sha256:1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6",
+    "withdrawals": "sha256:2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b",
     "lot-control": "sha256:edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1",
-    "row-model-exchange": "sha256:f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d",
+    "row-model-exchange": "sha256:a2ecf2a3d124feec44e5a82a93064c2d65d825c3d8e460c7bc690584175c38ba",
     "ths-api": "sha256:7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6",
 }
 
@@ -156,7 +156,7 @@ class LotExchange(unittest.TestCase):
             self.assertNotEqual(e["version"], local["version"])
         for i, reader in ((1, "INGESTION_RUNTIME"), (2, "UDP")):
             e = w["decisions"][i]["body"]
-            self.assertEqual(json.loads(e["scope"]), ["MAPPING_READ", e["bundleRef"], w["readerByRecipient"][reader]])
+            self.assertEqual(json.loads(e["scope"]), ["MAPPING_READ", e["bundleRef"], reader])
         for item in w["withdrawals"] + w["decisions"]:
             self.assertEqual(h(item["body"]), item["bodyHash"])
         candidate = json.loads(json.dumps(self.exchange["ths-api"]))

@@ -111,7 +111,7 @@ class CsvLongLotTest {
     String bundle=str(csv.scope,"bundleRef");
     boolean publish=owner.equals("ONBOARDING");
     var wire=without(next,"revoked").put("producer",owner).put("operation",publish?"PUBLISH":"MAPPING_READ")
-        .put("scope",publish?"PUBLISH:"+bundle:arr().add("MAPPING_READ").add(bundle).add("reader-i").toString())
+        .put("scope",publish?"PUBLISH:"+bundle:arr().add("MAPPING_READ").add(bundle).add("INGESTION_RUNTIME").toString())
         .put("decisionRef","test:"+str(next,"eventId")).put("allowed",allowed).put("freshUntil",expiry)
         .put("withdrawalHead",0).put("bundleRef",bundle);
     wire.set("configRevision",csv.owners.evidence.required("configRevision"));
@@ -140,6 +140,18 @@ class CsvLongLotTest {
     csv.headStatus=200;
     if(tried)waiting();
     renew(LATER);
+    loaded(LATER);
+    assertEquals(1,csv.posts);
+  }
+
+  @Test void renewalByANewProducerLeavesTheFirstProofIntact(){
+    var first=csv.installation.csv(csv.scope).proof();
+    csv.template.put("onboardingClient",UUID.randomUUID().toString());
+    renew(LATER);
+    var restarted=installation(LATER);
+    var original=restarted.csv(csv.scope);
+    assertEquals(first,original.proof());
+    assertNotEquals(first.hash(),restarted.live(original).hash());
     loaded(LATER);
     assertEquals(1,csv.posts);
   }

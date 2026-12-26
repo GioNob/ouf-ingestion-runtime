@@ -108,7 +108,7 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
    */
   JsonNode received(PeriodicPreflight live,JsonNode request,JsonNode pair,Instant now){
     var grant=pair.required("grant");
-    require(proof.sameMandate(live));
+    require(proof.sameCsvMandate(live));
     if(live.equals(proof))issued(grant,proof);
     else require(!Instant.parse(str(grant,"attestationExpiresAt")).isAfter(live.expiresAt()));
     var end=Instant.parse(str(grant,"expiresAt"));
@@ -134,7 +134,8 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     if(Instant.parse(str(grant,"attestationExpiresAt")).isAfter(proof.expiresAt()))
       valid=proof.until(str(grant,"attestationExpiresAt"));
     issued(grant,valid);
-    PeriodicAssent.bind(valid,request,grant,now);
+    valid.checkCsvGrant(grant);
+    PeriodicAssent.bindRequest(valid,request,grant,now);
     PeriodicAssent.execution(valid,grant,CONTENT,now);
     return grant;
   }

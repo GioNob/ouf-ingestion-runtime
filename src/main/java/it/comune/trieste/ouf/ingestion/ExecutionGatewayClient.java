@@ -240,7 +240,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       request=builder.header("Authorization","Bearer "+credentials.read(gateway,sent.route().scope)).build();
     }catch(RuntimePorts.GatewayFailure classified){throw classified;}
     catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
-    var pending=LotCredentials.send(credentials,()->http.sendAsync(request,
+    var pending=LotCredentials.send(credentials,request,sent.route().scope,()->http.sendAsync(request,
         info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536)));
     return ()->{
       HttpResponse<byte[]> response;
@@ -459,7 +459,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean exchange=ExchangeScope.active();
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=LotCredentials.send(credentials,()->(source?sourceHttp:http).sendAsync(request,info->{
+      pending=LotCredentials.send(credentials,request,scope,()->(source?sourceHttp:http).sendAsync(request,info->{
         int status=info.statusCode();
         if(heard!=null){
           heard.now();

@@ -206,6 +206,12 @@ class CsvWorkersPostgresTest {
       }
     };
     var lostActivation=new java.util.concurrent.atomic.AtomicBoolean();
+    var context=new org.springframework.mock.web.MockServletContext();
+    context.setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+        CsvRoleTest.readers(tenant,"reader-u","reader-i"));
+    Files.writeString(Path.of(csvDirectory(dir)).resolve(LotRuntime.READ),IngestionIamHttpBoundaryTest.token(
+        IngestionIamHttpBoundaryTest.KEY,IngestionIamHttpBoundaryTest.ISSUER,"synthetic",tenant,
+        "SERVICE",LotRuntime.READ,now.plusSeconds(3600),Map.of("client_id","reader-i")));
     class Replica {
       final MappingInstallation installation=new MappingInstallation(owners,execution,dir.toString(),2000000,
           dir.toString(),apiDirectory(dir),"unused","",tenant,"reader-i","reader-u",
@@ -221,6 +227,7 @@ class CsvWorkersPostgresTest {
       };
       final MappingWorker worker;
       Replica(int step){
+        installation.setServletContext(context);
         installation.configurePeriodic(PeriodicProfile.empty(),reservations,identity,null,"",false,true,true);
         installation.configureCsv(partition,csvDirectory(dir),"https://exchange.invalid");
         installation.csvLocalKeyEnabled=access.startsWith("V");

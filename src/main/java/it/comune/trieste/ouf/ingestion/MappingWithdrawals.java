@@ -11,11 +11,12 @@ final class MappingWithdrawals {
   static final class Collision extends IllegalArgumentException {}
   private final LotJournal store;
   private final Clock clock;
-  private final String tenant,reader,udp;
+  private static final String ROLE="INGESTION_RUNTIME";
+  private final String tenant;
 
   MappingWithdrawals(LotJournal store,Clock clock,String tenant,String reader,String udp){
     require(!tenant.isBlank() && !reader.isBlank() && !udp.isBlank() && !reader.equals(udp));
-    this.store=store;this.clock=clock;this.tenant=tenant;this.reader=reader;this.udp=udp;
+    this.store=store;this.clock=clock;this.tenant=tenant;
   }
   private String source(JsonNode e){
     return h(arr().add(str(e,"tenant")).add(str(e,"sourceId")));
@@ -28,18 +29,23 @@ final class MappingWithdrawals {
     require(UUID.fromString(id).toString().equals(id));
     return id;
   }
-  private String readerOf(JsonNode e){
+  private static String roleOf(JsonNode e){
     String scope=str(e,"scope"),bundle=str(e,"bundleRef");
     if("ONBOARDING".equals(str(e,"producer"))){
       require("PUBLISH".equals(str(e,"operation")) && scope.equals("PUBLISH:"+bundle));
-      return reader;
+      return ROLE;
     }
     var parts=parse(scope.getBytes(StandardCharsets.UTF_8));
     require("AUTHORIZATION".equals(str(e,"producer")) && "MAPPING_READ".equals(str(e,"operation"))
         && parts.isArray() && parts.size()==3 && parts.get(0).equals(e.required("operation"))
-        && parts.get(1).equals(e.required("bundleRef")) && Set.of(reader,udp).contains(parts.get(2).asText())
+        && parts.get(1).equals(e.required("bundleRef")) && Set.of(ROLE,"UDP").contains(parts.get(2).asText())
         && parts.get(2).isTextual());
     return parts.get(2).textValue();
+  }
+  // Sequence identity is independent of the wire spelling. Keep the received bytes in the hash.
+  private static String stream(JsonNode event){
+    return event.has("producer")
+        ?arr().add(str(event,"producer")).add(str(event,"bundleRef")).add(roleOf(event)).toString():"V61";
   }
   private void validate(JsonNode e,String owner,boolean decision){
     require(e.isObject() && e.size()==(decision?16:7) && LotFeed.position(e.required("sequence"))>0);
@@ -51,7 +57,7 @@ final class MappingWithdrawals {
         && LotFeed.position(e.required("authorityVersion"))>0 && LotFeed.position(e.required("configRevision"))>0);
     LotFeed.position(e.required("withdrawalHead"));
     str(e,"decisionRef");
-    readerOf(e);
+    roleOf(e);
     Instant until=Instant.parse(str(e,"freshUntil"));
     if(e.path("allowed").booleanValue())require(until.isAfter(at) && !until.isAfter(at.plusSeconds(86400)));
   }
@@ -63,12 +69,16 @@ final class MappingWithdrawals {
     return exchange(owner,decision,lookup,body,key,null);
   }
   JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key,JsonNode observed){
+    return exchange(owner,decision,lookup,body,key,observed,()->{});
+  }
+  JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key,JsonNode observed,Runnable authorize){
     String id=uuid(body,"eventId"),src=source(body);
     require(id.equals(key) && tenant.equals(str(body,"tenant")) && Set.of("ONBOARDING","AUTHORIZATION").contains(owner));
     if(lookup)require(body.isObject() && body.size()==4 && str(body,"bodyHash").matches("sha256:[0-9a-f]{64}"));
     else validate(body,owner,decision);
     String hash=lookup?str(body,"bodyHash"):h(body);
     JsonNode reply=store.inbox(root->{
+      authorize.run();
       var events=root.withObject("/"+owner);
       var conflicts=root.withObject("/conflicts");
       // Resolve SQL ownership outside the inbox lock, then compare under it.
@@ -88,27 +98,31 @@ final class MappingWithdrawals {
         for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
           for(var prior:root.path(producer)){
             if(!source(prior).equals(src))continue;
-            String stream=prior.path("scope").asText("V61");
+            String stream=stream(prior);
             counts.merge(stream,1L,Long::sum);
             heads.merge(stream,LotFeed.position(prior.required("sequence")),Math::max);
             withdrawalHead=Math.max(withdrawalHead,prior.path("withdrawalHead").asLong());
           }
         }
         require(counts.equals(heads) && counts.getOrDefault("V61",0L)>=withdrawalHead);
+        authorize.run();
         return obj().put("status","ABSENT").put("eventId",id).put("bodyHash",hash);
       }
       if(saved==null){
+        String target=stream(body);
         for(var prior:events){
-          if(!source(prior).equals(src) || !prior.path("scope").equals(body.path("scope")))continue;
+          if(!source(prior).equals(src) || !target.equals(stream(prior)))continue;
           int order=Long.compare(body.path("sequence").longValue(),prior.path("sequence").longValue());
           if(order==0 || decision && (order!=Long.compare(body.path("authorityVersion").longValue(),
               prior.path("authorityVersion").longValue()) || order*Long.compare(body.path("withdrawalHead").longValue(),
               prior.path("withdrawalHead").longValue())<0)){
+            authorize.run();
             conflicts.put(src,hash);
             root.withObject("/collisions").set(hash,body.deepCopy());
             return null;
           }
         }
+        authorize.run();
         events.set(id,body.deepCopy());
       }
       if(conflicts.has(src) || legacyBlocked(root,body))return null;
@@ -124,7 +138,7 @@ final class MappingWithdrawals {
     return store.inbox(root->{
       var known=new HashSet<JsonNode>();
       for(String owner:List.of("ONBOARDING","AUTHORIZATION"))for(var event:root.path(owner))
-        if(event.has("producer") && reader.equals(readerOf(event)))known.add(bundle(event));
+        if(event.has("producer") && ROLE.equals(roleOf(event)))known.add(bundle(event));
       var found=new HashSet<JsonNode>();
       for(var scope:scopes)if(known.contains(bundle(scope)))found.add(scope);
       return found;
@@ -142,7 +156,7 @@ final class MappingWithdrawals {
         for(var event:root.path(owner)){
           if(!event.has("producer") || !source(event).equals(source(scope))
               || !event.required("bundleRef").equals(scope.required("bundleRef"))
-              || !reader.equals(readerOf(event)))continue;
+              || !ROLE.equals(roleOf(event)))continue;
           require(event.path("allowed").booleanValue()
               && event.required("configRevision").equals(csv.binding().required("configRevision"))
               && event.required("version").equals(csv.binding().at("/fileProof/onboardingVersionId")));
@@ -182,14 +196,13 @@ final class MappingWithdrawals {
             continue;
           }
           if(owner.equals("ONBOARDING"))head=Math.max(head,LotFeed.position(e.required("withdrawalHead")));
-          if(!reader.equals(readerOf(e)))continue;
-          String streamKey=str(e,"scope");
+          if(!ROLE.equals(roleOf(e)))continue;
+          String streamKey=stream(e);
           counts.merge(streamKey,1L,Long::sum);
           heads.merge(streamKey,seq,Math::max);
           if(!str(e,"bundleRef").equals(bundle))continue;
           head=Math.max(head,LotFeed.position(e.required("withdrawalHead")));
           var stream=streams.computeIfAbsent(owner,k->new TreeMap<>());
-          require(stream.isEmpty() || str(e,"scope").equals(str(stream.firstEntry().getValue(),"scope")));
           stream.put(seq,e);
         }
       }
@@ -211,7 +224,7 @@ final class MappingWithdrawals {
   // A withdrawal of the bundle, or a decision that denies it to this reader.
   private boolean withdrawn(JsonNode event,String bundle){
     return str(event,"bundleRef").equals(bundle) && (!event.has("producer")
-        || reader.equals(readerOf(event)) && !event.path("allowed").booleanValue());
+        || ROLE.equals(roleOf(event)) && !event.path("allowed").booleanValue());
   }
   boolean withdrawn(JsonNode scope){
     return store.inbox(root->{
@@ -241,7 +254,7 @@ final class MappingWithdrawals {
       long head=0;
       for(int i=0;i<stream.size();i++){
         var wire=stream.get(i+1L);
-        require(owner.equals(str(wire,"producer")) && reader.equals(readerOf(wire)) && wire.path("allowed").booleanValue()
+        require(owner.equals(str(wire,"producer")) && ROLE.equals(roleOf(wire)) && wire.path("allowed").booleanValue()
             && LotFeed.position(wire.required("withdrawalHead"))>=head);
         if(i<events.size()){
           var event=events.get(i);

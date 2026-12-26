@@ -33,7 +33,8 @@ final class MappingApi {
       else require(!installation.reservations().csvSource(identity.tenant,str(scope,"sourceId")));
     }
     var grant=capability.equals(MappingAuthority.CHECK)?installation.preventive(scope):installation.authority.valid(scope);
-    MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
+    if(profile==MappingServiceIdentity.Profile.CSV)identity.csvProof(scope,grant);
+    else MappingAuthority.service(scope,grant,identity.tenant,identity.onboarding,Set.of(capability),identity.certificate,capability);
     return grant;
   }
   @PostMapping(value="/lot-preflights",consumes="application/json",produces="application/json")
@@ -61,7 +62,8 @@ final class MappingApi {
     if(profile==MappingServiceIdentity.Profile.API && !installation.periodicEnabled()
         && installation.periodicSource(proof.scope()))return preflightError(404);
     boolean accepted=ExchangeScope.run(exchange,
-        ()->profile==MappingServiceIdentity.Profile.CSV?installation.receiveCsv(proof):installation.receive(proof));
+        ()->profile==MappingServiceIdentity.Profile.CSV
+            ?installation.receiveCsv(proof,()->MappingServiceIdentity.current(request)):installation.receive(proof));
     if(!accepted)return preflightError(409);
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(obj().put("preflightHash",proof.hash()));
   }
@@ -91,7 +93,9 @@ final class MappingApi {
       CodelistExchange.validate("check",candidate);
     }
     var result=ExchangeScope.run(installation.exchange(grant),
-        ()->installation.compatibility(candidate,grant));
+        ()->MappingServiceIdentity.csvRequest(request)
+            ?installation.compatibility(candidate,grant,()->MappingServiceIdentity.current(request))
+            :installation.compatibility(candidate,grant));
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
   }
   @PostMapping(value="/lot-distinct/resolve",consumes="application/json",produces="application/json")
@@ -128,6 +132,7 @@ final class MappingApi {
         default -> fallback;
       };
     };
+    if(LotFailure.policyUnavailable(failure))status=503;
     var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
     if(!csv)return response;
     if(database==DatabaseFailure.Kind.TRANSIENT)response.header("Retry-After","5");

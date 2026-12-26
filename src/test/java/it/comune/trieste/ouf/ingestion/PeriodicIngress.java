@@ -37,6 +37,7 @@ final class PeriodicIngress {
   private final PeriodicPeers peers;
   private final MockMvc http;
   boolean denyCsv;
+  LocalAuthorization policy;
 
   PeriodicIngress(PeriodicPeers peers,MappingInstallation installation){
     this.peers=peers;
@@ -68,6 +69,7 @@ final class PeriodicIngress {
                         int expected,Map<String,Object> claims,String... binding) throws Exception {
     var now=Instant.now();
     var engine=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
+    policy=engine;
     var descriptor=new CapabilityDescriptor(capability,"EXECUTE",capability,Set.of(PrincipalContext.ActorType.SERVICE));
     var constraint=new GrantConstraints("ALLOW",null,"source",fault==Fault.POLICY && binding.length==0?"other":source,
         Map.of(),Set.of(),Set.of(),null,Set.of(),null);

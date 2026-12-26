@@ -193,14 +193,16 @@ final class MappingAuthority {
     return grant;
   }
 
-  void preflightFile(PeriodicPreflight proof){
+  void preflightFile(PeriodicPreflight proof){preflightFile(proof,()->{});}
+  void preflightFile(PeriodicPreflight proof,Runnable authorize){
     journal.control(proof.scope(),state->{
+      authorize.run();
       require(!state.has("revoked"));
       var file=directory.resolve(PeriodicPreflight.name(proof.scope()));
       try{
         if(state.has("csvPreflight") && !proof.hash().equals(str(state,"csvPreflight"))){
           var original=PeriodicPreflight.of(load(file));
-          require(original.hash().equals(str(state,"csvPreflight")) && original.sameMandate(proof)
+          require(original.hash().equals(str(state,"csvPreflight")) && original.sameCsvMandate(proof)
               && proof.expiresAt().isAfter(original.expiresAt()));
           // A technical CHECK cannot rewrite the command's original projection.
           return null;
@@ -642,7 +644,8 @@ final class MappingAuthority {
   JsonNode attest(JsonNode candidate,JsonNode grant){
     return attest(candidate,grant,false);
   }
-  JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv){
+  JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv){return attest(candidate,grant,csv,()->{});}
+  JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv,Runnable authorize){
     String hash=h(candidate);
     require(hash.equals(str(grant,"candidateHash")));
     var doc=candidate.required("evidence");
@@ -655,6 +658,7 @@ final class MappingAuthority {
     if(CodelistV2Exchange.selected(doc))CodelistV2Exchange.validate("checkINGESTION_RUNTIME",a);
     else if(exchange)CodelistExchange.response("CHECK_I",200,a);
     return journal.control(doc.required("scope"),s->{
+      authorize.run();
       require(!s.has("revoked"));
       if(s.has("attestation") && !a.equals(s.required("attestation"))){
         var prior=s.has("csvRenewal")?s.required("csvRenewal"):s.required("attestation");
@@ -673,6 +677,7 @@ final class MappingAuthority {
         s.put("expectedPublicationId",id);
       }
       if(candidate.has("asset"))journal.control(assetKey(hash),state->{
+        authorize.run();
         var asset=candidate.required("asset");
         require(!state.has("asset") || asset.equals(state.required("asset")));
         state.set("asset",asset);

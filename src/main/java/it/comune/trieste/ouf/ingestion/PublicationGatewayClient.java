@@ -289,7 +289,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var request=builder.build();
    boolean exchange=ExchangeScope.active();
-   var pending=LotCredentials.send(credentials,()->transport.send(request,info->info.statusCode()==expected
+   var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
        ?new BoundedBody(maxResponseBytes):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));

@@ -85,8 +85,8 @@ final class MappingExchange {
     }
   }
   static void controls(Path dir)throws Exception{
-    var w=vector("withdrawals","1763b960c939ae2fc01bcea5a45b1cde2422a2d0e189a84b3f1e053ab3a12aa6");
-    var g=vector("row-model-exchange","f440f6ce332e1e01ef1e725a4210518ddba0c3c17d5b1df54456fe500666267d");
+    var w=vector("withdrawals","2d1b3d08e8be7723e24301f7aedde01ac3909989ce89cac43eef3be0cad9c38b");
+    var g=vector("row-model-exchange","a2ecf2a3d124feec44e5a82a93064c2d65d825c3d8e460c7bc690584175c38ba");
     var b=vector("ths-api","7fd05c34cdbbe375b432066819929259581ceee7ad6c3368e6691ddde58acbe6");
     var l=vector("lot-control","edae37df0bc824bedebcb1478cc7983f3d3c16e5093015903e6abeee8178e9e1");
     var grant=w.at("/ingestionCheck/grant");
@@ -376,7 +376,7 @@ final class MappingExchange {
         String bundle=str(grant.required("scope"),"bundleRef");
         boolean publish=owner.equals("ONBOARDING");
         d.put("producer",owner).put("operation",publish?"PUBLISH":"MAPPING_READ")
-            .put("scope",publish?"PUBLISH:"+bundle:arr().add("MAPPING_READ").add(bundle).add("reader-i").toString())
+            .put("scope",publish?"PUBLISH:"+bundle:arr().add("MAPPING_READ").add(bundle).add("INGESTION_RUNTIME").toString())
             .put("decisionRef","test:"+str(e,"eventId")).put("allowed",!e.path("revoked").asBoolean())
             .put("freshUntil",str(grant,"expiresAt")).put("withdrawalHead",0).put("bundleRef",bundle);
         d.set("configRevision",doc.required("configRevision"));

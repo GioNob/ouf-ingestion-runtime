@@ -210,7 +210,7 @@ final class PeriodicPeers {
       boolean publish="ONBOARDING".equals(producer);
       var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
           .put("operation",publish?"PUBLISH":"MAPPING_READ")
-          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("reader-i").toString())
+          .put("scope",publish?"PUBLISH:"+ref:arr().add("MAPPING_READ").add(ref).add("INGESTION_RUNTIME").toString())
           .put("authorityVersion",projected.path("version").asInt()).put("allowed",true)
           .put("version",str(mapping,"onboardingVersionId")).put("configRevision",mapping.required("configRevision").asInt())
           .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",proof.expiresAt().toString());

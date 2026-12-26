@@ -36,23 +36,22 @@ final class MappingServiceIdentity {
     var profile=verify(request,preflight.scope(),MappingAuthority.PREFLIGHT,
         Map.of("bundleHash",str(preflight.body(),"bundleHash"),
             "bundleRef",str(preflight.scope(),"bundleRef"),"candidateHash",str(preflight.body(),"candidateHash")),false);
-    MappingAuthority.service(preflight.scope(),preflight.body(),tenant,onboarding,
+    if(profile==Profile.CSV)csvProof(preflight.scope(),preflight.body());
+    else MappingAuthority.service(preflight.scope(),preflight.body(),tenant,onboarding,
         Set.of(MappingAuthority.PREFLIGHT),certificate,MappingAuthority.PREFLIGHT);
     return profile;
   }
-  // Match Onboarding's CsvExecutionRule on the same pinned SDK snapshot.
-  // An unrelated generic ALLOW cannot stand in for the THS template member.
-  private void requireExecutionRule(HttpServletRequest request,String client,boolean iam,String capability){
-    String id="csv-execution-v2:"+UUID.nameUUIDFromBytes(tenant.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-        +":"+(iam?"authorization":"onboarding")+":"+capability;
-    var rule=ServletAuthorization.resolve(request).snapshot().bundle().grants().stream()
-        .filter(g->id.equals(g.grantId())).findFirst().orElseThrow(SecurityException::new);
-    var now=java.time.Instant.now();
-    require(tenant.equals(rule.tenantId()) && client.equals(rule.servicePrincipalId())
-        && capability.equals(rule.capabilityId()) && rule.subjectId()==null && rule.organizationId()==null
-        && !now.isBefore(rule.validFrom()) && now.isBefore(rule.validUntil())
-        && new AuthorizationPolicy.GrantConstraints("ALLOW",null,"source",null,
-            Map.of("sourceMode","CSV","sourceState","APPROVED"),null,null,null,null,null).equals(rule.constraints()));
+  // The issuer of a historic proof is audit data. The authenticated request has its own authority.
+  void csvProof(JsonNode scope,JsonNode proof){
+    str(proof,"onboardingClient");
+    if(!scope.equals(proof.path("scope")) || !tenant.equals(str(scope,"tenant"))
+        || !certificate.equals(str(proof,"gatewayCertificateSha256")))throw new SecurityException();
+  }
+
+  private static final String CHECK=MappingServiceIdentity.class.getName()+".check";
+  static void current(HttpServletRequest request){
+    if(!(request.getAttribute(CHECK) instanceof Runnable check))throw new SecurityException();
+    check.run();
   }
 
   Profile verify(HttpServletRequest request,JsonNode scope,String capability,Map<String,String> attrs,boolean iam){
@@ -62,7 +61,7 @@ final class MappingServiceIdentity {
     var chain=(X509Certificate[])request.getAttribute("jakarta.servlet.request.X509Certificate");
     require(request.isSecure() && chain!=null && chain.length>0 && principal.actorType()==PrincipalContext.ActorType.SERVICE
         && tenant.equals(principal.tenantId()) && tenant.equals(str(scope,"tenant"))
-        && !producer.isBlank() && producer.equals(principal.servicePrincipalId())
+        && principal.servicePrincipalId()!=null && !principal.servicePrincipalId().isBlank()
         && Set.of(capability).equals(principal.scopes()));
     try{
       chain[0].checkValidity();
@@ -77,7 +76,7 @@ final class MappingServiceIdentity {
     var binding=Collections.list(request.getHeaders("X-OUF-Source-Binding"));
     Profile profile;
     if(jwt.getClaims().containsKey("source_id")){
-      require(binding.isEmpty() && source.equals(jwt.getClaim("source_id")));
+      require(producer.equals(principal.servicePrincipalId()) && binding.isEmpty() && source.equals(jwt.getClaim("source_id")));
       profile=Profile.API;
     }else{
       require(binding.equals(List.of("OWNER")) && !MappingAuthority.DISTINCT.equals(capability));
@@ -99,10 +98,14 @@ final class MappingServiceIdentity {
       csv.put("sourceState","APPROVED");
       csv.put("sourceRef",source);
       csv.put("module","INGESTION_RUNTIME");
-      attrs=csv;
-      requireExecutionRule(request,producer,iam,capability);
-    }
-    owner.require(capability,new ResourceContext("source",source,tenant,null,attrs));
+      var resource=new ResourceContext("source",source,tenant,null,csv);
+      Runnable check=()->{
+        if(!java.time.Instant.now().isBefore(jwt.getExpiresAt()))throw new SecurityException();
+        CsvServicePolicy.producer(CsvServicePolicy.engine(request.getServletContext()),principal,iam,capability,resource);
+      };
+      check.run();
+      request.setAttribute(CHECK,check);
+    }else owner.require(capability,new ResourceContext("source",source,tenant,null,attrs));
     request.setAttribute(Profile.class.getName(),profile);
     return profile;
   }

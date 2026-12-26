@@ -25,9 +25,10 @@ class CodelistExchangeTest {
   }
   /** Both peers check the mapping again before Onboarding answers. Nobody waits in front of the worker that asks. */
   @Test void theMappingEvidenceHasTimeForANationalList(){
-    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,"tenant","client"));
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,"tenant",()->null));
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
+    doNothing().when(credentials).authorize(any(),any());
     var allowed=new java.util.HashMap<String,Long>();
     var client=new PublicationGatewayClient(JSON,"https://gateway","unused","tenant",(request,handler)->{
       allowed.put(request.uri().getPath(),request.timeout().orElseThrow().toSeconds());
@@ -51,9 +52,10 @@ class CodelistExchangeTest {
     var activation=mock(PublishedActivation.class);
     when(activation.tenantId()).thenReturn(tenant);
     when(installation.exchange(proof.body())).thenReturn(true);
-    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,"client"));
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,()->null));
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
+    doNothing().when(credentials).authorize(any(),any());
     var client=new PublicationGatewayClient(JSON,"https://gateway","unused",tenant,(request,handler)->{
       java.net.http.HttpResponse<byte[]> reply=mock(java.net.http.HttpResponse.class);
       when(reply.statusCode()).thenReturn(status);
@@ -226,9 +228,10 @@ class CodelistExchangeTest {
     var identity=spy(new MappingServiceIdentity(null,str(proof.body(),"onboardingClient"),"authorization",
         str(proof.body(),"gatewayCertificateSha256"),tenant));
     var api=new MappingApi(installation,identity);
-    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,"client"));
+    var credentials=spy(new LotCredentials(Path.of("."),"synthetic",LotRuntime.Dispatch.DIRECT,tenant,()->null));
     doReturn("synthetic").when(credentials).read(any(),any());
     doNothing().when(credentials).verify(any());
+    doNothing().when(credentials).authorize(any(),any());
     var client=new PublicationGatewayClient(JSON,"https://gateway","unused",tenant,(request,handler)->{
       assertTrue(request.uri().getPath().endsWith("/lot-candidates/resolve"));
       java.net.http.HttpResponse<byte[]> reply=mock(java.net.http.HttpResponse.class);
@@ -239,7 +242,7 @@ class CodelistExchangeTest {
     when(installation.exchange(proof.body())).thenReturn(true);
     when(installation.csvEnabled()).thenReturn(true);
     doReturn(MappingServiceIdentity.Profile.CSV).when(identity).verifyPreflight(any(),eq(proof));
-    when(installation.receiveCsv(proof)).thenAnswer(i->CsvPublication.confirm(proof,client,credentials)>0);
+    when(installation.receiveCsv(eq(proof),any())).thenAnswer(i->CsvPublication.confirm(proof,client,credentials)>0);
     var request=http("PREFLIGHT");
     var failure=assertThrows(RuntimeException.class,()->api.preflight(request));
     verify(credentials).verify(any());
@@ -554,7 +557,7 @@ class CodelistExchangeTest {
     when(installation.exchange(proof.body())).thenReturn(true);
     when(installation.csvEnabled()).thenReturn(true);
     when(identity.verifyPreflight(any(),eq(proof))).thenReturn(MappingServiceIdentity.Profile.CSV);
-    when(installation.receiveCsv(proof)).thenReturn(true);
+    when(installation.receiveCsv(eq(proof),any())).thenReturn(true);
     var response=api.preflight(http("PREFLIGHT"));
     assertEquals(200,response.getStatusCode().value());
     assertEquals("no-store",response.getHeaders().getFirst("Cache-Control"));
