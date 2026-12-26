@@ -110,11 +110,15 @@ final class CsvLocalKey {
     return h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")).add(str(group,"classIri")).add(tuple));
   }
 
-  static void publication(JsonNode b,MappingPlan plan){
-    var udp=b.at("/extractionProfile/runtime/udp");
+  static void sourceResolution(JsonNode udp,MappingPlan plan){
     var resolution=obj().put("strategyId","SOURCE").put("strategyVersion","1")
         .put("policyRef",str(plan.bundle,"authorityPolicyRef")).put("canonicalType",str(plan.bundle.path("roots"),"record"));
-    if(!resolution.equals(udp.path("resolution")))throw new Refusal("CSV_LOCAL_KEY_RESOLUTION");
+    if(!resolution.equals(udp.path("resolution")))
+      throw new Refusal(plan.localKey?"CSV_LOCAL_KEY_RESOLUTION":"ROW_EXECUTION_PINS");
+  }
+
+  static void publication(JsonNode b,MappingPlan plan){
+    var udp=b.at("/extractionProfile/runtime/udp");
     var projection=b.at("/extractionProfile/projection");
     pins(projection.size()==1 && JSON.valueToTree(plan.fields.keySet()).equals(
         projection.path(str(plan.bundle.required("scope"),"typeCode"))));

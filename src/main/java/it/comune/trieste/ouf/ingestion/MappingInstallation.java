@@ -798,6 +798,12 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   }
   static void checkNative(JsonNode b,MappingPlan plan){
     if(!plan.sharedLabels.isEmpty())CsvPropertyConflict.checkPublication(b,plan);
+    var udp=b.at("/extractionProfile/runtime/udp");
+    if(plan.localKey || plan.numbered)CsvLocalKey.sourceResolution(udp,plan);
+    else if(plan.csv && udp.has("resolution")){
+      var resolution=udp.required("resolution");
+      require(resolution.hasNonNull("canonicalKeyProperty") && resolution.hasNonNull("matchProperty"));
+    }
     if(plan.localKey)CsvLocalKey.publication(b,plan);
     if(plan.controlled){
       require(arr().add(CodelistV2Exchange.profile(plan.bundle.path("include"))).equals(b.path("extensions")));
@@ -840,7 +846,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     }
     str(execution,"adapterProfileRef");
     str(execution,"semanticPublicationSetRef");
-    try{plan.access.publication(plan,b.at("/extractionProfile/runtime/udp"),b.required("dataAccessPolicies"));}
+    try{plan.access.publication(plan,udp,b.required("dataAccessPolicies"));}
     catch(IllegalArgumentException invalid){
       if(plan.localKey)throw new CsvLocalKey.Refusal("ROW_EXECUTION_PINS");
       throw invalid;

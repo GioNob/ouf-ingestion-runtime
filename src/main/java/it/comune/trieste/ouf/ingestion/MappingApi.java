@@ -189,7 +189,7 @@ final class MappingApi {
     }:"ROW_ARGUMENTS");
   }
   private static final Set<String> CSV_CODES=Set.of("CSV_LOCAL_KEY_USAGE","CSV_LOCAL_KEY_INVALID","CSV_LOCAL_KEY_MATERIALIZED",
-      "CSV_RECORD_PROPERTY_REQUIRED","ROW_EXECUTION_PINS");
+      "CSV_ROW_NUMBER_MIXED","CSV_ROW_NUMBER_USAGE","CSV_RECORD_PROPERTY_REQUIRED","ROW_EXECUTION_PINS");
   private static ResponseEntity<Map<String,String>> refusal(String code){
     return ResponseEntity.status(CsvVersion.status(code)).cacheControl(CacheControl.noStore())
         .body(Map.of("status","REJECTED","code",code));

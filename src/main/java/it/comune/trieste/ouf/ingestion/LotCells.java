@@ -391,7 +391,7 @@ final class LotCells {
           checkNumber(new BigDecimal(text),schema);
           cell.set("comparison",scalar);
         }
-        if(leaf.has("transformations"))scalar=TextNode.valueOf(transform(raw.asText(),leaf.get("transformations")));
+        if(leaf.has("transformations"))scalar=TextNode.valueOf(transform(text,leaf.get("transformations")));
         if(numeric && "IDENTITY".equals(reader))cell.set("value",scalar);
         else cell.set("value",readValue(reader,numeric?raw:scalar));
       }

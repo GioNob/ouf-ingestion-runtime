@@ -7,6 +7,36 @@ import java.util.*;
 final class CsvKeyPlan {
   private CsvKeyPlan() {}
 
+  /** Only the approved CSV plan decides this, never the values found in the file. */
+  static boolean numbered(JsonNode model){
+    if(!"CSV".equals(model.at("/source/mode").textValue()))return false;
+    var plan=model.path("plan");
+    var keyless=keyless(plan);
+    if(!keyless.contains(true))return false;
+    if(keyless.contains(false))throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_MIXED");
+    boolean property=false;
+    for(var leaf:plan.path("leaves")){
+      if(!"INCLUDE".equals(leaf.path("action").textValue()))continue;
+      var target=leaf.path("target");
+      boolean record="record".equals(target.path("node").textValue());
+      if(CsvLocalKey.technical(leaf) || record && "IDENTITY".equals(target.path("role").textValue()))
+        throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_USAGE");
+      property|=record && target.hasNonNull("propertyIri");
+    }
+    for(var node:plan.path("nodes"))for(var hop:node.path("path"))
+      if(hop.has("recordGroup"))throw new CsvLocalKey.Refusal("CSV_ROW_NUMBER_USAGE");
+    if(!property)throw new CsvLocalKey.Refusal("CSV_RECORD_PROPERTY_REQUIRED");
+    return true;
+  }
+
+  /** Whether the groups that enter are without a key: true and false together are a mixed plan. */
+  static Set<Boolean> keyless(JsonNode plan){
+    var found=new HashSet<Boolean>();
+    for(var group:plan.path("groups"))if("INCLUDE".equals(group.path("action").textValue()))
+      found.add(group.path("key").isArray() && group.path("key").isEmpty());
+    return found;
+  }
+
   private static void require(boolean valid,String code){
     if(!valid)throw new IllegalArgumentException(code);
   }

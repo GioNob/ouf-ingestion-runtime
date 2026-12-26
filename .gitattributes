@@ -11,3 +11,4 @@ src/main/java/ouf/codelist/v3/*.java text eol=lf
 src/main/java/ouf/codelist/bounds/*.java text eol=lf
 contracts/ouf.lot-bulk.v1/** text eol=lf
 contracts/ouf.csv-key.v1/** -text
+contracts/ouf.csv-linked-rows.v1/** -text

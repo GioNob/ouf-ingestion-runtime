@@ -108,7 +108,7 @@ final class MappingAccess {
       if(!"INCLUDE".equals(str(group,"action")))continue;
       included=true;
       var key=group.path("key");
-      eligible &= !key.isEmpty();
+      eligible &= plan.numbered || !key.isEmpty();
       for(var component:key)eligible &= plan.fields.containsKey(component.textValue());
     }
     // MappingPlan already checks dependencies for every open field, including derived inputs.
