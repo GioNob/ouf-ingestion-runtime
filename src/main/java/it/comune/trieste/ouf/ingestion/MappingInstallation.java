@@ -186,7 +186,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     return proof;
   }
 
-  JsonNode install(PeriodicRunRepository.Slot slot){
+  JsonNode install(PeriodicRunRepository.Slot slot,Consumer<Runnable> fence){
     var lot=slot.lot();
     var proof=periodicProof(lot.required("scope"));
     require(proof.hash().equals(slot.preflightHash()) && slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
@@ -198,7 +198,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       return publications.grant(slot.request(),credentials);
     });
     require(slot.equals(slot(PeriodicAssent.id(lot,"ingestionRunId"))));
-    var grant=authority.project(proof,slot.request(),pair,fetchScope);
+    var grant=authority.project(proof,slot.request(),pair,fetchScope,fence);
     var plan=verify(lot);
     require(!plan.csv && plan.bundle.at("/model/revision").equals(lot.required("revision")));
     authority.installed(lot,grant);

@@ -156,17 +156,66 @@ da `OPEN` a `DRAINING`. Il primo effetto parte sempre.
 
 ### Lotti periodici oltre le 24 ore
 
-Il grant di un lotto periodico vale al massimo 24 ore. Alla scadenza il lotto aspetta: non scrive,
-non ripete consegne e non si chiude. Riparte da solo quando Onboarding ha rinnovato lo stesso
-mandato in tre passi: PREFLIGHT con una scadenza più lontana, CHECK ripetuto, decisioni dei due
-titolari con dieci campi (`consentExpiresAt`, anche nullo).
+Via periodica spenta. Onboarding rinnova PREFLIGHT e CHECK anche senza un lotto
+in corso. Il CHECK sullo stesso candidato conserva le prove precedenti. Per
+preparare lo slot si controllano la pubblicazione, il candidato e i riferimenti
+dei due consumatori già installati. La validità viene dal CHECK corrente.
+Il grant può avere una durata più breve di P, con
+`expiresAt ≤ attestationExpiresAt ≤ P.expiresAt`.
 
-- Il grant, le prove pubblicate e le chiavi degli effetti non cambiano. Il CHECK ripetuto è la
-  stessa attestazione con un'altra scadenza, e vale per la coppia già pubblicata.
-- La prima mossa è di Ingestion: scaduto il grant chiede le decisioni prima di leggere la
-  prenotazione, perché Onboarding la rinnova solo dopo una domanda. La domanda si ripete con le
-  attese crescenti del lavoro in corso.
-- Manca uno dei tre passi: attesa. Un titolare rifiuta, o il consenso finisce: chiusura.
+- Se il grant è fissato, alla scadenza Ingestion domanda le decisioni prima di
+  leggere lo slot. Se si è persa la risposta alla POST e manca l'archivio, serve
+  il rinnovo autonomo di Onboarding. Quando lo slot torna disponibile Ingestion
+  ripete il corpo canonico salvato e la stessa `Idempotency-Key`. Onboarding
+  deve restituire l'originale anche in caso di rifiuto successivo. Il 403 di
+  servizio e il 503 lasciano la richiesta in attesa. Il 409 la chiude.
+- `CONFIRM_THEN_PIN` verifica il grant ancora valido con entrambi i titolari.
+  `PIN_THEN_RENEW` controlla il grant scaduto, il predecessore e il prefisso
+  esatto degli eventi. Conserva nel giornale le impronte della richiesta e del
+  grant e scrive l'archivio `.grant` prima delle GET. Una caduta tra queste
+  scritture consente solo la ripetizione della stessa coppia. L'archivio da
+  solo non abilita la lettura, la consegna o il comando di attivazione.
+- Gli eventi PUBLISH e MAPPING_READ per INGESTION_RUNTIME devono arrivare anche
+  ai rinnovi, prima del nuovo grant. La storia del grant scaduto può essere
+  un prefisso. Restano vincolanti la continuità, le versioni crescenti, i
+  ritiri e le decisioni negative dell'intera storia.
+- Dopo la scadenza solo due decisioni fresche sullo stesso grant, con
+  `consentExpiresAt` anche nullo, permettono di proseguire. Il limite rinnovato
+  vive solo in memoria. Un rifiuto, un ritiro o la fine del consenso chiudono
+  il lavoro. La chiusura non abilita nuovi accessi.
+
+#### Qualifica e piano per la rotazione del Gateway
+
+`PeriodicContinuityTest` usa il vettore sintetico `row-periodic-continuity.json`
+di Onboarding. Mancano il candidato compilabile e le buste V62, quindi la prova
+fornisce il CHECK locale e costruisce le buste dagli eventi. Legge il terzo giorno
+con la relativa P, senza simulare la sostituzione del certificato in produzione.
+`PeriodicWorkersPostgresTest` usa un modello compilabile, giorni abbreviati e
+titolari simulati. La qualifica con i tre moduli e il Gateway resta da eseguire.
+
+La rotazione anticipata richiede una transizione tra generazioni anche su un
+lotto attivo. Oggi lo slot legge la P corrente e le verifiche di esecuzione
+confrontano il grant con quella P. Piano da completare prima dell'accensione:
+
+1. In `MappingServiceIdentity` mantenere la verifica del certificato installato
+   sulla connessione e nel corpo di P, del client e della delega. Distinguere
+   in `PeriodicPreflight` ripetizione identica, rinnovo, rotazione autenticata
+   e conflitto. Confrontare tutti i campi del mandato e del candidato esclusi
+   tempi e impronta TLS. Prevedere anche il rinnovo anticipato delle sole rotte.
+2. In `PeriodicReservationRepository` conservare le P e le impronte per generazione.
+   Aggiornare la generazione corrente con confronto atomico sulla precedente,
+   invalidare le verifiche e le lease precedenti, conservare tentativi e attese.
+   Un duplicato storico non deve ripristinare la vecchia generazione. Richiedere
+   CHECK e verifica della pubblicazione prima di riaprire lo slot.
+3. Legare la richiesta immutabile e il grant fissato alle generazioni comprovate
+   dello stesso mandato. In `PeriodicAssent.bind` consentire l'impronta storica
+   solo su quella corrispondenza, anche per la risposta persa. Verificare la
+   generazione corrente in avvio, consegna, checkpoint e chiusura. Conservare
+   le chiavi degli effetti e riconciliare gli esiti incerti.
+4. Provare due repliche durante una rotazione anticipata, risposta tardiva,
+   riavvio e ritiro. Rifiutare il vecchio certificato sulla connessione, un
+   candidato diverso e il commit del lavoratore superato. Confermare con UDP
+   che la nuova generazione di CHECK renda disponibile la testa invariata.
 
 ### Frequenza delle verifiche
 

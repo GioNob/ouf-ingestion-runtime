@@ -17,10 +17,10 @@ class PeriodicAssentTest {
     ObjectNode grant=first.required("grant").deepCopy();
     String shorter=NOW.plusSeconds(1).toString();
     grant.put("expiresAt",shorter).put("attestationExpiresAt",shorter);
-    // Received now, it must carry the proof of now. A proof renewed later leaves the binding of a saved grant.
+    // Either CHECK may end before the reservation.
     var received=pair(request);
     received.set("grant",grant);
-    rejects(()->PeriodicAssent.validate(p,request,received,"test.fetch",NOW));
+    check(grant.equals(PeriodicAssent.validate(p,request,received,"test.fetch",NOW)));
     for(boolean exchange:List.of(false,true))ExchangeScope.run(exchange,()->{
       grant.put("attestationExpiresAt",shorter);
       PeriodicAssent.bind(p,request,grant,NOW);
@@ -112,7 +112,8 @@ class PeriodicAssentTest {
   }
   static void controls(MappingAuthority owner,JsonNode grant,Instant fresh){
     for(String producer:List.of("ONBOARDING","AUTHORIZATION")){
-      var projected=grant.at("/events/"+producer+"/0");
+      var stream=grant.at("/events/"+producer);
+      var projected=stream.required(stream.size()-1);
       String ref=str(grant.required("scope"),"bundleRef");
       boolean publish="ONBOARDING".equals(producer);
       var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)

@@ -18,14 +18,22 @@ final class PeriodicAssent {
   }
 
   static void bind(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
+    requireLive(grant,identity(p,request,grant,now),now);
+  }
+
+  private static Instant identity(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
     for(var e:p.body().properties()){
       if(!Set.of("expiresAt","attestationExpiresAt").contains(e.getKey()))
         require(h(e.getValue()).equals(h(grant.required(e.getKey()))));
     }
-    bindRequest(p,request,grant,now);
+    return requestExpiry(p,request,grant,now);
   }
 
   static void bindRequest(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
+    requireLive(grant,requestExpiry(p,request,grant,now),now);
+  }
+
+  private static Instant requestExpiry(PeriodicPreflight p,JsonNode request,JsonNode grant,Instant now){
     boolean exchange=ExchangeScope.active();
     request.properties().forEach(e->require(h(e.getValue()).equals(h(grant.required(e.getKey())))));
     String value=str(grant,"expiresAt");
@@ -43,12 +51,24 @@ final class PeriodicAssent {
       var at=Instant.parse(str(stream.required(stream.size()-1),"effectiveAt"));
       require(!at.isAfter(now) && !expiry.isAfter(at.plusSeconds(86400)));
     }
+    return expiry;
+  }
+
+  private static void requireLive(JsonNode grant,Instant expiry,Instant now){
     // The binding is right but its time is over: wait for the owners, never close the lot.
     var end=grant instanceof MappingAuthority.Reissued renewed?renewed.until:expiry;
     if(!now.isBefore(end))throw new LotRuntime.Transient(null);
   }
 
   static JsonNode validate(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
+    if(received(p,request,pair,fetchScope,now)==Admission.PIN_THEN_RENEW)throw new LotRuntime.Transient(null);
+    return pair.required("grant");
+  }
+
+  enum Admission { CONFIRM_THEN_PIN, PIN_THEN_RENEW }
+
+  // Receipt validates identity and the original interval. Only the live path may use that interval today.
+  static Admission received(PeriodicPreflight p,JsonNode request,JsonNode pair,String fetchScope,Instant now) {
     var grant=pair.required("grant");
     var command=pair.required("command");
     var lot=request.required("lot");
@@ -66,12 +86,12 @@ final class PeriodicAssent {
         && h(lot).equals(h(command.required("lot"))) && h(command).equals(str(request,"commandHash"))
         && grant.isObject() && grant.size()==(p.body().has("extensions")?30:29)
         && grant.path("extensions").equals(p.body().path("extensions")) && grant.path("udpInstalled").booleanValue());
-    // A grant still valid was issued with the proof of now. The exchange profile can shorten this validity.
-    require(ExchangeScope.active() || !now.isBefore(Instant.parse(str(grant,"expiresAt")))
-        || grant.required("attestationExpiresAt").equals(p.body().required("attestationExpiresAt")));
-    bind(p,request,grant,now);
+    var expiry=identity(p,request,grant,now);
+    require(due.isBefore(expiry));
     execution(p,grant,fetchScope,now);
-    return grant;
+    for(var stream:grant.required("events"))
+      require(Instant.parse(str(stream.required(stream.size()-1),"effectiveAt")).isBefore(expiry));
+    return now.isBefore(expiry)?Admission.CONFIRM_THEN_PIN:Admission.PIN_THEN_RENEW;
   }
 
   static void execution(PeriodicPreflight p,JsonNode grant,String fetchScope,Instant now){

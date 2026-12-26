@@ -161,15 +161,13 @@ final class MappingAuthority {
 
   // Pin H durably before either file. Recovery can only finish this same pair.
   JsonNode project(PeriodicPreflight preflight,JsonNode request,JsonNode pair,String fetchScope){
+    return project(preflight,request,pair,fetchScope,Runnable::run);
+  }
+  JsonNode project(PeriodicPreflight preflight,JsonNode request,JsonNode pair,String fetchScope,
+                   java.util.function.Consumer<Runnable> fence){
     preventive(preflight);
-    // A grant already fixed for this lot can expire before the start. It is checked as it was issued, and only the
-    // live decisions of the owners give it back a validity.
     var issued=pair.required("grant");
-    var end=Instant.parse(str(issued,"expiresAt"));
-    boolean late=expired(end) && journal.control(preflight.scope(),
-        state->h(issued).equals(state.path("lotGrants").path(h(request.required("lot"))).path("grant").textValue()));
-    if(late)PeriodicAssent.validate(preflight.until(str(issued,"attestationExpiresAt")),request,pair,fetchScope,end.minusMillis(1));
-    else PeriodicAssent.validate(preflight,request,pair,fetchScope,clock.instant());
+    var admission=PeriodicAssent.received(preflight,request,pair,fetchScope,clock.instant());
     var lot=request.required("lot");
     var scope=preflight.scope();
     var previous=journal.read(LotJournal.partition(lot));
@@ -179,8 +177,27 @@ final class MappingAuthority {
       require(previous.path("finished").booleanValue() && !previous.has("revoked")
           && checkpointMatches(previous,base));
     }else require(previous.isEmpty());
-    var grant=verified(scope,issued,request);
-    publish(preflight,preflight,request,pair,grant);
+    var grant=switch(admission){
+      case CONFIRM_THEN_PIN -> verified(scope,issued,request);
+      case PIN_THEN_RENEW -> {
+        // A crash before the archive repeats the same POST. After it, overdue() can ask
+        // the owners even if the reservation has expired again. Do not publish the command here.
+        fence.accept(()->{
+          pin(scope,issued,request,LotFeed.position(issued.required("withdrawalSequence")),MappingWithdrawals.Evidence.HISTORY);
+          journal.control(scope,state->{
+            require(!state.has("revoked") && h(issued).equals(str(state,"grantHash")));
+            archiveGrant(lot,issued);
+            return null;
+          });
+        });
+        yield verified(scope,issued,request);
+      }
+    };
+    // Never hold the attempt lock over a GET. A superseded worker cannot activate.
+    fence.accept(()->{
+      live(grant);
+      publish(preflight,preflight,request,pair,grant);
+    });
     return grant;
   }
 
@@ -228,6 +245,14 @@ final class MappingAuthority {
     });
   }
 
+  private void archiveGrant(JsonNode lot,JsonNode grant){
+    var archive=directory.resolve(h(lot).substring(7)+".grant");
+    try{
+      if(Files.notExists(archive))LotJournal.publish(archive,canonical(grant));
+      pinnedFile(archive,h(grant));
+    }catch(IOException unavailable){throw new IllegalStateException("ING_PERIODIC_PROJECTION_UNAVAILABLE");}
+  }
+
   /** @param grant the one of the pair, with the validity that the owners give it now if its own has ended */
   private void publish(PeriodicPreflight preflight,PeriodicPreflight live,JsonNode request,JsonNode pair,JsonNode grant){
     var scope=preflight.scope();
@@ -239,15 +264,13 @@ final class MappingAuthority {
       withdrawals.fenced(grant,()->{
         var target=directory.resolve(h(scope).substring(7)+".json");
         var activation=directory.resolve(h(lot).substring(7)+".activation");
-        var archive=directory.resolve(h(lot).substring(7)+".grant");
         try{
           if(grant.has("fileProof")){
             var file=directory.resolve(PeriodicPreflight.name(scope));
             require(preflight.hash().equals(str(state,"csvPreflight")));
             pinnedFile(file,preflight.hash());
           }
-          if(Files.notExists(archive))LotJournal.publish(archive,canonical(grant));
-          pinnedFile(archive,h(grant));
+          archiveGrant(lot,grant);
           if(!Files.notExists(target)){
             String existing=h(load(target));
             require(existing.equals(h(grant)) || existing.equals(state.path("priorGrant").textValue()));
@@ -311,6 +334,9 @@ final class MappingAuthority {
     return pin(scope,renew?new Reissued(grant,until):grant,request,sourceSequence);
   }
   private JsonNode pin(JsonNode scope,JsonNode grant,JsonNode request,long sourceSequence){
+    return pin(scope,grant,request,sourceSequence,MappingWithdrawals.Evidence.LIVE);
+  }
+  private JsonNode pin(JsonNode scope,JsonNode grant,JsonNode request,long sourceSequence,MappingWithdrawals.Evidence evidence){
     // Keep an authenticated denial even when its positive predecessor is missing.
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       for(var e:grant.required("events").required(owner)){
@@ -323,7 +349,7 @@ final class MappingAuthority {
         }
       }
     }
-    withdrawals.check(scope,sourceSequence,grant);
+    withdrawals.check(scope,sourceSequence,grant,evidence);
     var result=journal.control(scope,state->{
       var history=state.withObject("/events");
       boolean progressed=false;
@@ -383,7 +409,7 @@ final class MappingAuthority {
       return state.has("revoked")?null:grant;
     });
     require(result!=null);
-    withdrawals.check(scope,sourceSequence,grant);
+    withdrawals.check(scope,sourceSequence,grant,evidence);
     return result;
   }
   // Direct scope reads have no worker claim. Lot reads defer the veto to its owner.
@@ -774,13 +800,18 @@ final class MappingAuthority {
       require(!s.has("revoked") && (has(list,local) || extended.isPresent() || csv && renewed(list,local,s.get("csvRenewal"),reissued))
           && str(local,"attestationRef").equals("ingestion:"+candidateHash.substring(7))
           && !str(local,"attestationRef").equals(str(refs,"UDP")));
+      // Slot preparation precedes the grant. A renewed CHECK may extend the validity
+      // of the installed pair, never replace either consumer's identity.
+      if(expiryLimit!=null && s.has("installed")){
+        var prior=s.required("installed");
+        require(prior.required("attestationRefs").equals(refs) && str(prior,"candidateHash").equals(candidateHash));
+      }
       if(publicationId!=null){
         if("SCHEMA".equals(doc.at("/model/source/mode").textValue()) && s.has("installed")
             && !record.equals(s.required("installed"))){
           var prior=s.required("installed");
           require(!clock.instant().isBefore(Instant.parse(str(prior,"expiresAt")))
-              && str(prior,"candidateHash").equals(candidateHash)
-              && publicationId.toString().equals(str(prior,"publicationId"))
+              && without(record,"expiresAt").equals(without(prior,"expiresAt"))
               && s.has("previousAttestations"));
           s.withArray("previousInstallations").add(prior);
           s.remove("installed");

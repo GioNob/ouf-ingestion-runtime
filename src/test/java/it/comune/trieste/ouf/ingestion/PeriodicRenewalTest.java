@@ -64,6 +64,8 @@ class PeriodicRenewalTest {
     now=first.expiresAt().minusSeconds(3600);
     var before=authority.attest(candidate,first.body());
     assertEquals(published.at("/attestations/0"),before);
+    var publication=PeriodicAssent.id(grant,"publicationId");
+    authority.verify(published,grant,publication);
 
     // Repeating a message changes nothing.
     for(int i=0;i<2;i++)assertTrue(reservations.receive(renewed));
@@ -79,6 +81,13 @@ class PeriodicRenewalTest {
     assertEquals(later,Instant.parse(str(again,"expiresAt")));
     assertEquals(later,authority.verifyPeriodicAttestations(published,renewed));
     assertEquals(renewed.hash(),reservations.read(scope,true).hash());
+    // Discovery for a new slot has no grant yet. The installed UDP identity is still binding.
+    com.fasterxml.jackson.databind.node.ObjectNode changed=published.deepCopy();
+    changed.withObject("/attestations/1").put("attestationRef",java.util.UUID.randomUUID().toString());
+    assertThrows(IllegalArgumentException.class,()->authority.verifyPeriodicAttestations(changed,renewed));
+    authority.verify(published,grant,publication);
+    assertEquals(before,journal.control(scope,s->s.at("/previousAttestations/0")));
+    assertEquals(again,journal.control(scope,s->s.required("attestation")));
 
     now=Instant.parse(str(m.required("AUTHORIZATION"),"effectiveAt")).plusMillis(5);
     assertFalse(now.isBefore(Instant.parse(str(grant,"expiresAt"))));

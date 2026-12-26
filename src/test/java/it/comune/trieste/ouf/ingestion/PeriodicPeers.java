@@ -42,6 +42,8 @@ final class PeriodicPeers {
   private Instant renewed;
   /** Before the renewal the owners answer 503 with Retry-After: the question itself makes them renew. */
   boolean waits;
+  boolean loseGrantReply;
+  int grantStatus=200;
   /** The questions about the decisions, in any state. */
   final AtomicInteger asked=new AtomicInteger();
   /** The decisions as Onboarding writes them. Empty: the ones of this fixture. */
@@ -212,7 +214,8 @@ final class PeriodicPeers {
 
   void publishDecisions(PeriodicIngress ingress) throws Exception {
     for (String producer:List.of("ONBOARDING","AUTHORIZATION")){
-      var projected=template.at("/events/"+producer+"/0");
+      var stream=template.required("events").required(producer);
+      var projected=stream.required(stream.size()-1);
       String ref=str(scope,"bundleRef");
       boolean publish="ONBOARDING".equals(producer);
       var wire=without(projected,"revoked").put("producer",producer).put("bundleRef",ref)
@@ -222,6 +225,21 @@ final class PeriodicPeers {
           .put("version",str(mapping,"onboardingVersionId")).put("configRevision",mapping.required("configRevision").asInt())
           .put("decisionRef","test:approval").put("withdrawalHead",0).put("freshUntil",proof.expiresAt().toString());
       ingress.decision(producer,wire);
+    }
+  }
+
+  // No lot is open. The next grant will carry the extended histories, while the
+  // publication retrieved by discovery still contains the original attestations.
+  void nextDay(){
+    var at=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+    proof=proof.until(at.plusSeconds(45).toString());
+    template.setAll((ObjectNode)proof.body());
+    template.put("expiresAt",at.plusSeconds(40).toString()).put("attestationExpiresAt",at.plusSeconds(42).toString());
+    for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
+      var events=template.withObject("/events").withArray(owner);
+      ObjectNode head=events.required(events.size()-1).deepCopy();
+      events.add(head.put("eventId",uuid()).put("sequence",events.size()+1)
+          .put("version",head.required("version").asInt()+1).put("effectiveAt",at.toString()));
     }
   }
 
@@ -246,6 +264,12 @@ final class PeriodicPeers {
         (request,handler)->{
           boolean decision=request.uri().getPath().endsWith("/ingestion-decision");
           if(decision)asked.incrementAndGet();
+          if(grantStatus!=200 && request.uri().getPath().endsWith("/lot-grants"))
+            return CompletableFuture.completedFuture(new Reply(request,new byte[0],session,grantStatus));
+          if(loseGrantReply && request.uri().getPath().endsWith("/lot-grants")){
+            answer(request);
+            return CompletableFuture.failedFuture(new java.io.IOException("lost reply"));
+          }
           return CompletableFuture.completedFuture(decision && waits && renewed==null
               ?new Reply(request,new byte[0],session,503):new Reply(request,canonical(answer(request)),session,200));
         },
@@ -279,8 +303,10 @@ final class PeriodicPeers {
       boolean auth=path.contains("/authorization/");
       ObjectNode decision=first.required(auth?"A":"O").deepCopy();
       decision.set("scope",scope);
-      decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"))
-          .put("effectiveAt",str(template.at("/events/ONBOARDING/0"),"effectiveAt"));
+      var events=grant.required("events").required(auth?"AUTHORIZATION":"ONBOARDING");
+      var headEvent=events.required(events.size()-1);
+      for(String key:List.of("sequence","version","effectiveAt"))decision.set(key,headEvent.required(key));
+      decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"));
       if(renewed!=null)decision.put("effectiveAt",renewed.toString()).put("expiresAt",renewed.plusSeconds(3600).toString())
           .putNull("consentExpiresAt");
       if(renewed!=null && !written.isEmpty()){

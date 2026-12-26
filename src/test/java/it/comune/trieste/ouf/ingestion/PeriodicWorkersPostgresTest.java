@@ -316,6 +316,121 @@ class PeriodicWorkersPostgresTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
+  @org.junit.jupiter.params.provider.ValueSource(strings={"after","after, refused"})
+  void r552TheReplyWithTheGrantIsLost(String kind,@TempDir Path temporary) throws Exception {
+    var replica=longLot(temporary);
+    var ingress=new PeriodicIngress(peers,replica.installation);
+    peers.written=PeriodicRenewalTest.messages();
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      discover();
+      replica.loop.tick();
+      var request=replica.slots.pending(schedule).orElseThrow();
+      var lot=request.required("lot");
+      String stem=h(lot).substring(7);
+      now=Instant.now();
+      peers.loseGrantReply=true;
+      replica.worker.poll();
+      peers.loseGrantReply=false;
+      assertEquals(1,peers.calls.get(h(request)).intValue());
+      assertTrue(replica.installation.authority.pinned(request).isEmpty());
+      awaitExpiry();
+      advance(replica,6);
+      waiting(request,0,0);
+      peers.renew();
+      ingress.preflight();
+      ingress.compatibility();
+      replica.loop.tick();
+      now=Instant.ofEpochSecond(attempt(request,"periodic-start").required("due").longValue());
+      int before=peers.asked.get();
+      boolean refused=kind.endsWith("refused");
+      peers.deny=refused;
+      if(!refused){
+        peers.cut=GRANT;
+        crashAfterGrant(replica,dir.resolve(stem+".grant"));
+        assertEquals(before,peers.asked.get());
+        assertTrue(Files.notExists(dir.resolve(stem+".activation")));
+        assertTrue(Files.notExists(dir.resolve(h(peers.scope).substring(7)+".json")));
+        assertTrue(peers.pages.isEmpty() && peers.raw.isEmpty());
+        resume(attempt(request,"periodic-start"));
+      }
+      // Exercise both entries: a direct refusal in project(), and confirmation after restart.
+      var a=restart();
+      var b=restart();
+      if(!refused)assertEquals(peers.grant,a.installation.authority.pinned(request).orElseThrow().required("grant"));
+      try(var pool=Executors.newFixedThreadPool(2)){
+        var left=pool.submit(a.worker::poll);
+        var right=pool.submit(b.worker::poll);
+        left.get();
+        right.get();
+      }
+      int asked=peers.asked.get();
+      advance(a,90);
+      assertTrue(peers.asked.get()>=before+2);
+      assertEquals(2,peers.calls.get(h(request)).intValue());
+      assertEquals(1,peers.grants.size());
+      if(refused){
+        assertEquals(asked,peers.asked.get());
+        assertEquals("REVOKED",str(attempt(request,"periodic-start"),"reason"));
+        assertArrayEquals(canonical(peers.grant),Files.readAllBytes(dir.resolve(stem+".grant")));
+        assertTrue(a.installation.journal.control(peers.scope,s->s.has("denial")).booleanValue());
+        assertTrue(peers.pages.isEmpty() && peers.raw.isEmpty() && peers.sent.isEmpty());
+        assertTrue(Files.notExists(dir.resolve(stem+".activation")));
+        assertEquals(0,checkpoints());
+      }else{
+        assertTrue(journal(lot).path("finished").asBoolean());
+        assertEquals(h(request),str(attempt(request,"periodic-close"),"done"));
+        assertEquals(4,peers.sent.size());
+        for(String key:peers.sent.keySet())assertEquals(1,peers.calls.get(key).intValue());
+        assertEquals(1,checkpoints());
+      }
+    } finally {capacity(limit);}
+  }
+
+  @Test @Timeout(300)
+  void renewalBetweenLotsPreparesTheNextSlotFromTheSamePublication(@TempDir Path temporary) throws Exception {
+    var replica=longLot(temporary);
+    var firstCheck=peers.evidence.at("/attestations/0");
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      discover();
+      for(int day=1;day<=3;day++){
+        if(day>1){
+          awaitExpiry();
+          awaitDue();
+          replica=restart();
+          var ingress=new PeriodicIngress(peers,replica.installation);
+          peers.nextDay();
+          assertEquals(peers.proof.hash(),ingress.preflight());
+          assertEquals(peers.proof.hash(),ingress.preflight());
+          assertThrows(LotRuntime.Transient.class,()->reservations.read(peers.scope,true));
+          var check=ingress.compatibility();
+          assertEquals(check,ingress.compatibility());
+          assertEquals(without(firstCheck,"expiresAt"),without(check,"expiresAt"));
+          assertEquals(peers.proof.expiresAt(),Instant.parse(str(check,"expiresAt")));
+          peers.publishDecisions(ingress);
+        }
+        replica.loop.tick();
+        var request=replica.slots.pending(schedule).orElseThrow();
+        assertEquals(day,request.required("snapshotGeneration").asInt());
+        now=Instant.now();
+        advance(replica,60);
+        assertEquals(h(request),str(attempt(request,"periodic-close"),"done"));
+        assertEquals(day,checkpoints());
+        assertEquals(4*day,peers.sent.size());
+        var saved=replica.installation.journal.control(peers.scope,ObjectNode::deepCopy);
+        assertEquals(day-1,saved.path("previousAttestations").size());
+        assertEquals(day-1,saved.path("previousInstallations").size());
+        if(day>1)assertEquals(firstCheck,saved.at("/previousAttestations/0"));
+        for(String producer:List.of("ONBOARDING","AUTHORIZATION"))
+          assertEquals(day,saved.at("/events/"+producer).size());
+      }
+    } finally {capacity(limit);}
+  }
+
   /** The first answer after the day can also be a refusal: it closes the lot, and nobody asks again. */
   @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
   @org.junit.jupiter.params.provider.ValueSource(strings={"started","not started"})

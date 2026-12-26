@@ -167,16 +167,24 @@ final class MappingWithdrawals {
       return Optional.ofNullable(publication);
     });
   }
+  enum Evidence { HISTORY, LIVE }
+  // HISTORY is restricted to late periodic replies. It has no publication callback.
+  void check(JsonNode scope,long expected,JsonNode grant,Evidence evidence){
+    if(evidence==Evidence.HISTORY)
+      require(grant.has("dueAt") && grant.has("base") && !grant.has("fileProof")
+          && !clock.instant().isBefore(Instant.parse(str(grant,"expiresAt"))));
+    check(scope,expected,grant,grant!=null && grant.has("base"),evidence,()->{});
+  }
   void check(JsonNode scope,long expected,JsonNode grant){
-    check(scope,expected,grant,grant!=null && grant.has("base"),()->{});
+    check(scope,expected,grant,Evidence.LIVE);
   }
   void fencedPreflight(JsonNode scope,long expected,Runnable submit){
-    check(scope,expected,null,true,submit);
+    check(scope,expected,null,true,Evidence.LIVE,submit);
   }
   void fenced(JsonNode grant,Runnable commit){
-    check(grant.required("scope"),LotFeed.position(grant.required("withdrawalSequence")),grant,grant.has("base"),commit);
+    check(grant.required("scope"),LotFeed.position(grant.required("withdrawalSequence")),grant,grant.has("base"),Evidence.LIVE,commit);
   }
-  private void check(JsonNode scope,long expected,JsonNode grant,boolean exactHead,Runnable commit){
+  private void check(JsonNode scope,long expected,JsonNode grant,boolean exactHead,Evidence evidence,Runnable commit){
     String src=source(scope),bundle=str(scope,"bundleRef");
     require(tenant.equals(str(scope,"tenant")));
     store.inbox(root->{
@@ -213,7 +221,7 @@ final class MappingWithdrawals {
       if(grant!=null){
         if(grant.has("base") && grant.has("fileProof") && !streams.containsKey("AUTHORIZATION"))
           throw new LotRuntime.Transient(null);
-        project(grant,streams);
+        project(grant,streams,evidence);
       }
       commit.run();
       return null;
@@ -242,15 +250,17 @@ final class MappingWithdrawals {
       return found;
     });
   }
-  private void project(JsonNode grant,Map<String,TreeMap<Long,JsonNode>> streams){
+  private void project(JsonNode grant,Map<String,TreeMap<Long,JsonNode>> streams,Evidence evidence){
+    boolean historical=evidence==Evidence.HISTORY || grant.has("dueAt") && grant instanceof MappingAuthority.Reissued;
     JsonNode revision=null,version=null;
     for(String owner:List.of("ONBOARDING","AUTHORIZATION")){
       var events=grant.required("events").required(owner);
       var stream=streams.get(owner);
       complete(stream!=null && stream.size()>=events.size());
-      // The grant of a file never changes. When its proof expires the owners confirm the same decision with
-      // one more event: the grant holds the first ones, in their order.
-      require(events.isArray() && (grant.has("base") && grant.has("fileProof") || events.size()==stream.size()));
+      // Renewals can reach the inbox before the original reply. Check every later event as well,
+      // but compare the immutable grant to the prefix actually attested by its owners.
+      require(events.isArray() && !events.isEmpty()
+          && (historical || grant.has("base") && grant.has("fileProof") || events.size()==stream.size()));
       long head=0;
       for(int i=0;i<stream.size();i++){
         var wire=stream.get(i+1L);
@@ -269,14 +279,15 @@ final class MappingWithdrawals {
         require(revision.equals(wire.required("configRevision")) && version.equals(wire.required("version")));
       }
       var last=stream.lastEntry().getValue();
-      var until=Instant.parse(str(last,"freshUntil"));
+      var original=historical?stream.get((long)events.size()):last;
+      var until=Instant.parse(str(original,"freshUntil"));
       // Live decisions replace freshness only. Keep the history and withdrawal fence.
       if(grant instanceof MappingAuthority.Reissued proof && !clock.instant().isBefore(proof.until))
         throw new LotRuntime.Transient(null);
       require(!clock.instant().isBefore(Instant.parse(str(last,"effectiveAt")))
           && !Instant.parse(str(grant,"expiresAt")).isAfter(until)
           && LotFeed.position(grant.required("withdrawalSequence"))>=head);
-      if(!(grant instanceof MappingAuthority.Reissued) && !clock.instant().isBefore(until))
+      if(evidence==Evidence.LIVE && !(grant instanceof MappingAuthority.Reissued) && !clock.instant().isBefore(until))
         throw new LotRuntime.Transient(null);
     }
   }

@@ -461,7 +461,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         require(!slot.complete());
         JsonNode grant;
         try(var round=installation.authority.begin(null)){
-          grant=installation.install(slot);
+          grant=installation.install(slot,write->fence.commit(check->write.run()));
         }
         CONTRACTS.validateDefinition("/ondata2/ouf.lot-outcome.v1.schema.json","lot",lot);
         fence.commit(check->installation.start(slot,grant,check));
@@ -579,7 +579,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
         boolean ambiguous=request.has("dueAt") && DatabaseFailure.classify(failure)!=DatabaseFailure.Kind.OTHER;
-        var verdict=LotFailure.of(failure);
+        var verdict=opening?LotFailure.of(failure,()->closure(request.required("lot"))):LotFailure.of(failure);
         if(verdict.definitive())LotRetry.close(s,verdict.reason(),at);
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())

@@ -1,0 +1,643 @@
+{
+  "installedQuery": {
+    "tenant": "10000000-0000-4000-8000-000000000001",
+    "sourceId": "fonte-a",
+    "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+    "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+    "attestationRef": "10000000-0000-4000-8000-000000000005"
+  },
+  "installedReply": {
+    "tenant": "10000000-0000-4000-8000-000000000001",
+    "sourceId": "fonte-a",
+    "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+    "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+    "attestationRef": "10000000-0000-4000-8000-000000000005",
+    "state": "INSTALLED"
+  },
+  "second": {
+    "P": {
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "withdrawalSequence": 0,
+      "expiresAt": "2026-01-17T09:00:00Z",
+      "attestationExpiresAt": "2026-01-17T09:00:00Z",
+      "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+      "generation": "g-a",
+      "reserved": true,
+      "policyVerified": true,
+      "historyVerified": true,
+      "newPractice": true,
+      "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+      "evidenceHash": "sha256:edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+      "onboardingClient": "client-test-o",
+      "gatewayCertificateSha256": "sha256:b370219313dee4fef49f69282057c9efceb6a452922dd677b456d2aff0a0650e"
+    },
+    "ack": {
+      "preflightHash": "sha256:a28b3a57df3020a19bf2cd531f1ab86b152af538dc89eead0c52cbcc5929d40f"
+    },
+    "checks": [
+      {
+        "consumer": "INGESTION_RUNTIME",
+        "attestationRef": "ingestion:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+        "compatible": true,
+        "configurationHash": "sha256:8ca25117bb2b80f3ff5d51474ed4771f8b2f54787ee4440a1babc27637020698",
+        "configRevision": 1,
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "expiresAt": "2026-01-17T09:00:00Z"
+      },
+      {
+        "consumer": "UDP",
+        "attestationRef": "10000000-0000-4000-8000-000000000005",
+        "compatible": true,
+        "configurationHash": "sha256:8ca25117bb2b80f3ff5d51474ed4771f8b2f54787ee4440a1babc27637020698",
+        "configRevision": 1,
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "expiresAt": "2026-01-17T09:00:00Z"
+      }
+    ],
+    "request": {
+      "publicationId": "10000000-0000-4000-8000-000000000002",
+      "receiptId": "10000000-0000-4000-8000-000000000004",
+      "dueAt": "2026-01-16T09:01:00Z",
+      "scopeId": "10000000-0000-4000-8000-000000000003",
+      "snapshotGeneration": 2,
+      "lot": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "revision": 2,
+        "partitionKey": "default",
+        "lotId": "10000000-0000-4000-8000-000000000012",
+        "ingestionRunId": "10000000-0000-4000-8000-000000000022",
+        "sequenceNo": 2,
+        "baseVisibleHash": "sha256:21d693e3ddf56f9329b13dc954272b13a61f861670e2eefe2f715773d3808583"
+      },
+      "base": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "partitionKey": "default",
+        "sequenceNo": 1,
+        "lotId": "10000000-0000-4000-8000-000000000011",
+        "ingestionRunId": "10000000-0000-4000-8000-000000000021",
+        "outcomeHash": "sha256:ccec3e14c0ef0f96e540934b40becb142a7e634566d9d27d061b670715f79dc5",
+        "visibleHash": "sha256:21d693e3ddf56f9329b13dc954272b13a61f861670e2eefe2f715773d3808583"
+      },
+      "commandHash": "sha256:71a63e362eb1a234b9fe6c7468d52707c2f0a19ce5c5e05202a8ebcf3927f0f2"
+    },
+    "pair": {
+      "command": {
+        "lot": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+          "revision": 2,
+          "partitionKey": "default",
+          "lotId": "10000000-0000-4000-8000-000000000012",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000022",
+          "sequenceNo": 2,
+          "baseVisibleHash": "sha256:21d693e3ddf56f9329b13dc954272b13a61f861670e2eefe2f715773d3808583"
+        }
+      },
+      "grant": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "withdrawalSequence": 0,
+        "expiresAt": "2026-01-17T08:59:55Z",
+        "attestationExpiresAt": "2026-01-17T09:00:00Z",
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "generation": "g-a",
+        "reserved": true,
+        "policyVerified": true,
+        "historyVerified": true,
+        "newPractice": true,
+        "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+        "evidenceHash": "sha256:edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+        "onboardingClient": "client-test-o",
+        "gatewayCertificateSha256": "sha256:b370219313dee4fef49f69282057c9efceb6a452922dd677b456d2aff0a0650e",
+        "publicationId": "10000000-0000-4000-8000-000000000002",
+        "receiptId": "10000000-0000-4000-8000-000000000004",
+        "dueAt": "2026-01-16T09:01:00Z",
+        "scopeId": "10000000-0000-4000-8000-000000000003",
+        "snapshotGeneration": 2,
+        "lot": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+          "revision": 2,
+          "partitionKey": "default",
+          "lotId": "10000000-0000-4000-8000-000000000012",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000022",
+          "sequenceNo": 2,
+          "baseVisibleHash": "sha256:21d693e3ddf56f9329b13dc954272b13a61f861670e2eefe2f715773d3808583"
+        },
+        "base": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "partitionKey": "default",
+          "sequenceNo": 1,
+          "lotId": "10000000-0000-4000-8000-000000000011",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000021",
+          "outcomeHash": "sha256:ccec3e14c0ef0f96e540934b40becb142a7e634566d9d27d061b670715f79dc5",
+          "visibleHash": "sha256:21d693e3ddf56f9329b13dc954272b13a61f861670e2eefe2f715773d3808583"
+        },
+        "commandHash": "sha256:71a63e362eb1a234b9fe6c7468d52707c2f0a19ce5c5e05202a8ebcf3927f0f2",
+        "attestationRefs": {
+          "INGESTION_RUNTIME": "ingestion:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+          "UDP": "10000000-0000-4000-8000-000000000005"
+        },
+        "udpInstalled": true,
+        "events": {
+          "ONBOARDING": [
+            {
+              "eventId": "10000000-0000-4000-8000-000000000006",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 1,
+              "version": 7,
+              "revoked": false,
+              "effectiveAt": "2026-01-15T08:55:00Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000040",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 2,
+              "version": 8,
+              "revoked": false,
+              "effectiveAt": "2026-01-16T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            }
+          ],
+          "AUTHORIZATION": [
+            {
+              "eventId": "10000000-0000-4000-8000-000000000007",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 1,
+              "version": 11,
+              "revoked": false,
+              "effectiveAt": "2026-01-15T08:55:00Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000041",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 2,
+              "version": 12,
+              "revoked": false,
+              "effectiveAt": "2026-01-16T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            }
+          ]
+        },
+        "capabilities": [
+          "ouf.onboarding.configuration.read",
+          "ouf.onboarding.mapping-evidence.read",
+          "test.fetch",
+          "datalake.write",
+          "udp.candidate.write",
+          "ouf.udp.lot-outcome.write",
+          "ouf.onboarding.lot-outcome.write"
+        ],
+        "sourceCapability": "test.fetch",
+        "lakeCapability": "datalake.write",
+        "listChanges": {}
+      }
+    },
+    "O": {
+      "producer": "ONBOARDING",
+      "recipient": "INGESTION_RUNTIME",
+      "grantHash": "sha256:15722fbfe97ad96e447217de501c8172a0cb307855884424738e990aeb4e92f6",
+      "allowed": true,
+      "sequence": 2,
+      "version": 8,
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "effectiveAt": "2026-01-16T08:59:55Z",
+      "expiresAt": "2026-01-17T08:59:55Z"
+    },
+    "A": {
+      "producer": "AUTHORIZATION",
+      "recipient": "INGESTION_RUNTIME",
+      "grantHash": "sha256:15722fbfe97ad96e447217de501c8172a0cb307855884424738e990aeb4e92f6",
+      "allowed": true,
+      "sequence": 2,
+      "version": 12,
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "effectiveAt": "2026-01-16T08:59:55Z",
+      "expiresAt": "2026-01-17T08:59:55Z"
+    }
+  },
+  "third": {
+    "P": {
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "withdrawalSequence": 0,
+      "expiresAt": "2026-01-18T09:00:00Z",
+      "attestationExpiresAt": "2026-01-18T09:00:00Z",
+      "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+      "generation": "g-a",
+      "reserved": true,
+      "policyVerified": true,
+      "historyVerified": true,
+      "newPractice": true,
+      "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+      "evidenceHash": "sha256:edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+      "onboardingClient": "client-test-o",
+      "gatewayCertificateSha256": "sha256:88f4fb65bbe39c70e07eab48c9277091308a7af423adf5ab95e14535d723712e"
+    },
+    "ack": {
+      "preflightHash": "sha256:b73f717083ca87681e18dc7c4e5f660a33122b32f4fdb9af15160b18a7f05452"
+    },
+    "checks": [
+      {
+        "consumer": "INGESTION_RUNTIME",
+        "attestationRef": "ingestion:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+        "compatible": true,
+        "configurationHash": "sha256:8ca25117bb2b80f3ff5d51474ed4771f8b2f54787ee4440a1babc27637020698",
+        "configRevision": 1,
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "expiresAt": "2026-01-18T09:00:00Z"
+      },
+      {
+        "consumer": "UDP",
+        "attestationRef": "10000000-0000-4000-8000-000000000005",
+        "compatible": true,
+        "configurationHash": "sha256:8ca25117bb2b80f3ff5d51474ed4771f8b2f54787ee4440a1babc27637020698",
+        "configRevision": 1,
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "expiresAt": "2026-01-18T09:00:00Z"
+      }
+    ],
+    "request": {
+      "publicationId": "10000000-0000-4000-8000-000000000002",
+      "receiptId": "10000000-0000-4000-8000-000000000004",
+      "dueAt": "2026-01-17T09:01:00Z",
+      "scopeId": "10000000-0000-4000-8000-000000000003",
+      "snapshotGeneration": 3,
+      "lot": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "revision": 2,
+        "partitionKey": "default",
+        "lotId": "10000000-0000-4000-8000-000000000013",
+        "ingestionRunId": "10000000-0000-4000-8000-000000000023",
+        "sequenceNo": 3,
+        "baseVisibleHash": "sha256:3a65a8336d18af33abe7cfcdc1fe08252616c25a618e254e2f6a3bef084f4246"
+      },
+      "base": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "partitionKey": "default",
+        "sequenceNo": 2,
+        "lotId": "10000000-0000-4000-8000-000000000012",
+        "ingestionRunId": "10000000-0000-4000-8000-000000000022",
+        "outcomeHash": "sha256:0e43bb9c62caa737ed1ea97b43a8c2a2c2dd19d5996a72b44699c5df4eb86cfc",
+        "visibleHash": "sha256:3a65a8336d18af33abe7cfcdc1fe08252616c25a618e254e2f6a3bef084f4246"
+      },
+      "commandHash": "sha256:7c77bdeb2aa50d3136f36ce0b6e36e2aa67fa769c92efc05f883d19e29bfa861"
+    },
+    "pair": {
+      "command": {
+        "lot": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+          "revision": 2,
+          "partitionKey": "default",
+          "lotId": "10000000-0000-4000-8000-000000000013",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000023",
+          "sequenceNo": 3,
+          "baseVisibleHash": "sha256:3a65a8336d18af33abe7cfcdc1fe08252616c25a618e254e2f6a3bef084f4246"
+        }
+      },
+      "grant": {
+        "scope": {
+          "tenant": "10000000-0000-4000-8000-000000000001",
+          "sourceId": "fonte-a",
+          "typeCode": "Sportello",
+          "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+          "bundleVersion": "1"
+        },
+        "withdrawalSequence": 0,
+        "expiresAt": "2026-01-18T08:59:55Z",
+        "attestationExpiresAt": "2026-01-18T09:00:00Z",
+        "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+        "generation": "g-a",
+        "reserved": true,
+        "policyVerified": true,
+        "historyVerified": true,
+        "newPractice": true,
+        "candidateHash": "sha256:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+        "evidenceHash": "sha256:edecec53ab11f560816e75a17681eb83886beace01d7fb927d99707d3d031aac",
+        "onboardingClient": "client-test-o",
+        "gatewayCertificateSha256": "sha256:88f4fb65bbe39c70e07eab48c9277091308a7af423adf5ab95e14535d723712e",
+        "publicationId": "10000000-0000-4000-8000-000000000002",
+        "receiptId": "10000000-0000-4000-8000-000000000004",
+        "dueAt": "2026-01-17T09:01:00Z",
+        "scopeId": "10000000-0000-4000-8000-000000000003",
+        "snapshotGeneration": 3,
+        "lot": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "bundleHash": "sha256:1f1d67350705741f3326e4d97244603fa857f3c49853259c2c1798f12916bbc3",
+          "revision": 2,
+          "partitionKey": "default",
+          "lotId": "10000000-0000-4000-8000-000000000013",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000023",
+          "sequenceNo": 3,
+          "baseVisibleHash": "sha256:3a65a8336d18af33abe7cfcdc1fe08252616c25a618e254e2f6a3bef084f4246"
+        },
+        "base": {
+          "scope": {
+            "tenant": "10000000-0000-4000-8000-000000000001",
+            "sourceId": "fonte-a",
+            "typeCode": "Sportello",
+            "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+            "bundleVersion": "1"
+          },
+          "partitionKey": "default",
+          "sequenceNo": 2,
+          "lotId": "10000000-0000-4000-8000-000000000012",
+          "ingestionRunId": "10000000-0000-4000-8000-000000000022",
+          "outcomeHash": "sha256:0e43bb9c62caa737ed1ea97b43a8c2a2c2dd19d5996a72b44699c5df4eb86cfc",
+          "visibleHash": "sha256:3a65a8336d18af33abe7cfcdc1fe08252616c25a618e254e2f6a3bef084f4246"
+        },
+        "commandHash": "sha256:7c77bdeb2aa50d3136f36ce0b6e36e2aa67fa769c92efc05f883d19e29bfa861",
+        "attestationRefs": {
+          "INGESTION_RUNTIME": "ingestion:6201e275c993fded1b6a1b7b64f106686c702d9fdff8af32b560aad5d781015c",
+          "UDP": "10000000-0000-4000-8000-000000000005"
+        },
+        "udpInstalled": true,
+        "events": {
+          "ONBOARDING": [
+            {
+              "eventId": "10000000-0000-4000-8000-000000000006",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 1,
+              "version": 7,
+              "revoked": false,
+              "effectiveAt": "2026-01-15T08:55:00Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000040",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 2,
+              "version": 8,
+              "revoked": false,
+              "effectiveAt": "2026-01-16T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000042",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 3,
+              "version": 9,
+              "revoked": false,
+              "effectiveAt": "2026-01-17T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            }
+          ],
+          "AUTHORIZATION": [
+            {
+              "eventId": "10000000-0000-4000-8000-000000000007",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 1,
+              "version": 11,
+              "revoked": false,
+              "effectiveAt": "2026-01-15T08:55:00Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000041",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 2,
+              "version": 12,
+              "revoked": false,
+              "effectiveAt": "2026-01-16T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            },
+            {
+              "eventId": "10000000-0000-4000-8000-000000000043",
+              "tenant": "10000000-0000-4000-8000-000000000001",
+              "sourceId": "fonte-a",
+              "sequence": 3,
+              "version": 13,
+              "revoked": false,
+              "effectiveAt": "2026-01-17T08:59:55Z",
+              "scope": {
+                "tenant": "10000000-0000-4000-8000-000000000001",
+                "sourceId": "fonte-a",
+                "typeCode": "Sportello",
+                "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+                "bundleVersion": "1"
+              }
+            }
+          ]
+        },
+        "capabilities": [
+          "ouf.onboarding.configuration.read",
+          "ouf.onboarding.mapping-evidence.read",
+          "test.fetch",
+          "datalake.write",
+          "udp.candidate.write",
+          "ouf.udp.lot-outcome.write",
+          "ouf.onboarding.lot-outcome.write"
+        ],
+        "sourceCapability": "test.fetch",
+        "lakeCapability": "datalake.write",
+        "listChanges": {}
+      }
+    },
+    "O": {
+      "producer": "ONBOARDING",
+      "recipient": "INGESTION_RUNTIME",
+      "grantHash": "sha256:4d05c2683b2ce04709755674610f5d1e06529f4aba929f1c164322de3903d416",
+      "allowed": true,
+      "sequence": 3,
+      "version": 9,
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "effectiveAt": "2026-01-17T08:59:55Z",
+      "expiresAt": "2026-01-18T08:59:55Z"
+    },
+    "A": {
+      "producer": "AUTHORIZATION",
+      "recipient": "INGESTION_RUNTIME",
+      "grantHash": "sha256:4d05c2683b2ce04709755674610f5d1e06529f4aba929f1c164322de3903d416",
+      "allowed": true,
+      "sequence": 3,
+      "version": 13,
+      "scope": {
+        "tenant": "10000000-0000-4000-8000-000000000001",
+        "sourceId": "fonte-a",
+        "typeCode": "Sportello",
+        "bundleRef": "bundle-a:1:sha256:4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+        "bundleVersion": "1"
+      },
+      "effectiveAt": "2026-01-17T08:59:55Z",
+      "expiresAt": "2026-01-18T08:59:55Z"
+    }
+  },
+  "pins": {
+    "installedQuery": "sha256:e9442349187f9d9a92e807015bdc15701a991f918a7638296b4487b157fa8463",
+    "installedReply": "sha256:549fe84e3bb0a152183cb0c769b5c3a51a9993719bb51307e9d3e02074279341",
+    "second.P": "sha256:a28b3a57df3020a19bf2cd531f1ab86b152af538dc89eead0c52cbcc5929d40f",
+    "second.ack": "sha256:488110dcd77f383334541cafed47c1954ca59bb0bb25969d36665df70b0b1d27",
+    "second.checks": "sha256:95bafa76cba68d6fa1fec866ae5c2c05538a83c5d44a22a2758f33bdf083e092",
+    "second.request": "sha256:4c961dd7de8aed644cce4a3be5cf94894f8dbef1b083349d256dd5d5e4083921",
+    "second.pair": "sha256:fea2d1c853d705c4d3c3354ef0a206e8792b86050877854b8d4b0869579a4403",
+    "second.O": "sha256:57d5518d5f3978ba646b9998933e8965f3083569d968453fdd10ddd3ce1b63e2",
+    "second.A": "sha256:512c86beb2a000a4a3370c4a8ebf99a7a62e28f46e2e1f1b9a7d02adaf412702",
+    "second.grant": "sha256:15722fbfe97ad96e447217de501c8172a0cb307855884424738e990aeb4e92f6",
+    "second.command": "sha256:71a63e362eb1a234b9fe6c7468d52707c2f0a19ce5c5e05202a8ebcf3927f0f2",
+    "third.P": "sha256:b73f717083ca87681e18dc7c4e5f660a33122b32f4fdb9af15160b18a7f05452",
+    "third.ack": "sha256:ab3f1577e0607f3710dcf9cd9f328aa7183db637173309eaa568da90e8274be9",
+    "third.checks": "sha256:8bf999001799d2d172fb00c0564d69b72fccd20c84ca3abc14281bf21cb4740d",
+    "third.request": "sha256:4b096e0af1070683434ea0aae4a482ed421c994076a477ba907cd00be7afde84",
+    "third.pair": "sha256:43555edece68de0c0cf5b1757bf462337f2e27801b16de34ec3f74048e1cb350",
+    "third.O": "sha256:881a85400fb0ffb2af6ec4dbb132f57d11b9216fb2fa05980d4b33405f2c63bc",
+    "third.A": "sha256:672d6472023161284bb845783162ba6a8efdabdbf2685defa6f4960f370da106",
+    "third.grant": "sha256:4d05c2683b2ce04709755674610f5d1e06529f4aba929f1c164322de3903d416",
+    "third.command": "sha256:7c77bdeb2aa50d3136f36ce0b6e36e2aa67fa769c92efc05f883d19e29bfa861"
+  }
+}
