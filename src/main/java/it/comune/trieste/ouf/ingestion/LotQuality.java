@@ -188,7 +188,6 @@ final class LotQuality {
     private final Map<String,JsonNode> groups=new HashMap<>();
     private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
     private final Map<String,String> keyIssues=new HashMap<>();
-    private final Map<String,Set<String>> identities=new HashMap<>();
     private final Map<String,String> readers=new HashMap<>();
     private final Map<String,CsvKeys.Population> csvKeys=new HashMap<>();
     private final Set<String> blocks=new TreeSet<>();
@@ -215,7 +214,6 @@ final class LotQuality {
       }
       if(csv)for(var group:bundle.required("groups")){
         groups.put(str(group,"id"),group);
-        identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
       }
     }
     /** Different values that the outcome lists one by one, over all the columns. */
@@ -223,14 +221,14 @@ final class LotQuality {
 
     void add(JsonNode row){
       rows++;
+      if(csv){
+        unattributed |= row.path("unattributed").asBoolean();
+        if(row.has("recordScope"))
+          csvKeys.computeIfAbsent(row.required("recordScope").asText(),k->new CsvKeys.Population()).observe(str(row,"group"));
+      }
       if(row.has("excluded")){
         String reason=str(row,"excluded");
         excluded.merge(reason,1,Integer::sum);
-        if(csv && CsvKeys.held(reason)){
-          var group=MappingAuthority.unreadable(reason)?null:CsvKeys.group(bundle.path("groups"),row.path("original"));
-          if(group==null || "!NO_GROUP".equals(reason))unattributed=true;
-          else population(group).pending=true;
-        }
         return;
       }
       represented++;
@@ -242,7 +240,8 @@ final class LotQuality {
         var definition=groups.get(group);
         require(definition!=null);
         var names=definition.path("key");
-        if(!LotCells.usableIdentity(row.path("cells"),identities.get(group))){
+        var identity=LotCells.csvIdentity(definition,bundle.path("nodes"),row.path("original"));
+        if(!LotCells.usableIdentity(row.path("cells"),identity)){
           blocks.add("UNUSABLE_IDENTITY");
           if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
         }

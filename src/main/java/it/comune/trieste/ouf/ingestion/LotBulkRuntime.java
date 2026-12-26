@@ -172,7 +172,7 @@ final class LotBulkRuntime {
       String token=UUID.randomUUID().toString();
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
       if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
-      LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled());
+      LotRetry.claimLot(phase.job,job,token,now,LEASE,owner.exchangesEnabled());
       return new Claim(phase,token,now+LEASE,s.deepCopy());
     }
     return null;
@@ -232,7 +232,7 @@ final class LotBulkRuntime {
         }else{
           if(received)LotRetry.progress(job);
           describe(job,failure);
-          LotRetry.pause(job,reason,at);
+          LotRetry.pauseLot(c.phase.job,job,reason,at);
         }
         owner.report(s);
         return Tick.YIELD;
@@ -495,7 +495,7 @@ final class LotBulkRuntime {
   }
   /** The file cannot have changed: this version does not convert it as the one that declared the lot. */
   private static void same(boolean equal){
-    if(!equal)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+    if(!equal)throw new CsvKeys.Difference();
   }
 
   private Step groups(String id,Claim c,JsonNode grant){

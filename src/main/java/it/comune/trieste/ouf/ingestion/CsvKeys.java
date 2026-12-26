@@ -30,7 +30,8 @@ final class CsvKeys {
   /** Shared with the check of the represented rows in the durable trace. */
   static final class Population {
     final Map<Tuple,Origin> index=new HashMap<>();
-    boolean pending;
+    private boolean pending;
+    void observe(String label){pending |= held(label);}
     boolean minimal(){
       if(pending)return true;
       var candidates=new HashSet<String>();
@@ -83,7 +84,7 @@ final class CsvKeys {
   private final Map<String,Set<Tuple>> destinations=new HashMap<>();
   private final Set<String> components=new HashSet<>(),invalid=new HashSet<>();
   private final Set<List<String>> guaranteed=new HashSet<>();
-  private final BitSet allowance=new BitSet(),seen=new BitSet();
+  private final BitSet allowance=new BitSet(),seen=new BitSet(),approvedMissing=new BitSet();
   private final String[] labels;
   // Intrusive lists of repetitions. The representative is the least file ordinal.
   private final int[] next;
@@ -97,7 +98,7 @@ final class CsvKeys {
         "csv-typed-v1".equals(item.path("id").asText()) &&
         Set.of("ouf.csv-reader-proofs.v1","ouf.csv-reader-proofs.v2","ouf.csv-reader-proofs.v3").contains(item.path("ref").asText()));
     var check=new CsvKeys(model.required("plan"),approved.size(),
-        approved.valueStream().anyMatch(v->"!IDENTICAL_COPY".equals(v.textValue())));
+        approved.valueStream().anyMatch(v->"!IDENTICAL_COPY".equals(v.textValue()) || "!NODE_KEY_MISSING".equals(v.textValue())));
     if(typed)check.properties.removeIf(f->Set.of("INTEGER_V1","DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1")
         .contains(check.readers.get(f)));
     return check;
@@ -155,30 +156,32 @@ final class CsvKeys {
     return found==null?fallback:found;
   }
 
+  // An unreadable, unmatched or empty record leaves every scope uncertain.
+  // Non-records never reach this decision. Only included fields count as content.
+  record Attribution(JsonNode group,boolean global){}
+  static Attribution attribute(JsonNode definitions,JsonNode row,Collection<String> included,boolean unreadable){
+    var definition=unreadable?null:group(definitions,row);
+    return new Attribution(definition,definition==null || included.stream().allMatch(f->CsvKeyPart.blank(row.path(f))));
+  }
+
   void add(int i,JsonNode row,String unreadable,String approved){
     if(i<0 || i>=labels.length || seen.get(i))throw new Difference();
     seen.set(i);
-    if(unreadable!=null){
-      labels[i]=unreadable;
-      unattributed=true;
-      allowance.set(i);
-      return;
-    }
-    if("!NOT_A_RECORD".equals(approved)){labels[i]=approved;return;}
-    var definition=group(definitions,row);
-    var group=definition==null?null:groups.get(str(definition,"id"));
-    if(group==null || readers.keySet().stream().allMatch(f->CsvKeyPart.blank(row.path(f)))){
+    if(unreadable==null && "!NOT_A_RECORD".equals(approved)){labels[i]=approved;return;}
+    var attribution=attribute(definitions,row,readers.keySet(),unreadable!=null);
+    if(attribution.global()){
       unattributed=true;
       allowance.set(i);
     }
-    if(group==null){labels[i]="!NO_GROUP";return;}
+    if(attribution.group()==null){labels[i]=unreadable==null?"!NO_GROUP":unreadable;return;}
+    var group=groups.get(str(attribution.group(),"id"));
     labels[i]=group.id;
     var scope=group.population;
     if(scope==null)return;
     var key=group.key;
     if(key.stream().anyMatch(f->CsvKeyPart.blank(row.path(f)))){
       labels[i]="!KEY_MISSING";
-      scope.pending=true;
+      scope.observe(labels[i]);
       allowance.set(i);
       return;
     }
@@ -188,14 +191,15 @@ final class CsvKeys {
       if(missing>0 && !(step.optional && missing==step.key.size()))complete=false;
     }
     if(!complete){
-      scope.pending=true;
       labels[i]="!NODE_KEY_MISSING";
+      scope.observe(labels[i]);
       allowance.set(i);
     }
     var identity=key.isEmpty()?null:tuple(row,key,readers,complete?invalid:new HashSet<>());
     Origin origin=null;
     if(identity!=null){
       if("!IDENTICAL_COPY".equals(approved))guaranteed.add(key);
+      if(!complete && "!NODE_KEY_MISSING".equals(approved))approvedMissing.set(i);
       String hash=checkCopies?h(row):null;
       var fresh=new Origin(key,i,hash);
       origin=scope.index.putIfAbsent(identity,fresh);
@@ -238,12 +242,18 @@ final class CsvKeys {
 
   Result finish(){
     if(seen.cardinality()!=labels.length)throw new Difference();
+    // A confirmed run inherits its first row's hold. A singleton proves nothing.
+    // Infer once per key across all scopes, then verify every label, including contradictory runs.
+    if(!approvedMissing.isEmpty())for(var scope:scopes.values())for(var origin:scope.index.values())
+      if(next[origin.first]>=0 && origin.identical && approvedMissing.get(origin.first))
+        guaranteed.add(origin.fields);
     for(var scope:scopes.values())for(var origin:scope.index.values()){
       int first=origin.first;
       if(next[first]<0)continue;
       invalid.addAll(origin.invalidProperties);
       boolean copies=origin.identical && guaranteed.contains(origin.fields);
       if(!copies)labels[first]="!KEY_REPEATED";
+      scope.observe(labels[first]);
       for(int i=next[first];i>=0;i=next[i])
         labels[i]=labels[first].startsWith("!")?labels[first]:"!IDENTICAL_COPY";
     }
@@ -252,8 +262,6 @@ final class CsvKeys {
       var g=groups.get(label);
       if(g!=null && g.population!=null)entered++;
     }
-    for(var scope:scopes.values())for(var origin:scope.index.values())
-      if(labels[origin.first].startsWith("!"))scope.pending=true;
     for(String field:readers.keySet())if(invalid.contains(field))issues.add("TARGET_VALUES_INVALID");
     var missing=new HashMap<String,Set<Tuple>>();
     int remaining=allowance.cardinality();

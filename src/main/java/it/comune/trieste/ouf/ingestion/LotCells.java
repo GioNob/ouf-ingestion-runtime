@@ -95,9 +95,15 @@ final class LotCells {
       }
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
+      CsvKeys.Attribution attribution=null;
+      if(plan.csv && !"!NOT_A_RECORD".equals(code)){
+        attribution=CsvKeys.attribute(plan.bundle.path("groups"),input,plan.fields.keySet(),MappingAuthority.unreadable(code));
+        if(attribution.global())row.put("unattributed",true);
+        else if(code!=null)row.put("recordScope",attribution.group().path("scope").asText());
+      }
       if(code!=null)return row.put("group",code).put("excluded",code);
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
-      JsonNode group=plan.csv?CsvKeys.group(plan.bundle.path("groups"),input):null;
+      JsonNode group=plan.csv?attribution.group():null;
       if(!plan.csv)for(var g:plan.bundle.path("groups")){
         boolean matches=true;
         for(var test:g.path("when"))matches&=has(test.path("in"),get(str(test,"field"),List.of()));
@@ -106,7 +112,7 @@ final class LotCells {
       require(group!=null);
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
-      var identity=plan.csv?csvIdentity(group.path("key"),plan.fields.values()):Set.<String>of();
+      var identity=plan.csv?csvIdentity(group,plan.bundle.path("nodes"),input):Set.<String>of();
       for(String f:plan.fields.keySet()){
         for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index,identity.contains(f));
       }
@@ -194,10 +200,14 @@ final class LotCells {
     return indexes;
   }
   // A complete original tuple is not proof that UDP will receive all typed properties.
-  static Set<String> csvIdentity(JsonNode key,Iterable<JsonNode> leaves){
-    var required=new HashSet<String>();
-    for(var name:key)required.add(name.asText());
-    for(var leaf:leaves)if("IDENTITY".equals(leaf.path("target").path("role").asText()))required.add(str(leaf,"field"));
+  static Set<String> csvIdentity(JsonNode group,JsonNode nodes,JsonNode input){
+    var required=new HashSet<>(CsvKeys.names(group.path("key")));
+    for(var node:nodes)for(var step:node.path("path")){
+      var fields=CsvKeys.names(step.path("key"));
+      if(step.path("optionalKey").asBoolean() && !step.has("recordGroup")
+          && fields.stream().allMatch(f->CsvKeyPart.blank(input.path(f))))continue;
+      required.addAll(fields);
+    }
     return required;
   }
   static boolean usableIdentity(JsonNode cells,Set<String> identity){

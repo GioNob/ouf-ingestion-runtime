@@ -49,7 +49,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
           && asset.required("rowGroups").size()==plan.source.at("/observed/rowCount").intValue());
     }
     <T> T run(java.util.function.Supplier<T> action){
-      if(ACTIVE.get()!=null)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      if(ACTIVE.get()!=null)throw new CsvKeys.Difference();
       ACTIVE.set(this);
       try{return action.get();}finally{ACTIVE.remove();}
     }
@@ -59,12 +59,12 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     }
     private void observe(ExecutionBundle bundle,SourceRecord record){
       if(!plan.execution.equals(bundle) || record.ordinal()!=end+1L)
-        throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+        throw new CsvKeys.Difference();
       if(ManagedTabularAdapter.unreadable(record))unreadable.set(end-start);
       end++;
     }
     boolean unreadable(int ordinal){
-      if(ordinal<start || ordinal>=end)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      if(ordinal<start || ordinal>=end)throw new CsvKeys.Difference();
       return unreadable.get(ordinal-start);
     }
     int last(){return end-1;}
