@@ -26,7 +26,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 class LotBulkRuntimeTest {
   private static final String ORIGINALS="/api/internal/v1/lake/originals/",MANIFEST="/api/internal/v1/udp/lot-manifests",
       GROUP="/api/internal/v1/udp/lot-handoff-groups";
-  private static final int NODES=3;
+  static final int NODES=3;
   @TempDir Path dir;
 
   static LotBulkSettings settings(int elements){
@@ -45,7 +45,7 @@ class LotBulkRuntimeTest {
   static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape)throws Exception{
     return file(dir,rows,settings,shape,i->null);
   }
-  private static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape,IntFunction<String> code)throws Exception{
+  static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape,IntFunction<String> code)throws Exception{
     var c=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector("V1").required("revision2"));
     var publication=c.withObject("/publication");
     var model=c.withObject("/evidence/model");
@@ -315,11 +315,11 @@ class LotBulkRuntimeTest {
     @Override public Instant instant(){return now;}
   }
 
-  private static MappingWorker worker(CsvDispatchTest csv,Clock clock,int ticks){
+  static MappingWorker worker(CsvDispatchTest csv,Clock clock,int ticks){
     return new MappingWorker(csv.replica(),csv.execution,null,false,clock,ticks,5000);
   }
   static boolean finished(CsvDispatchTest csv){return csv.owners.grant!=null && csv.lifecycle.state().has("finished");}
-  private static void run(CsvDispatchTest csv,Supplier<MappingWorker> workers,int polls){
+  static void run(CsvDispatchTest csv,Supplier<MappingWorker> workers,int polls){
     workers.get().pollWithTimer(()->0L);
     for(int i=0;i<polls && !finished(csv);i++)workers.get().pollWithTimer(()->0L);
   }
@@ -789,7 +789,7 @@ class LotBulkRuntimeTest {
     var csv=file(dir,120,bulk?settings(60):LotBulkSettings.OFF,new Shape(-1,100,1));
     var udp=new Services(csv);
     var time=new Time(csv.now);
-    String path=bulk?"/jobs/measure":"/jobs/read";
+    String path=bulk?"/jobs/original":"/jobs/read";
     var log=new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
     var logger=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(LotRuntime.class);
     log.start();
@@ -821,17 +821,18 @@ class LotBulkRuntimeTest {
       logger.detachAppender(log);
       log.stop();
     }
-    assertEquals(bulk?List.of("original"):List.of(),udp.calls);
+    assertEquals(List.of(),udp.calls);
   }
   @Test void aDifferentRowHashWaitsBeforeDelivery()throws Exception{
     var csv=file(dir,120,settings(60),new Shape(-1,100,1));
     var udp=new Services(csv);
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,4);
-    assertEquals(List.of("original"),udp.calls);
+    // The whole file is judged before its original leaves.
+    assertEquals(List.of(),udp.calls);
     assertWaiting(csv.lifecycle.state());
   }
-  private static void assertWaiting(JsonNode state){
+  static void assertWaiting(JsonNode state){
     assertFalse(state.has("hold") || state.has("finished") || state.has("outcome"));
     assertTrue(state.path("jobs").valueStream().anyMatch(job->
         "CSV_APPROVAL_MISMATCH".equals(job.path("reason").textValue()) && job.has("due") && !job.has("stop")),
@@ -894,7 +895,7 @@ class LotBulkRuntimeTest {
         assertFalse(state.has("hold") || state.has("finished"));
       }
       assertFalse(state.required("jobs").has("manifest"));
-      if(bulk)assertEquals(List.of("original"),udp.calls);
+      if(bulk)assertEquals(List.of(),udp.calls);
       else assertTrue(csv.lifecycle.attempts.isEmpty());
     }
   }

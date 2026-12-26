@@ -90,6 +90,7 @@ class OutboundFaultTest {
     var q=obj().set("scope",scope);
     routes.put("candidate",()->p.candidate(q,credentials));
     routes.put("lotHead",()->p.lotHead(scope,credentials));
+    routes.put("csvLists",()->p.csvLists(obj().put("comparisonRef","ref").put("groupNo",1),credentials));
     routes.put("grant",()->p.grant(q,credentials));
     routes.put("receipt",()->p.receipt("src",q,credentials));
     routes.put("resolveBatch",()->p.resolveBatch(canonical(q)));
@@ -283,7 +284,8 @@ class OutboundFaultTest {
             continue;
           }
           // Without a code of ouf.lot-bulk.v1 only a different outcome already recorded is a verdict on the content.
-          boolean refusal=route.startsWith(BULK)?status==409 && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
+          // The lists have codes of their own: a status alone proves nothing about the comparison.
+          boolean refusal=route.equals("csvLists")?false:route.startsWith(BULK)?status==409 && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
               :status>=400 && status<500 && !Set.of(401,403,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);

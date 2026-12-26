@@ -21,7 +21,7 @@ final class LotRetry {
   private static final String STREAK="consecutiveFailures",STOP="INTERVENTION_REQUIRED";
   private static final long MAX_WAIT=CodelistExchange.PROBE_SECONDS;
   private static final long[] EARLY={1,2,4,8};
-  private static final String SOON="earlyWaits";
+  private static final String SOON="earlyWaits",DIFFERED="differed";
   private LotRetry(){}
 
   static State state(ObjectNode job,long now){
@@ -50,21 +50,33 @@ final class LotRetry {
     if(!job.has(STREAK))job.put(STREAK,job.path("attempts").asInt());
   }
 
-  // Both transitions run under the journal fence. The durable alert lasts until progress.
-  static void claimLot(String operation,ObjectNode job,String token,long now,long lease,boolean probe){
-    boolean alerted=spent(job);
-    claim(job,token,now,lease,probe);
-    if(!alerted && spent(job))warn(operation,job);
-  }
-  static void pauseLot(String operation,ObjectNode job,LotFailure failure,long now){
-    boolean alerted=spent(job);
-    pause(job,failure,now);
-    if(!alerted && spent(job))warn(operation,job);
-  }
-  private static void warn(String operation,ObjectNode job){
-    org.slf4j.LoggerFactory.getLogger(LotRuntime.class).atWarn()
-        .addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",operation)
-        .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
+  /**
+   * The line of an operation that begins to wait slowly, once until it progresses. It is written after the transition is
+   * saved: a stop before the saving repeats the transition, and a stop after it loses the line but never repeats it.
+   * The person is told by the incident, which is durable and has an identifier of its own.
+   */
+  static final class Warnings {
+    private final java.util.LinkedHashMap<String,String> lines=new java.util.LinkedHashMap<>();
+    void claim(String operation,ObjectNode job,String token,long now,long lease,boolean probe){
+      note(operation,job,()->LotRetry.claim(job,token,now,lease,probe));
+    }
+    void pause(String operation,ObjectNode job,LotFailure failure,long now){
+      note(operation,job,()->LotRetry.pause(job,failure,now));
+    }
+    private void note(String operation,ObjectNode job,Runnable transition){
+      boolean alerted=spent(job);
+      transition.run();
+      if(!alerted && spent(job))lines.put(operation,job.path("reason").asText("PENDING"));
+    }
+    /** The transition was not saved. */
+    void forget(){lines.clear();}
+    void write(){
+      var saved=new java.util.LinkedHashMap<>(lines);
+      lines.clear();
+      saved.forEach((operation,reason)->org.slf4j.LoggerFactory.getLogger(LotRuntime.class).atWarn()
+          .addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",operation)
+          .addKeyValue("reason",reason).log("Ingestion lot keeps retrying"));
+    }
   }
 
   /** READY -> RUNNING. True when the previous window ended without an answer. */
@@ -83,10 +95,10 @@ final class LotRetry {
           .put("due",now+lease).put("probeAfter",now+MAX_WAIT);
       return first;
     }
-    if(spent && (job.path("codelistV1").asBoolean() || mismatch(job))){
+    if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
-      if(mismatch(job) || probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
+      if(probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
       return first;
     }
     if(spent){
@@ -101,13 +113,11 @@ final class LotRetry {
     return spent;
   }
 
-  // Periodic runs and versioned lists never open a second window: once spent, one slow probe at a time.
+  // Never a second window: once spent, one slow probe at a time. Periodic runs, versioned lists, and an operation that
+  // met a difference from the approval. That mark stays until progress or a new session of a person: an outage in between
+  // is a different reason, not a progress, and must not give the attempts back.
   private static boolean oneWindow(ObjectNode job){
-    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean();
-  }
-
-  private static boolean mismatch(ObjectNode job){
-    return LotFailure.Reason.CSV_APPROVAL_MISMATCH.name().equals(job.path("reason").textValue());
+    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean() || job.path(DIFFERED).asBoolean();
   }
 
   private static boolean spent(ObjectNode job,long now){
@@ -117,7 +127,7 @@ final class LotRetry {
 
   static void progress(ObjectNode job){
     job.put(STREAK,0);
-    job.remove(List.of("reason","since","alert","probeAfter",SOON));
+    job.remove(List.of("reason","since","alert","probeAfter",SOON,DIFFERED));
   }
 
   /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
@@ -162,7 +172,8 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if((oneWindow(job) || job.path("codelistV1").asBoolean() || reason==LotFailure.Reason.CSV_APPROVAL_MISMATCH) && spent(job,now)){
+    if(reason==LotFailure.Reason.CSV_APPROVAL_MISMATCH)job.put(DIFFERED,true);
+    if((oneWindow(job) || job.path("codelistV1").asBoolean()) && spent(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
     }
@@ -188,6 +199,9 @@ final class LotRetry {
     job.remove("token");
     job.put("stop",STOP).put("reason",reason.name()).put("since",now);
   }
+
+  /** A new session of a person starts from nothing: only its own attempts count. */
+  static void renew(ObjectNode job){job.remove(List.of("stop","token","alert","reason","since","probeAfter",DIFFERED));}
 
   /** A person may grant a new session while the automatic attempts continue. */
   static boolean spent(ObjectNode job){

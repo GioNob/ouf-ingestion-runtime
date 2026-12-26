@@ -265,14 +265,13 @@ final class LotRuntime {
       job.put("cumulative",job.path("cumulative").asLong()+job.path("attempts").asLong())
           .put("session",request.expectedSession+1).put("maxAttempts",request.attempts)
           .put("seconds",request.seconds).put("attempts",0).put("start",now()).put("due",Math.max(now(),job.path("notBefore").asLong()));
-      job.remove(List.of("stop","token","alert","reason","since","probeAfter"));
+      LotRetry.renew(job);
       return null;
     });
   }
   // Handoffs are claimed together under one token. The jobs as they were return to the ones that never started.
-  private record Claim(String name,String token,long tokenExpiry,ObjectNode snapshot,Map<String,ObjectNode> items,int room){
-    Claim(String name,String token,long tokenExpiry,ObjectNode snapshot){this(name,token,tokenExpiry,snapshot,Map.of(),1);}
-  }
+  private record Claim(String name,String token,long tokenExpiry,ObjectNode snapshot,Map<String,ObjectNode> items,int room,
+                       LotRetry.Warnings warnings){}
   private long now(){return clock.instant().getEpochSecond();}
   private static boolean outcomeDelivered(JsonNode jobs){
     return jobs.path("udp").has("receipt") && jobs.path("onboarding").has("receipt");
@@ -308,6 +307,7 @@ final class LotRuntime {
     }
     String token=UUID.randomUUID().toString();
     var items=new LinkedHashMap<String,ObjectNode>();
+    var warnings=new LotRetry.Warnings();
     int room=0;
     for(String name:order){
       var job=(ObjectNode)jobs.get(name);
@@ -316,18 +316,18 @@ final class LotRuntime {
       boolean item=name.startsWith("item-");
       if(!item){
         if("prepare".equals(name) && nextPart(s)!=null && (room=owner.available(true))<=0)continue;
-        claim(s,name,job,token,now);
-        return new Claim(name,token,now+LEASE,s.deepCopy(),Map.of(),room);
+        claim(s,name,job,token,now,warnings);
+        return new Claim(name,token,now+LEASE,s.deepCopy(),Map.of(),room,warnings);
       }
       if(items.isEmpty())room=Math.min(block.effects(),owner.available(false));
       if(room<=0)return null;
       items.put(name,job.deepCopy());
-      claim(s,name,job,token,now);
+      claim(s,name,job,token,now,warnings);
       if(items.size()==room)break;
     }
-    return items.isEmpty()?null:new Claim(items.keySet().iterator().next(),token,now+LEASE,s.deepCopy(),items,room);
+    return items.isEmpty()?null:new Claim(items.keySet().iterator().next(),token,now+LEASE,s.deepCopy(),items,room,warnings);
   }
-  private void claim(ObjectNode s,String name,ObjectNode job,String token,long now){
+  private void claim(ObjectNode s,String name,ObjectNode job,String token,long now,LotRetry.Warnings warnings){
     if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
     if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
     if(s.path("periodic").asBoolean())job.put("periodic",true);
@@ -338,7 +338,7 @@ final class LotRuntime {
       job.put("token",token).put("due",now+LEASE);
       return;
     }
-    LotRetry.claimLot(name,job,token,now,LEASE,owner.exchangesEnabled());
+    warnings.claim(name,job,token,now,LEASE,owner.exchangesEnabled());
   }
   private static final int LEASE=90;
   // The previous version stopped a CSV lot for an expired token, a service 403 or a closed connection, and
@@ -387,6 +387,7 @@ final class LotRuntime {
     owner.committed(id,transition.before(),transition.after());
     var c=transition.value();
     if(c==null)return Tick.IDLE;
+    c.warnings.write();
     try(var attempt=c.snapshot.path("periodic").asBoolean()?new PeriodicAttempt():null;
         var round=owner.begin(transition.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.name).path("codelistV1").asBoolean();
@@ -480,12 +481,12 @@ final class LotRuntime {
           LotRows.register(s,page.receipt());
           LotRows.interrupt(s,"READ_UNCONFIRMED",false);
         }
-        pause(c,job,failure,verdict,at);
+        pause(c,c.name,job,failure,verdict,at);
         // Nothing of the block was sent. A wait concerns all its handoffs, a refusal is recorded once.
         for(var other:c.items.entrySet())
           if(!other.getKey().equals(c.name) && current(s,c,other.getKey())){
             if(verdict.definitive())s.withObject("/jobs").set(other.getKey(),other.getValue());
-            else pause(c,(ObjectNode)s.path("jobs").get(other.getKey()),failure,verdict,at);
+            else pause(c,other.getKey(),(ObjectNode)s.path("jobs").get(other.getKey()),failure,verdict,at);
           }
         if(s.has("csvGrantHash") && verdict.definitive())
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
@@ -509,7 +510,11 @@ final class LotRuntime {
       return Tick.CONTINUE;
     });
     try{saved=failure==null && c.snapshot.path("periodic").asBoolean()?owner.periodicCommit(write):write.get();}
-    catch(LotLog.Full full){saved=wait(id,c,full);}
+    catch(LotLog.Full full){
+      c.warnings.forget();
+      saved=wait(id,c,full);
+    }
+    c.warnings.write();
     owner.committed(id,saved.before(),saved.after());
     if(round!=null && saved.value()==Tick.CONTINUE)round.advance(saved.after());
     return saved.value();
@@ -571,7 +576,7 @@ final class LotRuntime {
       job.remove("token");
       if(failure!=null || receipts && late && !csv){
         var verdict=block.verdicts.get(n);
-        pause(c,job,failure,verdict,at);
+        pause(c,name,job,failure,verdict,at);
         if(!csv && s.has("copy") && verdict.reason()==LotFailure.Reason.REVOKED){
           withdrawCopy(s);
           revoked=true;
@@ -629,7 +634,7 @@ final class LotRuntime {
   private static boolean waited(Claim c){
     return c.snapshot.path("jobs").path(c.name).has("reason");
   }
-  private static void pause(Claim c,ObjectNode job,RuntimeException failure,LotFailure verdict,long at){
+  private static void pause(Claim c,String name,ObjectNode job,RuntimeException failure,LotFailure verdict,long at){
     boolean periodic=c.snapshot.path("periodic").booleanValue();
     if(verdict.definitive()){
       LotRetry.close(job,verdict.reason(),at);
@@ -642,7 +647,7 @@ final class LotRuntime {
       return;
     }
     if(periodic && "checkpoint".equals(c.name))job.put("reconciling",true);
-    LotRetry.pauseLot(c.name,job,verdict,at);
+    c.warnings.pause(name,job,verdict,at);
   }
   private static void verifyLot(MappingPlan plan,JsonNode lot){
     require(plan.bundle.required("bundleHash").equals(lot.required("bundleHash"))

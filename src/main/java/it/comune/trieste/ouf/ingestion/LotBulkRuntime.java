@@ -52,7 +52,7 @@ final class LotBulkRuntime {
     int availableGroups();
   }
 
-  private record Claim(Phase phase,String token,long expiry,ObjectNode snapshot){}
+  private record Claim(Phase phase,String token,long expiry,ObjectNode snapshot,LotRetry.Warnings warnings){}
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   /** Receipts are saved whatever happened meanwhile. The rest needs a live lot. A failure excludes only the second. */
   private record Step(Commit receipts,Commit then,RuntimeException failure){
@@ -114,6 +114,8 @@ final class LotBulkRuntime {
     LotBulkFile read(int from,boolean trace,java.util.function.IntPredicate wanted){
       return new LotBulkFile(source,csv,from,trace,wanted,pool,2*settings.workers());
     }
+    /** Opening the file reads it whole and compares every row with the approval. */
+    void judge(){read(0,false,row->false).close();}
     void stopReading(){
       if(rows!=null)rows.close();
       rows=null;
@@ -173,8 +175,9 @@ final class LotBulkRuntime {
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
       if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
       if(s.has("csvVersion"))job.put("csvVersion",true);
-      LotRetry.claimLot(phase.job,job,token,now,LEASE,owner.exchangesEnabled());
-      return new Claim(phase,token,now+LEASE,s.deepCopy());
+      var warnings=new LotRetry.Warnings();
+      warnings.claim(phase.job,job,token,now,LEASE,owner.exchangesEnabled());
+      return new Claim(phase,token,now+LEASE,s.deepCopy(),warnings);
     }
     return null;
   }
@@ -185,6 +188,7 @@ final class LotBulkRuntime {
     var taken=store.transition(id,s->claim(id,s));
     var c=taken.value();
     if(c==null)return Tick.IDLE;
+    c.warnings.write();
     try(var round=owner.begin(taken.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.phase.job).path("codelistV1").asBoolean();
       Step step;
@@ -194,6 +198,7 @@ final class LotBulkRuntime {
       var tick=Tick.YIELD;
       try{
         var saved=settle(id,c,step);
+        c.warnings.write();
         tick=saved.value();
         if(round!=null && tick==Tick.CONTINUE)round.advance(saved.after());
         return tick;
@@ -233,7 +238,7 @@ final class LotBulkRuntime {
         }else{
           if(received)LotRetry.progress(job);
           describe(job,failure);
-          LotRetry.pauseLot(c.phase.job,job,reason,at);
+          c.warnings.pause(c.phase.job,job,reason,at);
         }
         owner.report(s);
         return Tick.YIELD;
@@ -327,6 +332,9 @@ final class LotBulkRuntime {
         case VERIFY -> verify(lot,grant);
         case ORIGINAL -> {
           var work=work(id,c,grant);
+          // UDP keeps the original for good. A file whose keys do not give the approved rows must not get there, as in
+          // the single delivery, where nothing leaves before the whole file is judged.
+          work.judge();
           var receipt=owner.send(lot,LotBulkContract.original(lot,work.csv),fence(c)).get();
           yield Step.receipt((state,job)->{
             // Every payload names the original: with another reference it would not be the declared one.

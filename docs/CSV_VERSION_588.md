@@ -15,6 +15,10 @@ predefinita. Spento, un lotto versionato già iniziato resta com'è e riprende q
    essa conservava. Altrimenti `CSV_COUNTS`.
 4. **Consegna e chiusura.** Come per gli altri CSV, singola o a gruppi. Il lotto finisce quando UDP lo ha promosso.
 
+La chiave si giudica su tutto il file con la regola degli altri CSV (`contracts/ouf.csv-key.v1`), con due differenze.
+Una chiave ereditata dalla versione precedente non deve dimostrare di nuovo che ogni colonna serve. Una riga
+`!NODE_IDENTITY_AMBIGUOUS` è ferma per il confronto confermato da UDP: qui si verifica che la sola chiave la farebbe entrare.
+
 ## Attese e rifiuti
 
 | Che cosa succede | Esito |

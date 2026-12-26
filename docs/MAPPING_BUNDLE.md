@@ -45,7 +45,7 @@ spegne per prima. La scelta si fa all'attivazione e resta scritta nel lotto
 | Fase | Che cosa fa | Fatto che resta nel giornale |
 |---|---|---|
 | `VERIFY` | permessi, pubblicazione, versione approvata | versione, istante di acquisizione, prova del file |
-| `ORIGINAL` | invia il file intero a UDP | riferimento e impronta |
+| `ORIGINAL` | confronta tutte le righe e le chiavi con ciò che è stato approvato, poi invia il file intero a UDP | riferimento e impronta |
 | `MEASURE` | converte tutte le righe, misura la qualità, compone i gruppi | riassunto dell'esito, impronta e righe di ogni gruppo |
 | `UDP`, `ONBOARDING` | consegnano lo stesso esito ai due titolari | due ricevute |
 | `MANIFEST` | annuncia originale, esito e gruppi | impronta dell'annuncio |
@@ -60,11 +60,16 @@ togliere un fatto:
 * originale o esito sconosciuto a UDP: si rimanda quello, poi l'annuncio;
 * lotto già chiuso in UDP: decide la testa. Se è questo lotto, è concluso.
 
+UDP conserva l'originale. Per questo il confronto viene prima dell'invio: se le chiavi del file non danno
+le righe approvate non esce niente, come nella consegna singola. Il lotto aspetta con motivo
+`CSV_APPROVAL_MISMATCH`. Esauriti 128 tentativi o 24 ore si riprova ogni 900 secondi, anche se nel mezzo
+un servizio risponde con un altro errore. Il ritmo riparte solo dopo un progresso o una nuova sessione autorizzata.
+
 Il giornale non contiene righe né elementi. Accanto resta una copia del file approvato
 (`<partizione>.source`), perché Onboarding non lo consegna più dopo aver ricevuto l'esito.
 La copia si usa solo se ha l'impronta approvata e si cancella quando il lotto è concluso
 o ritirato. Dopo un arresto i gruppi mancanti si ricompongono da lì: devono avere
-l'impronta annunciata, altrimenti il lotto aspetta con motivo `INTERNAL`. Ogni ripetizione
+l'impronta annunciata, altrimenti il lotto aspetta con motivo `CSV_APPROVAL_MISMATCH`. Ogni ripetizione
 ha la stessa chiave e gli stessi byte.
 
 Prima dell'annuncio e di ogni gruppo si interrogano i titolari, con una coppia di
