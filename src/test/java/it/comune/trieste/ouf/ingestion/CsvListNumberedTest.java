@@ -130,7 +130,12 @@ class CsvListNumberedTest {
     worker.poll();
     for(int n=0;n<80 && !receiver.state().has("finished");n++)worker.poll();
     assertTrue(receiver.state().path("finished").asBoolean());
-    assertEquals(3,receiver.handoffs);
+    // Each row that enters delivers itself and the object that it names.
+    var ordinals=new ArrayList<Integer>();
+    for(var doc:receiver.effects.values())if(doc.has("item"))
+      ordinals.add(doc.requiredAt("/payload/lotOccurrence/ordinal").intValue());
+    Collections.sort(ordinals);
+    assertEquals(List.of(0,0,1,1,4,4),ordinals);
     assertEquals(3,receiver.outcome.required("represented").intValue());
     assertEquals("!KEY_REPEATED",receiver.state().at("/rows/2/excluded").textValue());
     assertEquals("!KEY_REPEATED",receiver.state().at("/rows/3/excluded").textValue());
