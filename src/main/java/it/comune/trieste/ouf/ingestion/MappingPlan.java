@@ -26,6 +26,7 @@ final class MappingPlan {
   CsvKeys csvKeys(JsonNode asset){return CsvKeys.forFile(model,asset.required("rowGroups"),asset.path("version"));}
   final Set<String> required=new HashSet<>();
   final boolean csv;
+  final boolean numbered;
   final boolean localKey;
   final MappingAccess access;
   final Map<String,String> sharedLabels;
@@ -52,6 +53,7 @@ final class MappingPlan {
     this.cache=cache;
     this.execution=execution;
     model=a.model;
+    numbered=CsvKeyPlan.numbered(model);
     controlled=CodelistIndexCache.present(document.path("include"));
     v2=CodelistV2Exchange.present(document.path("include"));
     if(controlled){

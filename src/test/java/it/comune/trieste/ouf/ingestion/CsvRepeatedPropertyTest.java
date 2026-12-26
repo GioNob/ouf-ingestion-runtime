@@ -12,7 +12,7 @@ class CsvRepeatedPropertyTest {
   private static ObjectNode sample(String related,String iri){
     return sample(related,iri,"V1");
   }
-  private static ObjectNode sample(String related,String iri,String vector){
+  static ObjectNode sample(String related,String iri,String vector){
     var c=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector(vector).required("revision1"));
     int index=vector.equals("V1")?0:1;
     var model=c.withObject("/evidence/model");
@@ -44,7 +44,7 @@ class CsvRepeatedPropertyTest {
     return c;
   }
 
-  private static MappingPlan compile(ObjectNode c){
+  static MappingPlan compile(ObjectNode c){
     var model=c.withObject("/evidence/model");
     var source=model.withObject("/source");
     var snapshot=obj().put("schemaVersion",str(source,"schemaVersion"));

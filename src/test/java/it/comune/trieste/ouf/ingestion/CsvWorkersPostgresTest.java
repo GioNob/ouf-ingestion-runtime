@@ -67,7 +67,7 @@ class CsvWorkersPostgresTest {
     return c;
   }
 
-  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3","links","links-revoked"})
+  @ParameterizedTest @ValueSource(strings={"historical","mixed","open","swapped","V1","V2","V3","numbered","links","links-revoked"})
   void checkedPublicationTwoWorkersAndLostReceipts(String access) throws Exception {
     boolean links=access.startsWith("links");
     boolean revoke=access.equals("links-revoked");
@@ -78,6 +78,7 @@ class CsvWorkersPostgresTest {
     var c=links?CsvColumnAccessTest.linked(true,true,true):
         vector==null?candidate(bytes):access.equals("open")?CsvColumnAccessTest.nativeCsv(CsvColumnAccessTest.Access.OPEN):
         CsvLocalKeyTest.candidate(revision);
+    if(access.equals("numbered"))CsvListNumberedTest.numbered(c);
     if(revoke){
       c.withObject("/publication").put("bundleId",UUID.randomUUID().toString());
       CsvColumnAccessTest.seal(c);
