@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Mandatory in the standard suite. The return drill uses the same class on a populated V30 database. */
 @SpringBootTest
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class PeriodicWorkersPostgresTest {
   @DynamicPropertySource static void database(DynamicPropertyRegistry r){Postgres17RuntimeTest.db(r);}
   @Autowired JdbcClient db;
@@ -122,7 +123,8 @@ class PeriodicWorkersPostgresTest {
         """);
   }
 
-  @Test @Timeout(300)
+  // First: it ends with a check of the whole database, where the other scenarios leave their sources active.
+  @Test @Timeout(300) @org.junit.jupiter.api.Order(1)
   void publicationRaceRestartsAndVeto(@TempDir Path temporary) throws Exception {
     assertEquals(17,db.sql("select current_setting('server_version_num')::int/10000").query(Integer.class).single());
     assertEquals(3,db.sql("""
@@ -256,6 +258,144 @@ class PeriodicWorkersPostgresTest {
     } finally {
       capacity(limit);
     }
+  }
+  /**
+   * Past its day a lot asks first. Its owners renew the reservation only after a question, so waiting for the
+   * reservation before asking would stop both sides forever, at any point of the lot.
+   */
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
+  @org.junit.jupiter.params.provider.ValueSource(strings={"started","not started","committed","finished"})
+  void theQuestionOfTheLotStartsItsRenewal(String point,@TempDir Path temporary) throws Exception {
+    var replica=longLot(temporary);
+    var ingress=new PeriodicIngress(peers,replica.installation);
+    peers.written=PeriodicRenewalTest.messages();
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      var request=reach(replica,point);
+      var lot=request.required("lot");
+      int sent=peers.sent.size(),promotions=peers.promotions.size(),before=peers.asked.get();
+      peers.waits=true;
+      awaitExpiry();
+      advance(replica,1);
+      assertTrue(peers.asked.get()>before,"nobody would start the renewal");
+      // Each operation in progress asks once, then has its time: passes of the same instant do not ask again.
+      now=now.minusSeconds(60);
+      for(int i=0;i<4;i++)replica.worker.poll();
+      int asked=peers.asked.get();
+      assertTrue(asked<=before+8,"at most one pair for each of the four records");
+      for(int i=0;i<5;i++)replica.worker.poll();
+      assertEquals(asked,peers.asked.get());
+      advance(replica,6);
+      assertTrue(peers.asked.get()>asked);
+      waiting(request,sent,promotions);
+
+      peers.renew();
+      // The validity as Onboarding writes it: microseconds.
+      peers.proof=peers.proof.until(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS).plusSeconds(86399).toString());
+      assertEquals(peers.proof.hash(),ingress.preflight());
+      // The owners may already say yes while the CHECK is still on its way.
+      replica.loop.tick();
+      advance(replica,6);
+      waiting(request,sent,promotions);
+      // After a crash Onboarding repeats both messages.
+      for(int i=0;i<2;i++){
+        assertEquals(peers.proof.hash(),ingress.preflight());
+        assertEquals(peers.proof.expiresAt(),Instant.parse(str(ingress.compatibility(),"expiresAt")));
+      }
+      replica.loop.tick();
+      advance(replica,60);
+      assertTrue(journal(lot).path("finished").asBoolean(),()->journal(lot).toString());
+      assertEquals(h(request),attempt(request,"periodic-close").path("done").asText());
+      assertEquals(4,peers.sent.size());
+      for(String key:peers.sent.keySet())assertEquals(1,peers.calls.get(key).intValue());
+      assertEquals(1,peers.grants.size());
+      assertEquals(1,checkpoints());
+    } finally {
+      capacity(limit);
+    }
+  }
+
+  /** The first answer after the day can also be a refusal: it closes the lot, and nobody asks again. */
+  @org.junit.jupiter.params.ParameterizedTest @Timeout(300)
+  @org.junit.jupiter.params.provider.ValueSource(strings={"started","not started"})
+  void aRefusalToTheQuestionOfTheLotClosesIt(String point,@TempDir Path temporary) throws Exception {
+    var replica=longLot(temporary);
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      var request=reach(replica,point);
+      var lot=request.required("lot");
+      int sent=peers.sent.size();
+      peers.deny=true;
+      awaitExpiry();
+      advance(replica,1);
+      assertTrue(replica.installation.authority.revoked(peers.scope));
+      assertTrue(point.equals("started")
+          ?journal(lot).required("jobs").valueStream().anyMatch(job->job.has("stop"))
+          :attempt(request,"periodic-start").has("stop"));
+      int asked=peers.asked.get();
+      advance(replica,60);
+      assertEquals(asked,peers.asked.get());
+      assertEquals(sent,peers.sent.size());
+      assertEquals(0,checkpoints());
+      assertTrue(peers.promotions.isEmpty());
+    } finally {
+      capacity(limit);
+    }
+  }
+
+  /** A source whose first day lasts 45 seconds, ready for its first lot. */
+  private Replica longLot(Path temporary) throws Exception {
+    dir=temporary;
+    peers=new PeriodicPeers(dir,null,45,45);
+    var replica=restart();
+    var ingress=new PeriodicIngress(peers,replica.installation);
+    ingress.preflight();
+    peers.attest(ingress.compatibility());
+    peers.publishDecisions(ingress);
+    return replica;
+  }
+  /** Brings the first lot to this point within its day, and returns its request. */
+  private JsonNode reach(Replica replica,String point){
+    discover();
+    replica.loop.tick();
+    var request=replica.slots.pending(schedule).orElseThrow();
+    var lot=request.required("lot");
+    now=Instant.now();
+    switch(point){
+      case "not started" -> {
+        peers.cut=GRANT;
+        crashAfterGrant(replica,dir.resolve(h(lot).substring(7)+".grant"));
+      }
+      case "started" -> pollUntil(replica,()->journal(lot).at("/jobs/item-0").has("receipt"));
+      default -> {
+        peers.cut="committed".equals(point)?COMMIT:RECEIPT;
+        assertThrows(PeriodicPeers.Crash.class,()->pollUntil(replica,()->attempt(request,"periodic-close").has("done")));
+        assertEquals("finished".equals(point),journal(lot).has("finished"));
+      }
+    }
+    return request;
+  }
+  private void awaitExpiry() throws InterruptedException {
+    long left=Duration.between(Instant.now(),peers.proof.expiresAt()).toMillis();
+    assertTrue(left>0,"the first part must end within the grant");
+    Thread.sleep(left+5);
+    // Past every claim left by a crash.
+    now=Instant.now().plusSeconds(120);
+  }
+  /** Nothing goes out and nothing is closed before the new decisions. */
+  private void waiting(JsonNode request,int sent,int promotions){
+    var lot=request.required("lot");
+    assertEquals(sent,peers.sent.size());
+    assertEquals(promotions,peers.promotions.size());
+    assertFalse(journal(lot).has("revoked") || journal(lot).has("reconciliationRequired"));
+    for(String stage:List.of("periodic-start","periodic-close"))assertFalse(attempt(request,stage).has("stop"));
+    for(var job:journal(lot).path("jobs"))assertFalse(job.has("stop"),job.toString());
+  }
+  private int runningLimit(){
+    return db.sql("select global_running_limit from ouf_ingestion.runtime_pressure_policy where policy_key='GLOBAL'")
+        .query(Integer.class).single();
   }
   /** Each pass finds due whatever was waiting. */
   private void advance(Replica replica,int passes){

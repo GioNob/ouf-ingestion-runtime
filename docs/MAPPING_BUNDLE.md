@@ -163,6 +163,9 @@ titolari con dieci campi (`consentExpiresAt`, anche nullo).
 
 - Il grant, le prove pubblicate e le chiavi degli effetti non cambiano. Il CHECK ripetuto è la
   stessa attestazione con un'altra scadenza, e vale per la coppia già pubblicata.
+- La prima mossa è di Ingestion: scaduto il grant chiede le decisioni prima di leggere la
+  prenotazione, perché Onboarding la rinnova solo dopo una domanda. La domanda si ripete con le
+  attese crescenti del lavoro in corso.
 - Manca uno dei tre passi: attesa. Un titolare rifiuta, o il consenso finisce: chiusura.
 
 ### Frequenza delle verifiche

@@ -146,6 +146,19 @@ final class MappingAuthority {
     });
   }
 
+  /** The grant fixed for this lot, when its day is over and only the live decisions can give it a validity. */
+  Optional<JsonNode> overdue(JsonNode lot){
+    var issued=journal.control(lot.required("scope"),state->{
+      require(!state.has("revoked"));
+      var pin=state.path("lotGrants").path(h(lot));
+      var archive=directory.resolve(h(lot).substring(7)+".grant");
+      return pin.isMissingNode() || Files.notExists(archive)?null:pinnedFile(archive,str(pin,"grant"));
+    });
+    return Optional.ofNullable(issued).filter(grant->expired(Instant.parse(str(grant,"expiresAt"))));
+  }
+  /** Asks both owners. It needs neither the reservation nor the files of the start, which may still be missing. */
+  void confirm(JsonNode grant){verified(grant.required("scope"),grant,null);}
+
   // Pin H durably before either file. Recovery can only finish this same pair.
   JsonNode project(PeriodicPreflight preflight,JsonNode request,JsonNode pair,String fetchScope){
     preventive(preflight);
