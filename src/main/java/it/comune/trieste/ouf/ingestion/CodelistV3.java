@@ -254,7 +254,7 @@ final class CodelistV3 {
 
   // Bind the transport projection locally. The frozen lot schema stays unchanged.
   static void validateOutcome(ObjectNode out){
-    var base=out.deepCopy();
+    var base=LotQuality.baseOutcome(out).deepCopy();
     for(var measure:base.required("measures")){
       var summary=((ObjectNode)measure).remove("summary");
       if(summary==null)continue;

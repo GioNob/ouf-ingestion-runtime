@@ -240,6 +240,13 @@ public class OperationalAwarenessService {
     if(current.has("uncertainDelete"))row.put("personMessage",explain("UNCERTAIN_DELETE",false));
     if(current.has("outcome")){
       LotJson.require(lot.equals(current.at("/outcome/lot")));
+      var held=current.at("/outcome/heldRows");
+      if(held.isObject()){
+        long rows=LotFeed.position(held.required("rows")),unknownIds=LotFeed.position(held.required("withoutId"));
+        LotJson.require(unknownIds<=rows);
+        row.put("quarantinedRows",rows);
+        row.put("unidentifiedRows",unknownIds);
+      }
       if("BLOCKED".equals(current.at("/outcome/status").textValue()))
         row.put("periodic_block_code",current.at("/outcome/blocks/0/code").asText("QUALITY_FAILED"));
     }
@@ -313,7 +320,11 @@ public class OperationalAwarenessService {
     result.put("positionConfirmed",complete);
     result.put("udpHandoffConfirmed",complete);
     result.put("definitive",complete);
-    if(complete)result.put("confirmedCheckpointRef","api-position:"+row.get("scope_id")+"/"+row.get("page"));
+    if(complete){
+      result.put("confirmedCheckpointRef","api-position:"+row.get("scope_id")+"/"+row.get("page"));
+      for(String field:List.of("quarantinedRows","unidentifiedRows"))
+        if(row.get(field) instanceof Long count && count>=0)result.put(field,count);
+    }
     if(blocked){
       String reason=row.get("block_code") instanceof String code?code:
           row.get("periodic_block_code") instanceof String periodic?periodic:"ING_PERIODIC_RUN_BLOCKED";

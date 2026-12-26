@@ -78,7 +78,7 @@ final class LotRows {
   }
 
   /** @param earlier rows of the pages already received that this page has put in doubt
-   * @param common the only cause, when no row of the page can be used
+   * @param common a common fault or an unusable snapshot, to be read again
    * @param content what the page brought, whatever the time of the reading */
   record Classification(ArrayNode rows,Map<Integer,ObjectNode> earlier,String common,String content){}
   static Classification classify(JsonNode state,MappingPlan plan){
@@ -102,12 +102,17 @@ final class LotRows {
     var earlier=new Repeats(state,rows,start,page.at("/position/snapshot/revisionFromTime").asBoolean()).settle();
     var causes=new HashSet<String>();
     for(var row:rows)causes.add(row.path("quarantine").textValue());
-    return new Classification(rows,earlier,causes.size()==1?causes.iterator().next():null,h(hashes));
+    String common=causes.size()==1?causes.iterator().next():null;
+    // Different faults can also leave the entire snapshot without a single usable row.
+    if(common==null && page.path("closed").asBoolean() && !causes.contains(null) && start+rows.size()>0
+        && !usable(state,earlier))common="UNUSABLE";
+    return new Classification(rows,earlier,common,h(hashes));
   }
 
   /** A usable row of the lot shows that the source answers as agreed. */
-  static boolean usable(JsonNode state){
-    for(var row:state.required("rows"))if(!row.has("quarantine"))return true;
+  static boolean usable(JsonNode state,Map<Integer,ObjectNode> earlier){
+    for(var row:state.required("rows"))
+      if(!row.has("quarantine") && !earlier.containsKey(row.required("ordinal").intValue()))return true;
     return false;
   }
 
@@ -277,12 +282,123 @@ final class LotRows {
     return h(positions);
   }
 
+  /** One pass over staged API rows. Only the identity and ordering evidence survive this pass. */
+  static final class Held {
+    private static final int MAX_IDS=10_000;
+    private final JsonNode scope;
+    private final boolean fromTime;
+    private final Map<String,Long> held=new HashMap<>(),deleted=new HashMap<>();
+    private final Set<String> present=new HashSet<>(),excluded=new HashSet<>();
+    private int rows,withoutId;
+
+    Held(JsonNode scope,boolean fromTime){this.scope=scope;this.fromTime=fromTime;}
+
+    void add(JsonNode row){
+      if(!row.has("quarantine")){
+        String id=row.path("rootId").textValue();
+        if(id==null)return; // A projection alone carries no source identity.
+        if(row.has("excluded"))excluded.add(id);
+        else if(row.has("tombstone"))deleted.put(id,LotSource.revision(original(row),fromTime));
+        else present.add(id);
+        return;
+      }
+      String reason=str(row,"quarantine");
+      if("DUPLICATE_OBJECT".equals(reason) || "OLDER_OBJECT".equals(reason))return;
+      rows++;
+      JsonNode item;
+      try{item=original(row);}
+      catch(IllegalArgumentException unreadable){withoutId++;return;}
+      if(item==null || !item.isObject() || !LotSource.usableId(item)){withoutId++;return;}
+      // Unknown order wins over every known revision, including a deletion at Long.MAX_VALUE.
+      long revision=Long.MAX_VALUE;
+      try{
+        long value=fromTime?LotSource.revision(item,true):item.has("revision")?LotFeed.position(item.get("revision")):0;
+        if(value>0)revision=value;
+      }catch(IllegalArgumentException|DateTimeException|ArithmeticException unknown){ /* keep */ }
+      held.merge(str(item,"id"),revision,Math::max);
+    }
+
+    private static JsonNode original(JsonNode row){
+      return LotSource.tree(Base64.getDecoder().decode(row.required("raw").textValue()));
+    }
+    String fingerprint(String id){
+      return h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")).add(str(scope,"typeCode")).add(id));
+    }
+
+    // Keep at most one extra candidate per priority, enough to detect truncation.
+    private static void offer(TreeSet<String> candidates,String hash){
+      candidates.add(hash);
+      if(candidates.size()>MAX_IDS+1)candidates.pollLast();
+    }
+
+    /** Size the canonical wire document, including the final fixed-width hash and both array delimiters. */
+    ObjectNode render(JsonNode outcome,int limit){
+      var priority=new TreeSet<String>();
+      var others=new TreeSet<String>();
+      held.forEach((id,revision)->{
+        if(present.contains(id))return;
+        Long deletion=deleted.get(id);
+        if(deletion==null)offer(others,fingerprint(id));
+        else if(revision>=deletion)offer(priority,fingerprint(id));
+      });
+      var result=obj().put("contract","ouf.held-rows.v1").put("rows",rows).put("withoutId",withoutId);
+      var ids=result.putArray("ids");
+      var exceptions=result.putArray("excludedIds");
+      var wire=shallow(outcome);
+      wire.put("outcomeHash","sha256:"+"0".repeat(64));
+      wire.set("heldRows",result.put("complete",true));
+      int remaining=limit-canonical(wire).length;
+      int count=priority.size()+others.size();
+      boolean complete=rows<100_000 && count<=MAX_IDS && bytes(count)<=remaining;
+      var rules=new TreeSet<String>();
+      if(!complete || withoutId>0){
+        for(String id:excluded)if(!held.containsKey(id) && !present.contains(id) && !deleted.containsKey(id))
+          offer(rules,fingerprint(id));
+        complete &= count+rules.size()<=MAX_IDS && bytes(count)+bytes(rules.size())<=remaining;
+      }
+      if(!complete){
+        result.put("complete",false);
+        remaining--; // false takes one more byte
+      }
+      var chosen=new TreeSet<String>();
+      var budget=new Budget(remaining);
+      for(String hash:priority){
+        if(!budget.take(chosen.isEmpty()))break;
+        chosen.add(hash);
+      }
+      for(String hash:rules){
+        if(!budget.take(exceptions.isEmpty()))break;
+        exceptions.add(hash);
+      }
+      for(String hash:others){
+        if(!budget.take(chosen.isEmpty()))break;
+        chosen.add(hash);
+      }
+      chosen.forEach(ids::add);
+      return result;
+    }
+    // A quoted digest is 73 ASCII bytes. Only subsequent entries need a comma.
+    private static int bytes(int size){return size==0?0:74*size-1;}
+    private static final class Budget {
+      int remaining,slots=MAX_IDS;
+      Budget(int remaining){this.remaining=remaining;}
+      boolean take(boolean first){
+        int cost=first?73:74;
+        if(slots==0 || remaining<cost)return false;
+        slots--;
+        remaining-=cost;
+        return true;
+      }
+    }
+  }
+
   /** Bind the ordered input digests, including positions without a handoff, to the checkpoint. */
   static JsonNode prove(JsonNode state){
     var count=count(state);
     require(!state.has("incoming") && count.pending()==0);
     int ordinal=0,number=0;
     var reasons=new TreeMap<String,Integer>();
+    var held=new Held(state.at("/lot/scope"),state.at("/pages/0/position/snapshot/revisionFromTime").asBoolean());
     for(var page:state.required("pages")){
       int start=ordinal;
       require(page.required("page").intValue()==number && page.required("start").intValue()==start
@@ -293,6 +409,7 @@ final class LotRows {
         var row=state.required("rows").required(ordinal);
         require(row.required("page").intValue()==number && row.required("offset").intValue()==ordinal-start);
         hashes.add(str(row,"rawHash"));
+        held.add(row);
         if(row.has("quarantine")){
           require(!row.has("excluded") && row.required("items").isEmpty() && !row.has("contributions")
               && digest(Base64.getDecoder().decode(row.required("raw").textValue())).equals(str(row,"rawHash")));
@@ -309,6 +426,7 @@ final class LotRows {
     for(var entry:outcome.required("excluded"))
       require(Objects.equals(reasons.remove(str(entry,"reason")),entry.required("count").intValue()));
     require(reasons.isEmpty());
+    require(held.render(outcome,state.required("outcomeLimit").intValue()).equals(outcome.required("heldRows")));
     JsonNode counts=JSON.valueToTree(count);
     return arr().add(counts).add(state.get("interrupted"));
   }

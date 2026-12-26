@@ -171,7 +171,11 @@ final class LotQuality {
   }
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence,
                             JsonNode version){
-    var measured=new Rows(bundle,lot,false,version);
+    return measure(bundle,lot,rows,handoffs,refs,evidence,version,false,LotBulkSettings.SINGLE_BYTES);
+  }
+  static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence,
+                            JsonNode version,boolean fromTime,int limit){
+    var measured=new Rows(bundle,lot,false,version,fromTime,limit);
     var manifest=new TreeMap<String,JsonNode>();
     for(var msg:handoffs){
       var item=msg.required("item");
@@ -189,6 +193,8 @@ final class LotQuality {
     private final Map<String,Integer> excluded=new TreeMap<>();
     private final Set<String> keys=new HashSet<>();
     private final boolean csv,local;
+    private final LotRows.Held held;
+    private final int limit;
     private final Map<String,JsonNode> groups=new HashMap<>();
     private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
     private final Map<String,String> keyIssues=new HashMap<>();
@@ -207,6 +213,9 @@ final class LotQuality {
     /** @param brief for the bulk delivery of a file: UDP compares the counts with the rows, and needs no list */
     Rows(JsonNode bundle,JsonNode lot,boolean brief){this(bundle,lot,brief,null);}
     Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version){
+      this(bundle,lot,brief,version,false,LotBulkSettings.SINGLE_BYTES);
+    }
+    Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version,boolean fromTime,int limit){
       inherited=version!=null && "REPLACE".equals(str(version,"mode"));
       this.bundle=bundle;
       this.lot=lot;
@@ -214,6 +223,8 @@ final class LotQuality {
           && lot.required("revision").equals(bundle.at("/model/revision"))
           && lot.required("bundleHash").equals(bundle.required("bundleHash")));
       csv="CSV".equals(bundle.at("/source/mode").asText());
+      held=csv?null:new LotRows.Held(lot.required("scope"),fromTime);
+      this.limit=limit;
       for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l,brief && csv));
       local=csv && CsvLocalKey.present(bundle.path("include"));
       if(csv)for(var leaf:bundle.required("include")){
@@ -229,6 +240,7 @@ final class LotQuality {
 
     void add(JsonNode row){
       rows++;
+      if(!csv)held.add(row);
       // v1 balances positions without a delivery in excluded. Keep source quarantine distinct from plan rules.
       if(!csv && row.has("quarantine")){excluded.merge(LotRows.PREFIX+str(row,"quarantine"),1,Integer::sum);return;}
       if(csv){
@@ -337,11 +349,18 @@ final class LotQuality {
       if(controlled)out.putObject("pendingSummary")
           .put("codes",fields.values().stream().mapToLong(m->m.pending.size()).sum())
           .put("occurrences",fields.values().stream().filter(m->!m.pending.isEmpty()).mapToLong(m->m.third?m.rows.doubt:m.unmatchedRows).sum());
+      if(!csv)out.set("heldRows",held.render(out,limit));
       out.put("outcomeHash",h(out));
       if(fields.values().stream().anyMatch(m->m.third))CodelistV3.validateOutcome(out);
       else CONTRACTS.validate(controlled?CodelistResolver.BASE+"lot-outcome.v1.codelist-v1.schema.json":
-          "/ondata2/ouf.lot-outcome.v1.schema.json",out);
+          "/ondata2/ouf.lot-outcome.v1.schema.json",baseOutcome(out));
       return out;
     }
+  }
+  static ObjectNode baseOutcome(ObjectNode out){
+    if(!out.has("heldRows"))return out;
+    var base=shallow(out);
+    CONTRACTS.validate("/ondata2/ouf.held-rows.v1.schema.json",base.remove("heldRows"));
+    return base;
   }
 }

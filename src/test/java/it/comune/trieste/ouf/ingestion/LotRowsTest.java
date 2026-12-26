@@ -27,6 +27,14 @@ class LotRowsTest {
     boolean whole;
     int declared=-1;
     String result;
+    int repeatedReports;
+    @Override public JsonNode send(String route,JsonNode document,String key,String fileHash,Dispatch dispatch){
+      if(reports.containsKey(route)){
+        assertTrue(Arrays.equals(canonical(reports.get(route)),canonical(document)));
+        repeatedReports++;
+      }
+      return super.send(route,document,key,fileHash,dispatch);
+    }
     Source(){
       grant.set("lot",lot);
       grant.set("base",new PeriodicSlot.Checkpoint(PeriodicAssent.id(grant,"scopeId"),0,0,null,null,null)
@@ -34,11 +42,14 @@ class LotRowsTest {
       for(int i=0;i<2;i++)data.add(MappingExchange.item(sample.required("records").required(i),i));
     }
     @Override public boolean wholeCopy(){return whole;}
+    @Override public long basePage(JsonNode l){return l.required("sequenceNo").longValue()-1;}
     @Override public void verifyJournal(JsonNode s,PeriodicGeneration g){g.bind(s,grant);}
     @Override public Page read(JsonNode l,MappingPlan p,String after,Dispatch dispatch){
       reads++;
       var pos=MappingExchange.position(p,l).put("explicitDeletes",true);
-      pos.withObject("/snapshot").put("snapshotId","one").put("revisionFromTime",false);
+      pos.withObject("/snapshot").put("snapshotId","snapshot-"+l.required("sequenceNo").asInt())
+          .put("scopeId",str(grant,"scopeId")).put("generation",grant.required("snapshotGeneration").asInt())
+          .put("revisionFromTime",false);
       if(declared>=0)pos.put("declared",declared);
       int number=after==null?0:Integer.parseInt(after);
       boolean last=number==next.size();
@@ -95,7 +106,7 @@ class LotRowsTest {
       if(state().has("finished"))break;
     }
     var end=state();
-    assertTrue(end.path("finished").asBoolean(),end.path("jobs")::toString);
+    assertTrue(end.path("finished").asBoolean());
     assertEquals(checkpointProof(end),end.at("/jobs/checkpoint/receipt").asText());
     return end;
   }
@@ -117,12 +128,172 @@ class LotRowsTest {
     assertThrows(IllegalArgumentException.class,()->checkpointProof(end));
   }
 
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void c1WrongTypeKeepsTheOriginalIdentity(boolean whole){
+    source.whole=whole;
+    source.data.clear();
+    source.data.add(item("A-1",3,properties("M01","E01","Alfa")));
+    source.data.add(item("A-2",3,properties("M02","E02","Beta")));
+    source.data.add(item("A-3",3,properties("M03","E03","Gamma").put("nome",123)));
+    var end=run();
+    var held=end.at("/outcome/heldRows");
+    assertEquals(1,held.path("rows").asInt(-1));
+    assertEquals(0,held.path("withoutId").asInt(-1));
+    assertTrue(held.path("complete").asBoolean());
+    var scope=lot.required("scope");
+    assertTrue(arr().add(h(arr().add(scope.get("tenant")).add(scope.get("sourceId"))
+        .add(scope.get("typeCode")).add("A-3"))).equals(held.path("ids")));
+    end.withObject("/outcome/heldRows").putArray("ids");
+    assertThrows(IllegalArgumentException.class,()->LotRows.prove(end));
+  }
+
+  private static byte[] good(int n){
+    return item("A-"+n,3,properties("M0"+n,"E0"+n,"Alfa"));
+  }
+  private static byte[] wrong(int n,int revision){
+    return item("A-"+n,revision,properties("M0"+n,"E0"+n,"Alfa").put("nome",123));
+  }
+  private static byte[] deletion(int n){
+    return canonical(obj().put("id","A-"+n).put("op","DELETE").put("changedAt","2026-01-01T00:00:00Z").put("revision",6));
+  }
+  private void checkHeld(JsonNode end,int rows,int missing,int id,int excluded){
+    var report=end.required("outcome");
+    assertTrue(h(without(report,"outcomeHash")).equals(str(report,"outcomeHash")));
+    var held=report.required("heldRows");
+    assertTrue(held.required("complete").booleanValue());
+    assertEquals(rows,held.required("rows").intValue());
+    assertEquals(missing,held.required("withoutId").intValue());
+    var hashes=new LotRows.Held(lot.required("scope"),false);
+    assertTrue((id==0?arr():arr().add(hashes.fingerprint("A-"+id))).equals(held.required("ids")));
+    assertTrue((excluded==0?arr():arr().add(hashes.fingerprint("A-"+excluded))).equals(held.required("excludedIds")));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void c2ThreeLotsThenC3ReturnsOrC4Disappears(boolean returns){
+    JsonNode previous=null;
+    for(int n=1;n<=4;n++){
+      var reading=new LotRowsTest();
+      reading.path=path;
+      if(previous!=null){
+        var prior=previous.required("lot");
+        var base=new PeriodicSlot.Checkpoint(PeriodicAssent.id(grant,"scopeId"),n-1,n-1,
+            PeriodicAssent.id(prior,"lotId"),PeriodicAssent.id(prior,"ingestionRunId"),
+            str(previous.required("outcome"),"outcomeHash")).base(prior.required("scope"));
+        reading.grant.put("snapshotGeneration",n).set("base",base);
+        reading.lot.put("lotId",UUID.randomUUID().toString()).put("ingestionRunId",UUID.randomUUID().toString())
+            .put("sequenceNo",n).set("baseVisibleHash",base.required("visibleHash"));
+      }
+      reading.source.data=new ArrayList<>(List.of(good(1),good(2)));
+      if(n<4)reading.source.data.add(wrong(3,3));
+      else if(returns)reading.source.data.add(good(3));
+      var end=reading.run();
+      previous=end;
+      reading.checkHeld(end,n<4?1:0,0,n<4?3:0,0);
+      assertEquals(n==4 && returns?3:2,end.at("/outcome/represented").intValue());
+    }
+  }
+
+  @ParameterizedTest @ValueSource(ints={5,6,7,8,9,10,11})
+  void c5ThroughC11(int scenario){
+    source.data.clear();
+    source.data.add(good(1));
+    if(scenario==6)PeriodicWorkerFixture.excludeSecond(source.plan);
+    if(scenario==6 || scenario>=8)source.data.add(good(2));
+    if(scenario==7)source.data.add(deletion(2));
+    if(scenario==8 || scenario==9)source.data.add(deletion(3));
+    if(scenario==11)source.data.add(good(3));
+    switch(scenario){
+      case 5,6 -> source.data.add(item("",3,properties("M03","E03","Alfa")));
+      case 7 -> source.data.add(canonical(obj().put("op","UPSERT")));
+      case 8,9 -> source.data.add(wrong(3,scenario==8?7:5));
+      case 10 -> source.data.addAll(List.of(wrong(3,3),wrong(3,4),wrong(3,5)));
+      case 11 -> source.data.add(wrong(4,3));
+    }
+    checkHeld(run(),scenario==10?3:1,scenario<=7?1:0,switch(scenario){
+      case 8,10 -> 3;
+      case 11 -> 4;
+      default -> 0;
+    },scenario==6?2:0);
+  }
+
+  @Test void onlyExcludedAndHeldStillClosesWithNoHandoffs(){
+    PeriodicWorkerFixture.excludeSecond(source.plan);
+    source.data=List.of(good(2),canonical(obj()));
+    var end=run();
+    checkHeld(end,1,1,0,2);
+    assertEquals(0,end.at("/outcome/represented").intValue());
+    assertEquals(1,source.checkpoints.size());
+  }
+
+  @Test void mixedFaultsWithoutUsableRowsRetryUntilTheSourceRecovers(){
+    source.data=List.of(wrong(3,3),canonical(obj()));
+    stage();
+    assertTrue(runtime(0).tick(key));
+    assertFalse(state().has("outcome"));
+    assertTrue(source.reports.isEmpty());
+    source.data=List.of(good(1));
+    checkHeld(finish(),0,0,0,0);
+  }
+
+  @Test void malformedIdentitiesAndOnlyCountsOnCompletion(){
+    source.data=List.of(good(1),"{\"id\":\"a\",\"id\":\"b\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        canonical(obj().put("id",1)),canonical(obj().put("id","")),canonical(obj().put("id","a".repeat(257))),wrong(3,3));
+    var end=run();
+    checkHeld(end,5,4,3,0);
+    var row=new HashMap<String,Object>();
+    row.put("job_ref",PeriodicAssent.id(lot,"ingestionRunId"));
+    row.put("scope_id",row.get("job_ref"));
+    row.put("page",1);
+    row.put("run_state","SUCCEEDED");
+    OperationalAwarenessService.applyJournal(row,lot,end);
+    assertFalse(OperationalAwarenessService.periodicDecision(row,false).containsKey("quarantinedRows"));
+    row.put("confirmed",true);
+    for(boolean delta:List.of(false,true)){
+      var view=OperationalAwarenessService.periodicDecision(row,delta);
+      assertEquals(5L,view.get("quarantinedRows"));
+      assertEquals(4L,view.get("unidentifiedRows"));
+      assertFalse(view.toString().contains("sha256:") || view.toString().contains("A-3"));
+    }
+  }
+
+  @Test void c14RestartAfterEachJournalWriteAndRepeatLostAcknowledgement() throws java.io.IOException {
+    byte[] expected=null;
+    int total=0;
+    for(int cut=0;cut<=total;cut++){
+      var reading=new LotRowsTest();
+      reading.path=java.nio.file.Files.createDirectory(path.resolve("cut-"+cut));
+      reading.source.data=List.of(good(1),good(2),wrong(3,3));
+      reading.runtime(0).activatePeriodic(reading.grant,()->{});
+      int stop=cut;
+      int[] writes={0};
+      var store=new LotJournal(reading.path,4000000,n->{if(++writes[0]==stop)throw new Interrupted();});
+      try{
+        for(int hour=0;hour<24;hour+=4){
+          var worker=new LotRuntime(store,reading.source,LotRecovery.clock(hour),true,true,LotBlock.STANDARD);
+          for(int i=0;i<40 && worker.tick(reading.key);i++){}
+        }
+        assertEquals(0,cut);
+        assertTrue(reading.state().has("finished"));
+        total=writes[0];
+        assertTrue(total>0);
+      }catch(Interrupted crash){assertEquals(cut,writes[0]);}
+      var end=reading.finish();
+      reading.checkHeld(end,1,0,3,0);
+      if(expected==null)expected=canonical(end.required("outcome"));
+      for(String route:List.of(UDP,ONBOARDING))
+        assertTrue(Arrays.equals(expected,canonical(reading.source.reports.get(route))));
+      assertTrue(reading.source.repeatedReports>0);
+      assertEquals(1,reading.source.checkpoints.size());
+    }
+  }
+
   @Test void duplicateIsNotAnotherWrite(){
     source.whole=true;
     source.data.add(1,source.data.getFirst());
     stage();
     var end=finish();
     assertEquals("DUPLICATE_OBJECT",end.at("/rows/1/quarantine").asText());
+    checkHeld(end,0,0,0,0);
     assertEquals(new LotRows.Count(3,2,0,1,0,0),LotRows.count(end));
     assertEquals(4,source.rawWrites);
   }
@@ -159,6 +330,7 @@ class LotRowsTest {
     if(where.startsWith("three"))source.next.add(List.of(first,item("y",3,properties("M04","E04","Gamma"))));
     var end=run();
     assertEquals(0,sent("x"));
+    assertEquals(1,end.at("/outcome/heldRows/ids").size());
     assertEquals(where.startsWith("three")?3:2,Collections.frequency(causes(end),"CONFLICTING_OBJECT"));
     assertEquals(where.startsWith("two")||where.startsWith("three")?3:2,LotRows.count(end).concluded());
   }
@@ -178,6 +350,7 @@ class LotRowsTest {
     assertEquals(1,sent("x"));
     assertTrue(source.committed.values().stream().anyMatch(doc->"4".equals(doc.at("/payload/sourceIdentity/sourceRevision").textValue())));
     assertEquals(1,Collections.frequency(causes(end),"OLDER_OBJECT"));
+    checkHeld(end,0,0,0,0);
     assertEquals(1,LotRows.count(end).quarantined());
   }
 
@@ -193,6 +366,7 @@ class LotRowsTest {
     assertEquals(0,sent("x")+sent("y"));
     assertEquals(1,sent("z"));
     assertEquals(2,Collections.frequency(causes(end),"DUPLICATE_KEY"));
+    assertEquals(2,end.at("/outcome/heldRows/ids").size());
   }
 
   /** Without a whole copy the first page has left before the second is read. The later row waits for a person. */
@@ -202,6 +376,7 @@ class LotRowsTest {
     var end=run();
     assertEquals(1,sent("x"));
     assertEquals(List.of("","","","CONFLICTING_OBJECT",""),causes(end));
+    checkHeld(end,1,0,0,0);
   }
 
   /** A certain withdrawal stands even when the source writes it twice in two ways. */
