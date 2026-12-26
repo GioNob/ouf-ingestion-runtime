@@ -102,7 +102,8 @@ final class LotRows {
       rows.add(LotRuntime.stageRow(state.required("lot"),row,number,start,rows.size()));
     }
     require(fingerprint(page,hashes).equals(str(page,"fingerprint")));
-    var earlier=new Repeats(state,rows,start,page.at("/position/snapshot/revisionFromTime").asBoolean()).settle();
+    var earlier=new Repeats(state,rows,start,page.at("/position/snapshot/revisionFromTime").asBoolean(),
+        page.required("closed").booleanValue()).settle();
     var causes=new HashSet<String>();
     for(var row:rows)causes.add(row.path("quarantine").textValue());
     String common=causes.size()==1?causes.iterator().next():null;
@@ -129,16 +130,23 @@ final class LotRows {
     private final JsonNode state;
     private final ArrayNode rows;
     private final int start;
-    private final boolean fromTime;
+    private final boolean fromTime,periodic,closed;
     private final Map<Integer,ObjectNode> earlier=new TreeMap<>();
-    Repeats(JsonNode state,ArrayNode rows,int start,boolean fromTime){
-      this.state=state;this.rows=rows;this.start=start;this.fromTime=fromTime;
+    Repeats(JsonNode state,ArrayNode rows,int start,boolean fromTime,boolean closed){
+      this.state=state;this.rows=rows;this.start=start;this.fromTime=fromTime;this.closed=closed;
+      periodic=state.path("periodic").asBoolean();
     }
 
     Map<Integer,ObjectNode> settle(){
+      objects();
+      // A later page can still withdraw or replace an object that has the same key: only the end can tell the rivals.
+      if(periodic && closed)keys();
+      return earlier;
+    }
+    private void objects(){
       var groups=new LinkedHashMap<String,List<Integer>>();
       for(var row:rows)for(String name:names(row))groups.putIfAbsent(name,new ArrayList<>());
-      if(groups.isEmpty())return earlier;
+      if(groups.isEmpty())return;
       // Every page looks at all the rows before it: most of them are passed over without building a name.
       var wanted=new HashSet<String>();
       for(String name:groups.keySet())wanted.add(name.substring(name.indexOf(':')+1));
@@ -148,7 +156,18 @@ final class LotRows {
       for(var row:rows)collect(groups,row);
       groups.forEach((name,all)->{if(all.size()>1 && !name.startsWith(KEY))object(name,all);});
       groups.forEach((name,all)->{if(all.size()>1 && name.startsWith(KEY))key(name,all);});
-      return earlier;
+    }
+    /** Every object has one live row by now, so two live rows with one key are two objects. */
+    private void keys(){
+      var owners=new HashMap<String,List<Integer>>();
+      int end=start+rows.size();
+      for(int i=0;i<end;i++){
+        var row=row(i);
+        if(row.has("keyHash") && !row.has("quarantine") && !row.has("excluded"))
+          owners.computeIfAbsent(str(row,"keyHash"),name->new ArrayList<>(1)).add(i);
+      }
+      for(var all:owners.values())if(all.size()>1)
+        for(int i:all)isolate(i,"DUPLICATE_KEY",List.of("object:"+str(row(i),"rootId"),KEY+str(row(i),"keyHash")));
     }
     private void collect(Map<String,List<Integer>> groups,JsonNode row){
       for(String name:names(row)){
@@ -164,8 +183,8 @@ final class LotRows {
         return names;
       }
       if(row.has("quarantine") || row.has("excluded"))return List.of();
-      String object=(state.path("periodic").asBoolean()?"object:":row.has("tombstone")?"delete:":"presence:")+str(row,"rootId");
-      return row.has("keyHash")?List.of(object,KEY+str(row,"keyHash")):List.of(object);
+      String object=(periodic?"object:":row.has("tombstone")?"delete:":"presence:")+str(row,"rootId");
+      return row.has("keyHash") && !periodic?List.of(object,KEY+str(row,"keyHash")):List.of(object);
     }
     private JsonNode row(int ordinal){
       if(ordinal>=start)return rows.required(ordinal-start);

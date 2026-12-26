@@ -107,7 +107,8 @@ final class LotLog {
   }
 
   static boolean withdrawn(ObjectNode state){
-    return state.path("revoked").asBoolean() && "WITHDRAWN".equals(state.at("/copy/state").textValue());
+    return state.path("revoked").asBoolean() && ("WITHDRAWN".equals(state.at("/copy/state").textValue())
+        || "WITHDRAWN".equals(state.at("/reading/state").textValue()));
   }
   private Cursor rebuild(Path target,Path log,String id,ObjectNode original)throws IOException{
     require(!original.has("controlId"));

@@ -167,8 +167,11 @@ final class LotRuntime {
         s.set("csvBase",grant.required("base"));
         for(String name:List.of("csvVersion","csvHeader","csvAssetHash"))s.set(name,csv.binding().required(name));
       }
-      if(periodic)s.put("periodic",true).put("acquiredAt",clock.instant().toString()).put("scopeId",assigned.scopeId().toString())
-          .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
+      if(periodic){
+        s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
+            .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
+        begin(s);
+      }
       var verify=s.putObject("jobs").putObject("verify");
       if(grant!=null && grant.has("extensions")){
         verify.put("codelistV1",true);
@@ -205,8 +208,10 @@ final class LotRuntime {
   }
   /** Still has source data that a withdrawal must remove. A finished lot keeps its rows as evidence. */
   static boolean withdrawable(JsonNode s){
-    return s.has("copy") && !s.has("revoked") && !s.path("finished").asBoolean();
+    return wholeReading(s) && !s.has("revoked") && !s.path("finished").asBoolean();
   }
+  /** Nothing leaves before the last page: the journal holds the whole reading, with the copy enabled or not. */
+  static boolean wholeReading(JsonNode s){return s.has("copy") || s.path("periodic").asBoolean();}
   /**
    * For a lot at rest, stopped or waiting for any reason: it performs no operation that could find the withdrawal.
    * Asks the owners, and removes the data only for a recorded withdrawal. No job is reopened. True when removed.
@@ -233,10 +238,10 @@ final class LotRuntime {
     return owner.closure(lot)==LotFailure.Reason.REVOKED;
   }
   private void withdrawCopy(ObjectNode s){
-    if(!s.has("copy"))return;
+    if(!s.has("copy") && !(s.path("periodic").asBoolean() && !s.path("finished").asBoolean()))return;
     if(s.path("periodic").asBoolean())s.put("blockedAt",now());
     s.put("revoked",true);
-    s.withObject("/copy").put("state","WITHDRAWN");
+    s.withObject(s.has("copy")?"/copy":"/reading").put("state","WITHDRAWN");
     LotRows.interrupt(s,"WITHDRAWN",true);
     s.putArray("handoffs");
     // Distinct values and the continuation token also belong to the source. Keep jobs, keys,
@@ -338,8 +343,13 @@ final class LotRuntime {
       job.put("token",token).put("due",now+LEASE);
       return;
     }
+    // The first request after a wait begins another reading. After a crash, or on a later page, it is the same one.
+    if("read".equals(name) && s.path("periodic").asBoolean() && !s.has("incoming") && s.path("pages").isEmpty()
+        && job.has("reason"))begin(s);
     warnings.claim(name,job,token,now,LEASE,owner.exchangesEnabled());
   }
+  /** The instant of the reading that is delivered: every page carries it, and a resumed reading keeps it. */
+  private void begin(ObjectNode s){s.put("acquiredAt",clock.instant().toString());}
   private static final int LEASE=90;
   // The previous version stopped a CSV lot for an expired token, a service 403 or a closed connection, and
   // did not record which. Ask once more: no effect precedes the live decision of both owners, so a real
@@ -577,7 +587,7 @@ final class LotRuntime {
       if(failure!=null || receipts && late && !csv){
         var verdict=block.verdicts.get(n);
         pause(c,name,job,failure,verdict,at);
-        if(!csv && s.has("copy") && verdict.reason()==LotFailure.Reason.REVOKED){
+        if(!csv && wholeReading(s) && verdict.reason()==LotFailure.Reason.REVOKED){
           withdrawCopy(s);
           revoked=true;
         }
@@ -735,6 +745,7 @@ final class LotRuntime {
             state.set("bundle",plan.bundle);
             state.put("run",str(lot,"ingestionRunId"));
             state.put("vertical",!plan.csv);
+            if(state.path("periodic").asBoolean() && job.has("reason"))begin(state);
             if(!plan.csv && owner.wholeCopy())state.putObject("copy").put("state","DOWNLOADING");
             job.put("receipt",str(plan.bundle,"bundleHash"));
             state.withObject("/jobs").putObject("read");
@@ -1030,11 +1041,23 @@ final class LotRuntime {
     boolean unusable=page.closed && classified.common()!=null && !LotRows.usable(s,classified.earlier());
     if(unusable && confirmed && !s.path("pages").isEmpty() && s.path("periodic").asBoolean())
       return downloadAgain("ALL_ROWS_UNUSABLE");
-    if(classified.common()!=null && (!confirmed || unusable))
+    if(classified.common()!=null && (!confirmed || unusable)){
+      String reason="ALL_ROWS_"+classified.common();
+      // WAITING -> CONFIRMING -> next page when the answer is the same, -> WAITING when it is another wrong one: a source
+      // that changes its answer every time is a fault, and keeps the pace of the others.
+      boolean confirm=!confirmed && !s.at("/jobs/read").has("confirming");
       return (state,job)->{
-        retryPage("ALL_ROWS_"+classified.common()).apply(state,job);
+        if(confirm){
+          LotRows.interrupt(state,reason,false);
+          job.put("detail",reason).put("confirming",true);
+          LotRetry.confirm(job,now());
+        }else{
+          retryPage(reason).apply(state,job);
+          job.remove("confirming");
+        }
         job.put("unusable",classified.content());
       };
+    }
     var receipt=shallow(saved);
     receipt.remove("inputs");
     int start=s.path("rows").size();
@@ -1052,7 +1075,7 @@ final class LotRuntime {
       state.withArray("pages").add(receipt);
       for(var row:classified.rows())if("UNCERTAIN_DELETE".equals(row.path("quarantine").textValue()))
         state.put("uncertainDelete",true);
-      job.remove(List.of("detail","unusable"));
+      job.remove(List.of("detail","unusable","confirming"));
       job.put("receipt","STAGED");
       boolean copying=state.has("copy");
       // Periodic withdrawals and presences compete across the full reading. Freeze no RAW or handoff early.
@@ -1060,12 +1083,13 @@ final class LotRuntime {
       if((copying || periodic) && !page.closed){
         state.put("cursor",page.next);
         var next=state.withObject("/jobs").putObject("read");
-        // Crossing the first page again is not recovery from repeated cursor loss.
+        // Crossing the first page again is not recovery from repeated cursor loss: the incident stays open until the
+        // reading ends. Its spent attempts belong to the page that failed, and do not slow the next ones.
         if(job.path("periodic").asBoolean() && state.path(copying?"copy":"reading").path("restarts").asInt()>0 && job.has("alert")){
           var recovery=state.path(copying?"copy":"reading");
           next.put("periodic",true).put("alert",LotRetry.EXHAUSTED).put("reason","SERVICE")
               .put("detail",recovery.path("restartReason").asText()).put("since",recovery.path("since").asLong())
-              .put("start",recovery.path("since").asLong()).put("attempts",job.path("attempts").asInt());
+              .put("due",now());
         }
         return;
       }
@@ -1087,7 +1111,7 @@ final class LotRuntime {
   private Commit downloadAgain(String reason){
     return (state,job)->{
       var copy=state.withObject(state.has("copy")?"/copy":"/reading");
-      job.remove("unusable");
+      job.remove(List.of("unusable","confirming"));
       int times=Math.incrementExact(copy.path("restarts").asInt());
       if(!copy.has("since"))copy.set("since",job.required("start"));
       copy.put("restarts",times).put("restartReason",reason);

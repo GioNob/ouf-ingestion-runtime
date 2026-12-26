@@ -161,6 +161,16 @@ final class LotRetry {
     pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after());
   }
 
+  /**
+   * RUNNING -> WAITING for the second reading of an answer that has already arrived. It is not a failure: it leaves the
+   * streak as it is, opens no alert, and does not wait for the slow probe of an alert already open.
+   */
+  static void confirm(ObjectNode job,long now){
+    job.remove(List.of("token","probeAfter"));
+    if(!job.has("since"))job.put("since",now);
+    job.put("reason",LotFailure.Reason.SERVICE.name()).put("due",now+delay(1,null));
+  }
+
   // Only from the first failure, one after the other. A source that asks for more time has its own pace.
   private static boolean early(ObjectNode job,LotFailure failure,long now){
     int step=job.path(SOON).asInt(),streak=job.required(STREAK).intValue();

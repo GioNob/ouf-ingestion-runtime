@@ -36,7 +36,9 @@ Il run che rileva un blocco terminale si mette in pausa con il codice. Gli slot 
 
 Con `ouf.ingestion.vertical.copy.enabled=true` la fonte viene letta tutta e subito, poi lasciata libera. I controlli
 cominciano solo a copia completa e lavorano sulla copia: durante i controlli la fonte non riceve richieste. Vale per
-SNAPSHOT, CURSOR e WATERMARK. Spento (valore di serie) il comportamento non cambia.
+SNAPSHOT, CURSOR e WATERMARK. Spento (valore di serie), le letture native e i lotti non periodici elaborano ogni pagina
+prima di chiedere la successiva. I lotti periodici leggono sempre tutto prima di preparare la prima riga, perché ritiri e
+presenze si decidono sull'intera lettura: con il parametro spento manca solo il controllo preventivo dello spazio.
 
 Stati di una copia (`ouf_ingestion.api_copy`, codice in `VerticalCopy`):
 
@@ -76,14 +78,20 @@ ridimensionamento della fonte senza interrogarla.
 - Scadenza: `copy.retention` dopo l'uso, mai mentre una pagina non è confermata o un avviso di schema è aperto. Se serve
   spazio, le copie già usate si cancellano prima, dalla più vecchia. Con la fonte disattivata si cancella tutto subito.
 - I lotti (`LotRuntime`) seguono la stessa regola nel loro giornale: tutte le pagine, poi la prima preparazione. La scelta
-  si fissa all'inizio del lotto. Le righe del giornale non seguono `copy.retention`. Il ritiro o il veto registrato
-  dai titolari porta la copia del lotto a `WITHDRAWN`. Sotto il blocco della partizione si pubblica lo stato senza
+  si fissa all'inizio del lotto; per i periodici vale sempre. Le righe del giornale non seguono `copy.retention`. Il
+  ritiro o il veto registrato dai titolari porta la copia del lotto, o la lettura periodica senza copia, a `WITHDRAWN`.
+  Sotto il blocco della partizione si pubblica lo stato senza
   righe, pagine, messaggi di consegna, valori distinti e cursore, conservando ricevute e avanzamento. Da questo stato
   si riscrive il giornale. Se la riscrittura si interrompe, il primo accesso la completa. Un 403 di servizio lascia
   i dati disponibili per la ripresa. Un lotto fermo, per errore o in attesa, non svolge operazioni: ogni
   `copy.withdrawal-ms` si guarda se il ritiro è registrato e lo si chiede ai titolari, uno per volta. Solo un ritiro
   accertato, o la fine del consenso (il titolare risponde `allowed=false`), toglie i dati, e nessun lavoro riparte. Se i titolari non rispondono si riprova. Un lotto finito conserva
   le righe. La pulizia riguarda il giornale corrente del lotto, non gli archivi o i sistemi a valle.
+- Una pagina con lo stesso errore su tutte le righe si chiede una seconda volta dopo pochi secondi, anche con un avviso
+  di guasto aperto. L'avviso resta visibile fino alla fine della lettura, ma non rallenta le pagine successive.
+- `acquiredAt` di un lotto periodico è l'istante in cui comincia la lettura consegnata, salvato prima della richiesta e
+  uguale su tutte le pagine. Si aggiorna se la lettura riparte da capo o se la prima pagina arriva dopo un'attesa. Una
+  lettura ripresa a metà, o dopo un arresto del processo, lo conserva.
 - Spegnere il parametro ferma le copie nuove; quelle cominciate finiscono. Prima di tornare a una versione precedente,
   spegnerlo e lasciare finire copie e lotti in corso. Il database impedisce alla versione precedente di prendere una fonte
   con pagine non confermate che esistono solo nella copia; per i lotti questa barriera non c'è.

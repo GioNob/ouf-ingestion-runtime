@@ -277,7 +277,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   // At most one for each pass, before its time starts: owners that do not answer hold a pass for the time of one question.
   private void withdraw(){
     if(watch==null)watch=new LotWatch(withdrawalMs);
-    try{watch.next(clock.millis()).ifPresent(runtime::withdrawal);}
+    // An answer to a replaced replica is about its own proof. The current one asks for itself.
+    try{watch.next(clock.millis()).filter(one->!one.periodic() || localReplica(one.lot())).ifPresent(one->runtime.withdrawal(one.lot()));}
     catch(RuntimeException unknown){LOG.warn("ING_LOT_WITHDRAWAL_UNAVAILABLE");}
   }
   // One publication for each pass. What cannot be written now stays in its queue.

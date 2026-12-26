@@ -184,8 +184,15 @@ class MappingWorkerPacingTest {
     for(int i=0;i<5;i++)worker.poll();
     verify(store,never()).read(ids.getFirst());
     verify(instance.authority,never()).closure(any(),any());
-    // Only the owners are asked, one lot for each pass, and again only after the interval.
+    // A replaced replica leaves the periodic lot to the current one.
     doThrow(new LotRuntime.Transient(null)).when(instance).authorize(any(),any());
+    when(instance.reservations()).thenReturn(mock(PeriodicReservationRepository.class));
+    time.addAndGet(300);
+    for(int i=0;i<5;i++)worker.poll();
+    verify(instance,times(1)).authorize(any(),eq(LotRuntime.READ));
+    clearInvocations(instance);
+    when(instance.local(any())).thenReturn(true);
+    // Only the owners are asked, one lot for each pass, and again only after the interval.
     time.addAndGet(300);
     for(int i=0;i<5;i++)worker.poll();
     verify(store,never()).read(ids.getFirst());

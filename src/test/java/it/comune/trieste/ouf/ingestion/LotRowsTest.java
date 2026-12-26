@@ -44,6 +44,8 @@ class LotRowsTest {
       for(int i=0;i<2;i++)data.add(MappingExchange.item(sample.required("records").required(i),i));
     }
     @Override public boolean wholeCopy(){return whole;}
+    // The owners record the withdrawal, independently of the failed check.
+    @Override public LotFailure.Reason closure(JsonNode l){return READ.equals(forbidden)?LotFailure.Reason.REVOKED:null;}
     @Override public long basePage(JsonNode l){return l.required("sequenceNo").longValue()-1;}
     @Override public void verifyJournal(JsonNode s,PeriodicGeneration g){g.bind(s,grant);}
     @Override public Page read(JsonNode l,MappingPlan p,String after,Dispatch dispatch){
