@@ -2,14 +2,11 @@ package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.time.Clock;
 import java.util.*;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -50,6 +47,14 @@ class CsvLotTest {
     var unknown=check.deepCopy();
     unknown.withArray("/asset/rowGroups").set(1,"unknown");
     rejectCandidate(unknown);
+    unknown.withArray("/asset/rowGroups").set(1,"!UNKNOWN");
+    rejectCandidate(unknown);
+    for(String name:List.of("id","reason")){
+      var collision=check.deepCopy();
+      ((ObjectNode)collision.at("/mapping/groups/0")).put(name,"!KEY_MISSING");
+      if(name.equals("id"))collision.withArray("/asset/rowGroups").removeAll().add("!KEY_MISSING").add("!KEY_MISSING");
+      rejectCandidate(collision);
+    }
     var malformed=check.deepCopy();
     malformed.withArray("/asset/rowHashes").set(0,"sha256:bad");
     rejectCandidate(malformed);
@@ -73,6 +78,25 @@ class CsvLotTest {
     assertEquals("UNUSABLE_IDENTITY",str(blank,"block"));
   }
 
+  @Test void readabilityIsIndependentOfTheHashOfTheSelectedColumns(){
+    var p=LotVectors.plan("esclusione");
+    var empty=obj().putNull("sigla").putNull("titolo");
+    var asset=obj();
+    asset.putArray("rowHashes").add(h(empty));
+    for(String label:List.of("all","!COLUMN_COUNT","!HEADER_REPEATED","!NODE_KEY_MISSING")){
+      asset.putArray("rowGroups").add(label);
+      boolean unreadable=label.equals("!COLUMN_COUNT") || label.equals("!HEADER_REPEATED");
+      assertThrows(IllegalStateException.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,!unreadable));
+      if(label.equals("all"))continue;
+      var row=new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,unreadable);
+      assertEquals(empty,row.required("original"));
+      assertEquals(label,str(row,"excluded"));
+      assertFalse(row.has("block") || row.has("contributions"));
+    }
+    asset.putArray("rowHashes").add(h(obj()));
+    assertThrows(IllegalArgumentException.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,false));
+  }
+
   @Test void disabledMappingContextHasNoWorker(){
     new org.springframework.boot.test.context.runner.ApplicationContextRunner()
         .withUserConfiguration(MappingInstallation.class,MappingWorker.class).run(context->{
@@ -80,6 +104,30 @@ class CsvLotTest {
           assertTrue(context.getBeansOfType(MappingInstallation.class).isEmpty());
           assertTrue(context.getBeansOfType(MappingWorker.class).isEmpty());
         });
+  }
+
+  @Test void apiOutcomesStillMatchTheFrozenExamples(){
+    LotVectors.lot(false,"");
+    LotVectors.lot(true,"");
+  }
+
+  @Test void anAttestedMissingNodeKeyNeverRunsTheProjection()throws Exception{
+    var fixture=parse(Files.readAllBytes(CsvAgreementV3Test.ROOT.resolve("open-linked.json")));
+    var plan=CsvAgreementV3Test.plan(fixture);
+    var node=plan.nodes.values().iterator().next();
+    ((ObjectNode)node.at("/path/0")).putArray("key").add("sede");
+    var raw=obj().put("id_sede","1").putNull("sede").put("voce","X").put("titolo","Y");
+    var changes=MappingInput.listChanges(fixture.at("/grant/grant"));
+    var time="2026-01-02T00:01:00Z";
+    var blocked=new LotCells(plan,changes).read(canonical(raw),false,time);
+    assertEquals("UNUSABLE_IDENTITY",str(blocked,"block"));
+    var asset=obj();
+    asset.putArray("rowHashes").add(h(raw));
+    asset.putArray("rowGroups").add("!NODE_KEY_MISSING");
+    var row=new LotCells(plan,changes).csv(canonical(raw),time,asset,0,false);
+    assertEquals("!NODE_KEY_MISSING",str(row,"excluded"));
+    assertEquals(raw,row.required("original"));
+    assertFalse(row.has("block") || row.has("contributions"));
   }
 
   @ParameterizedTest @ValueSource(strings={"abc","1.1234567890123456789"})
@@ -102,7 +150,7 @@ class CsvLotTest {
     }
   }
 
-  @Test void csvGroupKeyMatchesUdpBeforeReadersAndTransformations(){
+  @Test void csvKeyComparisonUsesTheReaderButRawProofKeepsTheSpelling(){
     var p=LotVectors.plan("decimali");
     var key=((ObjectNode)p.bundle.at("/groups/0")).putArray("key").add("peso");
     var data=obj().put("sigla"," M01 ").put("titolo","\u2009Città  X😀\u3000");
@@ -110,18 +158,18 @@ class CsvLotTest {
     var b=new LotCells(p,Map.of()).read(canonical(data.put("peso","1.00")));
     var padded=new LotCells(p,Map.of()).read(canonical(data.put("peso","\u00a01.0\u0085")));
     assertEquals(a.at("/cells/1/value"),b.at("/cells/1/value"));
-    // UDP LotContract.hash(List.of(group, LotGraph.csvKey(record, names))).
+    // The local trace still binds the original spelling, independently of uniqueness.
     assertEquals("sha256:febd6df73c88143db0a7fd4b2b7d2f5689187fbc27a0ff6550e31e79c5c95ee1",str(a,"keyHash"));
     assertEquals("sha256:a65edb3c64efc5ddeb44905a2e37164b0d9ef5ae306b478b3209adcb9df70ab4",str(b,"keyHash"));
     assertEquals(a.required("keyHash"),padded.required("keyHash"));
     assertNotEquals(a.required("rawHash"),padded.required("rawHash"));
     var refs=new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
     var rows=arr().add(a).add(b);
-    var distinct=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj());
-    assertEquals(0,distinct.required("duplicateRows").asInt());
-    assertEquals("COMPLETE",str(distinct,"status"));
+    var same=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj());
+    assertEquals(1,same.required("duplicateRows").asInt());
+    assertEquals("BLOCKED",str(same,"status"));
     var duplicate=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows.add(padded),arr(),refs,obj());
-    assertEquals(1,duplicate.required("duplicateRows").asInt());
+    assertEquals(2,duplicate.required("duplicateRows").asInt());
     assertEquals("BLOCKED",str(duplicate,"status"));
     key.removeAll().add("sigla").add("titolo");
     var composite=new LotCells(p,Map.of()).read(canonical(data));
@@ -149,39 +197,46 @@ class CsvLotTest {
     assertEquals("UNUSABLE_IDENTITY",out.at("/blocks/0/code").asText());
   }
 
-  @Test void csvQualityUsesOriginalsAcrossStagedReaderHashes(){
-    var p=LotVectors.plan("decimali");
-    ((ObjectNode)p.bundle.at("/groups/0")).putArray("key").add("peso");
-    var data=obj().put("sigla","M01").put("titolo","Luce");
-    var rows=arr();
-    for(String weight:List.of("1.0","1.00")){
-      var row=new LotCells(p,Map.of()).read(canonical(data.put("peso",weight)));
-      // Simulate a prefix staged before the fix, when the decimal reader erased scale.
-      row.put("keyHash",h(arr().add("all").add(arr().add(row.at("/cells/1/value")))));
-      rows.add(row);
+  @Test void onlyNumericKeysTreatLeadingZerosAsInsignificant(){
+    for(String field:List.of("sigla","peso")){
+      var p=LotVectors.plan("decimali");
+      ((ObjectNode)p.bundle.at("/groups/0")).putArray("key").add(field);
+      var rows=arr();
+      for(String value:List.of("7","07")){
+        var input=obj().put("sigla",value).put("peso",value).put("titolo","X");
+        rows.add(new LotCells(p,Map.of()).read(canonical(input)));
+      }
+      var result=CsvLocalKeyTest.measure(p.bundle,CsvVectors.lot(p),rows,arr());
+      assertEquals(field.equals("peso")?1:0,result.required("duplicateRows").asInt());
+      assertEquals(field.equals("peso")?"BLOCKED":"COMPLETE",str(result,"status"));
     }
-    var refs=new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
-    var distinct=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj());
-    assertEquals(0,distinct.required("duplicateRows").asInt());
-    rows.add(new LotCells(p,Map.of()).read(canonical(data.put("peso","\u00a01.0\u0085"))));
-    var duplicate=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj());
-    assertEquals(1,duplicate.required("duplicateRows").asInt());
-    assertEquals("BLOCKED",str(duplicate,"status"));
   }
 
-  @Test void csvMinimalityUsesOriginalSpellingsPerGroup(){
+  @Test void minimalityNeedsTheWholeFileButUniquenessStillAppliesToSurvivingRows(){
     var p=LotVectors.plan("decimali");
     ((ObjectNode)p.bundle.at("/groups/0")).putArray("key").add("sigla").add("peso");
     var rows=arr();
-    var refs=new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
-    var data=obj().put("sigla","M01").put("titolo","Luce");
-    for(String weight:List.of("1.0","1.00"))
-      rows.add(new LotCells(p,Map.of()).read(canonical(data.put("peso",weight))));
-    var redundant=LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj());
-    assertEquals(0,redundant.required("duplicateRows").asInt());
-    assertEquals("BLOCKED",str(redundant,"status"));
-    rows.add(new LotCells(p,Map.of()).read(canonical(data.put("sigla","M02").put("peso","\u00a01.0\u0085"))));
-    assertEquals("COMPLETE",str(LotQuality.measure(p.bundle,CsvVectors.lot(p),rows,arr(),refs,obj()),"status"));
+    for(String id:List.of("A","B"))
+      rows.add(new LotCells(p,Map.of()).read(canonical(obj().put("sigla",id).put("peso","1").put("titolo","X"))));
+    var lot=CsvVectors.lot(p);
+    var subset=CsvLocalKeyTest.measure(p.bundle,lot,rows,arr());
+    assertEquals("QUALITY_FAILED",subset.at("/blocks/0/code").asText());
+    var raw=obj().put("sigla","A").put("peso","2").put("titolo","X");
+    var minimal=rows.deepCopy().add(new LotCells(p,Map.of()).read(canonical(raw)));
+    assertEquals("COMPLETE",str(CsvLocalKeyTest.measure(p.bundle,lot,minimal,arr()),"status"));
+    var asset=obj();
+    asset.putArray("rowGroups").add("all").add("!KEY_REPEATED").add("!KEY_REPEATED").add("all");
+    asset.putArray("rowHashes").add(rows.get(0).get("rawHash")).add(h(raw)).add(h(raw)).add(rows.get(1).get("rawHash"));
+    for(int i=1;i<=2;i++)
+      rows.insert(i,new LotCells(p,Map.of()).csv(canonical(raw),null,asset,i,false));
+    var complete=CsvLocalKeyTest.measure(p.bundle,lot,rows,arr());
+    assertEquals("COMPLETE",str(complete,"status"));
+    assertEquals(2,complete.required("represented").asInt());
+    assertEquals(2,complete.at("/excluded/0/count").asInt());
+    rows.add(new LotCells(p,Map.of()).read(canonical(raw.put("peso","01"))));
+    var duplicate=CsvLocalKeyTest.measure(p.bundle,lot,rows,arr());
+    assertEquals(1,duplicate.required("duplicateRows").asInt());
+    assertEquals("BLOCKED",str(duplicate,"status"));
   }
 
   @Test void supplementaryCharacterInHandoff(){
@@ -238,36 +293,13 @@ class CsvLotTest {
     if(offset<2)assertEquals(obj().put("sigla","M02").put("titolo","Ombra"),parse(page.records().getLast().original()));
   }
 
-  @ParameterizedTest @ValueSource(strings={"M02;Ombra","M02","M02;\"Ombra\r\nblu\""})
-  void shortRowsReportThePhysicalLineBeforeProjection(String last){
-    var p=LotVectors.plan("esclusione");
-    for(String first:List.of("M01;Luce;X\n","M01;\"Luce\nblu\";X\r\n\r\n")){
-      int line=first.contains("blu")?5:3;
-      var bytes=("sigla;titolo;collaudo\n"+first+last).getBytes(StandardCharsets.UTF_8);
-      for(String cursor:Arrays.asList(null,"1")){
-        var error=assertThrows(AdapterSpi.AdapterException.class,()->page(p,bytes,";",cursor));
-        assertEquals(AdapterSpi.ErrorClass.DATA,error.errorClass());
-        assertEquals("ING_MANAGED_CSV_SHORT_ROW",error.code());
-        assertEquals("Riga "+line+" incompleta rispetto all'intestazione CSV",error.getMessage());
-      }
-    }
-  }
-
   @ParameterizedTest @ValueSource(ints={0,1,2,3})
   void onboardingRowsAtEveryCheckpoint(int index)throws Exception{
     var vector=parse(Files.readAllBytes(Path.of("contracts/row-qualification/righe.json"))).required("cases").required(index);
     var bytes=str(vector,"csv").getBytes(StandardCharsets.UTF_8);
     var p=LotVectors.plan("esclusione");
-    if(vector.has("errorLine")){
-      for(String cursor:Arrays.asList(null,"1")){
-        var error=assertThrows(AdapterSpi.AdapterException.class,()->page(p,bytes,";",cursor,2,List.of()));
-        assertEquals(index==2?"ING_MANAGED_CSV_SHORT_ROW":"ING_MANAGED_TOO_MANY_COLUMNS",error.code());
-        assertTrue(error.getMessage().startsWith("Riga "+vector.required("errorLine").asInt()+" "),error.getMessage());
-      }
-      return;
-    }
     // Bind the two fixture readers to Onboarding's column names, without a domain key.
-    var columns=vector.required("columns");
+    var columns=vector.has("errorLine")?obj().putNull("id").putNull("val"):vector.required("columns");
     var readers=Map.copyOf(p.fields);
     p.fields.clear();
     ((ObjectNode)p.bundle.at("/groups/0")).putArray("key");
@@ -276,6 +308,13 @@ class CsvLotTest {
       p.fields.put(name,readers.get(source));
       p.columns.put(name,p.columns.get(source));
     });
+    if(vector.has("errorLine")){
+      for(String cursor:Arrays.asList(null,"1")){
+        var records=page(p,bytes,";",cursor,2,List.of()).records();
+        assertEquals(obj().putNull("id").putNull("val"),parse(records.getLast().original()));
+      }
+      return;
+    }
     int count=vector.at("/observed/rowCount").asInt();
     assertNotEquals(vector.required("legacyRows").asInt(),count);
     assertEquals(vector.at("/asset/fileHash").textValue(),digest(bytes));
@@ -291,31 +330,6 @@ class CsvLotTest {
         for(var col:columns.properties())assertEquals(col.getValue().required(i),row.required("original").required(col.getKey()));
       }
     }
-  }
-
-  @ParameterizedTest @ValueSource(strings={"M02;private","M02;\"private\r\ncell\";Y; ;lost"})
-  void rowFailureSurvivesWorkerRestartWithoutCellData(String last,@TempDir Path dir){
-    var plan=LotVectors.plan("esclusione");
-    var bytes=("sigla;titolo;collaudo\r\nM01;\"Luce\r\nblu\";X\r\n\r\n"+last).getBytes(StandardCharsets.UTF_8);
-    var lot=CsvVectors.lot(plan);
-    var owner=mock(LotRuntime.Owner.class);
-    when(owner.verify(lot)).thenReturn(plan);
-    when(owner.read(eq(lot),eq(plan),isNull(),any())).thenAnswer(call->page(plan,bytes,";",null));
-    var runtime=new LotRuntime(new LotJournal(dir,2000000),owner,Clock.systemUTC(),true,false);
-    runtime.activate(lot);
-    var id=LotJournal.partition(lot);
-    assertTrue(runtime.tick(id));
-    assertTrue(runtime.tick(id));
-    var reopened=new LotJournal(dir,2000000);
-    assertFalse(new LotRuntime(reopened,owner,Clock.systemUTC(),true,false).tick(id));
-    var state=reopened.read(id);
-    var job=state.at("/jobs/read");
-    assertEquals("INTERVENTION_REQUIRED",str(job,"stop"));
-    assertEquals(last.endsWith("lost")?"ING_MANAGED_TOO_MANY_COLUMNS":"ING_MANAGED_CSV_SHORT_ROW",job.path("errorCode").asText());
-    assertEquals(5,job.path("errorLine").asLong());
-    assertEquals(1,job.required("attempts").asInt());
-    assertFalse(state.toString().contains("private"));
-    assertTrue(state.required("rows").isEmpty());
   }
 
   @ParameterizedTest @ValueSource(strings={"\u00a0M01\u0085","\u00a0\u0085"})

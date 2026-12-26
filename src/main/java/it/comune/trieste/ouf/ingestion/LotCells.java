@@ -25,9 +25,32 @@ final class LotCells {
     changes.forEach((f,v)->require(plan.fields.containsKey(f) && Set.of("LIST_MISSING","LIST_CHANGED").contains(v)));
   }
   static ObjectNode blocked(String code){return obj().put("block",code);}
+
+  // Only Onboarding classifies the row. Readability is known before projecting out any columns.
+  ObjectNode csv(byte[] raw,String acquired,JsonNode asset,int ordinal,boolean unreadable){
+    require(plan.csv);
+    String approved=asset.required("rowGroups").required(ordinal).textValue();
+    require(approved!=null && (!approved.startsWith("!") || MappingAuthority.csvCode(approved)));
+    if(unreadable!=MappingAuthority.unreadable(approved))
+      throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+    var trace=read(raw,false,acquired,MappingAuthority.csvCode(approved)?approved:null);
+    if(trace.has("original")){
+      require(trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
+          && approved.equals(str(trace,"group")));
+      if(unreadable)trace.put("unreadable",true);
+    }
+    return trace;
+  }
+
   ObjectNode read(byte[] raw){return read(raw,false);}
   ObjectNode read(byte[] raw,boolean apiItem){return read(raw,apiItem,null);}
   ObjectNode read(byte[] raw,boolean apiItem,String acquired){
+    // The single-delivery forecast converts each record immediately after cursor.next().
+    var reading=plan.csv?ManagedTabularAdapter.Reading.current(plan):null;
+    if(reading!=null)return csv(raw,acquired,reading.asset,reading.last(),reading.unreadable(reading.last()));
+    return read(raw,apiItem,acquired,null);
+  }
+  private ObjectNode read(byte[] raw,boolean apiItem,String acquired,String code){
     observedAt=acquired;
     try(var parser=JSON.createParser(raw)){
       require(parser.nextToken()==JsonToken.START_OBJECT);
@@ -72,6 +95,7 @@ final class LotCells {
       }
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
+      if(code!=null)return row.put("group",code).put("excluded",code);
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
       JsonNode group=null,residual=null;
       for(var g:plan.bundle.path("groups")){
@@ -187,7 +211,7 @@ final class LotCells {
     for(var cell:cells)if(!missing(cell.path(cell.has("resolution")?"original":"value")))remaining.remove(str(cell,"field"));
     return remaining.isEmpty();
   }
-  // UDP compares spelling within the group. Relation keys still use the typed reader values.
+  // The trace and the technical digest bind the spelling. Quality compares the typed components.
   static ArrayNode csvGroupKey(JsonNode input,JsonNode fields){
     var values=arr();
     for(var field:fields){
@@ -197,6 +221,22 @@ final class LotCells {
       if(!value.isEmpty())values.add(value);
     }
     return values;
+  }
+  // Compare after the reader alone, before value maps or property transformations (as in Semantic).
+  static ArrayNode csvComparison(ArrayNode raw,JsonNode fields,Map<String,String> readers){
+    var typed=raw;
+    for(int i=0;i<fields.size();i++){
+      String reader=readers.get(fields.get(i).textValue());
+      if(reader==null)continue;
+      try{
+        var value=readValue(reader,raw.get(i));
+        if(typed==raw)typed=arr().addAll(raw);
+        typed.set(i,value);
+      }catch(IllegalArgumentException | ArithmeticException invalid){
+        // The cell already reports the format error. Keep its spelling for diagnostics.
+      }
+    }
+    return typed;
   }
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();

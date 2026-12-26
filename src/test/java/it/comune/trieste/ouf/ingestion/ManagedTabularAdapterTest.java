@@ -75,6 +75,31 @@ class ManagedTabularAdapterTest {
     return new ExecutionBundle("bundle","1",sha(bytes),"source",b.acquisitionMode(),"object:1",b.configuration());
   }
 
+  @Test void v2ReadsTheSharedRowsAtEveryCheckpoint()throws IOException{
+    try(var in=getClass().getResourceAsStream("/csv-row-cases/cases.json")){
+      for(var sample:LotJson.parse(in.readAllBytes()).required("cases")){
+        var bytes=sample.required("csv").textValue().getBytes(StandardCharsets.UTF_8);
+        var expected=sample.required("rows");
+        var b=bundle("INTERNAL_MANAGED_CSV",bytes,Map.of("csvDelimiter",sample.required("delimiter").textValue(),
+            "maxRows",expected.size()));
+        for(int from=0;from<=expected.size();from++){
+          var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->bytes);
+          try(var rows=adapter.open(b,new AdapterSpi.Checkpoint(Map.of("ordinal",from)))){
+            for(int i=from;i<expected.size();i++){
+              var row=rows.next().orElseThrow();
+              assertThat(row.ordinal()).isEqualTo(i+1);
+              var values=LotJson.arr();
+              for(var value:row.payload().values())values.add("".equals(value)?null:(String)value);
+              assertThat(values).isEqualTo(expected.get(i).required("cells"));
+              assertThat(ManagedTabularAdapter.unreadable(row)).isEqualTo(expected.get(i).has("code"));
+            }
+            assertThat(rows.next()).isEmpty();
+          }
+        }
+      }
+    }
+  }
+
   @Test void v2SingleColumnKeepsQuotedEmptyAndSpaceAcrossRestart(){
     var bytes="id\r\n\r\nA\n\n\"\"\r\n \r\n\n".getBytes(StandardCharsets.UTF_8);
     var b=bundle("INTERNAL_MANAGED_CSV",bytes,Map.of("maxRows",3));
@@ -90,6 +115,20 @@ class ManagedTabularAdapterTest {
       }
     }
     assertThat(checkpoint.value()).containsEntry("ordinal",3);
+  }
+
+  @Test void v2OnlyChecksConfiguredIdentitiesOnIncomingRecords(){
+    byte[] bytes="a,b\n7,X\n7,Y\n,Z\n8,W\n".getBytes(StandardCharsets.UTF_8);
+    var labels=LotJson.arr().add("all").add("!KEY_REPEATED").add("!KEY_MISSING").add("all");
+    var b=historicalBundle(bytes,List.of("a"));
+    var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->bytes,labels);
+    try(var rows=adapter.open(b,null)){
+      var ids=new HashSet<String>();
+      for(int i=0;i<4;i++)assertThat(ids.add(rows.next().orElseThrow().sourceObjectId())).isTrue();
+      assertThat(rows.next()).isEmpty();
+    }
+    labels.set(1,"all");
+    assertThatThrownBy(()->adapter.open(b,null)).hasMessage("ING_MANAGED_DUPLICATE_IDENTITY");
   }
 
   @Test void v2TrimsOnlyTheIdentity(){

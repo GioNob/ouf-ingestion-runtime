@@ -631,8 +631,16 @@ final class LotRuntime {
           };
         }
         require(plan.bundle.equals(s.path("bundle")));
-        if(plan.csv && s.path("pages").isEmpty())owner.forecast(s,plan,fence(c,c.name));
-        return acquire(s,lot,plan,csvFence(c));
+        var asset=plan.csv && plan.execution!=null?MappingAuthority.installedAsset(store,s):null;
+        if(plan.csv && s.path("pages").isEmpty()){
+          var dispatch=fence(c,c.name);
+          if(asset==null)owner.forecast(s,plan,dispatch);
+          else new ManagedTabularAdapter.Reading(plan,asset,0).run(()->{
+            owner.forecast(s,plan,dispatch);
+            return null;
+          });
+        }
+        return acquire(s,lot,plan,csvFence(c),asset);
       }
       case "prepare" -> {return prepare(c,lot);}
       case "measure" -> {
@@ -810,16 +818,18 @@ final class LotRuntime {
     row.putArray("items");
     return row;
   }
-  private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch){
+  private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch,JsonNode asset){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
     // DOWNLOADING -> DOWNLOADING with every page, -> COMPLETE with the last one. Only then the first record is prepared.
     boolean copying=s.has("copy");
     if(copying && from==null && !store.room(owner.copySpace()))throw new Transient(null);
+    var reading=asset==null?null:new ManagedTabularAdapter.Reading(plan,asset,start);
     Page page;
-    try{page=owner.read(lot,plan,from,dispatch);}
-    catch(RuntimeException failure){
+    try{
+      page=reading==null?owner.read(lot,plan,from,dispatch):reading.run(()->owner.read(lot,plan,from,dispatch));
+    }catch(RuntimeException failure){
       if(!plan.csv && cursorExpired(failure)){
         // Without a position nothing can be lost: ask again later.
         if(from==null)throw new Transient(null);
@@ -842,9 +852,15 @@ final class LotRuntime {
     var rows=arr();
     int number=s.path("pages").size();
     for(var input:page.records){
-      var row=input.baseVerified && str(plan.source,"schemaHash").equals(input.schemaHash)
-          ?new LotCells(plan,input.listChanges).read(input.original,page.position.has("snapshot"),page.position.path("acquiredAt").textValue())
-          :LotCells.blocked("INCOMPATIBLE_DRIFT");
+      ObjectNode row;
+      if(!input.baseVerified || !str(plan.source,"schemaHash").equals(input.schemaHash))row=LotCells.blocked("INCOMPATIBLE_DRIFT");
+      else{
+        var cells=new LotCells(plan,input.listChanges);
+        String acquired=page.position.path("acquiredAt").textValue();
+        int ordinal=start+rows.size();
+        row=reading==null?cells.read(input.original,page.position.has("snapshot"),acquired)
+            :cells.csv(input.original,acquired,asset,ordinal,reading.unreadable(ordinal));
+      }
       rows.add(stageRow(lot,row,number,start,rows.size()));
       if(row.has("block"))break;
     }

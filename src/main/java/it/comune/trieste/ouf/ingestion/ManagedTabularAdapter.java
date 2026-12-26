@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.AdapterSpi.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -13,13 +14,60 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   private final RuntimePorts.ManagedObjectPort objects;
   private enum CsvMode { HISTORICAL, V2 }
   private final CsvMode csvMode;
-  public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this(objects,CsvMode.HISTORICAL);}
+  private final JsonNode rowGroups;
+  public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this(objects,CsvMode.HISTORICAL,null);}
   static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects){
-    return new ManagedTabularAdapter(objects,CsvMode.V2);
+    return csvV2(objects,null);
   }
-  private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode){
+  static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects,JsonNode rowGroups){
+    return new ManagedTabularAdapter(objects,CsvMode.V2,rowGroups);
+  }
+  private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode,JsonNode rowGroups){
     this.objects=Objects.requireNonNull(objects);
     this.csvMode=mode;
+    this.rowGroups=rowGroups;
+  }
+
+  /**
+   * Single delivery projects the record down to bytes, losing the distinction between an unreadable
+   * record and a readable one with no included value. Observe the cursor only during that synchronous
+   * call (including the separate forecast). No grant or observer is retained by a cached cursor.
+   */
+  static final class Reading {
+    private static final ThreadLocal<Reading> ACTIVE=new ThreadLocal<>();
+    final MappingPlan plan;
+    final JsonNode asset;
+    private final BitSet unreadable=new BitSet();
+    private final int start;
+    private int end;
+    Reading(MappingPlan plan,JsonNode asset,int start){
+      this.plan=plan;
+      this.asset=asset;
+      this.start=end=start;
+      LotJson.require(asset.required("fileHash").equals(plan.source.at("/observed/fileHash"))
+          && asset.required("unitProfileRef").equals(plan.source.required("unitProfileRef"))
+          && asset.required("rowGroups").size()==plan.source.at("/observed/rowCount").intValue());
+    }
+    <T> T run(java.util.function.Supplier<T> action){
+      if(ACTIVE.get()!=null)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      ACTIVE.set(this);
+      try{return action.get();}finally{ACTIVE.remove();}
+    }
+    static Reading current(MappingPlan plan){
+      var reading=ACTIVE.get();
+      return reading!=null && reading.plan==plan?reading:null;
+    }
+    private void observe(ExecutionBundle bundle,SourceRecord record){
+      if(!plan.execution.equals(bundle) || record.ordinal()!=end+1L)
+        throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      if(ManagedTabularAdapter.unreadable(record))unreadable.set(end-start);
+      end++;
+    }
+    boolean unreadable(int ordinal){
+      if(ordinal<start || ordinal>=end)throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      return unreadable.get(ordinal-start);
+    }
+    int last(){return end-1;}
   }
   public String adapterId(){return "managed-tabular-v1";}
   public Set<String> acquisitionModes(){return Set.of("INTERNAL_MANAGED_CSV","INTERNAL_MANAGED_XLSX");}
@@ -87,10 +135,6 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       var record=records.next();
       if(csvMode==CsvMode.HISTORICAL)return record;
       if(headers>1 && emptyFrom(record,0))continue;
-      if(record.size()<headers)
-        throw rowError(record,"ING_MANAGED_CSV_SHORT_ROW","incompleta rispetto all'intestazione CSV");
-      if(!emptyFrom(record,headers))
-        throw rowError(record,"ING_MANAGED_TOO_MANY_COLUMNS","con dati oltre l'intestazione CSV");
       return record;
     }
     return null;
@@ -99,32 +143,37 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     for(int i=start;i<record.size();i++)if(!CellWhitespace.trim(record.get(i)).isEmpty())return false;
     return true;
   }
-  private static AdapterException rowError(CSVRecord record,String code,String detail){
-    long line=firstLine(record);
-    return new AdapterException(code,ErrorClass.DATA,"Riga "+line+" "+detail,null,line);
+  private static boolean unreadable(CSVRecord record,int headers){
+    if(record.size()<headers || !emptyFrom(record,headers))return true;
+    if(headers<2)return false;
+    var names=record.getParser().getHeaderNames();
+    for(int i=0;i<headers;i++)
+      if(!CellWhitespace.trim(record.get(i)).equals(CellWhitespace.trim(names.get(i))))return false;
+    return true;
+  }
+  static boolean unreadable(SourceRecord record){
+    return Boolean.TRUE.equals(record.provenance().get("unreadable"));
   }
 
   private SourceRecord csvRecord(ExecutionBundle b,CSVRecord record,int headers,List<String> keys,Limits limits,Set<String> evidenceFields,long ordinal){
     if(csvMode==CsvMode.HISTORICAL && (record.size()>headers||record.size()>limits.columns))
       throw error("ING_MANAGED_TOO_MANY_COLUMNS",ErrorClass.DATA);
     Map<String,Object> row=new LinkedHashMap<>();
-    record.toMap().forEach((k,v)->row.put(k,evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
+    boolean unreadable=csvMode==CsvMode.V2 && unreadable(record,headers);
+    if(unreadable)record.getParser().getHeaderNames().forEach(k->row.put(k,""));
+    else record.toMap().forEach((k,v)->row.put(k,evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
     if(csvMode==CsvMode.HISTORICAL)ordinal=record.getRecordNumber();
+    if(csvMode==CsvMode.V2 && !keys.isEmpty()){
+      var reading=Reading.ACTIVE.get();
+      var labels=reading==null?rowGroups:reading.asset.required("rowGroups");
+      if(unreadable || labels!=null && MappingAuthority.csvCode(labels.required(Math.toIntExact(ordinal-1)).asText()))
+        keys=List.of(); // Only incoming records take part in the configured identity check.
+    }
     String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys,
         csvMode==CsvMode.V2?CellWhitespace::trim:String::strip);
+    if(unreadable)return new SourceRecord(id,ordinal,row,Map.of("managedObjectRef",b.bindingRef(),"sheet","csv",
+        "rowOrdinal",ordinal,"unreadable",true));
     return new SourceRecord(id,ordinal,row,Map.of("managedObjectRef",b.bindingRef(),"sheet","csv","rowOrdinal",ordinal));
-  }
-
-  private static long firstLine(CSVRecord record){
-    // Commons CSV reports the last physical line. Count embedded CRLF only once.
-    long line=record.getParser().getCurrentLineNumber();
-    for(String cell:record){
-      for(int i=0;i<cell.length();i++){
-        char ch=cell.charAt(i);
-        if(ch=='\n' || ch=='\r' && (i+1==cell.length() || cell.charAt(i+1)!='\n'))line--;
-      }
-    }
-    return line;
   }
 
   private final class CsvCursor implements RecordCursor{
@@ -143,6 +192,10 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       var record=nextRecord(records,headers);
       if(record==null)return Optional.empty();
       SourceRecord row=csvRecord(bundle,record,headers,keys,limits,evidenceFields,position+1);position++;
+      if(csvMode==CsvMode.V2){
+        var reading=Reading.ACTIVE.get();
+        if(reading!=null)reading.observe(bundle,row);
+      }
       return Optional.of(row);
     }
     public Checkpoint checkpoint(){return new Checkpoint(Map.of("ordinal",(int)position));}

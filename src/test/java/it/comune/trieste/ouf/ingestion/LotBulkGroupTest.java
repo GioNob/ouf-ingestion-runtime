@@ -138,6 +138,40 @@ class LotBulkGroupTest {
     assertThrows(RuntimeException.class,()->rows(altered,0,true,null));
   }
 
+  @Test void codesLeaveNoPartAndResumingAcrossThemRebuildsTheSameManifest()throws Exception{
+    var a=approved();
+    var s=a.source;
+    var asset=(ObjectNode)s.asset().deepCopy();
+    var labels=asset.withArray("rowGroups");
+    var codes=List.of("!NOT_A_RECORD","!NO_GROUP","!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING","!IDENTICAL_COPY");
+    int last=labels.size()-1;
+    for(int i=0;i<codes.size();i++)labels.set(i==codes.size()-1?last:i==0?0:i+2,codes.get(i));
+    var changed=new Approved(new LotBulkFile.Source(s.lot(),s.plan(),s.position(),asset,s.changes(),s.reference()),a.csv,a.vector);
+    var all=rows(changed,0,true,null);
+    var expected=groups(all,9,8_388_608).stream().map(LotBulkGroup::declared).toList();
+    assertFalse(expected.isEmpty());
+    for(var row:all){
+      var label=labels.get(row.ordinal());
+      assertEquals(label,row.trace().required("group"));
+      assertEquals(asset.required("rowHashes").get(row.ordinal()),h(row.trace().required("original")));
+      if(!codes.contains(label.textValue()))continue;
+      assertEquals(label,row.trace().required("excluded"));
+      assertTrue(row.elements().isEmpty());
+      assertEquals(0,row.json().length);
+      assertTrue(row.trace().required("cells").isEmpty());
+      assertFalse(row.trace().has("block") || row.trace().has("contributions"));
+    }
+    for(int from:List.of(0,3,4,7,last,last+1)){
+      var resumed=new ArrayList<>(all.subList(0,from));
+      resumed.addAll(rows(changed,from,false,null));
+      assertEquals(expected,groups(resumed,9,8_388_608).stream().map(LotBulkGroup::declared).toList());
+    }
+    labels.set(3,"!COLUMN_COUNT");
+    var mismatch=assertThrows(IllegalStateException.class,()->rows(changed,0,true,null));
+    assertEquals("ING_LOT_CONVERSION_DIFFERS",mismatch.getMessage());
+    assertFalse(LotFailure.of(mismatch).definitive());
+  }
+
   /** The measure one row at a time is that of the single delivery, and so is the hash of all the items. */
   @Test void measureAndItemsAreThoseOfTheSingleDelivery()throws Exception{
     var a=approved();

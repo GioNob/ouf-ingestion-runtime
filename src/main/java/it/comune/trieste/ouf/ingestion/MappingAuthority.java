@@ -530,6 +530,11 @@ final class MappingAuthority {
     }
     return archive(doc,grant);
   }
+  private static final Set<String> CSV_CODES=Set.of("!COLUMN_COUNT","!HEADER_REPEATED","!NOT_A_RECORD",
+      "!NO_GROUP","!KEY_MISSING","!KEY_REPEATED","!NODE_KEY_MISSING","!IDENTICAL_COPY");
+  static boolean csvCode(String value){return CSV_CODES.contains(value);}
+  static boolean unreadable(String value){return "!COLUMN_COUNT".equals(value) || "!HEADER_REPEATED".equals(value);}
+
   private static void verifyAsset(JsonNode candidate){
     var asset=candidate.required("asset");
     exactFields(asset,"fileHash","unitProfileRef","rowHashes","rowGroups");
@@ -546,13 +551,25 @@ final class MappingAuthority {
         && asset.required("fileHash").equals(source.at("/observed/fileHash"))
         && SHA256.matcher(str(asset,"fileHash")).matches());
     var ids=new HashSet<String>();
-    for(var group:candidate.at("/mapping/groups"))require(ids.add(str(group,"id")));
-    for(var id:groups)require(id.isTextual() && ids.contains(id.textValue()));
+    for(var group:candidate.at("/mapping/groups")){
+      String id=str(group,"id");
+      require(!id.startsWith("!") && !group.path("reason").asText().startsWith("!") && ids.add(id));
+    }
+    for(var id:groups)require(id.isTextual() && (ids.contains(id.textValue()) || csvCode(id.textValue())));
     for(var hash:hashes)require(hash.isTextual() && SHA256.matcher(hash.textValue()).matches());
   }
   // Runtime evidence does not repeat the owner's row proof. Keep it out of the
   // frequently read scope record and bind it to the full CHECK digest.
   private static JsonNode assetKey(String hash){return arr().add("csv-asset").add(hash);}
+  // After owner.verify, the installed publication pins the CHECK for this file, also on restart.
+  static JsonNode installedAsset(LotJournal journal,JsonNode lotState){
+    String hash=journal.control(lotState.at("/lot/scope"),state->{
+      require(!state.has("revoked") && (!lotState.has("csvGrantHash")
+          || lotState.required("csvGrantHash").equals(state.required("grantHash"))));
+      return str(state.required("installed"),"candidateHash");
+    });
+    return journal.control(assetKey(hash),state->state.required("asset"));
+  }
   JsonNode checkedAsset(String hash){
     return journal.control(assetKey(hash),state->state.required("asset"));
   }

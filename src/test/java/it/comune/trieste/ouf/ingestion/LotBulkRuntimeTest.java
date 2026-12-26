@@ -43,6 +43,9 @@ class LotBulkRuntimeTest {
     static Shape unique(int columns){return new Shape(-1,-1,columns);}
   }
   static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape)throws Exception{
+    return file(dir,rows,settings,shape,i->null);
+  }
+  private static CsvDispatchTest file(Path dir,int rows,LotBulkSettings settings,Shape shape,IntFunction<String> code)throws Exception{
     var c=CsvLocalKeyTest.candidate(CsvLocalKeyTest.vector("V1").required("revision2"));
     var publication=c.withObject("/publication");
     var model=c.withObject("/evidence/model");
@@ -94,17 +97,22 @@ class LotBulkRuntimeTest {
       refs.forEach(list::add);
     }
 
-    var input=new StringBuilder("id_sede;titolo;nome1;nome2;nome3\n");
+    String header="id_sede;titolo;nome1;nome2;nome3\n";
+    var input=new StringBuilder(header);
     var hashes=arr();
     var groups=arr();
     for(int i=0;i<rows;i++){
       var row=obj().put("id_sede",i==shape.unnamed?"":"S"+i).put("titolo","Modulo "+(shape.unique>1?i:i%1000));
       for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?i:i%(100*n)));
-      input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
+      String label=code.apply(i);
+      if("!COLUMN_COUNT".equals(label) || "!HEADER_REPEATED".equals(label)){
+        input.append("!COLUMN_COUNT".equals(label)?"short\n":header);
+        for(String field:row.properties().stream().map(Map.Entry::getKey).toList())row.putNull(field);
+      }else input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
       // An empty cell is no value.
       if(i==shape.unnamed)row.putNull("id_sede");
       hashes.add(i==shape.misread?h(obj()):h(row));
-      groups.add("all");
+      groups.add(label==null?"all":label);
     }
     byte[] bytes=input.toString().getBytes(StandardCharsets.UTF_8);
     String hash=digest(bytes);
@@ -324,6 +332,84 @@ class LotBulkRuntimeTest {
     }
     assertEquals("COMPLETE",state.at("/outcome/status").textValue());
     assertFalse(state.has("rows") || state.has("handoffs"));
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aPageWithNoElementsBetweenTwoGoodRowsSurvivesRestart(boolean bulk)throws Exception{
+    int total=1026;
+    var csv=file(dir,total,bulk?settings(4):LotBulkSettings.OFF,new Shape(2,-1,1),i->switch(i){
+      case 0 -> "!COLUMN_COUNT";
+      case 1,1024 -> null;
+      case 2 -> "!NODE_KEY_MISSING";
+      case 511,1025 -> "!HEADER_REPEATED";
+      case 512 -> "!KEY_MISSING";
+      case 513 -> "!KEY_REPEATED";
+      case 514 -> "!NO_GROUP";
+      case 515 -> "!IDENTICAL_COPY";
+      default -> "!NOT_A_RECORD";
+    });
+    var clock=Clock.fixed(csv.now,ZoneOffset.UTC);
+    if(bulk){
+      var udp=new Services(csv);
+      run(csv,()->worker(csv,clock,1),50);
+      complete(csv,udp,2);
+      assertEquals(Set.of(1L,1024L),udp.elements.keySet());
+    }else{
+      csv.lifecycle=csv.new Lifecycle();
+      csv.lifecycle.block=LotBlock.STANDARD.effects();
+      csv.lifecycle.rereads=true;
+      // Reopen the journal on every transition, including both sides of the empty page.
+      run(csv,()->worker(csv,clock,1),80);
+      var state=csv.lifecycle.state();
+      assertTrue(state.has("finished"),()->state.path("jobs")+" "+state.path("hold"));
+      assertEquals(total,state.required("prefix").intValue());
+      assertEquals(3,state.required("pages").size());
+      var manifest=new LotBulkItems();
+      for(var message:state.required("handoffs")){
+        assertTrue(Set.of(1,1024).contains(message.at("/payload/lotOccurrence/ordinal").intValue()));
+        manifest.add(message.required("item"));
+      }
+      assertEquals(manifest.hash(),state.at("/outcome/handoffsHash").textValue());
+      for(var row:state.required("rows"))if(row.has("excluded")){
+        assertEquals(row.required("group"),row.required("excluded"));
+        assertTrue(row.required("items").isEmpty());
+        assertFalse(row.has("contributions") || row.has("block"));
+        assertEquals(h(row.required("original")),str(row,"rawHash"));
+      }
+      assertTrue(csv.lifecycle.attempts.values().stream().allMatch(n->n==1));
+    }
+    var out=csv.lifecycle.outcome;
+    assertEquals(total,out.required("rows").intValue());
+    assertEquals(2,out.required("represented").intValue());
+    assertEquals(8,out.required("handoffCount").intValue());
+    assertEquals(8,out.required("excluded").size());
+    assertEquals(total-2,out.required("excluded").valueStream().mapToInt(e->e.required("count").intValue()).sum());
+  }
+
+  @Test void forecastCountsExcludedTracesWithoutInventingElements()throws Exception{
+    var csv=file(dir,60,LotBulkSettings.OFF,Shape.PLAIN,i->i%10==1?null:"!NOT_A_RECORD");
+    csv.lifecycle=csv.new Lifecycle();
+    csv.lifecycle.block=LotBlock.STANDARD.effects();
+    var clock=Clock.fixed(csv.now,ZoneOffset.UTC);
+    worker(csv,clock,1).pollWithTimer(()->0L);
+    var grant=csv.owners.grant;
+    var lot=grant.required("lot");
+    var plan=csv.installation.verify(lot);
+    var asset=csv.installation.authority.checkedAsset(str(grant,"candidateHash"));
+    var bytes=csv.execution.lotCsv(plan.execution,null,"");
+    var forecast=new ManagedTabularAdapter.Reading(plan,asset,0).run(()->
+        new LotForecast(plan,Long.MAX_VALUE,2_097_152).weigh(lot,bytes,MappingInput.listChanges(grant),
+            csv.installation.evidence(lot),csv.now.plusSeconds(30),clock));
+    assertNull(ManagedTabularAdapter.Reading.current(plan));
+    var worker=worker(csv,clock,16);
+    run(csv,()->worker,50);
+    var state=csv.lifecycle.state();
+    assertTrue(state.has("finished"),()->state.path("jobs").toString());
+    assertEquals(24,state.required("handoffs").size());
+    assertEquals(canonical(state.required("outcome")).length,forecast[1]);
+    assertTrue(forecast[0]<=canonical(state).length);
+    assertTrue(forecast[0]>=state.required("rows").valueStream().filter(r->r.has("excluded"))
+        .mapToLong(r->canonical(r).length).sum());
   }
 
   @Test void aFileGoesInAFewRequestsAndInOrder()throws Exception{

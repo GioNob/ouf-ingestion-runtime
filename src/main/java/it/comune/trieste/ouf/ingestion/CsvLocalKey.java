@@ -282,12 +282,17 @@ final class CsvLocalKey {
     }
 
     private ObjectNode staged(JsonNode lot,JsonNode saved,int page,int ordinal,boolean blocked){
-      var expected=saved.has("original")?new LotCells(plan,changes).read(canonical(saved.required("original")))
-          :LotCells.blocked("INCOMPATIBLE_DRIFT");
+      boolean unreadable=saved.path("unreadable").booleanValue();
+      matches(unreadable==MappingAuthority.unreadable(asset.required("rowGroups").required(ordinal).textValue()));
+      ObjectNode expected;
+      try{
+        expected=saved.has("original")?new LotCells(plan,changes).csv(canonical(saved.required("original")),
+            null,asset,ordinal,unreadable):LotCells.blocked("INCOMPATIBLE_DRIFT");
+      }catch(IllegalArgumentException mismatch){
+        throw new Refusal("CSV_LOCAL_KEY_MISMATCH");
+      }
       LotRuntime.stageRow(lot,expected,page,start,ordinal-start);
       matches(expected.has("block")==blocked);
-      if(expected.has("original"))matches(expected.required("rawHash").equals(hashes.required(ordinal))
-          && expected.required("group").equals(asset.path("rowGroups").required(ordinal)));
       return expected;
     }
 

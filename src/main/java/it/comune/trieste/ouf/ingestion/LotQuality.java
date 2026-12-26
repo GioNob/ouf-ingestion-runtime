@@ -205,6 +205,7 @@ final class LotQuality {
     private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
     private final Map<String,String> keyIssues=new HashMap<>();
     private final Map<String,Set<String>> identities=new HashMap<>();
+    private final Map<String,String> readers=new HashMap<>();
     private final Map<String,Set<ArrayNode>> csvKeys=new HashMap<>();
     private final Set<String> blocks=new TreeSet<>();
     private int rows,duplicates,represented;
@@ -221,6 +222,11 @@ final class LotQuality {
       csv="CSV".equals(bundle.at("/source/mode").asText());
       for(var l:bundle.path("include"))fields.put(str(l,"field"),new Metric(l,brief && csv));
       local=csv && CsvLocalKey.present(bundle.path("include"));
+      if(csv)for(var leaf:bundle.required("include")){
+        String reader=leaf.path("reader").asText("IDENTITY");
+        if(!"IDENTITY".equals(reader) && !leaf.has("valueMapRef") && !leaf.has("codelist"))
+          readers.put(str(leaf,"field"),reader);
+      }
       if(csv)for(var group:bundle.required("groups")){
         groups.put(str(group,"id"),group);
         identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
@@ -237,7 +243,6 @@ final class LotQuality {
       if(!csv){
         if(row.has("keyHash") && !keys.add(str(row,"keyHash")))duplicates++;
       }else if(row.has("group")){
-        // A resumed lot may contain a prefix staged with hashes of converted values.
         String group=str(row,"group");
         var definition=groups.get(group);
         require(definition!=null);
@@ -251,20 +256,21 @@ final class LotQuality {
           if(tuple.size()!=names.size()){
             blocks.add("UNUSABLE_IDENTITY");
             if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
-          }
-          else if(local){
-            String digest=CsvLocalKey.digest(lot.required("scope"),definition,tuple);
-            var prior=localKeys.computeIfAbsent(group,k->new HashMap<>()).putIfAbsent(digest,tuple);
-            if(prior!=null){
-              if(!prior.equals(tuple)){
+          }else{
+            if(local){
+              String digest=CsvLocalKey.digest(lot.required("scope"),definition,tuple);
+              var prior=localKeys.computeIfAbsent(group,k->new HashMap<>()).putIfAbsent(digest,tuple);
+              if(prior!=null && !prior.equals(tuple)){
                 blocks.add("INCOMPATIBLE_DRIFT");
                 keyIssues.put(group,"CSV_LOCAL_KEY_MISMATCH");
-              }else{
-                duplicates++;
-                keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
               }
             }
-          }else if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(tuple))duplicates++;
+            var typed=LotCells.csvComparison(tuple,names,readers);
+            if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(typed)){
+              duplicates++;
+              if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
+            }
+          }
         }
       }else require(row.has("block"));
       cardinality &= row.path("cardinality").asBoolean(true);
@@ -276,11 +282,10 @@ final class LotQuality {
           .put("handoffCount",handoffs).put("handoffsHash",handoffsHash);
       out.set("lot",lot);
       for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
-      if(local){
-        if(represented==0)blocks.add("QUALITY_FAILED");
-        localKeys.forEach((group,tuples)->csvKeys.put(group,new HashSet<>(tuples.values())));
-      }
-      if(duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
+      if(local && represented==0)blocks.add("QUALITY_FAILED");
+      // A held row may be the only witness that a key component is necessary.
+      boolean completeSample=!csv || excluded.keySet().stream().noneMatch(MappingAuthority::csvCode);
+      if(completeSample && duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
         if(!minimal(entry.getValue())){
           blocks.add("QUALITY_FAILED");
           if(local)keyIssues.put(entry.getKey(),"KEY_NOT_MINIMAL");

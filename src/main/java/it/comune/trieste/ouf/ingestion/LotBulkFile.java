@@ -60,7 +60,7 @@ final class LotBulkFile implements AutoCloseable {
     records=ManagedTabularAdapter.csvV2((ref,size,hash)->{
       require(source.plan.execution.bindingRef().equals(ref) && csv.length==size && digest(csv).equals(hash));
       return csv;
-    }).open(source.plan.execution,new AdapterSpi.Checkpoint(Map.of("ordinal",(long)from)));
+    },source.asset.required("rowGroups")).open(source.plan.execution,new AdapterSpi.Checkpoint(Map.of("ordinal",(long)from)));
   }
 
   /** Null after the last row. */
@@ -105,10 +105,8 @@ final class LotBulkFile implements AutoCloseable {
   private Row convert(AdapterSpi.SourceRecord record){
     int ordinal=Math.toIntExact(record.ordinal()-1);
     byte[] original=MappingInput.selected(fields,record.payload());
-    var row=new LotCells(source.plan,source.changes).read(original,false,str(source.position,"acquiredAt")).put("ordinal",ordinal);
-    // The line approved by Onboarding, and the group in which it was approved.
-    require(!row.has("original") || row.required("rawHash").equals(source.asset.at("/rowHashes").required(ordinal))
-        && row.required("group").equals(source.asset.at("/rowGroups").required(ordinal)));
+    var row=new LotCells(source.plan,source.changes).csv(original,str(source.position,"acquiredAt"),
+        source.asset,ordinal,ManagedTabularAdapter.unreadable(record)).put("ordinal",ordinal);
     var elements=new ArrayList<Element>();
     for(var contribution:row.path("contributions")){
       var identity=LotSource.inFile(source.lot,source.position,row,contribution,source.reference);
