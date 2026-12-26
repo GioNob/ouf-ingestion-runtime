@@ -262,7 +262,7 @@ final class CsvKeys {
       long missing=step.key.stream().filter(f->CsvKeyPart.blank(row.path(f))).count();
       if(missing>0 && !(step.optional && missing==step.key.size()))complete=false;
       // Rows without a code are judged one by one: a linked code that cannot be read holds its row and no other.
-      if(numbered && missing==0 && tuple(row,step.key,readers,new HashSet<>())==null)complete=false;
+      if(numbered && missing==0 && tuple(row,step.key,readers,new HashSet<>(),versioned)==null)complete=false;
     }
     if(!complete){
       labels[i]="!NODE_KEY_MISSING";
