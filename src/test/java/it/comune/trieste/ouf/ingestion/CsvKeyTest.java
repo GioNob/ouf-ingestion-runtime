@@ -8,6 +8,25 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class CsvKeyTest {
+  private static CsvKeyPart.Tuple key(String value,String reader){
+    return CsvKeys.tuple(obj().put("x",value),List.of("x"),Map.of("x",reader),new HashSet<>(),true);
+  }
+
+  @Test void formatsShareAnIdentityOnlyWithinTheirValueType(){
+    assertEquals(key("007","INTEGER_V1"),key("7,0","DECIMAL_COMMA_V1"));
+    assertEquals(key("1.000","INTEGER_GROUP_DOT_V1"),key("1000.00","DECIMAL_DOT_V1"));
+    assertEquals(key("\u0085e\u0301","IDENTITY"),key("\u00e9","VALUE_MAP_V2"));
+    assertEquals(key("007","VALUE_MAP_V1"),key("007","TEXT_NFC_TRIM_V1"));
+    assertNotEquals(key("007","IDENTITY"),key("7","IDENTITY"));
+    assertNotEquals(key("7","IDENTITY"),key("7","INTEGER_V1"));
+    assertEquals(key("01/01/2026","DATE_DMY_V1"),key("2026-01-01","DATE_ISO_V1"));
+    var instant=key("2026-01-01T00:00:00Z","DATETIME_ISO_OFFSET_V1");
+    assertEquals(instant,key("2026-01-01 01:00","DATETIME_LOCAL_ROME_V1"));
+    assertNotEquals(instant,key("2026-01-01","DATE_ISO_V1"));
+    assertEquals(true,key("si","BOOLEAN_IT_V1").parts().getFirst().value());
+    assertNull(key("POINT(0 1)","WKT_V1"));
+  }
+
   @Test void sameScopeAcrossGroups(){
     var p=LotVectors.plan("liste");
     var groups=((ObjectNode)p.bundle).withArray("groups");

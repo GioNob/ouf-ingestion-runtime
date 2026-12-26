@@ -208,7 +208,7 @@ final class LotQuality {
     private final Map<String,String> readers=new HashMap<>();
     private final Map<String,CsvKeys.Population> csvKeys=new HashMap<>();
     // The proof that every component is necessary passes to the next edition of the list.
-    private final boolean inherited;
+    private final boolean inherited,versioned;
     private final Set<String> blocks=new TreeSet<>();
     private int rows,duplicates,represented;
     private boolean cardinality=true,unattributed;
@@ -223,7 +223,8 @@ final class LotQuality {
       this(bundle,lot,brief,version,false,LotBulkSettings.SINGLE_BYTES);
     }
     Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version,boolean fromTime,int limit){
-      inherited=version!=null && "REPLACE".equals(str(version,"mode"));
+      versioned=version!=null && version.isObject();
+      inherited=versioned && "REPLACE".equals(str(version,"mode"));
       this.bundle=bundle;
       this.lot=lot;
       require(lot.required("scope").equals(bundle.required("scope"))
@@ -285,7 +286,7 @@ final class LotQuality {
               }
             }
             var fields=CsvKeys.names(names);
-            var typed=CsvKeys.tuple(row.required("original"),fields,readers,new HashSet<>());
+            var typed=CsvKeys.tuple(row.required("original"),fields,readers,new HashSet<>(),versioned);
             var population=population(definition);
             if(typed==null)blocks.add("UNUSABLE_IDENTITY");
             else if(population.index.putIfAbsent(typed,new CsvKeys.Origin(fields,rows,null))!=null){

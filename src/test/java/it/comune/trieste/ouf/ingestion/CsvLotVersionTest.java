@@ -16,6 +16,7 @@ class CsvLotVersionTest {
   private static ObjectNode vector(String name)throws Exception{
     var sample=(ObjectNode)parse(Files.readAllBytes(Path.of("src/test/resources/csv-version",name+".json")));
     sample.set("asset",sample.at("/candidate/asset"));
+    sample.set("outcomeHash",sample.at("/outcome/outcomeHash"));
     sample.set("practice",sample.at("/candidate/mapping/onboardingVersionId"));
     sample.set("header",sample.at("/candidate/evidence/model/source/projection/header"));
     return sample;
@@ -147,6 +148,65 @@ class CsvLotVersionTest {
     assertThrows(IllegalArgumentException.class,()->CsvVersion.continuity(prior,publication(renamed).binding()));
   }
 
+  @Test void aFreshHashDoesNotAuthorizeADifferentIdentityPlan()throws Exception{
+    for(String change:List.of("type","parent","extra","reader","retired")){
+      var candidate=vector("01-new").withObject("/candidate");
+      var version=candidate.withObject("/asset/version");
+      var plan=version.withObject("/identityPlan");
+      var part=plan.withObject("/groups/0/key/0");
+      switch(change){
+        case "type" -> part.put("type","NUMBER");
+        case "parent" -> plan.withObject("/nodes/0").put("parentRoleRef",str(part,"componentRef"));
+        case "extra" -> part.put("value","K1");
+        case "reader" -> part.put("reader","IDENTITY").remove("type");
+        case "retired" -> plan.withArray("/retired/groups").add(plan.withObject("/groups/0").deepCopy().put("group","gone"));
+      }
+      version.put("identityPlanHash",h(plan));
+      var grant=MappingExchange.grant(candidate,"2026-01-01T01:00:00Z");
+      Class<? extends RuntimeException> expected=Set.of("extra","reader").contains(change)?
+          FrozenContractValidator.ContractViolation.class:IllegalArgumentException.class;
+      assertThrows(expected,()->CsvVersion.verify(candidate,grant),change);
+    }
+  }
+
+  @Test void retiredEntriesFollowRenamesAndKeepTheirIdentitiesOnReturn()throws Exception{
+    var before=completed(vector("04-linked"));
+    var absent=completed(vector("04-linked"));
+    var plan=absent.withObject("/csvVersion/identityPlan");
+    plan.withArray("/retired/groups").add(plan.at("/groups/0").deepCopy());
+    plan.withObject("/groups/0").put("group","other");
+    plan.withObject("/groups/0/key/0").put("componentRef","10000000-0000-4000-8000-000000000099");
+    plan.withArray("/retired/nodes").add(plan.withArray("nodes").remove(0));
+    CsvVersion.continuity(before,absent);
+    var renamed=absent.deepCopy();
+    var next=renamed.withObject("/csvVersion/identityPlan");
+    var sample=completed(vector("05-renamed"));
+    renamed.set("csvHeader",sample.required("csvHeader"));
+    next.set("correspondences",sample.at("/csvVersion/identityPlan/correspondences"));
+    next.withObject("/groups/0/key/0").put("field","identifier");
+    assertThrows(IllegalArgumentException.class,()->CsvVersion.continuity(absent,renamed));
+    next.withObject("/retired/groups/0/key/0").put("field","identifier");
+    CsvVersion.continuity(absent,renamed);
+    var back=sample.withObject("/csvVersion/identityPlan");
+    back.putArray("correspondences");
+    back.withArray("groups").add(next.at("/groups/0"));
+    back.withObject("/nodes/0").put("node","renamedDetail").put("step",2);
+    CsvVersion.continuity(renamed,sample);
+    back.withObject("/groups/0/key/0").put("type","NUMBER");
+    assertThrows(IllegalArgumentException.class,()->CsvVersion.continuity(renamed,sample));
+    back.withObject("/groups/0/key/0").put("type","TEXT");
+    back.withObject("/nodes/0").put("roleRef","10000000-0000-4000-8000-000000000098");
+    assertThrows(IllegalArgumentException.class,()->CsvVersion.continuity(renamed,sample));
+  }
+
+  @Test void readerTagsMergeOnlyForVersionedLists()throws Exception{
+    var rows=new String[][]{{"A","7",null},{"B",null,"007"}};
+    var approved=arr().add("!KEY_REPEATED").add("!KEY_REPEATED");
+    var result=judged("reader-tags",rows,approved,vector("01-new").at("/asset/version"));
+    assertArrayEquals(new String[]{"!KEY_REPEATED","!KEY_REPEATED"},result.labels());
+    assertEquals(2,judged("reader-tags",rows,arr().add("A").add("B"),null).entered());
+  }
+
   @Test void typedKeysAndMinimalitySpanGroups()throws Exception{
     var plan=LotVectors.plan("decimali");
     var groups=((ObjectNode)plan.bundle).withArray("groups");
@@ -157,8 +217,8 @@ class CsvLotVersionTest {
     var version=vector("01-new").withObject("/asset/version");
     var records=version.withArray("/identityPlan/groups");
     var key=((ObjectNode)records.get(0)).putArray("key");
-    key.addObject().put("field","sigla").put("reader","IDENTITY");
-    key.addObject().put("field","peso").put("reader",str(plan.fields.get("peso"),"reader"));
+    key.addObject().put("field","sigla").put("type","TEXT");
+    key.addObject().put("field","peso").put("type","NUMBER");
     ObjectNode record=records.get(0).deepCopy();
     records.add(record.put("group","other"));
     var rows=arr();

@@ -38,17 +38,30 @@ final class CsvKeyPart {
   }
 
   /** A failed conversion is not an identity. A value map uses the source code. */
-  static Object of(JsonNode cell,String reader) {
+  static Object of(JsonNode cell,String reader,boolean versioned) {
     String text=CellWhitespace.trim(cell.textValue());
+    if(!versioned && ("IDENTITY".equals(reader) || "VALUE_MAP_V1".equals(reader) || "VALUE_MAP_V2".equals(reader)))
+      return text;
     try { return read(text,reader); }
     catch (DateTimeException | NumberFormatException unreadable) { return null; }
   }
 
-  // Each reader produces just one comparable type. Decimals are normalized before comparison.
-  record Part(String reader,Object value) implements Comparable<Part> {
+  static String type(String reader){
+    return switch(reader){
+      case "IDENTITY","TEXT_NFC_TRIM_V1","VALUE_MAP_V1","VALUE_MAP_V2" -> "TEXT";
+      case "INTEGER_V1","INTEGER_GROUP_DOT_V1","DECIMAL_DOT_V1","DECIMAL_COMMA_V1",
+          "DECIMAL_GROUP_DOT_COMMA_V1","DECIMAL_GROUP_COMMA_DOT_V1" -> "NUMBER";
+      case "BOOLEAN_IT_V1" -> "BOOLEAN";
+      case "DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1" -> "DATE";
+      case "DATETIME_ISO_OFFSET_V1","DATETIME_LOCAL_ROME_V1" -> "INSTANT";
+      default -> throw new IllegalArgumentException("TARGET_VALUES_INVALID");
+    };
+  }
+
+  record Part(String type,Object value) implements Comparable<Part> {
     @SuppressWarnings("unchecked")
     public int compareTo(Part other) {
-      int tag=reader.compareTo(other.reader);
+      int tag=type.compareTo(other.type);
       return tag!=0?tag:((Comparable<Object>)value).compareTo(other.value);
     }
   }
@@ -74,10 +87,9 @@ final class CsvKeyPart {
 
   private static Object read(String text,String reader) {
     return switch (reader) {
-      case "IDENTITY","VALUE_MAP_V1","VALUE_MAP_V2" -> text;
-      case "TEXT_NFC_TRIM_V1" -> CellWhitespace.trim(Normalizer.normalize(text,Normalizer.Form.NFC));
-      case "INTEGER_V1" -> WHOLE.matcher(text).matches()?new BigInteger(text):null;
-      case "INTEGER_GROUP_DOT_V1" -> GROUPED.matcher(text).matches()?new BigInteger(text.replace(".","")):null;
+      case "IDENTITY","VALUE_MAP_V1","VALUE_MAP_V2","TEXT_NFC_TRIM_V1" -> Normalizer.normalize(text,Normalizer.Form.NFC);
+      case "INTEGER_V1" -> WHOLE.matcher(text).matches()?new BigInteger(text).toString():null;
+      case "INTEGER_GROUP_DOT_V1" -> GROUPED.matcher(text).matches()?new BigInteger(text.replace(".","")).toString():null;
       case "DECIMAL_DOT_V1","DECIMAL_COMMA_V1","DECIMAL_GROUP_DOT_COMMA_V1","DECIMAL_GROUP_COMMA_DOT_V1" -> decimal(text,reader);
       case "BOOLEAN_IT_V1" -> switch (text.toLowerCase(Locale.ROOT)) {
         case "sì","si","s","vero","v","true","1" -> true;
@@ -91,24 +103,24 @@ final class CsvKeyPart {
           case "DATE_DMY_DASH_V1" -> DMY_DASH;
           default -> DateTimeFormatter.ISO_LOCAL_DATE;
         });
-        yield date.getYear()<1 && !"DATE_DMY_DASH_V1".equals(reader)?null:date;
+        yield date.getYear()<1 && !"DATE_DMY_DASH_V1".equals(reader)?null:date.toString();
       }
-      case "DATETIME_ISO_OFFSET_V1" -> OFFSET.matcher(text).matches()?OffsetDateTime.parse(text).toInstant():null;
+      case "DATETIME_ISO_OFFSET_V1" -> OFFSET.matcher(text).matches()?OffsetDateTime.parse(text).toInstant().toString():null;
       case "DATETIME_LOCAL_ROME_V1" -> {
         if (!LOCAL.matcher(text).matches()) yield null;
         var local=LocalDateTime.parse(text.replace(' ','T'));
         var offsets=ROME.getRules().getValidOffsets(local);
-        yield offsets.size()==1?local.toInstant(offsets.getFirst()):null;
+        yield offsets.size()==1?local.toInstant(offsets.getFirst()).toString():null;
       }
       default -> null;
     };
   }
 
-  private static BigDecimal decimal(String text,String reader) {
+  private static String decimal(String text,String reader) {
     boolean grouped=reader.startsWith("DECIMAL_GROUP_");
     if (!grouped && text.length()>256 || !DECIMALS.get(reader).matcher(text).matches()) return null;
     if (grouped) text=text.replace("DECIMAL_GROUP_DOT_COMMA_V1".equals(reader)?".":",","");
     var number=new BigDecimal(text.replace(',','.')).stripTrailingZeros();
-    return number.scale()>18 || number.precision()+Math.max(0,-number.scale())>38?null:number;
+    return number.scale()>18 || number.precision()+Math.max(0,-number.scale())>38?null:number.toPlainString();
   }
 }

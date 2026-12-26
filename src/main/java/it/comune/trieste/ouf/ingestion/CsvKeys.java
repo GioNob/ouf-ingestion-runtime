@@ -52,15 +52,16 @@ final class CsvKeys {
   }
 
   static List<String> names(JsonNode key){return key.valueStream().map(JsonNode::asText).toList();}
-  static Tuple tuple(JsonNode row,List<String> fields,Map<String,String> readers,Set<String> invalid){
+  // ouf.csv-key.v1 keeps reader tags. Only an asset with a version uses stable value types.
+  static Tuple tuple(JsonNode row,List<String> fields,Map<String,String> readers,Set<String> invalid,boolean versioned){
     var parts=new ArrayList<Part>(fields.size());
     for(String field:fields){
       var cell=row.path(field);
       if(CsvKeyPart.blank(cell))return null;
       String reader=readers.getOrDefault(field,"IDENTITY");
-      var value=CsvKeyPart.of(cell,reader);
+      var value=CsvKeyPart.of(cell,reader,versioned);
       if(value==null)invalid.add(field);
-      else parts.add(new Part(reader,value));
+      else parts.add(new Part(versioned?CsvKeyPart.type(reader):reader,value));
     }
     return parts.size()==fields.size()?new Tuple(parts):null;
   }
@@ -106,16 +107,21 @@ final class CsvKeys {
         "csv-typed-v1".equals(item.path("id").asText()) &&
         Set.of("ouf.csv-reader-proofs.v1","ouf.csv-reader-proofs.v2","ouf.csv-reader-proofs.v3").contains(item.path("ref").asText()));
     var check=new CsvKeys(model.required("plan"),approved.size(),
-        approved.valueStream().anyMatch(v->Set.of("!IDENTICAL_COPY","!NODE_KEY_MISSING",CsvVersion.AMBIGUOUS).contains(v.asText())));
-    check.versioned=version.isObject();
+        approved.valueStream().anyMatch(v->Set.of("!IDENTICAL_COPY","!NODE_KEY_MISSING",CsvVersion.AMBIGUOUS).contains(v.asText())),
+        version.isObject());
     check.inherited="REPLACE".equals(version.path("mode").textValue());
     if(typed)check.properties.removeIf(f->Set.of("INTEGER_V1","DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1")
         .contains(check.readers.get(f)));
     return check;
   }
-  private boolean unattributed,versioned,inherited;
+  private boolean unattributed,inherited;
+  private final boolean versioned;
 
   CsvKeys(JsonNode plan,int count,boolean checkCopies){
+    this(plan,count,checkCopies,false);
+  }
+  private CsvKeys(JsonNode plan,int count,boolean checkCopies,boolean versioned){
+    this.versioned=versioned;
     this.checkCopies=checkCopies;
     labels=new String[count];
     next=new int[count];
@@ -144,7 +150,7 @@ final class CsvKeys {
           && !leaf.has("constructor") && !leaf.has("valueMapRef") && !leaf.has("nativeList") && !leaf.has("codelist"))
         properties.add(f);
     });
-    try{CsvKeyPlan.check(plan,leaves);}
+    try{CsvKeyPlan.check(plan,leaves,versioned);}
     catch(IllegalArgumentException rejected){issues.add(rejected.getMessage());}
   }
 
@@ -210,7 +216,7 @@ final class CsvKeys {
       scope.observe(approved);
       ambiguous.set(i);
     }
-    var identity=key.isEmpty()?null:tuple(row,key,readers,complete?invalid:new HashSet<>());
+    var identity=key.isEmpty()?null:tuple(row,key,readers,complete?invalid:new HashSet<>(),versioned);
     Origin origin=null;
     if(identity!=null){
       if("!IDENTICAL_COPY".equals(approved))guaranteed.add(key);
@@ -232,7 +238,7 @@ final class CsvKeys {
     if(!complete)return;
     if(origin!=null){
       for(String f:properties){
-        if(!CsvKeyPart.blank(row.path(f)) && CsvKeyPart.of(row.path(f),readers.get(f))==null){
+        if(!CsvKeyPart.blank(row.path(f)) && CsvKeyPart.of(row.path(f),readers.get(f),versioned)==null){
           if(origin.invalidProperties.isEmpty())origin.invalidProperties=new HashSet<>();
           origin.invalidProperties.add(f);
         }
@@ -240,7 +246,7 @@ final class CsvKeys {
     }
     Object owner=origin==null?new Object():origin;
     for(var step:steps){
-      var value=tuple(row,step.key,readers,invalid);
+      var value=tuple(row,step.key,readers,invalid,versioned);
       if(value==null)continue;
       var prior=step.owners.putIfAbsent(value,owner);
       if(prior!=null && prior!=owner)step.conflict=true;

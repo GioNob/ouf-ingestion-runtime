@@ -1,0 +1,6734 @@
+{
+ "alone-joint": {
+  "anomalies": [],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:d1967b40e27f68b7f8170de140cec7e37213014a7c253cb402c445c9de79c3c7",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:b1a81f9452f60f0a81c43295177e39a5f1b25114c8fbb22758b441f8c32107f6",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:fbc1fa757105617589e78fe94ff976af5a0d2072d89b85c528dc0a49a8a46dca",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 1,
+     "matchedRows": 1,
+     "unmatched": 8,
+     "unmatchedRows": 8
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 0,
+      "missing": 1,
+      "negative": 8,
+      "positive": 1,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 8. Dubbi: 0. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 1.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 0,
+      "missing": 1,
+      "negative": 8,
+      "positive": 1,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:c086a712354519b52aebe5bf5acaef8836fa34b53b4740d209c0320b2f032a09",
+  "pendingSummary": {
+   "codes": 0,
+   "occurrences": 0
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "alone": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:b9938e07505af27ad779576b4e0aef7ec31cb0640bad957171a6dbc9c63507c7",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:b1c0fd8ebf4bdf451b919c669a0555d6487a884f714aaddfd71d5168c30b51b8",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:150e29888d764e3610fe96ab517cdc692a2c862e0cb3503fe73cba05873ca406",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:89fb4d61b8638c23521735774ef516beb15d837bd7a871a0964ff90f5dfa7af0",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "dated": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:094d4b3861e61d5a95f02d15608e72627b32ed5c0530badbb6d79ed2b54ba075",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:22c71ea33945870392d0b7d9c8189359d391c14c5e5407e15086e59cea5b5ac2",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:e0b1cd3e6be170bef43869b3370c57ae3490d937f3ed31138521be02e5d24bc2",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 2,
+     "matchedRows": 2,
+     "unmatched": 7,
+     "unmatchedRows": 7
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 6,
+      "positive": 2,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 6. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 2.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 6,
+      "positive": 2,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:be5d13b5eb5ad41a3c3e0ad2d5e59b61bef0b87f337abc1c66da2c3d28487d56",
+  "pendingSummary": {
+   "codes": 1,
+   "occurrences": 1
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "excluded": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:40578044a8743815efbfea3838a161dfcf940dd4d6d54b4b2221981e17e79327",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:2a06c2649900cd611d1c39986c40d68348961ceabb3c80d18d02675b3ac6e1ae",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:e476690969d53df77d7fe947c5081c3b9f80fe2e6c2eb26c8e657630663da83b",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:c2d79fefdb1286b8c83896d5ed05b847994f648e9b5af0f7ff748250f0889333",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "joint": {
+  "anomalies": [],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:fea74f86094139de1979cd0fbee1b1aabf7cac38df91bf076b488a573264bb44",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:d7796258248dcbdbed859ac3f99fc7d61277c3ac94166f18f90cfa1c735a6c0e",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:5997ada31e643e28066b44385760d236398b5c35dc44c9af64efc304c1808752",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 1,
+     "matchedRows": 1,
+     "unmatched": 8,
+     "unmatchedRows": 8
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 0,
+      "missing": 1,
+      "negative": 8,
+      "positive": 1,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 8. Dubbi: 0. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 1.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 0,
+      "missing": 1,
+      "negative": 8,
+      "positive": 1,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:a9e4ac47a9cf3eaf004587acb818f7bfa772db0ba63c0442f3dfe6eae4787e94",
+  "pendingSummary": {
+   "codes": 0,
+   "occurrences": 0
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "keyed": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:69bedebebc49525512651dfbf0fec9daf8acf38dc82f6a57c7c51baae8093b5c",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:c633a05ee6ca43208f5a6b7434799616b5cc30403ccd4921bf483d0ec7ab0640",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:8b1e4c9c3944fada8d9847a06ea0f57f6678ecfafc1fa885919373663bc69ac4",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:33d474da2fda2cdc2804ab5ebdf8206d04e11d0ff97cb01f210c2d94bda78beb",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:402b6b75d4e9153ace8b06ac45e682d80a7c617e4f2d0e8ccccce6f7da951ec2",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a4e1c65c474ffb95bc37587dc2e1d1b78cef398f4f55a096f86e38ab5d956ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:71df44c391cc35b1d97d1d5728f3c822a518d41efb4ecad2299c887aa9fb6d35",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:900cec5057a013d813c82c970009fc7111da9221d6c9f342fbe9c2b9e63be3ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:acae728c41b8977616a0c71dfdae67a7cc2412031e59c39e3a01d339f975c8b7",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b7dd4fa20a16087ffb521b5620ac959af40a95e19533f034cc9e6151a23cae35",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:cf9de5f2983a7c824096e9302bf01e28378093c5ba7c3acd113f4fbe9bb933ae",
+      "count": 1
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE",
+  "outcomeHash": "sha256:6f5bcf8ce19ccfbce31968ebb532f57426829ab8503a9768235a40e73c20bcfa"
+ },
+ "linked": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:c4fd004f1d4379e2a8e1bdb1ddd6dfe4d15da4ffd9aecad730f560200470ab00",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:c555b37bd54bc1e985c254ae498edb13ddc65f94e1421e24690719799a25226e",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:7811e97b2e69f22ef9397a0b6144a8eaa5189bc9572643d99a48dbb331444f67",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:f45bb0ae7a73595b1d4ad25b4ca76296c69e31dca9bcef4fab8f89c0fbb8bfb5",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-alone": {
+  "anomalies": [],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:45d05dd507de55c99bc0309833b2080c3d64bf73add5e1e2bb8674b90e4f9a85",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:d03ed0155edd3f40c7bc8b08f4891f245a62482d012b37c6ba135ecf576ccd27",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:cbdc5c3e10d9230a1fc47a65e1e57662a4f63a7d344805d41c81e287724d10bc",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 1,
+     "matchedRows": 1,
+     "unmatched": 9,
+     "unmatchedRows": 9
+    },
+    "distinct": 10,
+    "distribution": [],
+    "field": "voce",
+    "missing": 0,
+    "observations": 10,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 0,
+      "missing": 0,
+      "negative": 9,
+      "positive": 1,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 9. Dubbi: 0. Mancanti: 0.",
+     "meaning": "Relazioni confermate: 1.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 0,
+      "missing": 0,
+      "negative": 9,
+      "positive": 1,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:0435eae793a7506f1ec56ff67b9494b99880ab514853f395bdd182d4a658ebf5",
+  "pendingSummary": {
+   "codes": 0,
+   "occurrences": 0
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-dated": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:90298a019c84760878d81ee78b68d3465991912bc4651b8b74afe6b0fe96b36e",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:63afe129f671d083cb8e53c18c4b76e494f766dcef18bdcae9a63645af94c85a",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:b80234fc7db3ac2fa030953005173e04530f6b86f74a3d79fe2fcc174597db94",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 2,
+     "matchedRows": 2,
+     "unmatched": 7,
+     "unmatchedRows": 7
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 6,
+      "positive": 2,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 6. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 2.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 6,
+      "positive": 2,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:ff8915aed0cff9638c88a06c520d45d02f1862484e108aacf11b4b7515b0c28e",
+  "pendingSummary": {
+   "codes": 1,
+   "occurrences": 1
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-joint": {
+  "anomalies": [],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:566b4b30848828951dd3b4a7dc439a6b7ef99cef8f95287eded042c438fea095",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:ab6f781628106787c87969b6f6ca7bb0c99600bd70e1eee2e5ad418b321a6381",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:147ffd4e06aadf7535fe811e94c7405fd7030db9155539305e2d3ed5cacd1393",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 1,
+     "matchedRows": 1,
+     "unmatched": 9,
+     "unmatchedRows": 9
+    },
+    "distinct": 10,
+    "distribution": [],
+    "field": "voce",
+    "missing": 0,
+    "observations": 10,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 0,
+      "missing": 0,
+      "negative": 9,
+      "positive": 1,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 9. Dubbi: 0. Mancanti: 0.",
+     "meaning": "Relazioni confermate: 1.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 0,
+      "missing": 0,
+      "negative": 9,
+      "positive": 1,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:ade4e166df7daf83988d8a2b0e42ff760c329cbde6bdd5e3f4c654c933219f7d",
+  "pendingSummary": {
+   "codes": 0,
+   "occurrences": 0
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-key": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:057831d8926a9ff743313d734524f6ce1ef181ea46660ca332c2e0f0e0da68c4",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:97f16ea24e567a306e68c0e127341c737f170bd278e97e400ba344eb6987adc8",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:4a1dcb16f5a61128b503b86d653b35eed5e2f77d11232686ff55b656c317051a",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:ddd28d0972f41e71056bd7ec7f221554ee4cf8d461db7cd7cb63dbbac7b41a6d",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-linked": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:ca9016d478ab5e71aee952a07d41cb82e84486c934227277bd01a1e721d314d4",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:5fdfa4fd28e0e20320f9d952e07cf8ee3cdf332d290d0d2799d725b14ce868a3",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:7c7c7af70e1f0a88a70b9cd39608499ebc85630b4781661183590af69fd2e2e6",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:199ca7b8a8fd85fc22965dc9d4bbda340b57045314e2669384679d98c1bdd1d1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:14cecfdb2ed4c9ecb7d8fca11b45ecb9a4acb5eda8e8e13c6f422e011583048a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3a14f4f5c706e20a147e26ff84e4c36489938856d88e721eb39a5873f5e7d462",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:52de9936ef80f25c6f0ac74a97857332abfcda855137bb3cb149c695f6bc78af",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d0553c24288357344c2b903d717fd0fa0bacf2d04e05acb8a81fa9f79fe93578",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ff8043e809d3d67d190be3dd04f355f0fa029a6f0c4df53faef4dee0e89de8d4",
+      "count": 1
+     }
+    ],
+    "field": "importo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:29bc9de7a2e338e2e0b8d25d10b28605da8a87dfef67cca0efbf992a9a60c219",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2acfd99ed915a0e9ce061b52212e4da065d1c84545893649577fa4f50c1cd571",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5dd69a2a7785105c35631cc804170d470b8c221029d850b2aa8951ad9d32b8aa",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:70f73edc594106ad1a6404d1e6d66fca3479de77727d6a4f3dc74679d5946678",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ab4ec7da5065d435f5a6cf63a6c4728a63e4db2594c195618216d3266070f304",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b1d8c7e94b539f47ed27d12ab5719e8078566a138e02d07e3f58db27f69ede17",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d81ca4624fee3bfe9406a364372c6eaf18fbd7ab55a0ddb676088618275eb89b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e9763ae0e51ceae1245e4dea41caec3e1ca2a69ef68ac4eecc96d935c5fb04b4",
+      "count": 1
+     }
+    ],
+    "field": "avvio",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:00aeeb33929b7b569a0f02f88b52ccdc45efb949dd668f5ca8b6597346699bd9",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-nested": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 35,
+  "handoffsHash": "sha256:dc8ba4e3a14e969452f417e50ce6795d5b1ca37b2a5ddb645c720f584534b1ea",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:ef3d8a48a8e998fef86f9ef55b8402cd14c860f256b1b9a168f4e6d4c04b6913",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:c5e600be4d8e2bb821029ba791a643b38a44e62fbc11c80530cedf61dce90891",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:199ca7b8a8fd85fc22965dc9d4bbda340b57045314e2669384679d98c1bdd1d1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:14cecfdb2ed4c9ecb7d8fca11b45ecb9a4acb5eda8e8e13c6f422e011583048a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3a14f4f5c706e20a147e26ff84e4c36489938856d88e721eb39a5873f5e7d462",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:52de9936ef80f25c6f0ac74a97857332abfcda855137bb3cb149c695f6bc78af",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d0553c24288357344c2b903d717fd0fa0bacf2d04e05acb8a81fa9f79fe93578",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ff8043e809d3d67d190be3dd04f355f0fa029a6f0c4df53faef4dee0e89de8d4",
+      "count": 1
+     }
+    ],
+    "field": "importo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:29bc9de7a2e338e2e0b8d25d10b28605da8a87dfef67cca0efbf992a9a60c219",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2acfd99ed915a0e9ce061b52212e4da065d1c84545893649577fa4f50c1cd571",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5dd69a2a7785105c35631cc804170d470b8c221029d850b2aa8951ad9d32b8aa",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:70f73edc594106ad1a6404d1e6d66fca3479de77727d6a4f3dc74679d5946678",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ab4ec7da5065d435f5a6cf63a6c4728a63e4db2594c195618216d3266070f304",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b1d8c7e94b539f47ed27d12ab5719e8078566a138e02d07e3f58db27f69ede17",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d81ca4624fee3bfe9406a364372c6eaf18fbd7ab55a0ddb676088618275eb89b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e9763ae0e51ceae1245e4dea41caec3e1ca2a69ef68ac4eecc96d935c5fb04b4",
+      "count": 1
+     }
+    ],
+    "field": "avvio",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE",
+  "outcomeHash": "sha256:3d1a0ad4f9ffee9b4e07ee97eaaf7485015219b9d57df6bb24c5e6c3a32cfa76"
+ },
+ "local-proved": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:ae955ff788343b1f9da0d872da36d73dad4eaee1ec43adb6fdc60a3d4c7e94d0",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:a875aa1859f9facfd2f00ed8d31bac48b209daaada5544427dcac235a757d457",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:67c3d59cae5a70cbe26963127559e1ddb50f8985f2940d75b7de3a4558a1562e",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:199ca7b8a8fd85fc22965dc9d4bbda340b57045314e2669384679d98c1bdd1d1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:1a462bd52dbc298749e2fb74f8c815a374656f5c0efd1164c18300129f887b7a",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-shared-vocabulary": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   },
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "categoria"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 20,
+  "handoffsHash": "sha256:f17f0dee30ae014f0746b28cf9965ab20384b7a8093f7a1f3b53dd89ab035130",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:3b29b6982c0010b9cd1937f0c2b76c258db5cdb62793f06aeeffa2a56fe30e78",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:ef87849d1aa385509a1a180c7bef61bd1e0ff8b9bdab122db0e496e18c98c17d",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 4,
+     "unmatchedRows": 5
+    },
+    "distinct": 7,
+    "distribution": [],
+    "field": "categoria",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 8
+     },
+     "explanation": "Esiti negativi: 4. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 8.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 4,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   }
+  ],
+  "outcomeHash": "sha256:c757749c4182a94405f8afb08cc7a433fbe9ec629f09479a6c517a60d2db01e7",
+  "pendingSummary": {
+   "codes": 3,
+   "occurrences": 3
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "local-typed": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:f49adf136119194395271c837684205169c07b0d7e8c8dc0da7674b438e23619",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:41f00e0ad28149e27a5e4eb5b25aba2d19cf2957ba2e5ac4eff1913a359d7277",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:8c497fc0695abe4e6d48f6c9071dea68240e6d9201334b056b0db1c6e6f91362",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:199ca7b8a8fd85fc22965dc9d4bbda340b57045314e2669384679d98c1bdd1d1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:14cecfdb2ed4c9ecb7d8fca11b45ecb9a4acb5eda8e8e13c6f422e011583048a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3a14f4f5c706e20a147e26ff84e4c36489938856d88e721eb39a5873f5e7d462",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:52de9936ef80f25c6f0ac74a97857332abfcda855137bb3cb149c695f6bc78af",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d0553c24288357344c2b903d717fd0fa0bacf2d04e05acb8a81fa9f79fe93578",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ff8043e809d3d67d190be3dd04f355f0fa029a6f0c4df53faef4dee0e89de8d4",
+      "count": 1
+     }
+    ],
+    "field": "importo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:29bc9de7a2e338e2e0b8d25d10b28605da8a87dfef67cca0efbf992a9a60c219",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2acfd99ed915a0e9ce061b52212e4da065d1c84545893649577fa4f50c1cd571",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5dd69a2a7785105c35631cc804170d470b8c221029d850b2aa8951ad9d32b8aa",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:70f73edc594106ad1a6404d1e6d66fca3479de77727d6a4f3dc74679d5946678",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ab4ec7da5065d435f5a6cf63a6c4728a63e4db2594c195618216d3266070f304",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b1d8c7e94b539f47ed27d12ab5719e8078566a138e02d07e3f58db27f69ede17",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d81ca4624fee3bfe9406a364372c6eaf18fbd7ab55a0ddb676088618275eb89b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e9763ae0e51ceae1245e4dea41caec3e1ca2a69ef68ac4eecc96d935c5fb04b4",
+      "count": 1
+     }
+    ],
+    "field": "avvio",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:0b668ad2cacc5d759d5f8848c99fa45acf7e2006826c11d7548a9b05142f6815",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "nested": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 35,
+  "handoffsHash": "sha256:8eda02b4fdea7effc2f957f639014c072809ed16f6b888ced0ff4e4875987628",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:32dc5463b3f9d6b9611e84467a69b38d8a53b452edc2896f6127dc6b8738b7dc",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:515bb523ccb1e7c98e246936bf60a00e48d3ac8c11802a53f0f31cb0a0b1897b",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE",
+  "outcomeHash": "sha256:848ced50fc955869dbc9e4dec46fa1576d5f1199b6f1127c61f5fe452c107fec"
+ },
+ "open-linked": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 18,
+  "handoffsHash": "sha256:3f609ce338f4f596bf2a8127a2de90df7181c4a3b9bac62a7836e1584f861a48",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:0b8e2c4bb98c150594ee82cb77298459ba81522684457a55198797c44ce44f9b",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:c8a485c151ef03d37e42b7e9b04c0de1158462202dfac8748a1551e7e4f50d37",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:65a197fb696aa87eb8d2fbdcba2f7db7a7032b2999f5b24f5bcc408ccf067578",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "open-local-nested": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 35,
+  "handoffsHash": "sha256:00b128a2127a158381339a24d8e1d4fd8ed5a4d1d4d48a17655306a9d4805cd0",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:0ca87983ce92a85ac1e568102aab2998e59ea928ac0955b38b50fe69cac5b5b0",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:f51a55c4631e836db0cd0f7396f850f4672e87061bba98919887033af2761e4d",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 9,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 10.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE",
+  "outcomeHash": "sha256:a670dd7ab31f9aacee4a2ce39d1b035396d763fd6117a5328bdc08192c2b873a"
+ },
+ "open-shared-vocabulary": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   },
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "categoria"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 20,
+  "handoffsHash": "sha256:48daa938ac01432d16d7ec84cbe82ce95a0d0241844144f41233fbf6958050ac",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:f1c63466c1b1aa8d80fcff4248fc76cbfdf29b9a826c84df1fb540df5fb96ad5",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:4fa565a75106cf738de27d9d58cd72cc7495ef1437565d37dad4e2a6a63cd5bd",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 4,
+     "unmatchedRows": 5
+    },
+    "distinct": 7,
+    "distribution": [],
+    "field": "categoria",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 8
+     },
+     "explanation": "Esiti negativi: 4. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 8.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 4,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   }
+  ],
+  "outcomeHash": "sha256:9da49390141625bc5633d7e5b7def0d994d5b92e537e89ef93eca987158353db",
+  "pendingSummary": {
+   "codes": 3,
+   "occurrences": 3
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "remote": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 19,
+  "handoffsHash": "sha256:4e6fd756261d8d5d91ddebd640347ff0c3438a8d6847865301e945a2ff01e6a9",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:1b6728cc0ea5e081a99053b1fe2d56d2862dd224741d2e635fd7eda5b93d00fe",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:4c8fd421b808bae0f7c2ac26e682485f055236fb3c82a3ff537e70697bef5f86",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:0679502032398d1e4b244b30a9160a2e62705c9d99fa2c517a3e7ce9517a254f",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "shared-text": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 19,
+  "handoffsHash": "sha256:d13fb469dfa2bec8979bf2c43064fb6683c5fd3d73b5384c2d18cc584dac640f",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:ba92ce3d588b9192f27cf9f18053d83a937c8a9b264b61f1470ab1743444bd21",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:d47a68cf9f84b86ee845229560bd1e109de63a43aaeb7bd63b4f8596d9efebc9",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:30f8b180d63559f2512b744f60449e1245803dd6b6af9766e11acac8ddca0aae",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3fa5834dc920d385ca9b099c9fe55dcca163a6b256a261f8f147291b0e7cf633",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:71e0bdc1413ca781ffeb37612d10c7a727cd747943bd577288a9bd86b848c0d7",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:879923da020d1533f4d8e921ea7bac61e8ba41d3c89d17a4d14e3a89c6780d5d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:8c8656c5d114d7f8b2a412d2d5fd03accce3ed050624a0493734591a9666b110",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ac8d8342bbb2362d13f0a559a3621bb407011368895164b628a54f7fc33fc43c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e6c67f7247161354cd7e1d34d5149f373a433fa472a7e957dfdc60dfa66e162e",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:fbdc9072aa3d1b97bdde1b18d5babeedfa1c3519d5e51a5f90567ce7bdd86589",
+      "count": 1
+     }
+    ],
+    "field": "nota",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:ef832110d3e14e52721e535e4c93fad42771bffc6925c31713d06250477f8610",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "shared-vocabulary": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   },
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "categoria"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 20,
+  "handoffsHash": "sha256:1caae5449a546a020fb11b7f186c3c0aff0c9f5c135587d910cfe0069aed2800",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:1257b7d16a7b58804b255c17801cdb668a70ec149566595be133de940cfa5e75",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:efaec52b91ef76bfb55b9de9202cd80993feb81aa5d67d4ed90232ff5907b6f1",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 4,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 4,
+    "distribution": [
+     {
+      "bucketHash": "sha256:5215a8acc5ac52af897cc72c9f897f9426f6d68b722060f6d699a83af00dca28",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:581e995fee011acce1de984ab80f06c415c850e3feacb5a9354a908dce207501",
+      "count": 2
+     },
+     {
+      "bucketHash": "sha256:c2464f9696569f57bf985d1d9b7f28d98a8fa613eeeae4dfb2ac6261e113dc5c",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:c2d93d7ba3eb06bc8cbee7811b9e247aeb514ec0bda7896820c1ba193a4644cb",
+      "count": 3
+     }
+    ],
+    "field": "sede",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 4,
+     "unmatchedRows": 5
+    },
+    "distinct": 7,
+    "distribution": [],
+    "field": "categoria",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 8
+     },
+     "explanation": "Esiti negativi: 4. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 8.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 4,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   }
+  ],
+  "outcomeHash": "sha256:badf2b7f253b10bf979e3e6568e46937237da3cfdcc99e9897bb73d5a9582017",
+  "pendingSummary": {
+   "codes": 3,
+   "occurrences": 3
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "two-vocabularies": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   },
+   {
+    "code": "DOUBT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "categoria"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:80796b9c2a6b6703820f68ad5387785de9307c3b18231398da2236fddb078f0a",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:fcb8f433894ac555b3fb07a14e8d881984c98fb2593cbf962789ffd98ac98f89",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:b330a238bd37592c25c9392a633a36fcc82d0b1e1915503669fc1c58b2dc3186",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 4,
+     "unmatchedRows": 5
+    },
+    "distinct": 7,
+    "distribution": [],
+    "field": "categoria",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 8
+     },
+     "explanation": "Esiti negativi: 4. Dubbi: 1. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 8.",
+     "rows": {
+      "doubt": 1,
+      "missing": 1,
+      "negative": 4,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   }
+  ],
+  "outcomeHash": "sha256:6dec467510a21f3ef92d869b72494be4f48ea2b0657cdf2cbc86a86b4b8a276c",
+  "pendingSummary": {
+   "codes": 3,
+   "occurrences": 3
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "typed-dirty": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   },
+   {
+    "code": "FORMAT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "posti"
+   },
+   {
+    "code": "FORMAT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "importo"
+   },
+   {
+    "code": "FORMAT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "giorno"
+   },
+   {
+    "code": "FORMAT",
+    "count": 1,
+    "evidenceRef": "trace",
+    "field": "avvio"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:037e03dc195e2f6bf7b095eb04f90d9dbab9361029597fdfe5e04ea35d9b55dd",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:13bac0d9f620a761de211d4d028a2e8962d457e92762f4451fa752ed887a141b",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:f444493883743e6e6882bc67c5e6fe9315566c14ef66f923a8d4cdfe2151a101",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 7,
+     "matchedRows": 7,
+     "unmatched": 1,
+     "unmatchedRows": 1
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:77ea7cd145bdecd3f20cea7b8339df2cb78347013dba84902b154acd79f719fe",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 7,
+     "matchedRows": 7,
+     "unmatched": 1,
+     "unmatchedRows": 1
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:14cecfdb2ed4c9ecb7d8fca11b45ecb9a4acb5eda8e8e13c6f422e011583048a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3a14f4f5c706e20a147e26ff84e4c36489938856d88e721eb39a5873f5e7d462",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:52de9936ef80f25c6f0ac74a97857332abfcda855137bb3cb149c695f6bc78af",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:77ea7cd145bdecd3f20cea7b8339df2cb78347013dba84902b154acd79f719fe",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d0553c24288357344c2b903d717fd0fa0bacf2d04e05acb8a81fa9f79fe93578",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ff8043e809d3d67d190be3dd04f355f0fa029a6f0c4df53faef4dee0e89de8d4",
+      "count": 1
+     }
+    ],
+    "field": "importo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 5,
+     "matchedRows": 7,
+     "unmatched": 1,
+     "unmatchedRows": 1
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:77ea7cd145bdecd3f20cea7b8339df2cb78347013dba84902b154acd79f719fe",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 7,
+     "matchedRows": 7,
+     "unmatched": 1,
+     "unmatchedRows": 1
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:29bc9de7a2e338e2e0b8d25d10b28605da8a87dfef67cca0efbf992a9a60c219",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2acfd99ed915a0e9ce061b52212e4da065d1c84545893649577fa4f50c1cd571",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5dd69a2a7785105c35631cc804170d470b8c221029d850b2aa8951ad9d32b8aa",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:70f73edc594106ad1a6404d1e6d66fca3479de77727d6a4f3dc74679d5946678",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:77ea7cd145bdecd3f20cea7b8339df2cb78347013dba84902b154acd79f719fe",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b1d8c7e94b539f47ed27d12ab5719e8078566a138e02d07e3f58db27f69ede17",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d81ca4624fee3bfe9406a364372c6eaf18fbd7ab55a0ddb676088618275eb89b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e9763ae0e51ceae1245e4dea41caec3e1ca2a69ef68ac4eecc96d935c5fb04b4",
+      "count": 1
+     }
+    ],
+    "field": "avvio",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:cc5e8fd43fa1e44d0f669dfce2cade8e33818b548f9cbf8e0fc08d1bace37e8b",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "typed": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:2cc43c9b2ef3630c6e413b621ebb6b10b94ae04d87ccb6b272a7f3ea9c67fb05",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:272f4aac3974e2e22ce2b900094778a7d0706c1e538b34c1bd04fe959c195d10",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:fa6e833f191b418d8cc9dc0b591590d3785c9abf6313d65d2067ae0c4fe4f6f3",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:199ca7b8a8fd85fc22965dc9d4bbda340b57045314e2669384679d98c1bdd1d1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2650ae54b0fa5b66764b64f9bc9034fa79feef245fb36ef52c4b1a31d5be148f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3884e72e1d33ea71dbe03ba65a6dd50a3e74ee2c3080f9cd6326df0eb029f6a5",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3b7b0faa72c3d78e5e956a42470ac7d489825d71bf497bc8c22fd873c53bcbc8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f9cacf3cb91a12e03bc4546834f95a50a4c5fe02276ac260148ea9296c442d39",
+      "count": 1
+     }
+    ],
+    "field": "posti",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0b8535b13de0eaf2d8561bad38d5ef6317f86ebdc18acf8d95ab3f66105365d6",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:14cecfdb2ed4c9ecb7d8fca11b45ecb9a4acb5eda8e8e13c6f422e011583048a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:3a14f4f5c706e20a147e26ff84e4c36489938856d88e721eb39a5873f5e7d462",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:52de9936ef80f25c6f0ac74a97857332abfcda855137bb3cb149c695f6bc78af",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:98089e6d36f78e9766c9ea34d5acb3611f3a92cd81c5eb102095d924ffc7d08b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d0553c24288357344c2b903d717fd0fa0bacf2d04e05acb8a81fa9f79fe93578",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ff8043e809d3d67d190be3dd04f355f0fa029a6f0c4df53faef4dee0e89de8d4",
+      "count": 1
+     }
+    ],
+    "field": "importo",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 6,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 6,
+    "distribution": [
+     {
+      "bucketHash": "sha256:11df588eb9806b3034f85926053564fad5e22bccab51dccd9e8339283e7b1e81",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:25983d6c7d4ac8a54ef3af958a49d66d179c958f4f7ba5742ee6db8d6e9952de",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6175d83c0746222e0ab262cca4d490acf336fda6f6fbb33704acb68d4341b808",
+      "count": 3
+     },
+     {
+      "bucketHash": "sha256:6d022ddf77bf9fcde8dc8680f2c637205d8679045d39e7d8c3e45e842a9da791",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:926ea8de6ef45a29dd26eb50a04ddec6aef493f5d2021cb15a588940fae537ba",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e05c6529a9360667c83e76444e646c8040843b818d502f9ba5ef70a7cfc8a83d",
+      "count": 1
+     }
+    ],
+    "field": "giorno",
+    "missing": 2,
+    "observations": 8
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:29bc9de7a2e338e2e0b8d25d10b28605da8a87dfef67cca0efbf992a9a60c219",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2acfd99ed915a0e9ce061b52212e4da065d1c84545893649577fa4f50c1cd571",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5dd69a2a7785105c35631cc804170d470b8c221029d850b2aa8951ad9d32b8aa",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:70f73edc594106ad1a6404d1e6d66fca3479de77727d6a4f3dc74679d5946678",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ab4ec7da5065d435f5a6cf63a6c4728a63e4db2594c195618216d3266070f304",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:b1d8c7e94b539f47ed27d12ab5719e8078566a138e02d07e3f58db27f69ede17",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d81ca4624fee3bfe9406a364372c6eaf18fbd7ab55a0ddb676088618275eb89b",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:e9763ae0e51ceae1245e4dea41caec3e1ca2a69ef68ac4eecc96d935c5fb04b4",
+      "count": 1
+     }
+    ],
+    "field": "avvio",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:c9a31de7224f06fdcbd32f3a85cfd5e088000d160f67d1432fe37a06f2660c29",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ },
+ "vocabulary": {
+  "anomalies": [
+   {
+    "code": "DOUBT",
+    "count": 2,
+    "evidenceRef": "trace",
+    "field": "voce"
+   }
+  ],
+  "blocks": [],
+  "contract": "ouf.lot-outcome.v1",
+  "duplicateRows": 0,
+  "excluded": [],
+  "handoffCount": 10,
+  "handoffsHash": "sha256:c439dc30c5cbdc79f0eaca942bd1f22d508b4f5b40c535788abb5c596ebddb50",
+  "lot": {
+   "baseVisibleHash": null,
+   "bundleHash": "sha256:d986aa9b752e70f563af4d8a05cb0396e9ab7b3dec3207a4ce7394d561a887d7",
+   "ingestionRunId": "20000000-0000-4000-8000-000000000007",
+   "lotId": "20000000-0000-4000-8000-000000000006",
+   "partitionKey": "part-0",
+   "revision": 1,
+   "scope": {
+    "bundleRef": "390978ca-df5a-5662-8367-e8e45af9b093:1:sha256:6dfe93fb2f12be6871ad33df05c17b2391af7971486db51a6d3c1f07e84ab6bf",
+    "bundleVersion": "1",
+    "sourceId": "csv-10000000-0000-4000-8000-000000000001",
+    "tenant": "ente-1",
+    "typeCode": "CSV_29779D5C0E08108B"
+   },
+   "sequenceNo": 1
+  },
+  "measures": [
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 10,
+     "matchedRows": 10,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 10,
+    "distribution": [
+     {
+      "bucketHash": "sha256:266aa5886067fbbc1a3a39fe432fc5bbf561abc90e4b8a322215ac17df6ce012",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:2bf175f9655e7bb7357b9f0a7c6051465a5ae701104ffe741b98e852c0e4d460",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:536549599ec6c3b859cd3970025779a13d061783c73e663fea7f963e98379aa8",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:82c4f652a2eaf8aaa4bcb2f37f7342e0aa00d12d2836eaf2c443e928662d0a37",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:92e9e7e5922d26e17e48f0869ab25cc99499fdab722c065de8e0965c96c68e86",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:986b79d4b69dffb1d19836f47b27073d95bf55201b3385aceb7e0687a21d8667",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a4aab3f1f08004e907d2357fafe74cab56359bcb32e23f52e7eb1d3a9c0a2ad3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:ade1a1c2a61af0f279a4978dfddcdb6acd33f5a8b61e62c5fd881e8a88a387bc",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d10a4bc9e0c1fa4e8f3d7ce2512b8756e47ca5fa451f373c39a1431bb88db49f",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:f326bd84707ed76597becb832280595d1a5aaceb0905dc40e3553ebb861bde80",
+      "count": 1
+     }
+    ],
+    "field": "id_sede",
+    "missing": 0,
+    "observations": 10
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 3,
+     "matchedRows": 4,
+     "unmatched": 5,
+     "unmatchedRows": 5
+    },
+    "distinct": 8,
+    "distribution": [],
+    "field": "voce",
+    "missing": 1,
+    "observations": 9,
+    "summary": {
+     "contract": "ouf.codelist.summary.v3",
+     "distinct": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 3,
+      "total": 9
+     },
+     "explanation": "Esiti negativi: 3. Dubbi: 2. Mancanti: 1.",
+     "meaning": "Relazioni confermate: 4.",
+     "route": "Combinazioni distinte esaminate: 9.",
+     "rows": {
+      "doubt": 2,
+      "missing": 1,
+      "negative": 3,
+      "positive": 4,
+      "total": 10
+     },
+     "status": "VERIFIED_PARTIAL"
+    }
+   },
+   {
+    "coverage": {
+     "ambiguous": 0,
+     "ambiguousRows": 0,
+     "matched": 8,
+     "matchedRows": 8,
+     "unmatched": 0,
+     "unmatchedRows": 0
+    },
+    "distinct": 8,
+    "distribution": [
+     {
+      "bucketHash": "sha256:0a6ee254422f618405a10614053bfeb87b083252ca31653b0173bf95cf792fb1",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:530a40e1ec09a34a44083ca67ba0557ee361c6b5088f564a9a6e228576143e4d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:5a04c33ee13fbae3bfa3be1c61a896d5761dabbc56b7aded7c99cad1116964ca",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:6ef0b186a0d370bd767703e0f6a97a38b417c1afc302869005155a52bd0a1b6a",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:86ad3446ed1453cb835b875879c0064ee9867a3cf459340fab7dfeec7e6fab0d",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:a7f80da85b40b3f22ec023fb5cf597ee35dbc666b18500474faac732a0d43fa3",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:d21c8eae48a0c848bbeb7c1f7142d93934912a833c87ac5199782b04a0617c94",
+      "count": 1
+     },
+     {
+      "bucketHash": "sha256:faabc14f2fa2a100a22a2ab3dd903f1b71db30dcdeb83a94906b4af72a5f3ed6",
+      "count": 1
+     }
+    ],
+    "field": "titolo",
+    "missing": 2,
+    "observations": 8
+   }
+  ],
+  "outcomeHash": "sha256:e4687aa033111c29e291527bb1fbaf6333a5d8927260ace1de0c8cf2d0eb1ee8",
+  "pendingSummary": {
+   "codes": 2,
+   "occurrences": 2
+  },
+  "represented": 10,
+  "results": [],
+  "reviews": [],
+  "rows": 10,
+  "status": "COMPLETE"
+ }
+}

@@ -147,6 +147,27 @@ class CsvAgreementV3Test {
     }
   }
 
+  @Test void onboardingOutcomesAndGeneratedManifests()throws Exception{
+    var reference=parse(Files.readAllBytes(ROOT.resolveSibling("csv-lot-outcomes-v3.json")));
+    assertEquals(27,reference.size());
+    for(var entry:reference.properties()){
+      String name=entry.getKey();
+      var expected=entry.getValue();
+      var generated=parse(Files.readAllBytes(ROOT.resolve("lots/"+name+".json")));
+      var actual=generated.required("outcome");
+      for(var outcome:List.of(expected,actual))
+        assertEquals(signature(outcome,"outcomeHash"),str(outcome,"outcomeHash"),name);
+      var items=generated.required("handoffs").valueStream().map(m->m.required("item"))
+          .sorted(Comparator.comparing(item->str(item,"handoffId"))).toList();
+      assertEquals(h(JSON.valueToTree(items)),str(actual,"handoffsHash"),name);
+      // These four reference outcomes still carry the previous delivery manifest.
+      if(Set.of("keyed","nested","local-nested","open-local-nested").contains(name)){
+        assertEquals(without(without(expected,"outcomeHash"),"handoffsHash"),
+            without(without(actual,"outcomeHash"),"handoffsHash"),name);
+      }else assertEquals(expected,actual,name);
+    }
+  }
+
   @ParameterizedTest @MethodSource("cases")
   void everyCandidateRunsAWholeLot(String name)throws Exception{
     var fixture=parse(Files.readAllBytes(ROOT.resolve(name+".json")));

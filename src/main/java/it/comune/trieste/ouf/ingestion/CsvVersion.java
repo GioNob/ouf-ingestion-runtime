@@ -107,6 +107,7 @@ final class CsvVersion {
         && (!version.path("confirmUncertainCessations").asBoolean() || counts.path("heldRows").intValue()>0));
     var changes=renames(plan);
     if("NEW".equals(str(version,"mode"))){
+      require(plan.at("/retired/groups").isEmpty() && plan.at("/retired/nodes").isEmpty());
       require(changes.isEmpty() && recognized==0 && counts.path("kept").intValue()==0 && counts.path("ceased").intValue()==0);
     }else{
       require(version.required("sourceId").equals(scope.required("sourceId"))
@@ -151,7 +152,7 @@ final class CsvVersion {
     var links=new HashMap<List<String>,JsonNode>();
     for(var link:plan.required("nodes")){
       require(roles.add(str(link,"roleRef"))
-          && paths.add(List.of(str(link,"parentRoleRef"),str(link,"propertyIri"),str(link,"direction")))
+          && paths.add(path(link))
           && links.put(List.of(str(link,"node"),link.required("step").asText()),link)==null);
     }
     var parents=new HashMap<String,String>();
@@ -177,7 +178,7 @@ final class CsvVersion {
                 && "LOT".equals(step.path("identityScope").asText("LOT"))
                 && dest.required("key").size()==link.required("key").size());
             for(int j=0;j<link.required("key").size();j++)
-              require(dest.path("key").get(j).path("reader").equals(link.path("key").get(j).path("reader")));
+              require(dest.path("key").get(j).required("type").equals(link.path("key").get(j).required("type")));
           }else require(step.required("identityScope").equals(link.required("identityScope"))
               && step.path("optionalKey").asBoolean()==link.required("optionalKey").booleanValue());
         }
@@ -185,16 +186,28 @@ final class CsvVersion {
       }
     }
     require(links.isEmpty());
+    for(var group:plan.at("/retired/groups"))
+      require(root.equals(str(group,"roleRef")) && declared.put(str(group,"group"),group)==null);
+    for(var link:plan.at("/retired/nodes"))
+      require(roles.add(str(link,"roleRef")) && paths.add(path(link)));
+    var types=new HashMap<String,String>();
+    for(var section:List.of(plan,plan.required("retired")))
+      for(String kind:List.of("groups","nodes"))for(var owner:section.required(kind)){
+        var names=new HashSet<String>();
+        var refs=new HashSet<String>();
+        for(var part:owner.path("key")){
+          String field=str(part,"field"),type=str(part,"type");
+          require(names.add(field) && refs.add(str(part,"componentRef"))
+              && types.computeIfAbsent(field,k->type).equals(type));
+        }
+      }
   }
 
   private static void components(JsonNode owner,JsonNode definition,Map<String,String> fields){
-    var names=new HashSet<String>();
-    var refs=new HashSet<String>();
     int i=0;
     for(var part:owner.required("key")){
       String field=str(part,"field");
-      require(names.add(field) && refs.add(str(part,"componentRef"))
-          && str(part,"reader").equals(fields.get(field))
+      require(fields.containsKey(field) && str(part,"type").equals(CsvKeyPart.type(fields.get(field)))
           && definition.required("key").required(i++).equals(part.required("field")));
     }
     require(i==definition.required("key").size());
@@ -221,14 +234,75 @@ final class CsvVersion {
         || !has(binding.required("csvHeader"),TextNode.valueOf(from)));
     for(var to:changes.values())require(changes.containsKey(to)
         || !has(prior.required("csvHeader"),TextNode.valueOf(to)));
-    ObjectNode expected=prior.at("/csvVersion/identityPlan").deepCopy();
-    expected.set("correspondences",current.required("correspondences"));
+    ObjectNode old=prior.at("/csvVersion/identityPlan").deepCopy();
+    var targets=new HashSet<>(changes.values());
+    var knownTypes=new HashMap<String,String>();
+    var refs=new HashSet<String>();
     // Simultaneous substitution, including swaps. Never infer a rename from matching values.
-    for(String name:List.of("groups","nodes"))
-      for(var owner:expected.required(name))for(var part:owner.path("key")){
-        String to=changes.get(str(part,"field"));
-        if(to!=null)((ObjectNode)part).put("field",to);
+    for(var section:List.of(old,old.required("retired")))
+      for(String kind:List.of("groups","nodes"))for(var owner:section.required(kind))for(var part:owner.path("key")){
+        String field=str(part,"field");
+        require(!targets.contains(field) || changes.containsKey(field));
+        String to=changes.getOrDefault(field,field);
+        ((ObjectNode)part).put("field",to);
+        knownTypes.put(to,str(part,"type"));
+        refs.add(str(part,"componentRef"));
       }
-    require(expected.equals(current));
+    var groups=new LinkedHashMap<String,JsonNode>();
+    var paths=new LinkedHashMap<List<String>,JsonNode>();
+    var columnsByTypes=new HashMap<List<String>,Set<List<String>>>();
+    for(var section:List.of(old.required("retired"),old)){
+      for(var group:section.required("groups")){
+        groups.put(str(group,"group"),group);
+        columnsByTypes.computeIfAbsent(parts(group,"type"),k->new HashSet<>()).add(parts(group,"field"));
+      }
+      for(var link:section.required("nodes"))paths.put(path(link),link);
+    }
+    String root=str(old.at("/groups/0"),"roleRef");
+    var active=new HashSet<List<List<String>>>();
+    for(var group:old.required("groups"))active.add(List.of(parts(group,"field"),parts(group,"type")));
+    boolean continued=false;
+    for(var group:current.required("groups")){
+      require(root.equals(str(group,"roleRef")));
+      var known=groups.remove(str(group,"group"));
+      var columns=parts(group,"field");
+      var types=parts(group,"type");
+      if(known!=null)require(known.equals(group));
+      else{
+        var alike=columnsByTypes.get(types);
+        require(alike==null || alike.contains(columns));
+        fresh(group,knownTypes,refs);
+      }
+      continued |= active.contains(List.of(columns,types));
+    }
+    require(continued && current.at("/retired/groups").equals(arr().addAll(groups.values())));
+    for(var link:current.required("nodes")){
+      var known=paths.remove(path(link));
+      if(known==null)fresh(link,knownTypes,refs);
+      else require(role(known).equals(role(link)));
+    }
+    require(current.at("/retired/nodes").equals(arr().addAll(paths.values())));
+  }
+
+  private static void fresh(JsonNode owner,Map<String,String> types,Set<String> refs){
+    for(var part:owner.path("key")){
+      String type=str(part,"type");
+      require(type.equals(types.getOrDefault(str(part,"field"),type)) && refs.add(str(part,"componentRef")));
+    }
+  }
+
+  private static List<String> parts(JsonNode owner,String name){
+    return owner.required("key").valueStream().map(part->str(part,name)).toList();
+  }
+
+  private static List<String> path(JsonNode link){
+    return List.of(str(link,"parentRoleRef"),str(link,"propertyIri"),str(link,"direction"));
+  }
+
+  private static JsonNode role(JsonNode link){
+    ObjectNode stable=link.deepCopy();
+    stable.remove(List.of("node","step","singlePerParent"));
+    if(stable.has("recordGroup"))stable.put("recordGroup",true);
+    return stable;
   }
 }
