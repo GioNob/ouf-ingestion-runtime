@@ -198,6 +198,26 @@ final class MappingWithdrawals {
       return root.path("unreadable").path(owner).has(id)
           ?com.fasterxml.jackson.databind.node.MissingNode.getInstance():root.path(owner).path(id);
     }
+    /** The numbers held by what is waiting for its correction: they are known, and leave no gap. */
+    void pending(JsonNode question,Streams streams){
+      for(String owner:OWNERS)for(var entry:root.path("unreadable").path(owner).properties()){
+        var event=root.path(owner).path(entry.getKey());
+        var mark=entry.getValue();
+        String other=text(event,"tenant");
+        if(other!=null && !tenant.equals(other) || !str(question,"sourceId").equals(text(event,"sourceId")))continue;
+        if(mark.has("previous")){
+          var previous=root.required("superseded").required(str(mark,"previous"));
+          streams.add(stream(previous),LotFeed.position(previous.required("sequence")));
+          continue;
+        }
+        boolean decision=decision(owner,event,mark);
+        String bundle=text(event,"bundleRef"),role="ONBOARDING".equals(owner)?ROLE:role(event);
+        var number=event.path("sequence");
+        // Its place is unknown: the question is answered after the correction.
+        if(decision && (bundle==null || role==null) || !number.canConvertToLong() || number.longValue()<=0)throw new Unreadable();
+        streams.add(decision?stream(owner,bundle,role):"V61",number.longValue());
+      }
+    }
     boolean perhaps(JsonNode scope){
       return pendingBundles.contains(bundle(scope)) || tenant.equals(scope.path("tenant").textValue())
           && unspecified.contains(scope.path("sourceId").textValue());
@@ -317,10 +337,11 @@ final class MappingWithdrawals {
     // Ownership is still being checked. Observe only, without marking or reporting anything.
     String id=uuid(body,"eventId");
     return store.inbox(root->{
-      var event=root.path(owner).path(id);
+      JsonNode event=root.path(owner).path(id);
       var mark=root.path("unreadable").path(owner).path(id);
-      return Inbox.state(tenant,owner,id,event,Inbox.decision(owner,event,mark))==Inbox.State.WAITING
-          ?com.fasterxml.jackson.databind.node.MissingNode.getInstance():event.deepCopy();
+      if(Inbox.state(tenant,owner,id,event,Inbox.decision(owner,event,mark))==Inbox.State.WAITING)
+        event=com.fasterxml.jackson.databind.node.MissingNode.getInstance();
+      return event.<JsonNode>deepCopy();
     });
   }
   JsonNode exchange(String owner,boolean decision,boolean lookup,JsonNode body,String key){
@@ -362,6 +383,7 @@ final class MappingWithdrawals {
             withdrawalHead=Math.max(withdrawalHead,prior.path("withdrawalHead").asLong());
           }
         }
+        inbox.pending(body,streams);
         require(streams.complete() && streams.count("V61")>=withdrawalHead);
         authorize.run();
         return absent(id,hash);

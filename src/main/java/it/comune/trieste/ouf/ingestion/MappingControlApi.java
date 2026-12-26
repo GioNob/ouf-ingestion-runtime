@@ -17,6 +17,7 @@ import java.time.Clock;
 @ConditionalOnProperty(name={"ouf.ingestion.mapping-bundle.controls-enabled","ouf.ingestion.iam.enabled"},havingValue="true")
 @RequestMapping("/api/internal/v1/ingestion/row-model")
 final class MappingControlApi {
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(MappingControlApi.class);
   private final MappingServiceIdentity identity;
   private final MappingWithdrawals controls;
   private final PeriodicReservationRepository reservations;
@@ -78,8 +79,12 @@ final class MappingControlApi {
   }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Void> refused(Exception failure,HttpServletRequest request){
+    // A defect of this module is not a refusal: the sender must go on, above all with a withdrawal.
+    boolean defect=failure instanceof ClassCastException || failure instanceof NullPointerException
+        || failure instanceof IndexOutOfBoundsException || failure instanceof UnsupportedOperationException;
+    if(defect)LOG.error("ING_CONTROL_DEFECT cause={}",MappingApi.trace(failure));
     int fallback=failure instanceof MappingWithdrawals.Collision?409:
-        failure instanceof IllegalStateException || failure instanceof MappingWithdrawals.Unreadable?503:403;
+        defect || failure instanceof IllegalStateException || failure instanceof MappingWithdrawals.Unreadable?503:403;
     return MappingApi.failureResponse(failure,fallback,MappingServiceIdentity.csvRequest(request)).build();
   }
 }

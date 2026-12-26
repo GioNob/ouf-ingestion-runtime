@@ -160,6 +160,43 @@ class UnreadableDecisionTest {
     replica().check(scope,0);
   }
 
+  /** The sender asks before it repeats: an answer other than ABSENT would keep the withdrawal out for ever. */
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void aWithdrawalWithALostReplyEntersWhileADecisionWaits(boolean replaced){
+    var scope=scope("source");
+    var right=decision(scope,1,true);
+    if(replaced)send(right);
+    unreadable(()->send(spoiled(right,"NEW_FIELD")));
+    var withdrawal=obj().put("eventId",UUID.randomUUID().toString()).put("tenant",TENANT).put("sourceId","source")
+        .put("bundleRef",str(scope,"bundleRef")).put("version",UUID.randomUUID().toString()).put("sequence",1)
+        .put("effectiveAt",now.toString());
+    String id=str(withdrawal,"eventId");
+    var question=obj().put("eventId",id).put("tenant",TENANT).put("sourceId","source").put("bodyHash",h(withdrawal));
+    assertEquals("ABSENT",str(replica().exchange("ONBOARDING",false,true,question,id),"status"));
+    replica().receive(withdrawal,id);
+    assertTrue(replica().exchange("ONBOARDING",false,true,question,id).required("duplicate").asBoolean());
+    assertTrue(replica().withdrawn(scope));
+    // Its own reply is found again also through the reading that checks the owner.
+    assertEquals(withdrawal,replica().saved("ONBOARDING",question));
+  }
+
+  @Test void aPlaceNobodyKnowsIsAWaitAndNotARefusal(){
+    var scope=scope("source");
+    unreadable(()->send(spoiled(decision(scope,1,true),"NO_PLACE")));
+    var other=decision(scope,2,true);
+    var question=obj().put("eventId",str(other,"eventId")).put("tenant",TENANT).put("sourceId","source").put("bodyHash",h(other));
+    unreadable(()->replica().exchange("AUTHORIZATION",true,true,question,str(other,"eventId")));
+  }
+
+  @Test void aDefectOfThisModuleNeverRefusesAWithdrawal(){
+    var api=new MappingControlApi(new MappingServiceIdentity(null,"owner","issuer","certificate",TENANT),
+        mock(PeriodicReservationRepository.class),PeriodicProfile.empty(),dir.toString(),8000000,"reader-i","reader-u");
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST","/");
+    for(var defect:List.of(new ClassCastException(),new NullPointerException(),new IndexOutOfBoundsException()))
+      assertEquals(503,api.refused(defect,request).getStatusCode().value());
+    assertEquals(403,api.refused(invalid(),request).getStatusCode().value());
+  }
+
   @Test void anUnverifiedOrExpiredSenderCannotLeaveAnyDecision(){
     var scope=scope("source");
     var event=decision(scope,1,false);

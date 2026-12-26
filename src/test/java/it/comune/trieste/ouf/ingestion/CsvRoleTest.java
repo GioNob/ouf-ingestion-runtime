@@ -62,9 +62,14 @@ class CsvRoleTest {
         String wire=arr().add("MAPPING_READ").add(bundle).add(role).toString();
         var body=event.deepCopy().put("eventId",id).put("sequence",sequence).put("authorityVersion",sequence)
             .put("scope",sequence==2?wire.replace(",",", "):wire).put("allowed",!"UDP".equals(role));
+        // A client where the role belongs is what another version wrote: it closes its source until its correction.
+        JsonNode kept=null;
         for(String wrong:List.of(reader,udp)){
           var invalid=body.deepCopy().put("scope",arr().add("MAPPING_READ").add(bundle).add(wrong).toString());
-          assertThrows(IllegalArgumentException.class,()->inbox.exchange("AUTHORIZATION",true,false,invalid,id));
+          assertThrows(kept==null?MappingWithdrawals.Unreadable.class:MappingWithdrawals.Collision.class,
+              ()->inbox.exchange("AUTHORIZATION",true,false,invalid,id));
+          if(kept==null)kept=invalid;
+          assertThrows(MappingWithdrawals.Unreadable.class,()->inbox.check(scope,0));
         }
         var lookup=without(scope,"bundleRef").put("eventId",id).put("bodyHash",h(body));
         assertEquals("ABSENT",str(inbox.exchange("AUTHORIZATION",true,true,lookup,id),"status"));

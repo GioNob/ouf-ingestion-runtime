@@ -117,6 +117,8 @@ final class MappingExchange {
     rejects(()->expired.valid(scope));
     var overlong=((ObjectNode)w.at("/decisions/1/body").deepCopy()).put("freshUntil","2026-01-03T00:00:00Z");
     rejects(()->inbox.exchange("AUTHORIZATION",true,false,overlong,str(overlong,"eventId")));
+    // Another content for a decision already received: its source waits until the right one is sent again.
+    rejects(()->authority.valid(scope));
     var deny=w.at("/decisions/3/body");
     inbox.exchange("AUTHORIZATION",true,false,deny,str(deny,"eventId"));
     rejects(()->authority.valid(scope));
@@ -130,6 +132,8 @@ final class MappingExchange {
     var second=w.at("/withdrawals/1/body");
     String id=str(first.required("body"),"eventId");
     check(inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id).equals(first.required("absent")));
+    var right=w.at("/decisions/1/body");
+    inbox.exchange("AUTHORIZATION",true,false,right,str(right,"eventId"));
     inbox.receive(second,str(second,"eventId"));
     rejects(()->inbox.exchange("ONBOARDING",false,true,first.required("lookup"),id));
     var independent=((ObjectNode)scope.deepCopy()).put("bundleRef","other");
