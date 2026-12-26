@@ -758,9 +758,12 @@ final class LotRuntime {
         require(s.path("closed").asBoolean());
         var proof=obj();
         var refs=owner.evidence(lot);
-        var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof,s.get("csvVersion"));
-        LotForecast.outcome(canonical(outcome).length,owner.maxOutcomeBytes());
+        int limit=owner.maxOutcomeBytes();
+        var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof,s.get("csvVersion"),
+            s.at("/pages/0/position/snapshot/revisionFromTime").asBoolean(),limit);
+        LotForecast.outcome(canonical(outcome).length,limit);
         return (state,job)->{
+          if(outcome.has("heldRows"))state.put("outcomeLimit",limit);
           state.set("evidence",proof);
           state.set("references",JSON.valueToTree(refs));
           state.set("outcome",outcome);
@@ -1019,7 +1022,8 @@ final class LotRuntime {
     var classified=LotRows.classify(s,plan);
     // A page without a usable row is asked again: it may be a fault of the source. The same rows a second time, in a lot
     // where others are good, are wrong rows and nothing else.
-    if(classified.common()!=null && !(classified.content().equals(s.at("/jobs/read/unusable").textValue()) && LotRows.usable(s)))
+    if(classified.common()!=null && !(classified.content().equals(s.at("/jobs/read/unusable").textValue())
+        && LotRows.usable(s,classified.earlier())))
       return (state,job)->{
         retryPage("ALL_ROWS_"+classified.common()).apply(state,job);
         job.put("unusable",classified.content());

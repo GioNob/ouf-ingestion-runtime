@@ -66,10 +66,12 @@ final class LotVectors {
     }
     var refs=new LotQuality.Evidence("synthetic:trace","synthetic:measure","synthetic:duplicate","synthetic:raw","synthetic:distinct");
     var actual=LotQuality.measure(p.bundle,expected.path("lot"),rows,messages,refs,obj());
-    if(!actual.equals(expected)){
-      expected.fields().forEachRemaining(e->{if(!actual.path(e.getKey()).equals(e.getValue()))System.err.println(e.getKey()+" "+actual.path(e.getKey()));});
-      throw new AssertionError("Outcome mismatch");
-    }
+    check(h(without(actual,"outcomeHash")).equals(str(actual,"outcomeHash")));
+    check(actual.required("heldRows").required("rows").intValue()==0);
+    var base=LotQuality.baseOutcome(actual);
+    base.remove("outcomeHash");
+    base.put("outcomeHash",h(base));
+    check(base.equals(expected));
   }
   static void readers(){
     var p=plan("decimali");
