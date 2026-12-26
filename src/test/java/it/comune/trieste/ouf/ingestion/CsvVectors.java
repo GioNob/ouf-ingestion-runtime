@@ -53,7 +53,11 @@ final class CsvVectors {
         new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj());
     check(duplicate.path("duplicateRows").asInt()==1 && "BLOCKED".equals(str(duplicate,"status")));
     groups.add(special.deepCopy().put("id","overlap"));
-    check("INCOMPATIBLE_DRIFT".equals(new LotCells(p,Map.of()).read(canonical(data)).path("block").textValue()));
+    // Onboarding never approves two groups for one row. It is a difference from the approval, and the lot waits.
+    boolean differs=false;
+    try{new LotCells(p,Map.of()).read(canonical(data));}
+    catch(CsvKeys.Difference expected){differs=true;}
+    check(differs);
   }
 
   public static void main(String[] args){

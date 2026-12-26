@@ -35,8 +35,10 @@ final class CsvLists {
       return "CSV_BASE_CHANGED".equals(code)?new CsvVersion.BaseChanged(terminal):new CsvVersion.Refused(status,code,terminal);
     }catch(RuntimeException unproven){ /* A wait. */ }
     boolean service=status==403 || status==429 || status>=500;
+    // A status of the contract without its proof says nothing more. Any other one keeps its own reason.
+    boolean silent=Set.of(409,410,413,422).contains(status);
     return new LotRuntime.Transient(CodelistExchange.retryAfter(after),
-        service?RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,null,null):null,service?status:0);
+        silent?null:RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,null,null),service?status:0);
   }
 
   /** What surrounds the reading: the mandate under which a page is saved, and who is told of a spent window. */

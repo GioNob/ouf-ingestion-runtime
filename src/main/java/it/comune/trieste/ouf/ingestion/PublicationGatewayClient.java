@@ -325,7 +325,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      if(error!=null && "SEM_REFERENCE_BATCH_TOO_LARGE".equals(error.path("code").asText()))throw new ReferenceBatch.TooLarge();
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
-   if(lists && (Set.of(403,409,410,413,422,429).contains(status) || serverError))
+   if(lists && status!=expected)
     throw CsvLists.refusal(status,(byte[])body,response.body(),response.headers().allValues("Retry-After"));
    if(status!=expected){
     if(ExchangeScope.active() && !lists){
