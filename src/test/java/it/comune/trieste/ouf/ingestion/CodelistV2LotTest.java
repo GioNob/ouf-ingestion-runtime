@@ -85,6 +85,10 @@ class CodelistV2LotTest {
     corrected.withObject("/outcome/pendingSummary").put("codes",6).put("occurrences",7);
     ((ObjectNode)corrected.at("/outcome/anomalies/0")).put("count",7);
     var correctedOutcome=corrected.withObject("/outcome");
+    // Older than the held rows: a reading without any says so, and nothing else changes.
+    correctedOutcome.putObject("heldRows").put("contract","ouf.held-rows.v1").put("rows",0).put("withoutId",0).put("complete",true)
+        .putArray("ids");
+    correctedOutcome.withObject("/heldRows").putArray("excludedIds");
     correctedOutcome.put("outcomeHash",h(without(correctedOutcome,"outcomeHash")));
     assertTrue(corrected.equals(parse(canonical(expected))));
     assertEquals("COMPLETE",str(outcome,"status"));
