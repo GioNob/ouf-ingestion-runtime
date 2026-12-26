@@ -16,6 +16,7 @@ import java.security.cert.X509Certificate;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLSession;
 
 /** Local external owners only. Activation, verification, mapping, journal and SQL belong to ingestion. */
@@ -39,6 +40,12 @@ final class PeriodicPeers {
   PeriodicPreflight proof;
   /** Since when the owners have been confirming again the expired grant. */
   private Instant renewed;
+  /** Before the renewal the owners answer 503 with Retry-After: the question itself makes them renew. */
+  boolean waits;
+  /** The questions about the decisions, in any state. */
+  final AtomicInteger asked=new AtomicInteger();
+  /** The decisions as Onboarding writes them. Empty: the ones of this fixture. */
+  JsonNode written=obj();
   final MappingServiceIdentity identity;
   final X509Certificate gatewayCertificate,ingestionCertificate;
   final String ingestionFingerprint;
@@ -236,16 +243,23 @@ final class PeriodicPeers {
 
   PublicationGatewayClient gateway(){
     return new PublicationGatewayClient(JSON,endpoint,dir.resolve(READ).toString(),tenant,
-        (request,handler)->CompletableFuture.completedFuture(new Reply(request,canonical(answer(request)),session)),
+        (request,handler)->{
+          boolean decision=request.uri().getPath().endsWith("/ingestion-decision");
+          if(decision)asked.incrementAndGet();
+          return CompletableFuture.completedFuture(decision && waits && renewed==null
+              ?new Reply(request,new byte[0],session,503):new Reply(request,canonical(answer(request)),session,200));
+        },
         new GatewayPacing(k->k.endsWith("references-per-minute")?"60000":null));
   }
 
-  private record Reply(HttpRequest request,byte[] body,SSLSession session) implements HttpResponse<byte[]> {
-    public int statusCode(){return 200;}
+  private record Reply(HttpRequest request,byte[] body,SSLSession session,int status) implements HttpResponse<byte[]> {
+    public int statusCode(){return status;}
     public URI uri(){return request.uri();}
     public HttpClient.Version version(){return HttpClient.Version.HTTP_1_1;}
     public Optional<HttpResponse<byte[]>> previousResponse(){return Optional.empty();}
-    public HttpHeaders headers(){return GatewayPacing.NO_HEADERS;}
+    public HttpHeaders headers(){
+      return status==200?GatewayPacing.NO_HEADERS:HttpHeaders.of(Map.of("Retry-After",List.of("1")),(name,value)->true);
+    }
     public Optional<SSLSession> sslSession(){return Optional.of(session);}
   }
 
@@ -269,6 +283,19 @@ final class PeriodicPeers {
           .put("effectiveAt",str(template.at("/events/ONBOARDING/0"),"effectiveAt"));
       if(renewed!=null)decision.put("effectiveAt",renewed.toString()).put("expiresAt",renewed.plusSeconds(3600).toString())
           .putNull("consentExpiresAt");
+      if(renewed!=null && !written.isEmpty()){
+        // Only what identifies the other source and its time is replaced.
+        String owner=auth?"AUTHORIZATION":"ONBOARDING";
+        ObjectNode message=written.required(owner).deepCopy();
+        var event=grant.at("/events/"+owner+"/0");
+        var validity=Duration.between(Instant.parse(str(message,"effectiveAt")),Instant.parse(str(message,"expiresAt")));
+        var at=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        message.set("scope",scope);
+        message.put("grantHash",h(grant)).put("effectiveAt",at.toString()).put("expiresAt",at.plus(validity).toString());
+        message.set("sequence",event.required("sequence"));
+        message.set("version",event.required("version"));
+        return message.put("allowed",!(auth && deny));
+      }
       if(auth && delayNextAuthorization.compareAndSet(true,false)){
         positive.countDown();
         try {assertTrue(release.await(15,TimeUnit.SECONDS));}

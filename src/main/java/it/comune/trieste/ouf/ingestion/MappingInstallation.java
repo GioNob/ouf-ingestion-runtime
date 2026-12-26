@@ -378,8 +378,8 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     require(csv.partition().equals(str(grant.required("lot"),"partitionKey"))
         && csv.binding().required("fileProof").equals(grant.required("fileProof"))
         && csv.binding().required("revision").equals(grant.at("/lot/revision")));
-    for(var e:csv.proof().body().properties())
-      if(!Set.of("expiresAt","attestationExpiresAt").contains(e.getKey()))require(e.getValue().equals(grant.required(e.getKey())));
+    // The grant can follow a renewal sent by the client that replaced the first one.
+    csv.proof().checkCsvGrant(grant);
   }
   @Override public void verifyHumanGrant(JsonNode lot,String operation,LotRuntime.Renewal renewal){
     var grant=authority.run(lot,LotRuntime.READ).required("recovery");

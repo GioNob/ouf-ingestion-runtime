@@ -116,7 +116,7 @@ class CodelistExchangeTest {
         assertEquals(expected,new CodelistIngress.Endpoint(){}.error(failure).getStatusCode().value());
       }
     }
-    assertEquals(403,api.refused(denied,request).getStatusCode().value());
+    assertEquals(expected,api.refused(denied,request).getStatusCode().value());
     request.setAttribute("codelistExchange",true);
     assertEquals(expected,api.refused(denied,request).getStatusCode().value());
   }

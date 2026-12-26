@@ -424,6 +424,30 @@ class LotBulkRuntimeTest {
     assertEquals(1,csv.downloads);
   }
 
+  @Test void aNewReaderFinishesTheGroupsOfTheOldOneWithoutRepeatingThem()throws Exception{
+    var csv=file(dir,300,settings(100));
+    var udp=new Services(csv);
+    var next=UUID.randomUUID().toString();
+    // The old client leaves the role while the third group is on its way.
+    udp.before=call->{
+      if("group".equals(call) && udp.times("group")==3)
+        try{csv.policy(next);}catch(Exception failure){throw new AssertionError(failure);}
+      return null;
+    };
+    int second=0;
+    while(udp.times("group")<3 && second<40)worker(csv,Clock.fixed(csv.now.plusSeconds(second++),ZoneOffset.UTC),1).pollWithTimer(()->0L);
+    int sent=udp.calls.size();
+    assertTrue(udp.times("group")>=3 && udp.times("group")<12,udp.calls::toString);
+    for(int i=0;i<6;i++)worker(csv,Clock.fixed(csv.now.plusSeconds(second+=60),ZoneOffset.UTC),1).pollWithTimer(()->0L);
+    assertEquals(sent,udp.calls.size());
+    assertFalse(csv.lifecycle.state().has("hold"));
+    csv.project(next);
+    for(int i=0;i<40 && !finished(csv);i++)worker(csv,Clock.fixed(csv.now.plusSeconds(second+=60),ZoneOffset.UTC),1).pollWithTimer(()->0L);
+    complete(csv,udp,300);
+    assertEquals(12,udp.times("group"));
+    assertEquals(16,udp.calls.size());
+  }
+
   /** Every element is the one of the single delivery: only the reference of the original, and what depends on it, changes. */
   @Test void theSameFileGivesTheSameElementsOneByOne()throws Exception{
     var csv=file(Files.createDirectory(dir.resolve("groups")),40,settings(25));

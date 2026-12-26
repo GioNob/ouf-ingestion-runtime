@@ -481,9 +481,19 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
 
   private PeriodicRunRepository.Slot readSlot(JsonNode request){
-    var slot=installation.slot(PeriodicAssent.id(request.required("lot"),"ingestionRunId"));
+    var slot=slot(request.required("lot"));
     require(request.equals(slot.request()));
     return slot;
+  }
+
+  // The slot needs a reservation still valid, and past the day of the grant its owners renew it only if someone asks.
+  // So the question comes first, within the attempt that is reading the slot: its waits also space the questions.
+  private PeriodicRunRepository.Slot slot(JsonNode lot){
+    installation.authority.overdue(lot).ifPresent(grant->ExchangeScope.run(installation.exchange(grant),()->call(()->{
+      installation.authority.confirm(grant);
+      return null;
+    })));
+    return installation.slot(PeriodicAssent.id(lot,"ingestionRunId"));
   }
 
   // Admission has no lot file yet. Fence and charge its own attempt before either owner call.
@@ -614,7 +624,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       return;
     }
     require(installation.periodicEnabled());
-    var slot=installation.slot(PeriodicAssent.id(lot,"ingestionRunId"));
+    var slot=slot(lot);
     slot.checkJournal(state,assigned);
     require("RUNNING".equals(slot.state()) || slot.complete() && state.at("/jobs/checkpoint").isObject());
     var pinned=installation.authority.pinned(slot.request()).orElseThrow(LotJson::invalid).required("grant");
