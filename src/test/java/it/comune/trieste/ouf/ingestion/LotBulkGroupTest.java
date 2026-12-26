@@ -153,7 +153,7 @@ class LotBulkGroupTest {
     for(var row:all){
       var label=labels.get(row.ordinal());
       assertEquals(label,row.trace().required("group"));
-      assertEquals(asset.required("rowHashes").get(row.ordinal()),h(row.trace().required("original")));
+      assertEquals(asset.required("rowHashes").get(row.ordinal()).textValue(),h(row.trace().required("original")));
       if(!codes.contains(label.textValue()))continue;
       assertEquals(label,row.trace().required("excluded"));
       assertTrue(row.elements().isEmpty());
