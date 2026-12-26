@@ -45,7 +45,8 @@ final class PeriodicPeers {
   boolean loseGrantReply;
   int grantStatus=200;
   /** The questions about the decisions, in any state. */
-  final AtomicInteger asked=new AtomicInteger();
+  final AtomicInteger asked=new AtomicInteger(),announced=new AtomicInteger();
+  int questions(){return asked.get()-announced.get();}
   /** The decisions as Onboarding writes them. Empty: the ones of this fixture. */
   JsonNode written=obj();
   MappingServiceIdentity identity;
@@ -276,6 +277,10 @@ final class PeriodicPeers {
         (request,handler)->{
           boolean decision=request.uri().getPath().endsWith("/ingestion-decision");
           if(decision)asked.incrementAndGet();
+          // A closed lot only repeats its state to Onboarding. Authorization is part of every real question.
+          if(decision && !request.uri().getPath().contains("/authorization/")
+              && request.headers().firstValue(LotNotice.HEADER).filter(state->"CLOSED".equals(parse(
+                  state.getBytes(java.nio.charset.StandardCharsets.US_ASCII)).path("state").asText())).isPresent())announced.incrementAndGet();
           if(grantStatus!=200 && request.uri().getPath().endsWith("/lot-grants"))
             return CompletableFuture.completedFuture(new Reply(request,new byte[0],session,grantStatus));
           if(loseGrantReply && request.uri().getPath().endsWith("/lot-grants")){
@@ -443,7 +448,7 @@ final class PeriodicPeers {
                 .put("urbanObjectId",str(grant,"scopeId"));
         });
         if(mixedPage)for(var item:items)if("r0".equals(item.path("sourceObjectId").textValue()))
-          ((ObjectNode)item).putNull("urbanObjectId").put("outcome","CONFLICT");
+          ((ObjectNode)item).put("outcome","SUPERSEDED");
         assertEquals(4,items.size());
         String hash=outcomes.values().stream().filter(doc->doc.required("lot").equals(lot))
             .map(doc->str(doc,"outcomeHash")).findFirst().orElseThrow();
@@ -468,7 +473,7 @@ final class PeriodicPeers {
             .put("source_id",source).put("ingestion_run_id",str(doc.required("lot"),"ingestionRunId"))
             .put("handoff_id",key).putNull("failure_code").put("outcome","APPLIED");
         if(mixedPage && "r0".equals(identity.path("sourceObjectId").textValue()))
-          result.put("state","QUARANTINED").put("failure_code","SOURCE_ORDER_UNDECIDABLE").put("outcome","CONFLICT");
+          result.put("outcome","SUPERSEDED").put("row_reason","SOURCE_ORDER_UNDECIDABLE");
         result.putArray("conclusions");
         return result;
       }

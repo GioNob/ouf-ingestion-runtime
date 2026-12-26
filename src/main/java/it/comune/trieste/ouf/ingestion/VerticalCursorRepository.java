@@ -1331,7 +1331,7 @@ public class VerticalCursorRepository {
         var row=state.required("rows").required(offset);
         String result=LotRows.result(state,row);
         if("QUARANTINED".equals(result) || "CONFLICT".equals(result)){
-          reasons.add(row.path("quarantine").asText("UDP_CONFLICT"));
+          reasons.add(row.path("quarantine").asText(rowReason(state,row)));
           positions.add("api-page:"+l.scope+"/"+absolute+"/"+(offset-first));
         }
         var raw=Base64.getDecoder().decode(row.required("raw").textValue());
@@ -1451,7 +1451,7 @@ public class VerticalCursorRepository {
       default -> "SUCCEEDED";
     };
     String reason=rootJob.at("/definitive/published/failure_code").textValue();
-    if(reason==null && !"SUCCEEDED".equals(attemptState))reason="UDP_"+result;
+    if(reason==null && !"SUCCEEDED".equals(attemptState))reason=rowReason(state,row);
     String publication=CanonicalRecordPipeline.bundleRef(bundle);
     db.sql("""
         insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state,reason_code)
@@ -1489,6 +1489,15 @@ public class VerticalCursorRepository {
         values(:s,:n,:i,:h,:digest,false,:l,cast(:at as timestamptz))
         """).param("s",l.scope).param("n",absolute).param("i",index).param("h",handoff).param("digest",digest)
         .param("l",lineage).param("at",LotJson.str(root,"acquiredAt")).update();
+  }
+
+  /** Why UDP did not apply the row, when it says so. */
+  private static String rowReason(JsonNode state,JsonNode row){
+    for(var n:row.required("items")){
+      var reason=state.at("/jobs/item-"+n.intValue()+"/definitive/published/row_reason");
+      if(reason.isTextual())return "UDP_"+reason.textValue();
+    }
+    return "UDP_"+LotRows.result(state,row);
   }
 
   private void advanceLotPosition(Lease l,long absolute,int index,long generation){

@@ -792,7 +792,9 @@ final class LotRuntime {
             page.set("page",pending);
             state.set("after",pending.required("nextAfter"));
             state.set("feedMore",pending.required("hasMore"));
-            if(job.path("progress").asBoolean())state.withObject("/jobs").putObject("feed");
+            // Every row has its conclusion: an owner that has not yet answered is no reason to ask UDP again.
+            if(!state.path("feedMore").asBoolean() && concluded(state))state.withObject("/jobs").remove("feed");
+            else if(job.path("progress").asBoolean())state.withObject("/jobs").putObject("feed");
             else {
               job.remove(List.of("resolved","pending","checked"));
               LotRetry.progress(job);
@@ -1000,7 +1002,13 @@ final class LotRuntime {
     if(page.closed?page.next!=null:page.next==null || page.next.isBlank() || page.next.equals(s.path("cursor").textValue()))
       return retryPage("UNREADABLE_PAGE");
     var classified=LotRows.classify(s,plan);
-    if(classified.common()!=null)return retryPage("ALL_ROWS_"+classified.common());
+    // A page without a usable row is asked again: it may be a fault of the source. The same rows a second time, in a lot
+    // where others are good, are wrong rows and nothing else.
+    if(classified.common()!=null && !(classified.content().equals(s.at("/jobs/read/unusable").textValue()) && LotRows.usable(s)))
+      return (state,job)->{
+        retryPage("ALL_ROWS_"+classified.common()).apply(state,job);
+        job.put("unusable",classified.content());
+      };
     var receipt=shallow(saved);
     receipt.remove("inputs");
     int start=s.path("rows").size();
@@ -1008,12 +1016,17 @@ final class LotRuntime {
         .put("classification",LotRows.classification(classified.rows(),0,classified.rows().size()));
     return (state,job)->{
       state.remove("incoming");
+      classified.earlier().forEach((ordinal,row)->state.withArray("rows").set(ordinal,row));
+      for(int number:classified.earlier().values().stream().map(row->row.required("page").intValue()).distinct().toList()){
+        var earlier=(ObjectNode)state.required("pages").required(number);
+        earlier.put("classification",LotRows.classification(state.required("rows"),
+            earlier.required("start").intValue(),earlier.required("end").intValue()));
+      }
       state.withArray("rows").addAll(classified.rows());
       state.withArray("pages").add(receipt);
       for(var row:classified.rows())if("UNCERTAIN_DELETE".equals(row.path("quarantine").textValue()))
         state.put("uncertainDelete",true);
-      state.withObject("/seen").setAll(classified.seen());
-      job.remove("detail");
+      job.remove(List.of("detail","unusable"));
       job.put("receipt","STAGED");
       boolean copying=state.has("copy");
       if(copying && !page.closed){
@@ -1029,7 +1042,6 @@ final class LotRuntime {
       }
       if(copying)state.withObject("/copy").put("state","COMPLETE").put("pages",state.path("pages").size())
           .put("rows",state.path("rows").size()).put("completedAt",now());
-      if(page.closed)state.remove("seen");
       state.withObject("/jobs").putObject("prepare").put("row",copying?0:start).put("contribution",0);
     };
   }
@@ -1202,6 +1214,10 @@ final class LotRuntime {
   // A valid pending answer has no server cadence, but every probe spends one of the
   // 128 attempts: a fixed short wait would exhaust a slow lot in minutes. The wait
   // grows while nothing moves and restarts from the first step on any progress.
+  private static boolean concluded(JsonNode state){
+    for(int i=0;i<state.required("handoffs").size();i++)if(!state.at("/jobs/item-"+i).has("definitive"))return false;
+    return true;
+  }
   // One lookup per empty page. The rotating index, attempt and deadline survive restart.
   private Commit inspect(ObjectNode s){
     int size=s.required("handoffs").size();

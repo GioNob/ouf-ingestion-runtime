@@ -21,6 +21,9 @@ class LotRowsTest {
 
   class Source extends LotRecovery.Peer {
     List<byte[]> data=new ArrayList<>();
+    /** What follows the first page. */
+    List<List<byte[]>> next=new ArrayList<>();
+    String rowReason;
     boolean whole;
     int declared=-1;
     String result;
@@ -37,16 +40,22 @@ class LotRowsTest {
       var pos=MappingExchange.position(p,l).put("explicitDeletes",true);
       pos.withObject("/snapshot").put("snapshotId","one").put("revisionFromTime",false);
       if(declared>=0)pos.put("declared",declared);
-      return new Page(data.stream().map(b->new Input(b,str(p.source,"schemaHash"),true,Map.of())).toList(),null,true,pos);
+      int number=after==null?0:Integer.parseInt(after);
+      boolean last=number==next.size();
+      var items=number==0?data:next.get(number-1);
+      return new Page(items.stream().map(b->new Input(b,str(p.source,"schemaHash"),true,Map.of())).toList(),
+          last?null:Integer.toString(number+1),last,pos);
     }
     @Override public JsonNode outcomes(JsonNode l,String after){
       var page=super.outcomes(l,after);
       for(var entry:page.path("items")){
         var message=committed.get(str(entry,"handoffId"));
+        ((ObjectNode)entry).set("sourceRevision",message.at("/payload/sourceIdentity/sourceRevision"));
         if("TOMBSTONE".equals(message.at("/payload/operation").textValue()))
           ((ObjectNode)entry).put("outcome","RETIRED").putNull("urbanObjectId");
       }
-      if(result!=null)((ObjectNode)page.at("/items/0")).put("outcome",result).putNull("urbanObjectId");
+      if(result!=null && !page.required("items").isEmpty())
+        ((ObjectNode)page.at("/items/0")).put("outcome",result).putNull("urbanObjectId");
       return page;
     }
     @Override public JsonNode conclusions(JsonNode l,String id){
@@ -55,7 +64,8 @@ class LotRowsTest {
       if(result!=null && id.equals(committed.keySet().iterator().next())){
         status.put("outcome",result);
         if("CONFLICT".equals(result))status.put("state","QUARANTINED").put("failure_code","SOURCE_ORDER_UNDECIDABLE");
-        else status.put("failure_code","OLDER_SOURCE_REVISION");
+        else if(rowReason==null)status.put("failure_code","OLDER_SOURCE_REVISION");
+        else status.put("row_reason",rowReason);
       }
       return status;
     }
@@ -115,6 +125,117 @@ class LotRowsTest {
     assertEquals("DUPLICATE_OBJECT",end.at("/rows/1/quarantine").asText());
     assertEquals(new LotRows.Count(3,2,0,1,0,0),LotRows.count(end));
     assertEquals(4,source.rawWrites);
+  }
+
+  static ObjectNode properties(String sigla,String codice,String nome){
+    return obj().put("sigla",sigla).put("nome",nome).put("tono","B").put("codice",codice);
+  }
+  static byte[] item(String id,int revision,ObjectNode properties){
+    var item=(ObjectNode)LotSource.tree(MappingExchange.item(properties,0));
+    return canonical(item.put("id",id).put("revision",revision));
+  }
+  ObjectNode run(){
+    runtime(0).activatePeriodic(grant,()->{});
+    return finish();
+  }
+  List<String> causes(JsonNode end){
+    return end.required("rows").valueStream().map(row->row.path("quarantine").asText("")).toList();
+  }
+  long sent(String id){
+    return source.committed.values().stream().filter(doc->id.equals(doc.at("/payload/sourceIdentity/sourceObjectId").textValue())).count();
+  }
+
+  /** Two values and nothing that says which is right: the order in the page must not decide. */
+  @ParameterizedTest @ValueSource(strings={"same page","reversed","two pages","two pages, reversed","three times"})
+  void differentValuesOfOneRevisionAreNeverChosen(String where){
+    source.whole=true;
+    var one=item("x",3,properties("M03","E03","Alfa"));
+    var other=item("x",3,properties("M03","E03","Beta"));
+    var first=where.endsWith("reversed")?other:one;
+    var second=where.endsWith("reversed")?one:other;
+    source.data.add(first);
+    if(where.startsWith("two"))source.next.add(List.of(second,item("y",3,properties("M04","E04","Gamma"))));
+    else source.data.add(second);
+    if(where.startsWith("three"))source.next.add(List.of(first,item("y",3,properties("M04","E04","Gamma"))));
+    var end=run();
+    assertEquals(0,sent("x"));
+    assertEquals(where.startsWith("three")?3:2,Collections.frequency(causes(end),"CONFLICTING_OBJECT"));
+    assertEquals(where.startsWith("two")||where.startsWith("three")?3:2,LotRows.count(end).concluded());
+  }
+
+  /** The source says which one is later. */
+  @ParameterizedTest @ValueSource(strings={"same page","reversed","two pages","two pages, reversed"})
+  void theHighestRevisionIsUsedWhateverTheOrder(String where){
+    source.whole=true;
+    var old=item("x",3,properties("M03","E03","Alfa"));
+    var current=item("x",4,properties("M03","E03","Beta"));
+    var first=where.endsWith("reversed")?current:old;
+    source.data.add(first);
+    (where.startsWith("two")?source.next:new ArrayList<List<byte[]>>()).add(List.of(first==old?current:old,
+        item("y",3,properties("M04","E04","Gamma"))));
+    if(!where.startsWith("two"))source.data.add(first==old?current:old);
+    var end=run();
+    assertEquals(1,sent("x"));
+    assertTrue(source.committed.values().stream().anyMatch(doc->"4".equals(doc.at("/payload/sourceIdentity/sourceRevision").textValue())));
+    assertEquals(1,Collections.frequency(causes(end),"OLDER_OBJECT"));
+    assertEquals(1,LotRows.count(end).quarantined());
+  }
+
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void twoObjectsWithOneKeyAreBothSetAside(boolean pages){
+    source.whole=true;
+    source.data.add(item("x",3,properties("M03","E03","Alfa")));
+    var rival=item("y",3,properties("M03","E03","Alfa"));
+    var good=item("z",3,properties("M04","E04","Gamma"));
+    if(pages)source.next.add(List.of(rival,good));
+    else source.data.addAll(List.of(rival,good));
+    var end=run();
+    assertEquals(0,sent("x")+sent("y"));
+    assertEquals(1,sent("z"));
+    assertEquals(2,Collections.frequency(causes(end),"DUPLICATE_KEY"));
+  }
+
+  /** Without a whole copy the first page has left before the second is read. The later row waits for a person. */
+  @Test void aRowAlreadySentIsNotWithdrawnByTheNextPage(){
+    source.data.add(item("x",3,properties("M03","E03","Alfa")));
+    source.next.add(List.of(item("x",3,properties("M03","E03","Beta")),item("y",3,properties("M04","E04","Gamma"))));
+    var end=run();
+    assertEquals(1,sent("x"));
+    assertEquals(List.of("","","","CONFLICTING_OBJECT",""),causes(end));
+  }
+
+  /** A certain withdrawal stands even when the source writes it twice in two ways. */
+  @Test void aRepeatedWithdrawalIsStillAWithdrawal(){
+    source.whole=true;
+    for(String at:List.of("2026-01-01T00:00:00Z","2026-01-02T00:00:00Z"))
+      source.data.add(canonical(obj().put("op","DELETE").put("changedAt",at).put("revision",3).put("id","gone")));
+    var end=run();
+    assertEquals(1,sent("gone"));
+    assertEquals("DUPLICATE_OBJECT",end.at("/rows/3/quarantine").asText());
+  }
+
+  /** The last page can hold one row only. If that row is wrong, the others must not wait for it for ever. */
+  @ParameterizedTest @ValueSource(booleans={true,false})
+  void aLastPageWithOnlyAWrongRowIsReadAgainOnce(boolean whole){
+    source.whole=whole;
+    source.next.add(List.of(canonical(obj().put("op","UPSERT"))));
+    var end=run();
+    assertEquals(3,source.reads);
+    assertEquals("UNUSABLE_IDENTITY",end.at("/rows/2/quarantine").asText());
+    assertEquals(new LotRows.Count(4,2,0,1,0,1),LotRows.count(end));
+    assertEquals(1,source.checkpoints.size());
+  }
+
+  /** The form of UDP 570: processed, without a failure code, and the reason beside it. */
+  @ParameterizedTest @ValueSource(strings={"SOURCE_ORDER_UNDECIDABLE","TERMINAL_DISCARD","REVOKED","UNPUBLISHED_WITHDRAWAL","A_LATER_REASON","OLDER_SOURCE_REVISION"})
+  void aRowNotAppliedForADoubtIsNotConcluded(String reason){
+    source.result="SUPERSEDED";
+    source.rowReason=reason;
+    var end=run();
+    boolean settled="OLDER_SOURCE_REVISION".equals(reason);
+    assertEquals(settled?0:1,LotRows.count(end).quarantined());
+    assertEquals(settled?"SUPERSEDED":"CONFLICT",LotRows.result(end,end.at("/rows/0")));
+    assertEquals(1,source.checkpoints.size());
   }
 
   @ParameterizedTest @ValueSource(booleans={true,false})
@@ -207,8 +328,10 @@ class LotRowsTest {
       long start=System.nanoTime();
       LotRows.register(state,LotRows.receive(state,input));
       var classified=LotRows.classify(state,source.plan);
-      state.withObject("/seen").setAll(classified.seen());
       elapsed+=System.nanoTime()-start;
+      // The next page is compared with all the rows already received.
+      state.withArray("rows").addAll(classified.rows());
+      state.withArray("pages").add(obj());
       for(var row:classified.rows()){
         if(row.has("quarantine"))isolated++;
         else if(!row.path("contributions").isEmpty())represented++;

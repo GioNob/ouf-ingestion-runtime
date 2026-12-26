@@ -277,7 +277,7 @@ public class OperationalAwarenessService {
     String message=switch(reason){
       case "JOURNAL_MISMATCH" -> "Il giornale non coincide con le prove del lotto.";
       case "PAGE_COUNT_MISMATCH" -> "Il numero di righe ricevute è diverso da quello dichiarato.";
-      case "UNCERTAIN_DELETE" -> "Ritiro incerto. Conserviamo l’ultima versione valida.";
+      case "UNCERTAIN_DELETE" -> "Ritiro incerto. La riga è in quarantena e richiede una verifica.";
       case "SOURCE_SCHEMA_CHANGED" -> "La struttura della risposta non coincide con quella approvata.";
       case "CURSOR_EXPIRED","SNAPSHOT_CHANGED","SNAPSHOT_REUSED" -> "La posizione di lettura non è più valida.";
       case "UNREADABLE_PAGE" -> "La risposta della fonte è illeggibile.";

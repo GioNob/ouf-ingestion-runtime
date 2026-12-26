@@ -384,13 +384,13 @@ class PeriodicWorkersPostgresTest {
         left.get();
         right.get();
       }
-      int asked=peers.asked.get();
+      int asked=peers.questions(),announced=peers.announced.get();
       advance(a,90);
       assertTrue(peers.asked.get()>=before+2);
       assertEquals(2,peers.calls.get(h(request)).intValue());
       assertEquals(1,peers.grants.size());
       if(refused){
-        assertEquals(asked,peers.asked.get());
+        assertOnlyAnnounced(asked,announced);
         assertEquals("REVOKED",str(attempt(request,"periodic-start"),"reason"));
         assertArrayEquals(canonical(peers.grant),Files.readAllBytes(dir.resolve(stem+".grant")));
         assertTrue(a.installation.journal.control(peers.scope,s->s.has("denial")).booleanValue());
@@ -475,9 +475,9 @@ class PeriodicWorkersPostgresTest {
       assertTrue(point.equals("started")
           ?journal(lot).required("jobs").valueStream().anyMatch(job->job.has("stop"))
           :attempt(request,"periodic-start").has("stop"));
-      int asked=peers.asked.get();
+      int asked=peers.questions(),announced=peers.announced.get();
       advance(replica,60);
-      assertEquals(asked,peers.asked.get());
+      assertOnlyAnnounced(asked,announced);
       assertEquals(sent,peers.sent.size());
       assertEquals(0,checkpoints());
       assertTrue(peers.promotions.isEmpty());
@@ -753,11 +753,15 @@ class PeriodicWorkersPostgresTest {
       assertEquals(2,count("""
           select count(*) from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r using(run_id)
           where r.source_id=:s and not q.blocking and q.evidence_ref like 'api-page:%'
+            and q.reason_code in ('MALFORMED_ROW','UDP_SOURCE_ORDER_UNDECIDABLE')
+          """));
+      assertEquals(1,count("""
+          select count(*) from ouf_ingestion.processing_attempt a join ouf_ingestion.ing_run r using(run_id)
+          where r.source_id=:s and a.state='QUARANTINED' and a.reason_code='UDP_SOURCE_ORDER_UNDECIDABLE'
           """));
       assertEquals(1,count("""
           select count(*) from ouf_ingestion.api_event e join ouf_ingestion.api_cursor c using(scope_id)
-          where c.source_id=:s and e.outcome='CONFLICT' and e.terminal_decision_ref is not null
-            and e.udp_failure_code='SOURCE_ORDER_UNDECIDABLE'
+          where c.source_id=:s and e.outcome='SUPERSEDED' and e.udp_failure_code is null
           """));
       var issue=obj().put("key","periodic:"+str(lot,"ingestionRunId")).put("state","OPEN")
           .put("version",1).put("opened",now.getEpochSecond());
@@ -827,6 +831,13 @@ class PeriodicWorkersPostgresTest {
         .query(Integer.class).single();
   }
   /** Each pass finds due whatever was waiting. */
+  /** Nobody asks again for a closed lot. Its stop is repeated to Onboarding, as for a file, ever more rarely. */
+  private void assertOnlyAnnounced(int asked,int announced){
+    assertEquals(asked,peers.questions());
+    int repeated=peers.announced.get()-announced;
+    assertTrue(repeated>=1 && repeated<=12,"announced "+repeated);
+  }
+
   private void advance(Replica replica,int passes){
     for(int i=0;i<passes;i++){
       replica.worker.poll();

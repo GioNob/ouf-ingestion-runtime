@@ -44,8 +44,11 @@ final class MappingBoundary {
     var tombstone=obj().put("id","r7").put("op","DELETE").put("changedAt","2026-01-01T00:00:00Z").put("revision",4);
     var lot=vector.at("/child/lot");
     var row=new LotCells(plan,Map.of()).read(canonical(tombstone),true).put("ordinal",0).put("page",0).put("offset",0);
-    row.set("position",MappingExchange.position(plan,lot));
     var contribution=row.at("/contributions/0");
+    // The profile of the source must allow explicit withdrawals.
+    row.set("position",MappingExchange.position(plan,lot));
+    rejects(()->MappingExchange.metadata(lot,row,contribution));
+    row.set("position",MappingExchange.position(plan,lot).put("explicitDeletes",true));
     var payload=LotHandoff.build(plan,lot,row,contribution,MappingExchange.metadata(lot,row,contribution)).message().required("payload");
     check("TOMBSTONE".equals(str(payload,"operation")) && !payload.has("canonicalPayload"));
     var csvPlan=plan("liste");

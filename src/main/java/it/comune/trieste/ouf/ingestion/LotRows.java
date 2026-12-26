@@ -46,7 +46,15 @@ final class LotRows {
   static void interrupt(ObjectNode state,String reason,boolean restart){
     var pending=state.remove("incoming");
     // A revocation during a wait must not replace the only page evidence by an empty receipt.
-    if(pending==null && state.path("pages").isEmpty())return;
+    if(pending!=null || !state.path("pages").isEmpty())record(state,pending,reason,restart);
+    if(restart){
+      state.putArray("rows");
+      state.putArray("pages");
+      state.remove(List.of("cursor","uncertainDelete"));
+    }
+  }
+
+  private static void record(ObjectNode state,JsonNode pending,String reason,boolean restart){
     var history=state.withObject("/interrupted");
     long count=history.path("rows").asLong();
     var receipt=obj().put("reason",reason);
@@ -60,11 +68,6 @@ final class LotRows {
     // Bounded metadata even during a prolonged outage. The journal binds the entire sequence.
     history.put("chain",h(arr().add(history.path("chain").asText("")).add(receipt)));
     history.set("last",receipt);
-    if(restart){
-      state.putArray("rows");
-      state.putArray("pages");
-      state.remove(List.of("cursor","seen","uncertainDelete"));
-    }
   }
 
   private static JsonNode summary(JsonNode page){
@@ -74,7 +77,10 @@ final class LotRows {
     return receipt;
   }
 
-  record Classification(ArrayNode rows,ObjectNode seen,String common){}
+  /** @param earlier rows of the pages already received that this page has put in doubt
+   * @param common the only cause, when no row of the page can be used
+   * @param content what the page brought, whatever the time of the reading */
+  record Classification(ArrayNode rows,Map<Integer,ObjectNode> earlier,String common,String content){}
   static Classification classify(JsonNode state,MappingPlan plan){
     var page=state.required("incoming");
     int number=state.required("pages").size(),start=state.required("rows").size();
@@ -82,33 +88,123 @@ final class LotRows {
         && page.required("inputs").size()==page.required("actual").intValue());
     var hashes=arr();
     var rows=arr();
-    var seen=obj();
-    var causes=new HashSet<String>();
     for(var input:page.required("inputs")){
       hashes.add(str(input,"rawHash"));
       var row=map(plan,page.required("position"),input);
-      String reason=row.path("block").textValue();
-      if(reason==null && !row.has("excluded")){
-        // A proven withdrawal and a presence have distinct native identities.
-        String root=(row.has("tombstone")?"delete:":"presence:")+h(row.required("rootId"));
-        String key=row.path("keyHash").textValue();
-        if(seen.has(root) || state.path("seen").has(root))reason="DUPLICATE_OBJECT";
-        else if(key!=null && (seen.has(key) || state.path("seen").has(key)))reason="DUPLICATE_KEY";
-        else{
-          seen.put(root,true);
-          if(key!=null)seen.put(key,true);
-        }
-      }
-      if(reason!=null){
-        row=obj().put("quarantine",reason);
+      if(row.has("block")){
+        row=obj().put("quarantine",str(row,"block"));
         row.set("raw",input.required("raw"));
         row.set("rawHash",input.required("rawHash"));
       }
-      causes.add(reason);
       rows.add(LotRuntime.stageRow(state.required("lot"),row,number,start,rows.size()));
     }
     require(fingerprint(page,hashes).equals(str(page,"fingerprint")));
-    return new Classification(rows,seen,causes.size()==1?causes.iterator().next():null);
+    var earlier=new Repeats(state,rows,start,page.at("/position/snapshot/revisionFromTime").asBoolean()).settle();
+    var causes=new HashSet<String>();
+    for(var row:rows)causes.add(row.path("quarantine").textValue());
+    return new Classification(rows,earlier,causes.size()==1?causes.iterator().next():null,h(hashes));
+  }
+
+  /** A usable row of the lot shows that the source answers as agreed. */
+  static boolean usable(JsonNode state){
+    for(var row:state.required("rows"))if(!row.has("quarantine"))return true;
+    return false;
+  }
+
+  /**
+   * The same object more than once in a reading. The highest revision of the source is the current one, as in UDP.
+   * Equal contents are one row. Different contents of the same revision, or two objects with one key, have no
+   * right answer here: none of them is used, whatever their order. A withdrawal has nothing to choose from.
+   */
+  private static final class Repeats {
+    private static final String KEY="key:",DELETE="delete:",RIVALS="rivals";
+    private final JsonNode state;
+    private final ArrayNode rows;
+    private final int start;
+    private final boolean fromTime;
+    private final Map<Integer,ObjectNode> earlier=new TreeMap<>();
+    Repeats(JsonNode state,ArrayNode rows,int start,boolean fromTime){
+      this.state=state;this.rows=rows;this.start=start;this.fromTime=fromTime;
+    }
+
+    Map<Integer,ObjectNode> settle(){
+      var groups=new LinkedHashMap<String,List<Integer>>();
+      for(var row:rows)for(String name:names(row))groups.putIfAbsent(name,new ArrayList<>());
+      // Every page looks at all the rows before it: most of them are passed over without building a name.
+      var wanted=new HashSet<String>();
+      for(String name:groups.keySet())wanted.add(name.substring(name.indexOf(':')+1));
+      for(var row:state.required("rows"))
+        if(row.has(RIVALS) || wanted.contains(row.path("rootId").textValue()) || wanted.contains(row.path("keyHash").textValue()))
+          collect(groups,row);
+      for(var row:rows)collect(groups,row);
+      groups.forEach((name,all)->{if(all.size()>1 && !name.startsWith(KEY))object(name,all);});
+      groups.forEach((name,all)->{if(all.size()>1 && name.startsWith(KEY))key(name,all);});
+      return earlier;
+    }
+    private static void collect(Map<String,List<Integer>> groups,JsonNode row){
+      for(String name:names(row)){
+        var all=groups.get(name);
+        if(all!=null)all.add(row.required("ordinal").intValue());
+      }
+    }
+    /** The object first, then its key. A row set aside for a repetition still counts for the next ones. */
+    private static List<String> names(JsonNode row){
+      if(row.has(RIVALS)){
+        var names=new ArrayList<String>();
+        for(var name:row.path(RIVALS))names.add(name.textValue());
+        return names;
+      }
+      if(row.has("quarantine") || row.has("excluded"))return List.of();
+      String object=(row.has("tombstone")?DELETE:"presence:")+str(row,"rootId");
+      return row.has("keyHash")?List.of(object,KEY+str(row,"keyHash")):List.of(object);
+    }
+    private JsonNode row(int ordinal){
+      if(ordinal>=start)return rows.required(ordinal-start);
+      var changed=earlier.get(ordinal);
+      return changed!=null?changed:state.required("rows").required(ordinal);
+    }
+    private boolean live(int ordinal){return !row(ordinal).has("quarantine");}
+    /** Without a whole copy the previous pages have already left for the lake. */
+    private boolean sent(int ordinal){
+      return ordinal<start && state.required("pages").required(row(ordinal).required("page").intValue()).path("prepared").asBoolean();
+    }
+
+    private void object(String name,List<Integer> all){
+      var sent=all.stream().filter(i->live(i) && sent(i)).findFirst();
+      var versions=new HashMap<Integer,String>();
+      long latest=0;
+      var current=new ArrayList<Integer>();
+      for(int i:all){
+        var item=LotSource.tree(Base64.getDecoder().decode(str(row(i),"raw")));
+        long revision=LotSource.revision(item,fromTime);
+        versions.put(i,VerticalSourceAdapter.itemDigest(item));
+        if(revision>latest){latest=revision;current.clear();}
+        if(revision==latest)current.add(i);
+      }
+      boolean same=name.startsWith(DELETE) || current.stream().map(versions::get).distinct().count()==1;
+      Integer kept=sent.orElse(!same?null:current.stream().filter(this::live).findFirst().orElse(null));
+      for(int i:all){
+        if(!live(i) || Objects.equals(i,kept))continue;
+        String reason=kept!=null && versions.get(i).equals(versions.get(kept))?"DUPLICATE_OBJECT"
+            :sent.isEmpty() && !current.contains(i)?"OLDER_OBJECT":same && sent.isEmpty()?"DUPLICATE_OBJECT":"CONFLICTING_OBJECT";
+        isolate(i,reason,List.of(name));
+      }
+    }
+
+    private void key(String name,List<Integer> all){
+      var named=all.stream().filter(i->names(row(i)).contains(name)).toList();
+      if(named.stream().map(i->names(row(i)).getFirst()).distinct().count()<2)return;
+      for(int i:named)if(live(i) && !sent(i))isolate(i,"DUPLICATE_KEY",names(row(i)));
+    }
+
+    private void isolate(int ordinal,String reason,List<String> names){
+      var row=row(ordinal);
+      var aside=obj().put("quarantine",reason);
+      for(String field:List.of("raw","rawHash","ordinal","page","offset","traceId","items"))aside.set(field,row.required(field));
+      aside.set(RIVALS,JSON.valueToTree(names));
+      if(ordinal<start)earlier.put(ordinal,aside);
+      else rows.set(ordinal-start,aside);
+    }
   }
 
   private static ObjectNode map(MappingPlan plan,JsonNode position,JsonNode input){
@@ -150,7 +246,8 @@ final class LotRows {
       var decision=state.path("jobs").path("item-"+index.intValue()).path("definitive");
       if(!decision.has("outcome"))return "PENDING";
       String outcome=str(decision,"outcome");
-      if("CONFLICT".equals(outcome) || "SUPERSEDED".equals(outcome) && !"CONFLICT".equals(result))result=outcome;
+      if("CONFLICT".equals(outcome) || LotFeed.undecided(decision))result="CONFLICT";
+      else if("SUPERSEDED".equals(outcome) && !"CONFLICT".equals(result))result=outcome;
     }
     return result;
   }

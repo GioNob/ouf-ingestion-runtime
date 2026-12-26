@@ -96,11 +96,19 @@ final class LotFeed {
     return Set.of("CONFLICT","SUPERSEDED").contains(str(entry,"outcome"));
   }
 
+  /** Published without this version, because nobody could tell which one is right. An older version instead is settled. */
+  static boolean undecided(JsonNode decision){
+    var reason=decision.at("/published/row_reason");
+    return reason.isTextual() && !"OLDER_SOURCE_REVISION".equals(reason.textValue());
+  }
+
   // UDP 570 publishes the position even when it cannot select this version. No synthetic HUMAN decision.
   private static void published(JsonNode message,JsonNode entry,JsonNode proof){
     String outcome=str(entry,"outcome");
     require(nonApplied(entry) && outcome.equals(str(proof,"outcome")));
     var reason=proof.required("failure_code");
+    // The reason of one row. A name of a later version of UDP is still a row to be looked at.
+    require(!proof.has("row_reason") || proof.path("row_reason").asText().matches("[A-Z][A-Z_]{0,63}"));
     if("CONFLICT".equals(outcome)){
       require("QUARANTINED".equals(str(proof,"state")));
       // Only the root has a lot_source_event. Its excluded projections share the feed outcome.
@@ -126,6 +134,7 @@ final class LotFeed {
       var proof=entry.putObject("published");
       for(String field:List.of("state","outcome","failure_code","receipt_ref","content_hash"))
         proof.set(field,status.required(field));
+      if(status.hasNonNull("row_reason"))proof.set("row_reason",status.get("row_reason"));
       return true;
     }
     if(terminal==null){
