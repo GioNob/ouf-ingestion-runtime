@@ -226,7 +226,10 @@ class PeriodicGenerationTest {
     check(open(dir).read(key).required("pages").size()==1 && peer.writes==0);
     PeriodicGeneration.journal(open(dir).read(key));
     check(runtime(dir,peer).tick(key));
-    // Two pages, none prepared yet. After a restart the journal is still accepted.
+    // The second page has a receipt before classification, even across a restart.
+    var received=open(dir).read(key);
+    check(received.at("/incoming/actual").asInt()==1 && LotRows.count(received).pending()==2);
+    check(runtime(dir,peer).tick(key));
     check(open(dir).read(key).required("pages").size()==2 && peer.writes==0 && peer.reads.size()==2);
     PeriodicGeneration.journal(open(dir).read(key));
     LotRecovery.drain(runtime(dir,peer),key);
@@ -281,7 +284,11 @@ class PeriodicGenerationTest {
       check(peer.confirmed==2 && peer.head.equals(oldHead) && !failed.has("finished"));
       check(open(dir).evidence(first.required("lot")).equals(first));
       String job=fault.startsWith("cursor")||fault.startsWith("partition")?"checkpoint":"read";
-      check("INTERVENTION_REQUIRED".equals(failed.at("/jobs/"+job+"/stop").asText()));
+      if(Set.of("schema","reuse").contains(fault)){
+        // A stale answer cannot advance the generation. The same source can recover.
+        check(!failed.at("/jobs/read").has("stop") && failed.at("/jobs/read").has("due"));
+        check(LotRows.count(failed).interrupted()==1);
+      }else check("INTERVENTION_REQUIRED".equals(failed.at("/jobs/"+job+"/stop").asText()));
       rejects(()->runtime(dir,peer).activatePeriodic(peer.command(3,2),()->{throw new AssertionError();}));
     }
   }
@@ -305,6 +312,7 @@ class PeriodicGenerationTest {
     check(state.path("finished").asBoolean() && peer.confirmed==3 && peer.sent.size()==4 && peer.writes==4);
     check(state.at("/rows/1/items").isEmpty() && "skip".equals(state.at("/rows/1/group").asText()));
     check(state.at("/outcome/excluded/0/count").asInt()==1);
+    check(LotRows.count(state).equals(new LotRows.Count(2,1,1,0,0,0)));
     var slot=new PeriodicRunRepository.Slot(peer.activeGrant,"SUCCEEDED",null,null,null,1,"snapshot-1");
     slot.checkJournal(state,PeriodicGeneration.journal(state));
     var wrongBase=state.deepCopy().put("basePage",2);

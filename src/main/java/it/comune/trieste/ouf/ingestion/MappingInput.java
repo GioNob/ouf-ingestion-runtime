@@ -94,41 +94,46 @@ final class MappingInput {
     parameters.put("fields",fields);
     if(cursor!=null)parameters.put("cursor",cursor);
     var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
-    var page=snapshotBody(result.body());
-    legible(()->require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection"))
-        && page.path("items").isArray() && page.path("items").size()<=profile.pageSize()
-        && !str(page,"schemaVersion").isEmpty() && !str(page,"epoch").isEmpty() && !str(page,"fieldsSha256").isEmpty()));
-    if(!profile.version().equals(str(page,"schemaVersion")) || !profile.epoch().equals(str(page,"epoch"))
-        || !profile.fields().equals(str(page,"fieldsSha256"))
-        || result.schemaVersion()!=null && !result.schemaVersion().equals(profile.version())
-        || result.epoch()!=null && !result.epoch().equals(profile.epoch()))
-      return new LotRuntime.Page(List.of(new LotRuntime.Input(new byte[0],"",false,Map.of())),null,true,position);
-    var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
-        .put("revisionFromTime",profile.revisionFromTime());
-    snapshot.set("generation",grant.required("snapshotGeneration"));
-    var originals=new ArrayList<byte[]>();
-    legible(()->{
-      boolean last=nextSnapshot(page)==null;
+    position.put("explicitDeletes",profile.explicit()).put("sourceHash",digest(result.body()));
+    try{
+      var snapshotPage=LotSource.snapshot(result.body());
+      var page=snapshotPage.header();
+      // Do not validate individual values here, including scalars occupying an item position.
+      for(byte[] raw:snapshotPage.originals())
+        records.add(new LotRuntime.Input(raw,str(plan.source,"schemaHash"),true,changes));
+      position.put("declared",declared(page,records.size()));
+      require("SNAPSHOT".equals(str(page,"mode")) && profile.collection().equals(str(page,"collection")));
+      if(records.size()>profile.pageSize() || !profile.version().equals(str(page,"schemaVersion"))
+          || !profile.epoch().equals(str(page,"epoch")) || !profile.fields().equals(str(page,"fieldsSha256"))
+          || result.schemaVersion()!=null && !result.schemaVersion().equals(profile.version())
+          || result.epoch()!=null && !result.epoch().equals(profile.epoch()))
+        position.put("incompatible",true);
+      var snapshot=position.putObject("snapshot").put("scopeId",str(grant,"scopeId"))
+          .put("revisionFromTime",profile.revisionFromTime());
+      snapshot.set("generation",grant.required("snapshotGeneration"));
+      String next=nextSnapshot(page);
       for(String k:List.of("collection","epoch","schemaVersion","fieldsSha256","snapshotId","snapshotAt"))
         snapshot.put(k,str(page,k));
       OffsetDateTime.parse(str(snapshot,"snapshotAt"));
-      if(last)require(str(snapshot,"snapshotAt").equals(str(page.required("resume"),"snapshotAt")));
-      else require(!page.hasNonNull("resume"));
-      originals.addAll(LotSource.originals(result.body()));
-    });
-    String next=nextSnapshot(page);
-    if(next==null)position.set("resume",page.required("resume"));
-    for(byte[] raw:originals){
-      var item=LotSource.tree(raw);
-      boolean approved=true;
-      try{
-        LotSource.validate(item,profile.revisionFromTime());
-        require(profile.explicit() || !"DELETE".equals(str(item,"op")));
-      }catch(RuntimeException refused){approved=false;}
-      records.add(new LotRuntime.Input(raw,str(plan.source,"schemaHash"),approved,changes));
+      if(next==null){
+        require(str(snapshot,"snapshotAt").equals(str(page.required("resume"),"snapshotAt")));
+        position.set("resume",page.required("resume"));
+      }else require(!page.hasNonNull("resume"));
+      return new LotRuntime.Page(records,next,next==null,position);
+    }catch(IllegalArgumentException|DateTimeException malformed){
+      if(!position.has("declared"))position.put("unknownCount",true).put("declared",-1);
+      position.put("unreadable",true);
+      return new LotRuntime.Page(records,null,false,position);
     }
-    require(records.size()==page.path("items").size());
-    return new LotRuntime.Page(records,next,next==null,position);
+  }
+
+  static long declared(JsonNode page,int actual){
+    for(String name:List.of("itemCount","count","numberReturned"))if(page.has(name)){
+      var value=page.required(name);
+      if(!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue()<0)return -1;
+      if(value.longValue()!=actual)return value.longValue();
+    }
+    return actual;
   }
   /** An answer outside the contract says nothing about the lot: the same page is asked again. */
   private static void legible(Runnable check){

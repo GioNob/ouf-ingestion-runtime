@@ -109,11 +109,13 @@ class LotWholeCopyTest {
     LotRecovery.drain(at(source,0),partition);
     var waiting=store().read(partition);
     assertTrue(waiting.path("pages").isEmpty() && waiting.path("rows").isEmpty());
+    assertEquals(new LotRows.Count(1,0,0,0,0,1),LotRows.count(waiting));
     assertFalse(waiting.at("/jobs/read").has("stop"));
     assertFalse(source.steps.contains("check"));
     var end=finish(source);
     assertEquals(4,Collections.frequency(source.steps,"source"));
     assertEquals(1,end.at("/copy/restarts").asInt());
+    assertEquals(new LotRows.Count(3,2,0,0,0,1),LotRows.count(end));
     source.free();
   }
 

@@ -33,7 +33,8 @@ final class LotFeed {
       last=p;
       String id=str(entry,"handoffId"),object=str(entry,"sourceObjectId"),revision=str(entry,"sourceRevision");
       require(revision.matches("[1-9][0-9]*"));
-      if(entry.required("urbanObjectId").isNull())require("RETIRED".equals(str(entry,"outcome")));
+      if(entry.required("urbanObjectId").isNull())require("RETIRED".equals(str(entry,"outcome"))
+          || state.path("periodic").asBoolean() && nonApplied(entry));
       else {
         String uuid=str(entry,"urbanObjectId");
         require(UUID.fromString(uuid).toString().equalsIgnoreCase(uuid));
@@ -82,17 +83,51 @@ final class LotFeed {
       String disposition=str(last,"disposition");
       if("APPLIED".equals(disposition)){
         require("PROCESSED".equals(str(status,"state")) && OUTCOMES.contains(str(status,"outcome"))
-            && !"CONFLICT".equals(str(status,"outcome")) && status.path("failure_code").isNull());
+            && !"CONFLICT".equals(str(status,"outcome")) && (status.path("failure_code").isNull()
+                || state.path("periodic").asBoolean() && "SUPERSEDED".equals(str(status,"outcome"))
+                && "OLDER_SOURCE_REVISION".equals(status.path("failure_code").textValue())));
       }
       if(job.has("conclusion") && !"RETRY_AUTHORIZED".equals(job.at("/conclusion/disposition").textValue()))
         require(job.required("conclusion").equals(last));
     }
     return last;
   }
+  private static boolean nonApplied(JsonNode entry){
+    return Set.of("CONFLICT","SUPERSEDED").contains(str(entry,"outcome"));
+  }
+
+  // UDP 570 publishes the position even when it cannot select this version. No synthetic HUMAN decision.
+  private static void published(JsonNode message,JsonNode entry,JsonNode proof){
+    String outcome=str(entry,"outcome");
+    require(nonApplied(entry) && outcome.equals(str(proof,"outcome")));
+    var reason=proof.required("failure_code");
+    if("CONFLICT".equals(outcome)){
+      require("QUARANTINED".equals(str(proof,"state")));
+      // Only the root has a lot_source_event. Its excluded projections share the feed outcome.
+      require(reason.isNull() && message.at("/payload/lotOccurrence/step").asInt()>0
+          || reason.isTextual() && Set.of("SOURCE_ORDER_UNDECIDABLE","TERMINAL_DISCARD","REVOKED",
+              "UNPUBLISHED_WITHDRAWAL").contains(reason.textValue()));
+    }else require("PROCESSED".equals(str(proof,"state"))
+        && (reason.isNull() || "OLDER_SOURCE_REVISION".equals(reason.textValue())));
+  }
+
   static boolean terminal(JsonNode state,int i,ObjectNode entry,JsonNode status){
     require(str(entry,"handoffId").equals(str(status,"handoff_id")));
     var terminal=conclusion(state,i,status);
     boolean conflict="CONFLICT".equals(str(entry,"outcome"));
+    if(state.path("periodic").asBoolean() && nonApplied(entry)){
+      if(!status.hasNonNull("outcome") || terminal!=null && "RETRY_AUTHORIZED".equals(str(terminal,"disposition")))return false;
+      if(terminal==null && state.at("/jobs/item-"+i).has("conclusion"))return false;
+      published(state.required("handoffs").required(i),entry,status);
+      if(terminal!=null){
+        require(conflict=="TERMINAL_DISCARD".equals(str(terminal,"disposition")));
+        entry.set("conclusion",terminal);
+      }
+      var proof=entry.putObject("published");
+      for(String field:List.of("state","outcome","failure_code","receipt_ref","content_hash"))
+        proof.set(field,status.required(field));
+      return true;
+    }
     if(terminal==null){
       if(conflict || state.at("/jobs/item-"+i).has("conclusion"))return false;
       require("PROCESSED".equals(str(status,"state")) && status.path("failure_code").isNull()
@@ -145,7 +180,14 @@ final class LotFeed {
     var raw=Base64.getDecoder().decode(str(row,"raw"));
     require(digest(raw).equals(str(row,"rawHash")) && ref.equals(str(job,"occurrenceRef"))
         && VerticalSourceAdapter.itemDigest(LotSource.tree(raw)).equals(str(payload.required("apiObservation"),"itemSha256")));
-    require(without(decision,"conclusion").equals(history.get(id)));
+    var original=without(decision,"conclusion");
+    if(state.path("periodic").asBoolean() && nonApplied(decision)){
+      var proof=original.required("published");
+      published(message,decision,proof);
+      require(str(job,"receipt").equals(str(proof,"receipt_ref")) && str(payload,"contentHash").equals(str(proof,"content_hash")));
+      original.remove("published");
+    }
+    require(original.equals(history.get(id)));
     if(job.has("conclusion") || decision.has("conclusion")){
       var c=decision.required("conclusion");
       require(ref.equals(str(c,"occurrenceRef")) && str(c,"itemSha256").equals(str(payload.required("apiObservation"),"itemSha256"))

@@ -36,6 +36,22 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
 
   boolean definitive(){return reason.definitive;}
 
+  /** A service rejection, invalid response or configuration fault says nothing about the mandate. */
+  LotFailure periodic(RuntimeException failure){
+    if(reason!=Reason.INVALID)return this;
+    var cause=failure instanceof LotRuntime.Transient?failure.getCause():failure;
+    if(cause instanceof RuntimePorts.GatewayFailure f){
+      if(f.httpStatus()==409 || "ING_LAKE_CONTENT_DIVERGED".equals(f.safeCode()))return this;
+      return new LotFailure(f.httpStatus()==403?Reason.ACCESS:Reason.SERVICE,after);
+    }
+    if(cause instanceof CodelistExchange.Refusal f && f.status!=409)
+      return new LotFailure(f.status==403?Reason.ACCESS:Reason.SERVICE,f.after);
+    if(cause instanceof FrozenContractValidator.ContractViolation || cause instanceof java.time.DateTimeException
+        || cause instanceof IllegalArgumentException && !"ING_MAPPING_BUNDLE_INVALID".equals(cause.getMessage()))
+      return new LotFailure(Reason.CONFIGURATION,after);
+    return this;
+  }
+
   static boolean policyUnavailable(Exception failure){
     return failure instanceof SecurityException && ("STALE_POLICY_BUNDLE".equals(failure.getMessage())
         || "NO_POLICY_BUNDLE".equals(failure.getMessage()));

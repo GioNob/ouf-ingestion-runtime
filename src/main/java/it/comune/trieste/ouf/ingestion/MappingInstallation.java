@@ -301,8 +301,10 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     journal=new LotJournal(Path.of(directory),limit);
     this.tenant=tenant;
     credentials=new LotCredentials(Path.of(tokens),cert);
+    apiReader=MappingDecisions.gateway(publications,scope->credentials,onboardingPath,authorizationPath,
+        scope->periodicSource(scope)?LotNotice.header(journal,scope):Optional.empty());
     authority=new MappingAuthority(Path.of(grants),journal,Clock.systemUTC(),tenant,ingestionReader,udpReader,
-        MappingDecisions.gateway(publications,credentials,onboardingPath,authorizationPath),
+        apiReader,
         MappingDecisions.gateway(publications,this::csvCredentialsFor,onboardingPath,authorizationPath,
             scope->LotNotice.header(journal,scope)));
   }
@@ -359,6 +361,13 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     MappingAuthority.service(proof.scope(),proof.body(),periodicIdentity.tenant,periodicIdentity.onboarding,
         Set.of(MappingAuthority.PREFLIGHT),periodicIdentity.certificate,MappingAuthority.PREFLIGHT);
     authority.preventive(proof);
+  }
+
+  private final MappingDecisions.Reader apiReader;
+  void announce(JsonNode scope){
+    if(periodicSource(scope)){
+      if(periodicEnabled())apiReader.read("ONBOARDING",scope);
+    }else authority.announce(scope);
   }
 
   boolean periodicScope(JsonNode scope){

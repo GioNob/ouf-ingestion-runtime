@@ -18,25 +18,38 @@ final class LotSource {
       return JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(bytes);
     }catch(IOException malformed){throw invalid();}
   }
-  static List<byte[]> originals(byte[] bytes){
+  record Snapshot(JsonNode header,List<byte[]> originals){}
+  static List<byte[]> originals(byte[] bytes){return snapshot(bytes).originals();}
+
+  // The first pass finds boundaries only. Reject duplicate fields in the envelope immediately and
+  // in each raw item under the next claim. Never let a duplicate id silently select a tombstone.
+  static Snapshot snapshot(byte[] bytes){
     var items=new ArrayList<byte[]>();
+    int begin=-1,end=-1;
     try(var parser=JSON.createParser(bytes)){
+      parser.disable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
       require(parser.nextToken()==JsonToken.START_OBJECT);
       while(parser.nextToken()==JsonToken.FIELD_NAME){
         String key=parser.currentName();
         parser.nextToken();
         if(!"items".equals(key)){parser.skipChildren();continue;}
-        require(parser.currentToken()==JsonToken.START_ARRAY);
+        require(begin<0 && parser.currentToken()==JsonToken.START_ARRAY);
+        begin=Math.toIntExact(parser.currentLocation().getByteOffset());
         while(parser.nextToken()!=JsonToken.END_ARRAY){
-          require(parser.currentToken()==JsonToken.START_OBJECT);
           int from=Math.toIntExact(parser.currentTokenLocation().getByteOffset());
           parser.skipChildren();
+          parser.finishToken();
           int to=Math.toIntExact(parser.currentLocation().getByteOffset());
           items.add(Arrays.copyOfRange(bytes,from,to));
         }
+        end=Math.toIntExact(parser.currentTokenLocation().getByteOffset());
       }
-      require(parser.currentToken()==JsonToken.END_OBJECT && parser.nextToken()==null);
-      return items;
+      require(end>=begin && begin>=0 && parser.currentToken()==JsonToken.END_OBJECT && parser.nextToken()==null);
+      var envelope=Arrays.copyOf(bytes,begin+bytes.length-end);
+      System.arraycopy(bytes,end,envelope,begin,bytes.length-end);
+      var header=tree(envelope);
+      require(header.path("items").isArray() && header.path("items").isEmpty());
+      return new Snapshot(header,items);
     }catch(IOException malformed){throw invalid();}
   }
 
@@ -47,15 +60,19 @@ final class LotSource {
     require(rev>0);
     return rev;
   }
+  static boolean usableId(JsonNode item){
+    String id=item.path("id").textValue();
+    return id!=null && !id.isBlank() && id.codePointCount(0,id.length())<=256
+        && id.codePoints().noneMatch(Character::isISOControl);
+  }
   static void validate(JsonNode item,boolean fromTime){
-    String id=str(item,"id");
-    require(id.codePointCount(0,id.length())<=256 && id.codePoints().noneMatch(Character::isISOControl));
+    require(usableId(item));
     revision(item,fromTime);
     if(item.has("revision"))require(LotFeed.position(item.required("revision"))>0);
     var keys=Set.of("id","op","changedAt","revision","properties");
     item.fieldNames().forEachRemaining(k->require(keys.contains(k)));
-    if("DELETE".equals(str(item,"op")))require(!item.has("properties"));
-    else require("UPSERT".equals(str(item,"op")) && item.path("properties").isObject());
+    // The authenticated explicit tombstone uses only the source identity and ordering evidence.
+    if(!"DELETE".equals(str(item,"op")))require("UPSERT".equals(str(item,"op")) && item.path("properties").isObject());
   }
   static String verifiedRaw(JsonNode receipt,String type,String digest){
     require(!type.isBlank() && receipt.isObject() && receipt.size()==5 && digest.matches("sha256:[0-9a-f]{64}")
@@ -119,7 +136,7 @@ final class LotSource {
       String revision=Long.toString(revision(item,fromTime));
       identity.put("sourceRevision",revision).put("observedAt",str(item,"changedAt"));
       boolean deleted="DELETE".equals(str(item,"op"));
-      require(!deleted || root);
+      require(!deleted || root && pos.path("explicitDeletes").asBoolean());
       if(deleted)action="TOMBSTONE";
       String kind=deleted?"SNAPSHOT_DELETE":"PRESENCE";
       String epoch=str(snapshot,"epoch");

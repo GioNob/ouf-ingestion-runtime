@@ -270,6 +270,18 @@ Con feed vuoto o conclusione ancora provvisoria l'attesa parte da 5 secondi e
 cresce finché nulla avanza, perché una
 cadenza fissa caricherebbe UDP senza motivo.
 
+## Pagine dei gestionali e conclusioni di riga
+
+Il primo salvataggio della pagina API conserva nel journal privato le posizioni in ordine, i byte di ogni elemento, le impronte e i conteggi. Un secondo passaggio autorizzato classifica la pagina già ricevuta. La copia completa mantiene il vincolo di completare il download prima delle scritture RAW. I log operativi e gli avvisi non includono i valori letti.
+
+Se la fonte indica `itemCount`, `count` o `numberReturned`, il numero deve coincidere con la lunghezza di `items`. In assenza di questi campi fa fede la lunghezza dell'array. Una risposta illeggibile con dimensione ignota incrementa un contatore separato. Una discordanza o un errore identico su tutta la pagina, anche di una sola riga, fa ripetere la lettura. Una pagina mista mantiene le posizioni inutilizzabili in quarantena. Tra duplicati viene usata la prima occorrenza valida. Un ritiro esplicito ha una posizione distinta e richiede il profilo autorizzato, l'identità e le prove di ordinamento previste dal contratto. Le proprietà inutilizzabili non annullano il ritiro.
+
+Il bilancio comprende concluse, escluse dal piano, in quarantena, pendenti e interrotte. Ogni riga pesa una volta anche se genera più consegne. Il riavvio di una copia ancora inutilizzata trasferisce le sue posizioni tra le interrotte. Restano il totale cumulato, l'impronta concatenata e il riepilogo dell'ultima interruzione. Il checkpoint controlla il bilancio e le prove UDP. Un conflitto pubblicato conta tra le quarantene. Una versione superata è conclusa. Entrambi hanno uno stato SQL distinto dal successo.
+
+Nel contratto v1 le posizioni senza consegna devono bilanciare `represented` tramite `excluded`. Il prefisso `QUARANTINE_` distingue i motivi locali dalle esclusioni del piano. Ingestion non genera assenze nel periodico. Mancano la verifica con UDP della conservazione della versione valida per le quarantene locali, di cui viaggiano solo i conteggi per motivo, e la lettura degli avvisi periodici `X-OUF-Lot-State` in Onboarding. La configurazione delle vie periodiche resta invariata.
+
+`LotRowsTest` include interruzioni durante la ricezione e la classificazione. Con `-Dlot.benchmark=true` misura in memoria la ricezione e classificazione di 100.000 posizioni sintetiche. Restano da misurare journal, chiamate remote, database e tempi complessivi. `PeriodicWorkersPostgresTest` verifica il checkpoint con pagine miste e servizi esterni simulati.
+
 ## Prove storiche di ondata 2 e ritorno
 
 `MappingActivation` esercita il controllo preventivo e l'attivazione CSV e SCHEMA con Gateway simulato. Copre entrambe le rappresentazioni di `bundle`, alterazione di un byte, JSON con contenuto residuo, variazione del mapping e dell'UUID, replay dopo riavvio e comportamento del decoder v1. I dinieghi verificati lasciano invariato il file di controllo. La risoluzione remota dei pin è simulata.

@@ -201,6 +201,33 @@ public class VerticalCursorRepository {
         and d.receipt_ref is not null and d.stop_code is null and e.outcome is null and e.rev4_outcome is null and e.terminal_decision_ref is null and e.udp_failure_code is null
       """).param("s",l.scope).param("h",handoff).param("r",l.claim.runId()).update();
   }
+  /** One durable issue per periodic run. A delayed replica cannot reopen a newer resolution. */
+  public void periodicIssue(JsonNode scope,JsonNode event){
+    String key=LotJson.str(event,"key");
+    UUID run=UUID.fromString(key.substring("periodic:".length()));
+    LotJson.require(key.equals("periodic:"+run));
+    UUID id=UUID.nameUUIDFromBytes(LotJson.canonical(LotJson.arr().add("lot-retry").add(scope).add(key)));
+    int written=db.sql("""
+        insert into ouf_ingestion.runtime_issue as issue
+          (issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id,status,
+           created_at,resolved_at,lock_version)
+        select :id,r.run_id,r.source_id,:type,'ERROR','ING_PERIODIC_RETRY_EXHAUSTED',:ref,r.correlation_id,:state,
+          to_timestamp(:opened),case when :state='RESOLVED' then to_timestamp(:ended) end,:version
+        from ouf_ingestion.ing_run r join ouf_ingestion.periodic_slot p on p.run_id=r.run_id
+        where r.run_id=:run and r.source_id=:source and r.tenant_id=:tenant and p.lot_id=:lot
+        on conflict(issue_id) do update set status=excluded.status,resolved_at=excluded.resolved_at,
+          lock_version=excluded.lock_version
+        where issue.lock_version<excluded.lock_version and issue.status<>'DISMISSED'
+        """).param("id",id).param("run",run).param("lot",PeriodicAssent.id(event,"lotId"))
+        .param("source",LotJson.str(scope,"sourceId")).param("tenant",LotJson.str(scope,"tenant"))
+        .param("type",LotJson.str(scope,"typeCode")).param("ref",key).param("state",LotJson.str(event,"state"))
+        .param("opened",event.required("opened").longValue()).param("ended",event.path("ended").asLong())
+        .param("version",event.required("version").longValue()).update();
+    if(written==0)LotJson.require(db.sql("""
+        select exists(select 1 from ouf_ingestion.runtime_issue where issue_id=:id and run_id=:run
+          and (lock_version>=:version or status='DISMISSED'))
+        """).param("id",id).param("run",run).param("version",event.required("version").longValue()).query(Boolean.class).single());
+  }
   private void issue(Lease l,String code){
     db.sql("""
       insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)
@@ -1275,6 +1302,7 @@ public class VerticalCursorRepository {
     var started=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
     LotJson.require(started.generation==generation && started.applied==base);
     int offset=0,pageNumber=0;
+    var recorded=new HashSet<String>();
     for(var saved:pages){
       int first=offset;
       pageNumber++;
@@ -1294,19 +1322,42 @@ public class VerticalCursorRepository {
       if(pos.has("resume"))body.set("resume",pos.required("resume"));
       var items=body.putArray("items");
       var seen=new ArrayList<String>();
+      var reasons=new ArrayList<String>();
+      var positions=new ArrayList<String>();
+      long absolute=PeriodicGeneration.page(base,pageNumber-1);
       long end=LotFeed.position(saved.required("end"));
       LotJson.require(end>=offset && end<=state.required("rows").size());
       for(;offset<end;offset++){
         var row=state.required("rows").required(offset);
-        var raw=Base64.getDecoder().decode(LotJson.str(row,"raw"));
+        String result=LotRows.result(state,row);
+        if("QUARANTINED".equals(result) || "CONFLICT".equals(result)){
+          reasons.add(row.path("quarantine").asText("UDP_CONFLICT"));
+          positions.add("api-page:"+l.scope+"/"+absolute+"/"+(offset-first));
+        }
+        var raw=Base64.getDecoder().decode(row.required("raw").textValue());
         LotJson.require(LotJson.digest(raw).equals(LotJson.str(row,"rawHash")));
-        var item=LotSource.tree(raw);
-        seen.add(LotJson.str(item,"id"));
+        JsonNode item;
+        try{item=LotSource.tree(raw);}
+        catch(IllegalArgumentException malformed){
+          LotJson.require(row.has("quarantine"));
+          item=null;
+        }
+        if(item!=null && LotSource.usableId(item)){
+          String object=LotJson.str(item,"id");
+          if(recorded.add(object))seen.add(object);
+        }else LotJson.require(row.has("quarantine"));
         items.add(item);
       }
       var page=new VerticalSourceAdapter.Page(body,profile.version(),profile.fields(),profile.epoch(),null);
       LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
-      long absolute=PeriodicGeneration.page(base,pageNumber-1);
+      // Same transaction as the page and checkpoint. No fictitious handoff or per-row incident.
+      if(!reasons.isEmpty())LotJson.require(db.sql("""
+          insert into ouf_ingestion.ing_quarantine
+            (quarantine_id,run_id,reason_code,evidence_ref,correlation_id,blocking)
+          select gen_random_uuid(),:run,x.reason,x.ref,:correlation,false
+          from unnest(cast(:reasons as text[]),cast(:positions as text[])) x(reason,ref)
+          """).param("run",run).param("correlation",run.toString()).param("reasons",reasons.toArray(String[]::new))
+          .param("positions",positions.toArray(String[]::new)).update()==reasons.size());
       LotJson.require(state(l).last==absolute);
       for(int ordinal=first;ordinal<offset;ordinal++){
         lotEvent(l,state,bundle,profile,pageNumber-1,ordinal,ordinal-first,proof,absolute,generation);
@@ -1352,12 +1403,13 @@ public class VerticalCursorRepository {
     LotJson.require(LotFeed.position(row.required("page"))==relative && LotFeed.position(row.required("offset"))==index
         && LotFeed.position(row.required("ordinal"))==ordinal);
     // checkpointProof has already checked and hashed the mapping evidence for this position.
-    if(state.path("periodic").booleanValue() && row.has("excluded")){
+    if(row.has("quarantine") || row.has("excluded")){
       LotJson.require(row.required("items").isEmpty());
       return;
     }
     LotJson.require(!row.required("items").isEmpty());
     var item=LotSource.tree(Base64.getDecoder().decode(LotJson.str(row,"raw")));
+    LotJson.require(!"DELETE".equals(item.path("op").textValue()) || profile.explicit());
     String object=LotJson.str(item,"id"),digest=VerticalSourceAdapter.itemDigest(item);
     long revision=LotSource.revision(item,profile.revisionFromTime());
     var evidence=LotJson.obj().put("proof",proof).put("itemSha256",digest);
@@ -1392,11 +1444,20 @@ public class VerticalCursorRepository {
     LotJson.require(root!=null);
     UUID attempt=UUID.randomUUID(),run=l.claim.runId(),lineage=UUID.fromString(LotJson.str(root,"lineageId"));
     String handoff=LotJson.str(root,"handoffId"),outcome=LotJson.str(rootJob.required("definitive"),"outcome");
+    String result=LotRows.result(state,row);
+    String attemptState=switch(result){
+      case "CONFLICT" -> "QUARANTINED";
+      case "SUPERSEDED" -> "SUPERSEDED";
+      default -> "SUCCEEDED";
+    };
+    String reason=rootJob.at("/definitive/published/failure_code").textValue();
+    if(reason==null && !"SUCCEEDED".equals(attemptState))reason="UDP_"+result;
     String publication=CanonicalRecordPipeline.bundleRef(bundle);
     db.sql("""
-        insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state)
-        values(:id,:r,:o,:n,:adapter,:version,'SUCCEEDED')
-        """).param("id",attempt).param("r",run).param("o",object).param("n",runs.nextAttemptNumber(l.claim,object))
+        insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state,reason_code)
+        values(:id,:r,:o,:n,:adapter,:version,:state,:reason)
+        """).param("state",attemptState).param("reason",reason)
+        .param("id",attempt).param("r",run).param("o",object).param("n",runs.nextAttemptNumber(l.claim,object))
         .param("adapter",VerticalSourceAdapter.ID).param("version",bundle.bundleVersion()).update();
     db.sql("""
         insert into ouf_ingestion.ing_lineage(lineage_id,run_id,attempt_id,source_object_id,bundle_ref,adapter_ref,evidence_json)
@@ -1405,14 +1466,17 @@ public class VerticalCursorRepository {
         .param("adapter",PublishedActivation.text(bundle.configuration(),"adapterProfileRef")).param("proof",encode(evidence)).update();
     db.sql("""
         insert into ouf_ingestion.api_event(handoff_id,scope_id,source_object_id,revision,publication_ref,
-          rendered_schema,item_sha256,lineage_id,first_envelope,retain_until,delta_rev4,outcome,rev4_outcome,terminal_decision_ref)
+          rendered_schema,item_sha256,lineage_id,first_envelope,retain_until,delta_rev4,outcome,rev4_outcome,
+          terminal_decision_ref,udp_failure_code)
         values(:h,:s,:o,:rev,:pub,:v,:digest,:l,cast(:body as jsonb),clock_timestamp()+:keep*interval '1 second',true,
           case when :result='REVISION_ADVANCED' then 'RETIRED' else :result end,
-          case when :result='REVISION_ADVANCED' then :result end,:terminal)
+          case when :result='REVISION_ADVANCED' then :result end,:terminal,:failure)
         """).param("h",handoff).param("s",l.scope).param("o",object).param("rev",revision)
         .param("pub","rev4:"+handoff).param("v",profile.version()).param("digest",digest).param("l",lineage)
         .param("body",encode(root)).param("keep",RetryPolicy.seconds(profile.retention())).param("result",outcome)
-        .param("terminal",rootJob.at("/definitive/conclusion/decisionRef").textValue()).update();
+        .param("failure",rootJob.at("/definitive/published/failure_code").textValue())
+        .param("terminal",rootJob.at("/definitive/conclusion/decisionRef").asText(
+            "CONFLICT".equals(outcome)?"udp-lot:"+proof:null)).update();
     db.sql("""
         insert into ouf_ingestion.api_delivery(handoff_id,local_id,run_id,owner_run,sequence_no,receipt_ref)
         values(:h,:id,:r,:r,:n,:ack)

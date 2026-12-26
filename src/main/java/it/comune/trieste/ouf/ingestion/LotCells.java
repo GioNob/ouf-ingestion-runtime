@@ -68,11 +68,8 @@ final class LotCells {
       }else{
         if(apiItem){
           var item=input;
-          require(numbers.stream().allMatch(k->k.equals("/revision") || k.startsWith("/properties/")));
-          var paths=numbers.stream().filter(k->k.startsWith("/properties/")).map(k->k.substring(11)).toList();
-          numbers.clear();
-          numbers.addAll(paths);
           if("DELETE".equals(str(item,"op"))){
+            row.put("tombstone",true);
             var groups=plan.bundle.required("groups");
             require(groups.size()==1 && "INCLUDE".equals(str(groups.get(0),"action")));
             row.put("group",str(groups.get(0),"id")).put("rootId",str(item,"id"))
@@ -86,6 +83,10 @@ final class LotCells {
             require(contributions.size()==1);
             return row;
           }
+          require(numbers.stream().allMatch(k->k.equals("/revision") || k.startsWith("/properties/")));
+          var paths=numbers.stream().filter(k->k.startsWith("/properties/")).map(k->k.substring(11)).toList();
+          numbers.clear();
+          numbers.addAll(paths);
           observedAt=item.path("changedAt").textValue();
           input=item.required("properties");
           require(input.isObject());

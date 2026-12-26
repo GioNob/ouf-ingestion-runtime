@@ -554,13 +554,13 @@ class PeriodicAssentTest {
     catch(IllegalArgumentException expected){}
   }
 
-  @Test void blockedDriftStopsOnlyTheCorrelatedRun(@TempDir Path dir)throws Exception{
+  @Test void commonDriftWaitsOnlyForTheCorrelatedRun(@TempDir Path dir)throws Exception{
     var f=new PeriodicWorkerFixture(dir);
     f.drift=true;
     for(int i=0;i<6;i++)f.poll(true);
     var current=f.journal();
-    check("BLOCKED".equals(current.at("/outcome/status").textValue()));
-    for(var job:current.required("jobs"))check(job.has("receipt") && !job.has("stop"));
+    check(!current.has("outcome") && LotRows.count(current).interrupted()==1);
+    check("ALL_ROWS_INCOMPATIBLE_DRIFT".equals(current.at("/jobs/read/detail").textValue()));
     var row=new HashMap<String,Object>();
     row.put("run_state","RUNNING");
     row.put("job_ref",UUID.randomUUID());
@@ -570,7 +570,8 @@ class PeriodicAssentTest {
     OperationalAwarenessService.applyJournal(row,lot,current);
     for(boolean delta:List.of(false,true)){
       var decision=OperationalAwarenessService.periodicDecision(row,delta);
-      check("BLOCKED".equals(decision.get("nextAction")) && !decision.containsKey("pollAfterSeconds")
+      check("POLL".equals(decision.get("nextAction")) && decision.containsKey("retryAt")
+          && "ING_PERIODIC_READ_ALL_ROWS_INCOMPATIBLE_DRIFT".equals(decision.get("error_code"))
           && !decision.containsKey("confirmedCheckpointRef") && Boolean.FALSE.equals(decision.get("definitive")));
     }
   }

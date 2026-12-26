@@ -24,16 +24,28 @@ final class LotNotice {
       if("VETO".equals(str(held,"reason")))held.put("reason","REVOKED");
       return notice(LotRetry.State.CLOSED,held);
     }
+    boolean periodic=state.path("periodic").asBoolean();
+    if(periodic && state.path("revoked").asBoolean())
+      return notice(LotRetry.State.CLOSED,obj().put("reason","REVOKED").put("since",state.path("blockedAt").asLong()));
+    if(periodic && state.has("reconciliationRequired"))
+      return notice(LotRetry.State.CLOSED,obj().put("reason","JOURNAL_MISMATCH").put("since",state.path("blockedAt").asLong()));
+    if(periodic && "BLOCKED".equals(state.at("/outcome/status").textValue()))
+      return notice(LotRetry.State.CLOSED,obj().put("reason",state.at("/outcome/blocks/0/code").asText("QUALITY_FAILED"))
+          .put("since",state.path("blockedAt").asLong()));
     JsonNode waiting=null;
     for(var job:state.path("jobs")){
-      if(job.has("receipt"))continue;
+      if(job.has("receipt") || job.has("done"))continue;
       if(job.has("stop"))return notice(LotRetry.State.CLOSED,job);
       boolean announced=CsvDelivery.ANNOUNCED.name().equals(job.path("delivery").textValue())
           && LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue());
-      if(job.has("reason") && !announced
-          && (waiting==null || job.path("since").asLong()<waiting.path("since").asLong()))waiting=job;
+      if(job.has("reason") && !announced && (waiting==null || periodic && job.has("alert") && !waiting.has("alert")
+          || (!periodic || job.has("alert")==waiting.has("alert")) && job.path("since").asLong()<waiting.path("since").asLong()))
+        waiting=job;
     }
-    return waiting==null?notice(LotRetry.State.RUNNING,obj()):notice(LotRetry.State.WAITING,waiting);
+    var result=waiting==null?notice(LotRetry.State.RUNNING,obj()):notice(LotRetry.State.WAITING,waiting);
+    if(periodic && result.has("alert"))result.put("incidentKey","periodic:"+str(state.required("lot"),"ingestionRunId"));
+    if(periodic && state.has("uncertainDelete"))result.put("rowWarning","UNCERTAIN_DELETE");
+    return result;
   }
 
   static ObjectNode notice(LotRetry.State state,JsonNode job){
@@ -41,9 +53,13 @@ final class LotNotice {
     if(state==LotRetry.State.RUNNING)return notice;
     notice.put("reason",job.path("reason").asText(LotFailure.Reason.INTERNAL.name()))
         .put("since",Instant.ofEpochSecond(job.path("since").asLong()).toString());
+    if(job.path("periodic").asBoolean()){
+      if(state==LotRetry.State.WAITING && job.has("detail"))notice.set("reason",job.required("detail"));
+      if(state==LotRetry.State.WAITING && job.has("alert"))notice.put("alert",LotRetry.EXHAUSTED);
+    }
     if(state==LotRetry.State.WAITING)
       notice.put("nextAttemptAt",Instant.ofEpochSecond(
-          Math.max(job.path("due").asLong(),job.path("notBefore").asLong())).toString());
+          Math.min(Instant.MAX.getEpochSecond(),Math.max(job.path("due").asLong(),job.path("notBefore").asLong()))).toString());
     return notice;
   }
 
@@ -51,13 +67,63 @@ final class LotNotice {
     if(lotId!=null)notice.set("lotId",lotId);
     journal.control(key(scope),s->{
       boolean running=LotRetry.State.RUNNING.name().equals(str(notice,"state"));
-      if(notice.equals(s.path("notice")) || running && !s.has("notice"))return null;
+      // Only one open incident per stalled lot. Further spent probes update its next attempt.
+      if(notice.has("alert") && lotId!=null){
+        String key=notice.path("incidentKey").asText("periodic:"+h(arr().add(scope).add(lotId)));
+        notice.put("incidentKey",key);
+        if(!key.equals(s.at("/incident/key").textValue()) || !"OPEN".equals(s.at("/incident/state").textValue())){
+          long version=key.equals(s.at("/incident/key").textValue())?s.at("/incident/version").asLong():0;
+          var incident=s.putObject("incident").put("key",key).put("state","OPEN").put("opened",now)
+              .put("version",version+1);
+          incident.set("lotId",lotId);
+          enqueue(s,incident);
+        }
+      }else if("OPEN".equals(s.at("/incident/state").textValue()) && s.at("/incident/lotId").equals(lotId)
+          && (running || "CLOSED".equals(notice.path("state").textValue()))){
+        var incident=s.withObject("/incident").put("state","RESOLVED").put("ended",now);
+        incident.put("version",incident.required("version").longValue()+1);
+        enqueue(s,incident);
+      }
+      if(notice.equals(s.path("notice")) || running && !notice.has("rowWarning") && !s.has("notice"))return null;
       s.set("notice",notice);
       s.remove("repeat");
       // A closed lot has no more live checks to carry its notice.
       if(LotRetry.State.CLOSED.name().equals(str(notice,"state"))
           && (lotId!=null || LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue())))
         LotRetry.initialize(s.putObject("repeat").put("start",now).put("due",now));
+      return null;
+    });
+  }
+
+  private static void enqueue(ObjectNode state,ObjectNode incident){
+    var entry=state.withArray("issueDelivery").addObject().put("periodic",true);
+    entry.set("event",incident.deepCopy());
+  }
+
+  /** Replay ordered transitions into the existing issue registry, outside the journal lock. */
+  static void deliverIssue(LotJournal journal,JsonNode scope,java.time.Clock clock,
+                           java.util.function.Consumer<JsonNode> publish){
+    String token=java.util.UUID.randomUUID().toString();
+    JsonNode event=journal.control(key(scope),s->{
+      var head=s.at("/issueDelivery/0");
+      long now=clock.instant().getEpochSecond();
+      if(!(head instanceof ObjectNode job) || LotRetry.state(job,now)!=LotRetry.State.READY)return null;
+      LotRetry.claim(job,token,now,90);
+      return job.required("event").deepCopy();
+    });
+    if(event==null)return;
+    try{publish.accept(event);}
+    catch(RuntimeException failure){
+      journal.control(key(scope),s->{
+        if(token.equals(s.at("/issueDelivery/0/token").textValue()))
+          LotRetry.pause(s.withObject("/issueDelivery/0"),new LotFailure(LotFailure.Reason.DATABASE,null),
+              clock.instant().getEpochSecond());
+        return null;
+      });
+      return;
+    }
+    journal.control(key(scope),s->{
+      if(token.equals(s.at("/issueDelivery/0/token").textValue()))s.withArray("issueDelivery").remove(0);
       return null;
     });
   }

@@ -232,7 +232,8 @@ final class LotRecovery {
     rt.activate(drift);
     drain(rt,LotJournal.partition(drift));
     var isolated=store.read(LotJournal.partition(drift));
-    check("BLOCKED".equals(isolated.at("/outcome/status").asText()) && isolated.path("prefix").intValue()==0);
+    check(!isolated.has("outcome") && isolated.at("/jobs/read/detail").asText().equals("ALL_ROWS_INCOMPATIBLE_DRIFT")
+        && isolated.path("prefix").intValue()==0 && LotRows.count(isolated).interrupted()==1);
     p.drift=false;
     p.reports.clear();
     rt.activate(lot);

@@ -305,16 +305,61 @@ class LotRetryTest {
     var saved=peer.store.control(key,ObjectNode::deepCopy);
     assertEquals(1,peer.grants);
     assertEquals(128,saved.path("attempts").asInt());
-    boolean closed=code==422; // A 403 of the service is a wait (D-155).
-    assertEquals(closed,saved.has("stop"));
-    if(!closed)assertTrue(saved.path("due").asLong()>=saved.path("start").asLong()+3600);
-    peer.elapsed+=1800;
+    // A grant endpoint's HTTP status alone does not establish a refusal of the mandate.
+    assertFalse(saved.has("stop"));
+    assertTrue(LotRetry.spent(saved));
+    assertEquals(900,saved.path("due").asLong()-saved.path("since").asLong());
+    peer.elapsed+=450;
     peer.poll(true);
     assertEquals(1,peer.grants);
-    peer.elapsed+=1810;
+    peer.elapsed+=460;
     peer.poll(true);
-    assertEquals(closed?1:2,peer.grants);
+    assertEquals(2,peer.grants);
+    var next=peer.store.control(key,ObjectNode::deepCopy);
+    assertEquals(129,next.path("attempts").asInt());
+    assertEquals(saved.get("start"),next.get("start"));
+    assertTrue(next.path("due").asLong()>=saved.path("due").asLong()+900);
     assertFalse(peer.db().has("starts"));
+  }
+
+  @Test void periodicIncidentAndCadenceSurviveSeveralSpentWindows(){
+    var scope=obj().put("sourceId","synthetic");
+    var lotId=JSON.getNodeFactory().textNode("one");
+    var job=obj().put("periodic",true);
+    long at=100;
+    for(int i=1;i<=260;i++){
+      LotRetry.claim(job,"worker",at,90);
+      LotRetry.pause(job,LotFailure.of(null),at);
+      if(i>=128){
+        assertEquals(900,job.path("due").asLong()-at);
+        assertEquals(i,job.path("attempts").asInt());
+        LotNotice.save(journal(),scope,lotId,LotNotice.notice(LotRetry.State.WAITING,job),at);
+      }
+      at=job.path("due").asLong();
+    }
+    var key=arr().add("lot-state").add(scope);
+    var state=journal().control(key,ObjectNode::deepCopy);
+    assertEquals("OPEN",state.at("/incident/state").asText());
+    assertEquals(state.at("/incident/key"),state.at("/notice/incidentKey"));
+    LotRetry.progress(job);
+    LotNotice.save(journal(),scope,lotId,LotNotice.notice(LotRetry.State.RUNNING,job),at);
+    assertEquals("RESOLVED",journal().control(key,s->s.at("/incident/state").asText()));
+    assertEquals(2,journal().control(key,s->s.path("issueDelivery").size()).intValue());
+    var first=LotRecovery.clock(0);
+    LotNotice.deliverIssue(journal(),scope,first,e->{throw new IllegalStateException();});
+    LotNotice.deliverIssue(journal(),scope,first,e->fail("early retry"));
+    var delivered=new java.util.ArrayList<String>();
+    for(int i=0;i<3;i++)LotNotice.deliverIssue(journal(),scope,LotRecovery.clock(3),
+        event->delivered.add(str(event,"state")));
+    assertEquals(java.util.List.of("OPEN","RESOLVED"),delivered);
+  }
+
+  @Test void periodicDurationIncludesTheFailedAttempt(){
+    var job=obj().put("periodic",true);
+    LotRetry.claim(job,"worker",0,90);
+    LotRetry.pause(job,new LotFailure(LotFailure.Reason.SERVICE,Duration.ofHours(30)),RetryPolicy.SECONDS);
+    assertTrue(LotRetry.spent(job));
+    assertEquals(RetryPolicy.SECONDS+108000,job.path("due").asLong());
   }
 
   @Test void periodicTakeoversChargeAttemptsButOnlyConfirmedFailuresRaiseDelay()throws Exception{

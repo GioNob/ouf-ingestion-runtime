@@ -137,14 +137,16 @@ public class OperationalAwarenessService {
         applyJournal(row,lot,current);
       }else LotJson.require(row.get("job_ref")==null || "PREFLIGHT".equals(row.get("run_state")));
       if(row.get("request_hash") instanceof String hash){
-        for(String stage:List.of("periodic-start","periodic-close"))
-          if(journal.control(LotJson.arr().add(stage).add(hash),s->s.has("stop")))
-            row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+        for(String stage:List.of("periodic-start","periodic-close")){
+          var job=journal.control(LotJson.arr().add(stage).add(hash),s->s.deepCopy());
+          periodicJob(row,stage,job);
+        }
       }
       installation.authority.preventive(p);
       var decision=periodicDecision(row,delta);
       // The next slot may be waiting. A completed or stopped answer keeps its own meaning.
-      if("POLL".equals(decision.get("nextAction")))periodicWaits(source,publication,delta,1,actor).stream()
+      if("POLL".equals(decision.get("nextAction")) && !decision.containsKey("waitOperation"))
+        periodicWaits(source,publication,delta,1,actor).stream()
         .filter(wait->wait.get("retryAt")!=null).findFirst().ifPresent(wait->{
           for(String field:List.of("recoveryAction","retryAt","error_code","waitOperation","waitAttempts","waitSince","personMessage"))
             if(wait.get(field)!=null)decision.put(field,wait.get(field));
@@ -213,7 +215,7 @@ public class OperationalAwarenessService {
     if(row.get("stop_code")!=null){
       result.put("error_code",row.get("stop_code"));
       result.put("recoveryAction",RecoveryAction.NEW_PUBLICATION_REQUIRED.name());
-      decision(result,"BLOCKED","RUN_REVIEW_REQUIRED");
+      decision(result,"BLOCKED",String.valueOf(row.get("stop_code")));
       return result;
     }
     String operation=(String)row.get("operation");
@@ -232,16 +234,72 @@ public class OperationalAwarenessService {
 
   static void applyJournal(Map<String,Object> row,JsonNode lot,JsonNode current){
     if(!lot.equals(current.path("lot")) || !PeriodicAssent.id(lot,"ingestionRunId").equals(row.get("job_ref")))return;
+    if(current.has("readCount"))row.put("rowCounts",LotRows.count(current));
+    long unknown=current.at("/interrupted/unknownCounts").asLong()+(current.at("/incoming/position/unknownCount").asBoolean()?1:0);
+    if(unknown>0)row.put("unknownPageCounts",unknown);
+    if(current.has("uncertainDelete"))row.put("personMessage",explain("UNCERTAIN_DELETE",false));
     if(current.has("outcome")){
       LotJson.require(lot.equals(current.at("/outcome/lot")));
-      if("BLOCKED".equals(current.at("/outcome/status").textValue()))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+      if("BLOCKED".equals(current.at("/outcome/status").textValue()))
+        row.put("periodic_block_code",current.at("/outcome/blocks/0/code").asText("QUALITY_FAILED"));
     }
-    for(var job:current.path("jobs"))if(job.has("stop"))row.put("periodic_block_code","RUN_REVIEW_REQUIRED");
+    current.path("jobs").fields().forEachRemaining(e->periodicJob(row,e.getKey(),e.getValue()));
+    if(current.has("reconciliationRequired"))row.put("periodic_block_code","JOURNAL_MISMATCH");
+    if(current.path("revoked").asBoolean())row.put("periodic_block_code","ING_PERIODIC_RUN_REVOKED");
+  }
+
+  private static void periodicJob(Map<String,Object> row,String operation,JsonNode job){
+    if(job.has("receipt") || job.has("done") || !job.has("reason") && !job.has("stop"))return;
+    if(!operation.matches("periodic-start|periodic-close|verify|read|prepare|measure|udp|onboarding|feed|checkpoint|item-[0-9]+"))return;
+    String reason=job.path("reason").asText("INTERNAL");
+    var detail=job.has("stop")?reason:job.path("detail").asText(reason);
+    String stage=operation.startsWith("item-")?"HANDOFF":operation.replace("periodic-","").toUpperCase(Locale.ROOT);
+    String code="ING_PERIODIC_"+stage+"_"+detail;
+    if(job.has("stop"))row.put("periodic_block_code",code);
+    else if(row.containsKey("waitOperation") && (!job.has("alert") || row.containsKey("incidentKey")))return;
+    row.put("waitOperation",operation);
+    row.put("waitAttempts",job.path("attempts").asLong()+job.path("cumulative").asLong());
+    row.put("error_code",code);
+    if(job.has("since"))row.put("waitSince",java.time.Instant.ofEpochSecond(job.path("since").asLong()).toString());
+    if(job.has("alert"))row.put("incidentKey","periodic:"+row.get("job_ref"));
+    if(!job.has("stop")){
+      long due=Math.max(job.path("due").asLong(),Math.max(job.path("notBefore").asLong(),job.path("probeAfter").asLong()));
+      row.put("retryAt",java.time.Instant.ofEpochSecond(Math.min(java.time.Instant.MAX.getEpochSecond(),due)).toString());
+      row.put("recoveryAction",RecoveryAction.AUTOMATIC_RETRY.name());
+      row.put("personMessage",explain(detail,true));
+    }else{
+      row.remove("retryAt");
+      row.remove("recoveryAction");
+    }
+  }
+
+  private static String explain(String reason,boolean waiting){
+    String message=switch(reason){
+      case "JOURNAL_MISMATCH" -> "Il giornale non coincide con le prove del lotto.";
+      case "PAGE_COUNT_MISMATCH" -> "Il numero di righe ricevute è diverso da quello dichiarato.";
+      case "UNCERTAIN_DELETE" -> "Ritiro incerto. Conserviamo l’ultima versione valida.";
+      case "SOURCE_SCHEMA_CHANGED" -> "La struttura della risposta non coincide con quella approvata.";
+      case "CURSOR_EXPIRED","SNAPSHOT_CHANGED","SNAPSHOT_REUSED" -> "La posizione di lettura non è più valida.";
+      case "UNREADABLE_PAGE" -> "La risposta della fonte è illeggibile.";
+      case "ALL_ROWS_UNCERTAIN_DELETE" -> "Nessun ritiro è verificabile. Conserviamo le ultime versioni valide.";
+      case "DATABASE" -> "La base dati non risponde.";
+      case "ACCESS","TOKEN" -> "Il servizio non può ancora verificare il permesso.";
+      case "PENDING" -> "Manca ancora una conferma.";
+      default -> {
+        if(reason.startsWith("ALL_ROWS_"))yield "Tutte le righe della pagina presentano lo stesso errore.";
+        if(reason.endsWith("_REVOKED") || reason.endsWith("_EXPIRED"))yield "L’autorizzazione è terminata.";
+        if(reason.startsWith("ING_PERIODIC_START_"))yield "Non è stato possibile confermare l’apertura del lotto.";
+        if(reason.startsWith("ING_PERIODIC_CLOSE_"))yield "Non è stato possibile confermare la chiusura del lotto.";
+        yield waiting?"Un servizio collegato non risponde.":"Le prove del lotto non consentono di confermare la pubblicazione.";
+      }
+    };
+    return waiting?message+" Il controllo riprenderà automaticamente.":message;
   }
 
   static Map<String,Object> periodicDecision(Map<String,Object> row,boolean delta){
     var result=new LinkedHashMap<String,Object>();
-    for(String name:List.of("source_ref","publication_id","collection","job_ref","run_state"))
+    for(String name:List.of("source_ref","publication_id","collection","job_ref","run_state","rowCounts","unknownPageCounts","waitOperation",
+        "waitAttempts","waitSince","retryAt","incidentKey","error_code","personMessage","recoveryAction"))
       if(row.get(name)!=null)result.put(name,row.get(name));
     result.put("sourceId",row.get("source_ref"));
     result.put("publicationId",row.get("publication_id"));
@@ -256,7 +314,12 @@ public class OperationalAwarenessService {
     result.put("udpHandoffConfirmed",complete);
     result.put("definitive",complete);
     if(complete)result.put("confirmedCheckpointRef","api-position:"+row.get("scope_id")+"/"+row.get("page"));
-    if(blocked)decision(result,"BLOCKED",row.get("block_code") instanceof String code?code:"RUN_REVIEW_REQUIRED");
+    if(blocked){
+      String reason=row.get("block_code") instanceof String code?code:
+          row.get("periodic_block_code") instanceof String periodic?periodic:"ING_PERIODIC_RUN_BLOCKED";
+      result.put("personMessage",explain(reason,false));
+      decision(result,"BLOCKED",reason);
+    }
     else decision(result,complete?(first?"CALL_TOOL":"DONE"):"POLL",
         (first?"SOURCE_API_TIME_ZERO_":"SOURCE_API_DELTA_")+(complete?"COMPLETE":"RUNNING"));
     return result;

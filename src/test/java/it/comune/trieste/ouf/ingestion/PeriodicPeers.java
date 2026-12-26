@@ -74,6 +74,7 @@ final class PeriodicPeers {
   final JsonNode records=LotVectors.fixture("lotto-sintetico").required("records");
   JsonNode evidence, head, grant, receipt;
   int discoveries, receiptCalls;
+  boolean mixedPage;
   volatile boolean deny,consentEnded;
   final java.util.concurrent.atomic.AtomicBoolean delayNextAuthorization=new java.util.concurrent.atomic.AtomicBoolean();
   final CountDownLatch positive=new CountDownLatch(1), release=new CountDownLatch(1);
@@ -396,6 +397,7 @@ final class PeriodicPeers {
         if(i==0)body.put("next","next-"+n);
         else body.putNull("next").putObject("resume").set("snapshotAt",body.required("snapshotAt"));
         body.putArray("items").add(parse(MappingExchange.item(records.required(i),i)));
+        if(mixedPage && i==0)body.withArray("items").addNull();
         assertNull(pages.putIfAbsent(n+"/"+i,body));
         return new RuntimePorts.SourcePage(canonical(body),str(body,"schemaVersion"),str(body,"epoch"));
       }
@@ -440,6 +442,8 @@ final class PeriodicPeers {
                 .put("sourceObjectId",str(doc.required("item"),"sourceObjectId")).put("sourceRevision","3")
                 .put("urbanObjectId",str(grant,"scopeId"));
         });
+        if(mixedPage)for(var item:items)if("r0".equals(item.path("sourceObjectId").textValue()))
+          ((ObjectNode)item).putNull("urbanObjectId").put("outcome","CONFLICT");
         assertEquals(4,items.size());
         String hash=outcomes.values().stream().filter(doc->doc.required("lot").equals(lot))
             .map(doc->str(doc,"outcomeHash")).findFirst().orElseThrow();
@@ -463,6 +467,8 @@ final class PeriodicPeers {
             .put("source_object_id",str(identity,"sourceObjectId")).put("state","PROCESSED")
             .put("source_id",source).put("ingestion_run_id",str(doc.required("lot"),"ingestionRunId"))
             .put("handoff_id",key).putNull("failure_code").put("outcome","APPLIED");
+        if(mixedPage && "r0".equals(identity.path("sourceObjectId").textValue()))
+          result.put("state","QUARANTINED").put("failure_code","SOURCE_ORDER_UNDECIDABLE").put("outcome","CONFLICT");
         result.putArray("conclusions");
         return result;
       }

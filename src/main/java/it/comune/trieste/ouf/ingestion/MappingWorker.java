@@ -253,7 +253,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
           else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
               clock.instant().getEpochSecond()))release(id,state);
           // A definitive failure yields. Send its due notice after the partition lock is released.
-          if(state.has("csvGrantHash") && (result==LotRuntime.Tick.YIELD ||
+          if((csv || state.path("periodic").asBoolean()) && (result==LotRuntime.Tick.YIELD ||
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
             repeat(state.at("/lot/scope"));
           if(result==LotRuntime.Tick.CONTINUE)ready.addLast(index);
@@ -305,11 +305,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
 
   // A closed lot performs no further check. Repeat its state, so that a lost message does not hide the stop.
   private void repeat(JsonNode scope){
-    if(LotNotice.repeat(journal,scope,clock.instant().getEpochSecond()))installation.authority.announce(scope);
+    if(LotNotice.repeat(journal,scope,clock.instant().getEpochSecond()))installation.announce(scope);
   }
   @Override public LotFailure.Reason closure(JsonNode lot){return installation.authority.closure(lot,clock.instant());}
   @Override public void report(JsonNode state){
-    if(!state.has("csvGrantHash"))return;
+    if(!state.has("csvGrantHash") && !state.path("periodic").asBoolean())return;
     try{
       LotNotice.save(journal,state.at("/lot/scope"),state.at("/lot/lotId"),LotNotice.of(state),clock.instant().getEpochSecond());
     }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
@@ -423,6 +423,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   private void periodic(PeriodicProfile.Source source){
     var index=arr().add("periodic-current").add(source.tenant()).add(source.id()).add(source.typeCode());
     var before=journal.control(index,ObjectNode::deepCopy);
+    var scope=before.has("request")?before.at("/request/lot/scope"):before.path("lastScope");
+    if(installation.periodicEnabled() && scope.isObject() && source.matches(scope)){
+      try{LotNotice.deliverIssue(journal,scope,clock,event->cursors.periodicIssue(scope,event));}
+      catch(RuntimeException unavailable){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
+    }
     JsonNode request;
     if(!before.has("request")){
       var selected=installation.next(source);
@@ -455,6 +460,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     }
     if(!activated && !installation.periodicEnabled())return;
     var key=arr().add(activated?"periodic-close":"periodic-start").add(h(request));
+    if(installation.periodicEnabled()){
+      try{repeat(lot.required("scope"));}
+      catch(RuntimeException unavailable){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
+    }
     attempt(key,request,!activated,activated && state.path("journalVersion").asInt()==2,(fence,opening)->{
       if(!activated){
         var slot=opening;
@@ -490,7 +499,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     });
     if(activated && journal.control(key,s->h(request).equals(s.path("done").asText())))
       journal.control(index,s->{
-        if(request.equals(s.path("request")))s.put("lastClosed",h(request)).remove("request");
+        if(request.equals(s.path("request"))){
+          s.set("lastScope",lot.required("scope"));
+          s.put("lastClosed",h(request)).remove("request");
+        }
         return null;
       });
   }
@@ -542,7 +554,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         if(controlled || opening && !s.has("codelistV1") && (s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS
             || now-s.path("start").asLong(now)>=RetryPolicy.SECONDS))s.put("codelistV1",true);
       }
-      if(request.has("dueAt") && !localReplica(request.required("lot")))return false;
+      if(request.has("dueAt")){
+        if(!localReplica(request.required("lot")) || LotRetry.state(s,now)!=LotRetry.State.READY)return false;
+        s.put("periodic",true);
+      }
       LotRetry.claim(s,token,now,90,enabled);
       return true;
     });
@@ -571,7 +586,9 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       journal.control(key,s->{
         if(token.equals(s.path("token").asText())){
           if(request.has("dueAt"))checkDeadline(s);
+          boolean resumed=s.has("reason");
           LotRetry.progress(s);
+          if(resumed && request.has("dueAt"))reportCommand(request,s);
           s.put("done",h(request)).remove("reconciling");
         }
         return null;
@@ -581,17 +598,25 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         if(!token.equals(s.path("token").asText()))return null;
         long at=clock.instant().getEpochSecond();
         boolean ambiguous=request.has("dueAt") && DatabaseFailure.classify(failure)!=DatabaseFailure.Kind.OTHER;
-        var verdict=request.has("dueAt")?LotFailure.of(failure,()->closure(request.required("lot"))):LotFailure.of(failure);
+        var verdict=request.has("dueAt")?LotFailure.of(failure,()->closure(request.required("lot"))).periodic(failure)
+            :LotFailure.of(failure);
         if(verdict.definitive())LotRetry.close(s,verdict.reason(),at);
         else{
           if(ambiguous || request.has("dueAt") && at>=s.path("due").asLong())
             s.put("reconciling",true);
           LotRetry.pause(s,verdict,at,enabled);
         }
+        if(request.has("dueAt"))reportCommand(request,s);
         return null;
       });
       throw failure;
     }
+  }
+  private void reportCommand(JsonNode request,JsonNode job){
+    var state=obj().put("periodic",true);
+    state.set("lot",request.required("lot"));
+    state.putObject("jobs").set("command",job);
+    report(state);
   }
   private void checkDeadline(JsonNode attempt){
     if(clock.instant().getEpochSecond()>=LotFeed.position(attempt.required("due")))

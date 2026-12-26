@@ -237,6 +237,8 @@ final class LotQuality {
 
     void add(JsonNode row){
       rows++;
+      // v1 balances positions without a delivery in excluded. Keep source quarantine distinct from plan rules.
+      if(!csv && row.has("quarantine")){excluded.merge(LotRows.PREFIX+str(row,"quarantine"),1,Integer::sum);return;}
       if(row.has("excluded")){excluded.merge(str(row,"excluded"),1,Integer::sum);return;}
       represented++;
       if(row.has("block"))blocks.add(str(row,"block"));

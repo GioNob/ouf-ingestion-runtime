@@ -59,6 +59,13 @@ final class LotRetry {
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
     boolean spent=spent(job,now);
+    if(spent && job.path("periodic").asBoolean()){
+      // No new window. A crash during this probe also leaves the slow cadence in force.
+      boolean first=!job.has("alert");
+      job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1)
+          .put("due",now+lease).put("probeAfter",now+MAX_WAIT);
+      return first;
+    }
     if(spent && job.path("codelistV1").asBoolean()){
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
@@ -108,7 +115,7 @@ final class LotRetry {
     pause(job,failure,now,true);
   }
   static void pause(ObjectNode job,LotFailure failure,long now,boolean hourly){
-    if(early(job,failure,now)){
+    if(!job.path("periodic").asBoolean() && early(job,failure,now)){
       int step=job.path(SOON).asInt();
       long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
@@ -132,15 +139,18 @@ final class LotRetry {
   static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after,boolean hourly){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
-    if(job.path("codelistV1").asBoolean()){
-      if(spent(job,now)){
-        job.put("alert",EXHAUSTED);
-        delay=Math.max(hourly && !job.path("codelistV2").asBoolean()?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
-      }
-      if(after!=null)delay=Math.max(delay,Math.min(Long.MAX_VALUE-now,RetryPolicy.seconds(after)));
+    boolean periodic=job.path("periodic").asBoolean();
+    boolean exact=periodic || job.path("codelistV1").asBoolean();
+    if(exact && spent(job,now)){
+      job.put("alert",EXHAUSTED);
+      delay=Math.max(!periodic && hourly && !job.path("codelistV2").asBoolean()?CodelistExchange.PROBE_SECONDS:MAX_WAIT,delay);
+    }
+    if(after!=null){
+      long floor=Math.min(Long.MAX_VALUE-now,exact?RetryPolicy.seconds(after):seconds(after));
+      delay=Math.max(delay,floor);
+      job.put("notBefore",now+floor);
     }
     job.put("reason",reason.name()).put("due",now+delay);
-    if(after!=null)job.put("notBefore",now+Math.min(Long.MAX_VALUE-now,job.path("codelistV1").asBoolean()?RetryPolicy.seconds(after):seconds(after)));
   }
 
   static long delay(int streak,Duration after){

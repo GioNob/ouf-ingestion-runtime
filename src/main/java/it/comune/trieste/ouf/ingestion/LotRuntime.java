@@ -182,6 +182,10 @@ final class LotRuntime {
       s.put("revoked",true);
       s.remove("denial");
       withdrawCopy(s);
+      if(s.path("periodic").asBoolean() && !s.path("finished").asBoolean()){
+        s.put("blockedAt",now());
+        owner.report(s);
+      }
       if(s.has("csvGrantHash") && !s.path("finished").asBoolean()){
         hold(s,"REVOKED",now());
         owner.report(s);
@@ -218,12 +222,12 @@ final class LotRuntime {
     catch(RuntimeException unproved){LOG.debug("ING_LOT_WITHDRAWAL_UNPROVED");}
     return owner.closure(lot)==LotFailure.Reason.REVOKED;
   }
-  private static void withdrawCopy(ObjectNode s){
+  private void withdrawCopy(ObjectNode s){
     if(!s.has("copy"))return;
+    if(s.path("periodic").asBoolean())s.put("blockedAt",now());
     s.put("revoked",true);
     s.withObject("/copy").put("state","WITHDRAWN");
-    s.putArray("rows");
-    s.putArray("pages");
+    LotRows.interrupt(s,"WITHDRAWN",true);
     s.putArray("handoffs");
     // Distinct values and the continuation token also belong to the source. Keep jobs, keys,
     // acknowledgements, outcome hashes and the prefix for reconciliation.
@@ -315,6 +319,13 @@ final class LotRuntime {
   private void claim(ObjectNode s,String name,ObjectNode job,String token,long now){
     if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
     if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
+    if(s.path("periodic").asBoolean())job.put("periodic",true);
+    // Classifying a received page continues the same source attempt under a fresh fence.
+    if("read".equals(name) && job.remove("received")!=null){
+      require(s.has("incoming"));
+      job.put("token",token).put("due",now+LEASE);
+      return;
+    }
     if(LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled()))
       LOG.atWarn().addKeyValue("event","LOT_STILL_WAITING").addKeyValue("operation",name)
           .addKeyValue("reason",job.path("reason").asText("PENDING")).log("Ingestion lot keeps retrying");
@@ -419,7 +430,11 @@ final class LotRuntime {
     catch(RuntimeException failure){error=failure;}
     final Commit commit=result;
     final RuntimeException failure=error;
-    final var verdict=verdict(c.snapshot,failure);
+    var classified=verdict(c.snapshot,failure);
+    // Unreadable feed replies are not a decision, even if a field failed local validation.
+    final var verdict=c.snapshot.path("periodic").asBoolean() && !checkingJournal && "feed".equals(c.name)
+        && classified.reason()==LotFailure.Reason.INVALID
+        ?new LotFailure(LotFailure.Reason.SERVICE,classified.after()):classified;
     final boolean invalidJournal=checkingJournal;
     LotJournal.Change<Tick> saved;
     Supplier<LotJournal.Change<Tick>> write=()->store.transition(id,s->{
@@ -450,6 +465,11 @@ final class LotRuntime {
       // Only a live claim may publish. A late reply can still require reconciliation.
       boolean paused=failure!=null || at>=c.tokenExpiry || at>=job.path("due").asLong();
       if(paused){
+        if(commit instanceof Received page){
+          // A failed post-read check never publishes source bytes. Account for the answer under its own token.
+          LotRows.register(s,page.receipt());
+          LotRows.interrupt(s,"READ_UNCONFIRMED",false);
+        }
         pause(c,job,failure,verdict,at);
         // Nothing of the block was sent. A wait concerns all its handoffs, a refusal is recorded once.
         for(var other:c.items.entrySet())
@@ -462,12 +482,17 @@ final class LotRuntime {
         if(verdict.reason()==LotFailure.Reason.REVOKED)withdrawCopy(s);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
+        if(s.path("periodic").asBoolean() && s.has("reconciliationRequired"))s.put("blockedAt",at);
       }else commit.apply(s,job);
-      if(paused || job.has("stop") || waited(c) || s.at("/jobs/prepare").has("reason"))owner.report(s);
+      boolean changed=paused || job.has("stop") || waited(c) || s.at("/jobs/prepare").has("reason")
+          || s.path("periodic").asBoolean() && (job.has("reason") || s.has("blockedAt")
+              || s.has("uncertainDelete") && !c.snapshot.has("uncertainDelete"));
+      if(changed && !s.path("periodic").asBoolean())owner.report(s);
       if(job.has("receipt")){
         LotRetry.progress(job);
         job.remove("reconciling");
       }
+      if(changed && s.path("periodic").asBoolean())owner.report(s);
       if(!s.has("revoked") && !s.has("reconciliationRequired") && !s.path("jobs").has("recheck"))advance(s);
       if(paused || job.has("stop") || s.has("finished") || s.has("reconciliationRequired"))return Tick.YIELD;
       if("feed".equals(c.name) && s.at("/jobs/feed/due").asLong()>now())return Tick.YIELD;
@@ -486,6 +511,10 @@ final class LotRuntime {
         .addKeyValue("limitBytes",store.limit()).log(full.getMessage());
     return store.always(id,s->{
       var room=s.withObject("/full");
+      if(s.path("periodic").asBoolean()){
+        room.put("periodic",true).put("attempts",room.path("attempts").asInt()+1);
+        if(!room.has("start"))room.put("start",now());
+      }
       LotRetry.initialize(room);
       LotRetry.pause(room,LotFailure.of(full),now());
       for(var name:c.items.isEmpty()?Set.of(c.name):c.items.keySet())
@@ -641,7 +670,10 @@ final class LotRuntime {
   // records its veto independently, including when verification fails before the job is performed.
   private LotFailure verdict(JsonNode state,RuntimeException failure){
     if(failure==null)return LotFailure.of(null);
-    if(state.has("csvGrantHash") || state.path("periodic").asBoolean())return LotFailure.of(failure,()->owner.closure(state.required("lot")));
+    if(state.has("csvGrantHash") || state.path("periodic").asBoolean()){
+      var result=LotFailure.of(failure,()->owner.closure(state.required("lot")));
+      return state.path("periodic").asBoolean()?result.periodic(failure):result;
+    }
     var result=LotFailure.of(failure);
     if(!state.has("copy") || result.reason()==LotFailure.Reason.REVOKED)return result;
     try{
@@ -717,6 +749,7 @@ final class LotRuntime {
           state.set("evidence",proof);
           state.set("references",JSON.valueToTree(refs));
           state.set("outcome",outcome);
+          if(state.path("periodic").asBoolean() && "BLOCKED".equals(str(outcome,"status")))state.put("blockedAt",now());
           job.put("receipt",str(outcome,"outcomeHash"));
           state.withObject("/jobs").putObject("udp");
           state.withObject("/jobs").putObject("onboarding");
@@ -880,12 +913,21 @@ final class LotRuntime {
     row.putArray("items");
     return row;
   }
+  private record Received(ObjectNode receipt,long at) implements Commit {
+    public void apply(ObjectNode state,ObjectNode job){
+      LotRows.register(state,receipt);
+      job.remove("probeAfter");
+      job.put("received",true).put("due",at);
+    }
+  }
+
   private Commit acquire(ObjectNode s,JsonNode lot,MappingPlan plan,Dispatch dispatch,JsonNode asset){
     int start=s.path("rows").size();
     String from=s.path("cursor").textValue();
     if(s.path("periodic").booleanValue())require(owner.basePage(lot)==LotFeed.position(s.required("basePage")));
     // DOWNLOADING -> DOWNLOADING with every page, -> COMPLETE with the last one. Only then the first record is prepared.
     boolean copying=s.has("copy");
+    if(!plan.csv && s.has("incoming"))return classify(s,plan);
     if(copying && from==null && !store.room(owner.copySpace()))throw new Transient(null);
     var reading=asset==null?null:new ManagedTabularAdapter.Reading(plan,asset,start);
     Page page;
@@ -895,18 +937,11 @@ final class LotRuntime {
       if(!plan.csv && cursorExpired(failure)){
         // Without a position nothing can be lost: ask again later.
         if(from==null)throw new Transient(null);
-        if(copying)return downloadAgain();
+        if(copying)return downloadAgain("CURSOR_EXPIRED");
       }
       throw failure;
     }
-    if(copying && !sameReading(s,page))return downloadAgain();
-    if(s.path("periodic").booleanValue()){
-      var assigned=PeriodicGeneration.saved(s);
-      assigned.header(page.position.required("snapshot"));
-      PeriodicGeneration.page(assigned.basePage(),s.required("pages").size());
-      require(s.path("pages").isEmpty() || s.at("/pages/0/position/snapshot").equals(page.position.required("snapshot")));
-    }
-    if(s.has("priorSnapshot"))require(!str(s,"priorSnapshot").equals(str(page.position.required("snapshot"),"snapshotId")));
+    if(!plan.csv)return new Received(LotRows.receive(s,page),now());
     require(page.closed ? page.next==null : page.next!=null && !page.next.isBlank() && !page.next.equals(from));
     if(page.next!=null)for(var prior:s.path("pages"))require(!page.next.equals(prior.path("next").textValue()));
     if(!s.path("pages").isEmpty() && !s.at("/pages/0/position/snapshot").equals(page.position.path("snapshot")))
@@ -934,7 +969,6 @@ final class LotRuntime {
     var staged=page;
     boolean blocked=!rows.isEmpty() && rows.get(rows.size()-1).has("block");
     boolean last=staged.closed || blocked;
-    if(copying && last && !blocked && repeatedObject(s.path("rows"),rows))return downloadAgain();
     return (state,job)->{
       if(plan.csv)state.set("fileProof",staged.position.required("fileProof"));
       state.withArray("rows").addAll(rows);
@@ -942,25 +976,82 @@ final class LotRuntime {
           .put("closed",last).put("blocked",blocked);
       saved.set("position",staged.position);
       job.put("receipt","STAGED");
-      if(copying && !last){
-        state.put("cursor",staged.next);
-        state.withObject("/jobs").putObject("read");
+      state.withObject("/jobs").putObject("prepare").put("row",start).put("contribution",0);
+    };
+  }
+
+  private Commit classify(ObjectNode s,MappingPlan plan){
+    var saved=s.required("incoming");
+    var position=saved.required("position");
+    var page=new Page(List.of(),saved.required("next").textValue(),saved.required("closed").booleanValue(),position);
+    if(position.path("unreadable").asBoolean())return retryPage("UNREADABLE_PAGE");
+    if(saved.required("declared").longValue()!=saved.required("actual").intValue())return retryPage("PAGE_COUNT_MISMATCH");
+    if(position.path("incompatible").asBoolean())return retryPage("SOURCE_SCHEMA_CHANGED");
+    if(!sameReading(s,page))return s.has("copy")?downloadAgain("SNAPSHOT_CHANGED"):retryPage("SNAPSHOT_CHANGED");
+    if(s.path("periodic").booleanValue()){
+      var assigned=PeriodicGeneration.saved(s);
+      assigned.header(position.required("snapshot"));
+      PeriodicGeneration.page(assigned.basePage(),s.required("pages").size());
+    }
+    if(s.has("priorSnapshot") && str(s,"priorSnapshot").equals(str(position.required("snapshot"),"snapshotId")))
+      return retryPage("SNAPSHOT_REUSED");
+    if(!s.path("pages").isEmpty() && !s.at("/pages/0/position/snapshot").equals(position.path("snapshot")))
+      return retryPage("SOURCE_SCHEMA_CHANGED");
+    if(page.closed?page.next!=null:page.next==null || page.next.isBlank() || page.next.equals(s.path("cursor").textValue()))
+      return retryPage("UNREADABLE_PAGE");
+    var classified=LotRows.classify(s,plan);
+    if(classified.common()!=null)return retryPage("ALL_ROWS_"+classified.common());
+    var receipt=shallow(saved);
+    receipt.remove("inputs");
+    int start=s.path("rows").size();
+    receipt.put("end",start+classified.rows().size()).put("blocked",false)
+        .put("classification",LotRows.classification(classified.rows(),0,classified.rows().size()));
+    return (state,job)->{
+      state.remove("incoming");
+      state.withArray("rows").addAll(classified.rows());
+      state.withArray("pages").add(receipt);
+      for(var row:classified.rows())if("UNCERTAIN_DELETE".equals(row.path("quarantine").textValue()))
+        state.put("uncertainDelete",true);
+      state.withObject("/seen").setAll(classified.seen());
+      job.remove("detail");
+      job.put("receipt","STAGED");
+      boolean copying=state.has("copy");
+      if(copying && !page.closed){
+        state.put("cursor",page.next);
+        var next=state.withObject("/jobs").putObject("read");
+        // Crossing the first page again is not recovery from repeated cursor loss.
+        if(job.path("periodic").asBoolean() && state.at("/copy/restarts").asInt()>0 && job.has("alert")){
+          next.put("periodic",true).put("alert",LotRetry.EXHAUSTED).put("reason","SERVICE")
+              .put("detail",state.at("/copy/restartReason").asText()).put("since",state.at("/copy/since").asLong())
+              .put("start",state.at("/copy/since").asLong()).put("attempts",job.path("attempts").asInt());
+        }
         return;
       }
       if(copying)state.withObject("/copy").put("state","COMPLETE").put("pages",state.path("pages").size())
           .put("rows",state.path("rows").size()).put("completedAt",now());
+      if(page.closed)state.remove("seen");
       state.withObject("/jobs").putObject("prepare").put("row",copying?0:start).put("contribution",0);
     };
   }
-  /** Nothing of this copy has been used: the source is read again from the beginning, each time a little later. */
-  private Commit downloadAgain(){
+
+  private Commit retryPage(String reason){
+    return (state,job)->{
+      LotRows.interrupt(state,reason,false);
+      job.put("detail",reason);
+      LotRetry.pause(job,new LotFailure(LotFailure.Reason.SERVICE,null),now(),ExchangeScope.active());
+    };
+  }
+
+  /** Restarting the unused copy does not restart its incident or the retry ladder. */
+  private Commit downloadAgain(String reason){
     return (state,job)->{
       var copy=state.withObject("/copy");
-      int times=copy.path("restarts").asInt()+1;
-      copy.put("restarts",times);
-      state.putArray("rows");
-      state.putArray("pages");
-      state.remove("cursor");
+      int times=Math.incrementExact(copy.path("restarts").asInt());
+      if(!copy.has("since"))copy.set("since",job.required("start"));
+      copy.put("restarts",times).put("restartReason",reason);
+      LotRows.interrupt(state,reason,true);
+      job.put("detail",reason).put("start",copy.required("since").longValue())
+          .put("attempts",Math.max(times,job.path("attempts").asInt()));
       LotRetry.pause(job,LotFailure.Reason.SERVICE,now(),LotRetry.delay(times,null),null,ExchangeScope.active());
     };
   }
@@ -970,7 +1061,7 @@ final class LotRuntime {
             && !"EPOCH_CHANGED".equals(f.reason)
         :cause instanceof RuntimePorts.GatewayFailure g && "ING_EXECUTION_GATEWAY_410".equals(g.safeCode());
   }
-  // A page of another snapshot, or a position already read. A different contract is not here: it stops the lot.
+  // A different snapshot or a repeated cursor invalidates the unused copy. Check schema separately.
   private static boolean sameReading(JsonNode s,Page page){
     var first=s.at("/pages/0/position/snapshot");
     var next=page.position.path("snapshot");
@@ -981,11 +1072,6 @@ final class LotRuntime {
     }
     if(page.next!=null)for(var prior:s.path("pages"))if(page.next.equals(prior.path("next").textValue()))return false;
     return true;
-  }
-  private static boolean repeatedObject(JsonNode... parts){
-    var ids=new HashSet<String>();
-    for(var rows:parts)for(var row:rows)if(row.has("rootId") && !ids.add(str(row,"rootId")))return true;
-    return false;
   }
 
   private record Part(int row,int contribution){}
@@ -1089,7 +1175,12 @@ final class LotRuntime {
       if(stopped==null)return;
       if(state.path("journalVersion").asInt()==2)next.put("codelistV1",true);
       if(state.path("codelistV2").asBoolean())next.put("codelistV2",true);
-      LotRetry.stopped(next,LotFailure.of(stopped),now(),ExchangeScope.active());
+      var failureReason=LotFailure.of(stopped);
+      if(state.path("periodic").asBoolean()){
+        next.put("periodic",true).put("attempts",1).put("start",now());
+        failureReason=failureReason.periodic(stopped);
+      }
+      LotRetry.stopped(next,failureReason,now(),ExchangeScope.active());
     };
   }
   private static JsonNode pageOf(JsonNode s,Part part){
@@ -1128,7 +1219,8 @@ final class LotRuntime {
         var target=state.withObject("/jobs/item-"+i);
         if(conclusion!=null){
           if(!conclusion.equals(target.path("conclusion")))LotRetry.progress(feed);
-          if("TERMINAL_DISCARD".equals(str(conclusion,"disposition")))target.set("discard",conclusion);
+          if(!state.path("periodic").asBoolean() && "TERMINAL_DISCARD".equals(str(conclusion,"disposition")))
+            target.set("discard",conclusion);
           else target.set("conclusion",conclusion);
         }
         LotRetry.pause(feed,LotFailure.of(null),now(),ExchangeScope.active());
@@ -1152,7 +1244,7 @@ final class LotRuntime {
       if(!LotFeed.terminal(s,index,d,status)){
         var observed=LotFeed.conclusion(s,index,status);
         return (state,job)->{
-          if(observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
+          if(!state.path("periodic").asBoolean() && observed!=null && "TERMINAL_DISCARD".equals(str(observed,"disposition"))){
             state.withObject("/jobs/"+key).set("discard",observed);
             LotRetry.close(job,LotFailure.Reason.DISCARDED,now());
           }else LotRetry.pause(job,LotFailure.of(null),now(),ExchangeScope.active());
@@ -1181,6 +1273,7 @@ final class LotRuntime {
         && h(without(s.required("outcome"),"outcomeHash")).equals(str(s.required("outcome"),"outcomeHash")));
     var history=LotFeed.history(s);
     var entries=arr();
+    if(s.has("readCount"))entries.add(LotRows.prove(s));
     var manifest=new TreeMap<String,JsonNode>();
     int index=0;
     for(var page:s.required("pages"))require(page.path("prepared").asBoolean() && !page.path("blocked").asBoolean());
@@ -1188,7 +1281,8 @@ final class LotRuntime {
     for(var row:s.required("rows")){
       require(LotFeed.position(row.required("ordinal"))==ordinal++);
       require(!row.has("block") && row.required("items").size()==row.path("contributions").size()
-          && (row.has("excluded") || !row.path("items").isEmpty()));
+          && (row.has("excluded") || row.has("quarantine") && s.has("readCount") || !row.path("items").isEmpty()));
+      if(row.has("quarantine"))entries.add(arr().add(row.required("ordinal")).add(row.required("rawHash")).add(row.required("quarantine")));
       if(s.path("periodic").booleanValue() && row.has("excluded"))entries.add(PeriodicGeneration.exclusion(s,row));
       int contribution=0;
       for(var id:row.required("items")){
@@ -1201,8 +1295,7 @@ final class LotRuntime {
             .equals(message.at("/payload/lotOccurrence")));
         LotFeed.prove(s,history,row,message,item,decision);
         require(manifest.put(str(decision,"handoffId"),message.required("item"))==null);
-        if("CONFLICT".equals(str(decision,"outcome"))){
-          require(!s.path("periodic").booleanValue());
+        if("CONFLICT".equals(str(decision,"outcome")) && !s.path("periodic").booleanValue()){
           var conclusion=decision.required("conclusion");
           require("TERMINAL_DISCARD".equals(str(conclusion,"disposition"))
               && str(conclusion,"occurrenceRef").equals(str(item,"occurrenceRef"))

@@ -731,6 +731,49 @@ class PeriodicWorkersPostgresTest {
         .param("hash",proof.hash()).query(String.class).single();
   }
 
+  @Test @Timeout(120)
+  void publishedConflictAndMalformedNeighbourHaveNativePositions(@TempDir Path temporary)throws Exception{
+    var replica=timedLot(temporary,3600);
+    peers.mixedPage=true;
+    int limit=runningLimit();
+    try {
+      capacity(128);
+      discover();
+      replica.loop.tick();
+      var request=replica.slots.pending(schedule).orElseThrow();
+      var lot=request.required("lot");
+      now=Instant.now();
+      pollUntil(replica,()->attempt(request,"periodic-close").has("done"));
+      assertEquals(new LotRows.Count(3,1,0,2,0,0),LotRows.count(journal(lot)));
+      assertEquals(1,checkpoints());
+      assertEquals(1,count("""
+          select count(*) from ouf_ingestion.processing_attempt a join ouf_ingestion.ing_run r using(run_id)
+          where r.source_id=:s and a.state='SUCCEEDED'
+          """));
+      assertEquals(2,count("""
+          select count(*) from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r using(run_id)
+          where r.source_id=:s and not q.blocking and q.evidence_ref like 'api-page:%'
+          """));
+      assertEquals(1,count("""
+          select count(*) from ouf_ingestion.api_event e join ouf_ingestion.api_cursor c using(scope_id)
+          where c.source_id=:s and e.outcome='CONFLICT' and e.terminal_decision_ref is not null
+            and e.udp_failure_code='SOURCE_ORDER_UNDECIDABLE'
+          """));
+      var issue=obj().put("key","periodic:"+str(lot,"ingestionRunId")).put("state","OPEN")
+          .put("version",1).put("opened",now.getEpochSecond());
+      issue.set("lotId",lot.required("lotId"));
+      replica.cursors.periodicIssue(peers.scope,issue);
+      replica.cursors.periodicIssue(peers.scope,issue);
+      String events="select count(*) from ouf_ingestion.runtime_issue where source_id=:s and issue_code='ING_PERIODIC_RETRY_EXHAUSTED'";
+      assertEquals(1,count(events+" and status='OPEN'"));
+      replica.cursors.periodicIssue(peers.scope,issue.deepCopy().put("state","RESOLVED").put("version",2)
+          .put("ended",now.getEpochSecond()+1));
+      replica.cursors.periodicIssue(peers.scope,issue);
+      assertEquals(1,count(events));
+      assertEquals(1,count(events+" and status='RESOLVED'"));
+    } finally {capacity(limit);}
+  }
+
   private Replica longLot(Path temporary) throws Exception {return timedLot(temporary,45);}
   private Replica timedLot(Path temporary,int seconds) throws Exception {
     dir=temporary;

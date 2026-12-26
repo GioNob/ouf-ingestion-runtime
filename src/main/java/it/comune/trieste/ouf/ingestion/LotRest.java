@@ -30,7 +30,7 @@ final class LotRest {
     boolean closed=closed(state);
     long until=closed?CLOSED:admitted?wake(state,now):now;
     if(until<=now)return false;
-    boolean notice=state.has("csvGrantHash")
+    boolean notice=(state.has("csvGrantHash") || state.path("periodic").asBoolean())
         && LotRetry.State.CLOSED.name().equals(LotNotice.of(state).path("state").textValue());
     rests.put(id,new Rest(head,until,notice?state.at("/lot/scope").deepCopy():null));
     return closed;
