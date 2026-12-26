@@ -451,9 +451,7 @@ final class MappingAuthority {
         && request.required("commandHash").equals(original.required("commandHash"))
         && request.required("publicationId").equals(original.required("publicationId"))
         && request.required("base").equals(original.required("base")));
-    for(var field:csv.proof().body().properties())
-      if(!Set.of("expiresAt","attestationExpiresAt").contains(field.getKey()))
-        require(field.getValue().equals(original.required(field.getKey())));
+    csv.proof().checkCsvGrant(original);
     require(request.equals(csv.request(PeriodicAssent.id(request,"publicationId"),request.required("base"),
         PeriodicAssent.id(request.required("lot"),"lotId"),PeriodicAssent.id(request.required("lot"),"ingestionRunId"))));
     var grant=run(request.required("lot"),LotRuntime.READ);

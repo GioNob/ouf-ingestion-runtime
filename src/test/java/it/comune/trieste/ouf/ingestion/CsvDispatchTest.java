@@ -43,7 +43,14 @@ class CsvDispatchTest {
   private String tenant;
   private String reader="reader-i",udpReader="reader-u",producer="owner";
   private final org.springframework.mock.web.MockServletContext context=new org.springframework.mock.web.MockServletContext();
-  private void policy(String... readers)throws Exception{
+  /** The same scopes, projected for another client. */
+  void project(String client)throws Exception{
+    try(var files=Files.list(dir.resolve("csv"))){
+      for(var file:files.toList())
+        Files.writeString(file,token(file.getFileName().toString(),Map.of("client_id",client)));
+    }
+  }
+  void policy(String... readers)throws Exception{
     context.setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
         CsvRoleTest.readers(tenant,udpReader,readers));
   }

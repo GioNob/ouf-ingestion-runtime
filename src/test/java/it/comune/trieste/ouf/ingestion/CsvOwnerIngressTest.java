@@ -377,7 +377,9 @@ class CsvOwnerIngressTest {
       api.policy.refreshFailure("BUNDLE_LOAD_FAILED");
       return CsvWorkersPostgresTest.approved(call.getArgument(0));
     }).when(gateway).candidate(any(),any());
-    preflight(503,Map.of(),"OWNER");
+    var waiting=api.exchangeFor(source,"lot-preflights",proof.body(),proof.hash(),client,MappingAuthority.PREFLIGHT,null,503,
+        Map.of(),"OWNER").getResponse();
+    assertEquals("5",waiting.getHeader("Retry-After"));
     verifyNoInteractions(repository);
     doAnswer(call->CsvWorkersPostgresTest.approved(call.getArgument(0))).when(gateway).candidate(any(),any());
     preflight(200,Map.of(),"OWNER");

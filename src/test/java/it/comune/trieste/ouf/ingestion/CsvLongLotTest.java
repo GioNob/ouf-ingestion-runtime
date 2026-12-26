@@ -156,6 +156,16 @@ class CsvLongLotTest {
     assertEquals(1,csv.posts);
   }
 
+  @Test void aLotGrantedToANewProducerResumesAfterADay(){
+    csv.template.put("onboardingClient",UUID.randomUUID().toString());
+    renew(10_000);
+    for(int i=0;i<16 && csv.lifecycle.outcome==null;i++)poll(10_000);
+    assertNotNull(csv.lifecycle.outcome);
+    renew(LATER);
+    csv.finishOnce(LATER);
+    assertEquals(1,csv.posts);
+  }
+
   @Test void aFileThatWaitsForDaysIsRenewedEveryTime(){
     csv.headStatus=503;
     for(int day=1;day<=3;day++){
