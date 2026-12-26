@@ -179,12 +179,7 @@ final class LotRuntime {
       require(s.path("lot").equals(lot));
       s.put("revoked",true);
       s.remove("denial");
-      // Without an authorization, a copy that nobody has used yet does not stay here.
-      if(s.has("copy") && s.path("handoffs").isEmpty()){
-        s.putArray("rows");
-        s.putArray("pages");
-        s.withObject("/copy").put("state","WITHDRAWN");
-      }
+      withdrawCopy(s);
       if(s.has("csvGrantHash") && !s.path("finished").asBoolean()){
         hold(s,"REVOKED",now());
         owner.report(s);
@@ -192,6 +187,19 @@ final class LotRuntime {
       return null;
     });
   }
+  private static void withdrawCopy(ObjectNode s){
+    if(!s.has("copy"))return;
+    s.put("revoked",true);
+    s.withObject("/copy").put("state","WITHDRAWN");
+    s.putArray("rows");
+    s.putArray("pages");
+    s.putArray("handoffs");
+    // Distinct values and the continuation token also belong to the source. Keep jobs, keys,
+    // acknowledgements, outcome hashes and the prefix for reconciliation.
+    for(var proof:s.path("evidence"))if(proof instanceof ObjectNode field)field.remove("distinct");
+    s.remove("cursor");
+  }
+
   void renew(JsonNode lot,String operation,Renewal request,HumanGrant authority){
     require(enabled && request.attempts>0 && request.attempts<=RetryPolicy.ATTEMPTS
         && request.seconds>0 && request.seconds<=RetryPolicy.SECONDS
@@ -378,8 +386,7 @@ final class LotRuntime {
     catch(RuntimeException failure){error=failure;}
     final Commit commit=result;
     final RuntimeException failure=error;
-    final var verdict=failure==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(failure)
-        :LotFailure.of(failure,()->owner.closure(c.snapshot.required("lot")));
+    final var verdict=verdict(c.snapshot,failure);
     final boolean invalidJournal=checkingJournal;
     LotJournal.Change<Tick> saved;
     try{saved=store.transition(id,s->{
@@ -419,6 +426,7 @@ final class LotRuntime {
           }
         if(s.has("csvGrantHash") && verdict.definitive())
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
+        if(verdict.reason()==LotFailure.Reason.REVOKED)withdrawCopy(s);
         if(invalidJournal && verdict.reason()==LotFailure.Reason.INVALID)
           s.put("reconciliationRequired",true);
       }else commit.apply(s,job);
@@ -491,6 +499,10 @@ final class LotRuntime {
       if(failure!=null || receipts && late && !csv){
         var verdict=block.verdicts.get(n);
         pause(c,job,failure,verdict,at);
+        if(!csv && s.has("copy") && verdict.reason()==LotFailure.Reason.REVOKED){
+          withdrawCopy(s);
+          revoked=true;
+        }
         if(csv && verdict.definitive() && !rejectedRow(failure,verdict))
           hold(s,failure instanceof MappingDecisions.CsvDenial?"VETO":verdict.reason().name(),at);
         halted=report=true;
@@ -590,6 +602,22 @@ final class LotRuntime {
         || live.has("finished") || at>=claim.tokenExpiry || at>=live.path("jobs").path(name).path("due").asLong())
       throw new Transient(null);
   }
+  // An invalid input or a failed authorization call alone does not prove withdrawal. The owner
+  // records its veto independently, including when verification fails before the job is performed.
+  private LotFailure verdict(JsonNode state,RuntimeException failure){
+    if(failure==null)return LotFailure.of(null);
+    if(state.has("csvGrantHash"))return LotFailure.of(failure,()->owner.closure(state.required("lot")));
+    var result=LotFailure.of(failure);
+    if(!state.has("copy") || result.reason()==LotFailure.Reason.REVOKED)return result;
+    try{
+      return owner.closure(state.required("lot"))==LotFailure.Reason.REVOKED
+          ?new LotFailure(LotFailure.Reason.REVOKED,null):result;
+    }catch(RuntimeException unavailable){
+      // A recorded veto may have caused the failed check. Retry its verification before closing.
+      return result.definitive()?new LotFailure(LotFailure.Reason.SERVICE,LotFailure.of(unavailable).after()):result;
+    }
+  }
+
   private Commit perform(Claim c){
     var s=c.snapshot;
     var lot=s.required("lot");
@@ -720,8 +748,7 @@ final class LotRuntime {
     var results=block.run(names.size(),clock::millis,n->handoff(c,lot,names.get(n),handoffs),
         failure->!rejectedRow(failure,LotFailure.of(failure)));
     var verdicts=new ArrayList<LotFailure>();
-    for(var result:results)verdicts.add(result.failure()==null || !c.snapshot.has("csvGrantHash")?LotFailure.of(result.failure())
-        :LotFailure.of(result.failure(),()->owner.closure(lot)));
+    for(var result:results)verdicts.add(verdict(c.snapshot,result.failure()));
     return new Deliveries(results,verdicts);
   }
   private Supplier<Commit> handoff(Claim c,JsonNode lot,String name,Handoffs handoffs){

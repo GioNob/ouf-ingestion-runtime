@@ -29,7 +29,8 @@ enum RecoveryAction {
   }
 
   static boolean refused(Object code) {
-    return "ING_PUBLICATION_OMITTED".equals(code) || "ING_ACTIVATION_GATEWAY_403".equals(code);
+    return "ING_PUBLICATION_OMITTED".equals(code) || "ING_ACTIVATION_GATEWAY_403".equals(code)
+      || "ING_EXECUTION_GATEWAY_403".equals(code);
   }
 
   boolean requiresHuman() {

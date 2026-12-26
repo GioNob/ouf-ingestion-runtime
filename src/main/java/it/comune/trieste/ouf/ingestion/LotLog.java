@@ -66,16 +66,11 @@ final class LotLog {
     if(state==State.EMPTY){
       c=new Cursor(id);
     }else{
-      require(Files.size(target)<=Math.max(limit,512));
+      require(Files.size(target)<=Math.max(limit+SPARE,512));
       var raw=Files.readAllBytes(target);
       var head=parse(raw);
       if(!head.has("lotLog")){
-        var original=legacy.get();
-        require(!original.has("controlId"));
-        c=new Cursor(id);
-        var delta=new LotDelta(c.state);
-        delta.root().setAll(original);
-        append(target,log,id,c,delta.changes(),limit);
+        c=rebuild(target,log,id,legacy.get());
       }else{
         require(raw.length<=512 && Arrays.equals(raw,canonical(head)));
         var current=stamp(log);
@@ -90,9 +85,29 @@ final class LotLog {
     var delta=new LotDelta(c.state);
     T result=detach(action.apply(delta.root()));
     var changes=delta.changes();
-    if(!changes.isEmpty())append(target,log,id,c,changes,spare?limit+SPARE:limit);
+    if(!changes.isEmpty() && withdrawn(delta.root()) && !withdrawn(c.state)){
+      // Publish a self-contained, checksummed state before truncating the old frames. If interrupted
+      // after this rename, the ordinary single-file import above finishes the rewrite under the lock.
+      var clean=delta.root().deepCopy();
+      var snapshot=canonical(clean.deepCopy().put("checksum",h(clean)));
+      if(snapshot.length>limit+SPARE)throw new Full();
+      LotJournal.publish(target,snapshot);
+      c=rebuild(target,log,id,clean);
+    }else if(!changes.isEmpty())append(target,log,id,c,changes,spare?limit+SPARE:limit);
     if(c.number>0)keep(target,c);
     return new LotJournal.Change<>(before,c.hash,result);
+  }
+
+  static boolean withdrawn(ObjectNode state){
+    return state.path("revoked").asBoolean() && "WITHDRAWN".equals(state.at("/copy/state").textValue());
+  }
+  private Cursor rebuild(Path target,Path log,String id,ObjectNode original)throws IOException{
+    require(!original.has("controlId"));
+    var c=new Cursor(id);
+    var delta=new LotDelta(c.state);
+    delta.root().setAll(original);
+    append(target,log,id,c,delta.changes(),withdrawn(original)?limit+SPARE:limit);
+    return c;
   }
 
   private Cursor release(Path target){

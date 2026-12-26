@@ -3,7 +3,7 @@ package it.comune.trieste.ouf.ingestion;
 import static org.junit.jupiter.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.nio.file.Path;
+import java.nio.file.*;
 import java.util.*;
 import java.util.function.IntConsumer;
 import org.junit.jupiter.api.Test;
@@ -20,6 +20,19 @@ class LotWholeCopyTest {
     long space;
     final List<String> steps=new ArrayList<>();
     IntConsumer onRead=number->{};
+    // The real owners also record a negative decision, independently of the failed capability check.
+    boolean closureUnavailable;
+    @Override public LotFailure.Reason closure(JsonNode lot){
+      if(closureUnavailable)throw new LotRuntime.Transient(null);
+      return LotRuntime.READ.equals(forbidden)?LotFailure.Reason.REVOKED:null;
+    }
+    RuntimeException atCheckpoint;
+    int checkpointCalls;
+    @Override public void checkpoint(JsonNode state,String proof){
+      checkpointCalls++;
+      if(atCheckpoint!=null)throw atCheckpoint;
+      super.checkpoint(state,proof);
+    }
     @Override public boolean wholeCopy(){return whole;}
     @Override public long copySpace(){return space;}
     @Override public LotRuntime.Page read(JsonNode lot,MappingPlan plan,String cursor,LotRuntime.Dispatch dispatch){
@@ -144,5 +157,125 @@ class LotWholeCopyTest {
     source.space=0;
     finish(source);
     source.free();
+  }
+
+  private boolean onDisk(Path dir,String text)throws Exception{
+    try(var files=Files.list(dir)){
+      for(var file:files.toList())
+        if(new String(Files.readAllBytes(file),java.nio.charset.StandardCharsets.ISO_8859_1).contains(text))return true;
+    }
+    return false;
+  }
+  private void firstPage(Source source){
+    var runtime=at(source,0);
+    runtime.activate(lot);
+    for(int i=0;i<5 && store().read(partition).path("pages").isEmpty();i++)runtime.tick(partition);
+    assertEquals(1,store().read(partition).path("pages").size());
+  }
+  private String revRaw(Source source){
+    return Base64.getEncoder().encodeToString(MappingExchange.item(source.sample.path("records").get(0),0));
+  }
+  @Test void revAWithdrawalLeavesNothingOnDisk()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    assertTrue(onDisk(directory,revRaw(source)));
+    var other=Files.writeString(directory.resolve("other.lot.log"),"untouched");
+    at(source,0).revoke(lot);
+    assertFalse(onDisk(directory,revRaw(source)));
+    assertEquals("untouched",Files.readString(other));
+    assertTrue(store().read(partition).path("rows").isEmpty());
+  }
+
+  @Test void revAWithdrawalOfTheOwnersDeletesTheCopy()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    source.forbidden=LotRuntime.READ;
+    LotRecovery.drain(at(source,0),partition);
+    LotRecovery.drain(at(source,48),partition);
+    var end=store().read(partition);
+    assertEquals(1,source.reads);
+    assertTrue(end.at("/jobs/read").has("stop"));
+    assertTrue(end.path("rows").isEmpty() && end.path("pages").isEmpty());
+    assertFalse(onDisk(directory,revRaw(source)));
+  }
+
+  @Test void anUnreadableVetoIsCheckedAgainAfterRestart()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    source.forbidden=LotRuntime.READ;
+    source.closureUnavailable=true;
+    LotRecovery.drain(at(source,0),partition);
+    assertTrue(onDisk(directory,revRaw(source)));
+    assertFalse(store().read(partition).at("/jobs/read").has("stop"));
+    source.closureUnavailable=false;
+    LotRecovery.drain(at(source,48),partition);
+    assertFalse(onDisk(directory,revRaw(source)));
+    assertEquals(1,source.reads);
+  }
+
+  @Test void aFailedCheckWithoutAnOwnerVetoDoesNotEraseRows()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    source.client=false;
+    LotRecovery.drain(at(source,0),partition);
+    assertTrue(onDisk(directory,revRaw(source)));
+    assertEquals(1,store().read(partition).path("rows").size());
+  }
+
+  @Test void interruptedRewriteResumesFromTheWithdrawnState()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    var interrupted=new LotJournal(directory,2000000,n->{throw new AssertionError("interrupted rewrite");});
+    var runtime=new LotRuntime(interrupted,source,LotRecovery.clock(0),true,true,LotBlock.STANDARD);
+    assertThrows(AssertionError.class,()->runtime.revoke(lot));
+    var recovered=store().read(partition);
+    assertEquals("WITHDRAWN",recovered.at("/copy/state").asText());
+    assertTrue(recovered.has("revoked"));
+    assertFalse(onDisk(directory,revRaw(source)));
+    LotRecovery.drain(at(source,48),partition);
+    assertEquals(1,source.reads);
+  }
+
+  @Test void aServiceDenialWaitsWithoutErasingTheFirstPage()throws Exception{
+    var source=new Source();
+    firstPage(source);
+    source.onRead=n->{throw new LotRuntime.Transient(null,null,403);};
+    LotRecovery.drain(at(source,0),partition);
+    assertTrue(onDisk(directory,revRaw(source)));
+    assertFalse(store().read(partition).at("/jobs/read").has("stop"));
+    source.onRead=n->{};
+    finish(source);
+  }
+
+  @Test void revAnExpiredProofWaitsButARefusalAndAWithdrawalDoNot(@TempDir Path other)throws Exception{
+    for(String kind:List.of("refusal","withdrawal","renewed")){
+      var dir=Files.createDirectory(other.resolve(kind));
+      var journal=new LotJournal(dir,2000000);
+      var source=new Source();
+      source.atCheckpoint=new LotRuntime.Transient(null);
+      new LotRuntime(journal,source,LotRecovery.clock(0),true,true,LotBlock.STANDARD).activate(lot);
+      int hours=0;
+      for(;hours<120;hours+=4)LotRecovery.drain(new LotRuntime(journal,source,LotRecovery.clock(hours),true,true,LotBlock.STANDARD),partition);
+      assertTrue(source.checkpointCalls>1,kind+" "+source.checkpointCalls);
+      assertFalse(journal.read(partition).at("/jobs/checkpoint").has("stop"));
+      int calls=source.checkpointCalls;
+      if("refusal".equals(kind))source.atCheckpoint=new IllegalArgumentException("fixture refusal");
+      else source.atCheckpoint=null;
+      var next=new LotRuntime(journal,source,LotRecovery.clock(hours+4),true,true,LotBlock.STANDARD);
+      if("withdrawal".equals(kind)){
+        assertTrue(onDisk(dir,revRaw(source)));
+        next.revoke(lot);
+        assertFalse(onDisk(dir,revRaw(source)));
+        var withdrawn=journal.read(partition);
+        assertTrue(withdrawn.path("handoffs").isEmpty());
+        assertTrue(withdrawn.at("/jobs/item-0").has("rawReceipt"));
+      }
+      LotRecovery.drain(next,partition);
+      LotRecovery.drain(new LotRuntime(journal,source,LotRecovery.clock(hours+60),true,true,LotBlock.STANDARD),partition);
+      var end=journal.read(partition);
+      assertEquals("renewed".equals(kind),end.path("finished").asBoolean(),kind);
+      assertEquals("refusal".equals(kind),end.at("/jobs/checkpoint").has("stop"),kind);
+      assertEquals("withdrawal".equals(kind)?calls:calls+1,source.checkpointCalls,kind);
+    }
   }
 }

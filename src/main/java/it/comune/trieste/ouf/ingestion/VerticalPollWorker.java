@@ -248,8 +248,10 @@ public class VerticalPollWorker {
       if(same && copy.complete()){
         var page=cursors.copiedPage(copy,p,from);
         if(page.isPresent())return new Reading(page.get(),null);
-      }else if(same && Objects.equals(from,copy.start()))
+      }else if(same && Objects.equals(from,copy.start())){
+        if(!cursors.resumeCopy(l,copy))return new Reading(null,Slice.MORE);
         return downloaded(adapter,b,p,l,copy,correlation,deadline,snapshot);
+      }
       cursors.abandonCopy(l,same?"POSITION_CHANGED":"CONTRACT_CHANGED");
     }
     if(!cursors.copyEnabled())return new Reading(null,Slice.MORE);
@@ -262,7 +264,7 @@ public class VerticalPollWorker {
     if(cursors.inFlight(l)!=0 || cursors.hasOpenOccurrences(l))
       return new Reading(null,!cursors.completeRead(l)?Slice.BLOCKED:
         cursors.timeZero(l) || cursors.governedInitialization(l)?Slice.WAIT:Slice.END);
-    if(!cursors.startCopy(l,b,p,publication,mode,from,since,limit))return new Reading(null,noSpace(l));
+    if(!cursors.startCopy(l,b,p,publication,mode,from,since,limit))return new Reading(null,Slice.MORE);
     return downloaded(adapter,b,p,l,cursors.copy(l).orElseThrow(),correlation,deadline,snapshot);
   }
   private Reading downloaded(VerticalSourceAdapter adapter,ExecutionBundle b,VerticalSourceAdapter.Profile p,VerticalCursorRepository.Lease l,
@@ -313,7 +315,7 @@ public class VerticalPollWorker {
       switch(saved){
         case COMPLETE -> {return System.nanoTime()<deadline && cursors.beginRead(l,true)?null:Slice.MORE;}
         case INCONSISTENT -> {return restart(l,"INCONSISTENT");}
-        case NO_SPACE -> {return noSpace(l);}
+        case NO_SPACE, TOO_LARGE -> {return Slice.MORE;}
         case MORE -> { /* The next page, while this slice lasts. */ }
       }
       if(System.nanoTime()>=deadline)return Slice.MORE;
@@ -330,10 +332,6 @@ public class VerticalPollWorker {
   private Slice restart(VerticalCursorRepository.Lease l,String reason){
     cursors.abandonCopy(l,reason);
     cursors.transientFailure(l,"ING_API_COPY_"+reason,Duration.ofSeconds(LotRetry.delay(cursors.copyRestarts(l),null)));
-    return Slice.MORE;
-  }
-  private Slice noSpace(VerticalCursorRepository.Lease l){
-    cursors.transientFailure(l,"ING_API_COPY_SPACE",null);
     return Slice.MORE;
   }
   private boolean snapshotCompletedThisRun(VerticalCursorRepository.Lease l){

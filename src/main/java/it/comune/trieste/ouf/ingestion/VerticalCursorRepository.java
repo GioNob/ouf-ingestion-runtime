@@ -141,14 +141,14 @@ public class VerticalCursorRepository {
     return db.sql("""
       select p.page_no,p.run_id,p.publication_ref,p.next_index,p.item_count,p.has_more,
         case when p.copy_id is null then p.page_body else k.body end,p.rendered_schema,p.fields_sha256,
-        p.schema_fields::text,p.schema_geometry::text,p.position_mode,p.copy_id,p.copy_page,x.approved_fields::text,k.proofs::text
+        p.schema_fields::text,p.schema_geometry::text,p.position_mode,p.copy_id,p.copy_page,x.approved_fields::text,k.proofs::text,x.page_limit
       from ouf_ingestion.api_page p left join ouf_ingestion.api_copy x on x.copy_id=p.copy_id
       left join ouf_ingestion.api_copy_page k on k.copy_id=p.copy_id and k.copy_page=p.copy_page
       where p.scope_id=:s and p.page_no=:n
       """).param("s",l.scope).param("n",page).query((rs,n)->new Page(rs.getLong(1),rs.getObject(2,UUID.class),
         rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),
         new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12),
-        rs.getObject(13)==null?null:VerticalCopy.copied(rs.getObject(13,UUID.class),rs.getInt(14),rs.getString(15),rs.getString(16)))).optional();
+        rs.getObject(13)==null?null:VerticalCopy.copied(rs.getObject(13,UUID.class),rs.getInt(14),rs.getString(15),rs.getString(16),rs.getInt(17)))).optional();
   }
   private JsonNode decodeSchema(String raw){
     try{return raw==null?null:json.readTree(raw);}
@@ -337,7 +337,7 @@ public class VerticalCursorRepository {
   @Transactional public boolean savePage(Lease l,String from,VerticalSourceAdapter.Page page,String publication,int limit,String mode){
     fence(l);
     var body=page.body();
-    String next=pageCursor(body,mode,from,limit);
+    String next=pageCursor(body,mode,from,page.copied()==null?limit:page.copied().limit());
     if(body.hasNonNull("positionExpiresAt")){
       try{java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(body,"positionExpiresAt"));}
       catch(java.time.DateTimeException invalid){throw VerticalSourceAdapter.badPage();}
@@ -1483,7 +1483,7 @@ public class VerticalCursorRepository {
     var body=page.body();
     String id=VerticalSourceAdapter.required(body,"snapshotId"),at=VerticalSourceAdapter.required(body,"snapshotAt");
     java.time.OffsetDateTime.parse(at);
-    String next=pageCursor(body,"SNAPSHOT",snapshot.cursor,profile.pageSize());
+    String next=pageCursor(body,"SNAPSHOT",snapshot.cursor,page.copied()==null?profile.pageSize():page.copied().limit());
     if(!body.path("snapshotComplete").isBoolean() || body.path("snapshotComplete").booleanValue()!=(next==null)
         || snapshot.id!=null && (!snapshot.id.equals(id) || !snapshot.at.equals(at)))
       throw VerticalSourceAdapter.badPage();
@@ -1573,8 +1573,20 @@ public class VerticalCursorRepository {
   @Transactional public boolean startCopy(Lease l,ExecutionBundle b,VerticalSourceAdapter.Profile p,String publication,String mode,
       String from,java.time.Instant since,int limit){
     fence(l);
-    return copies.start(l.scope,l.claim.runId(),publication,VerticalSourceAdapter.contract(b,p),VerticalSourceAdapter.approvedFields(b),
-        mode,from,since,limit,copySettings());
+    String contract=VerticalSourceAdapter.contract(b,p);
+    if(copies.tooLarge(l.scope,l.claim.runId(),publication,contract,mode,from,since,limit,copyMaxBytes))
+      transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+    else if(!copies.start(l.scope,l.claim.runId(),publication,contract,VerticalSourceAdapter.approvedFields(b),
+        mode,from,since,limit,copySettings()))transientFailure(l,"ING_API_COPY_SPACE",null);
+    else return true;
+    return false;
+  }
+  @Transactional public boolean resumeCopy(Lease l,VerticalCopy.Copy copy){
+    if(copy.stored()<=copyMaxBytes)return true;
+    fence(l);
+    copies.oversized(copy);
+    transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+    return false;
   }
   @Transactional public VerticalCopy.Saved saveCopy(Lease l,VerticalCopy.Copy copy,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile){
@@ -1584,8 +1596,12 @@ public class VerticalCursorRepository {
       java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(page.body(),"positionExpiresAt"));
     if("SNAPSHOT".equals(copy.mode()))checkSnapshotPage(page.body(),next,profile);
     var saved=copies.save(copy,page,next,copySettings());
-    if(saved!=VerticalCopy.Saved.MORE && saved!=VerticalCopy.Saved.COMPLETE)return saved;
-    if(!readSucceeded(l))throw lost();
+    switch(saved){
+      case TOO_LARGE -> transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+      case NO_SPACE -> transientFailure(l,"ING_API_COPY_SPACE",null);
+      case MORE, COMPLETE -> {if(!readSucceeded(l))throw lost();}
+      case INCONSISTENT -> { /* The reader schedules a fresh download. */ }
+    }
     return saved;
   }
   private static void checkSnapshotPage(JsonNode body,String next,VerticalSourceAdapter.Profile profile){

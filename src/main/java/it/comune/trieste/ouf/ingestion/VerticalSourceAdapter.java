@@ -109,7 +109,10 @@ final class VerticalSourceAdapter implements AdapterSpi {
   /** The identity of an item as the source sent it, taken before the fields not approved are removed. */
   record Proof(String id,String sha256,String legacySha256) {}
   /** Where a page lies in a local copy. With fields null the whole approved schema is in use. */
-  record Copied(UUID copy,int number,Set<String> fields,List<Proof> proofs) {}
+  record Copied(UUID copy,int number,Set<String> fields,List<Proof> proofs,int limit) {
+    // Before storage the download validates the page against its own frozen limit.
+    Copied(UUID copy,int number,Set<String> fields,List<Proof> proofs){this(copy,number,fields,proofs,0);}
+  }
   /** The fields named by the approved publication, or null when it takes the whole approved schema. */
   static SortedSet<String> approvedFields(ExecutionBundle b){
     if(!(b.configuration().get("expectedFieldNames") instanceof List<?> projection))return null;
@@ -135,14 +138,20 @@ final class VerticalSourceAdapter implements AdapterSpi {
     var body=(com.fasterxml.jackson.databind.node.ObjectNode)page.body.deepCopy();
     var proofs=new ArrayList<Proof>();
     if(!body.path("items").isArray())throw badPage();
-    for(var item:body.path("items")){
+    var items=(com.fasterxml.jackson.databind.node.ArrayNode)body.path("items");
+    for(int i=0;i<items.size();i++){
+      var item=items.get(i);
       try{
         var event=event(item,page.schema,p,tenant,b,proofs.size());
         proofs.add(new Proof(event.id,event.digest,event.legacyDigest));
       }catch(IllegalArgumentException|DateTimeException|ArithmeticException refused){
         if("SNAPSHOT".equals(mode))throw refused;
         proofs.add(new Proof(null,null,null));
+        // Preserve the ordinal and refusal, never the malformed input.
+        items.set(i,json.createObjectNode());
+        continue;
       }
+      ((com.fasterxml.jackson.databind.node.ObjectNode)item).retain("id","op","changedAt","revision","properties");
       if(fields!=null && item.path("properties") instanceof com.fasterxml.jackson.databind.node.ObjectNode properties)
         properties.retain(fields);
     }

@@ -28,6 +28,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
  * APPLIED     -> COMPLETE     rewind: an interrupted reading by date starts again, from the copy.
  * DOWNLOADING, COMPLETE -> ABANDONED  abandon: the source no longer continues the same reading, the contract or the
  *              position are different, the authorization has been withdrawn. The next reading starts another copy.
+ * DOWNLOADING -> ABANDONED    INCONSISTENT, SPACE or TOO_LARGE: discard in the save transaction, before retry.
+ * SPACE       -> new download once the observed minimum fits. No pages or active reservation while waiting.
+ * TOO_LARGE   -> new download for a new publication/position or sufficient capacity. Only check locally until then.
  * APPLIED     -> purged       expire, room: expired, or the space is needed. The row stays as evidence for as long again.
  *
  * The caller holds the lease of the scope. The position of the source is not here and a copy never moves it.
@@ -37,7 +40,7 @@ final class VerticalCopy {
   record Settings(boolean enabled,long maxBytes,long reserveBytes,Duration retention){}
   record Copy(UUID id,boolean complete,String mode,String contract,String start,Instant since,int limit,
       String snapshotId,String snapshotAt,String next,int pages,long stored,long reserved){}
-  enum Saved { MORE, COMPLETE, INCONSISTENT, NO_SPACE }
+  enum Saved { MORE, COMPLETE, INCONSISTENT, NO_SPACE, TOO_LARGE }
 
   // Pages still being checked need their body. An open schema notice compares the next reading with the previous one.
   private static final String REMOVABLE="""
@@ -67,14 +70,36 @@ final class VerticalCopy {
         }).optional();
   }
 
-  /** False without space for a copy as large as the previous one of the same source. */
+  // A new run or a restart is not a new reading. Do not fetch a known impossible prefix again.
+  boolean tooLarge(UUID scope,UUID run,String publication,String contract,String mode,String from,Instant since,int limit,long max){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.api_copy x
+          join ouf_ingestion.ing_run prior_run on prior_run.run_id=x.started_run
+          join ouf_ingestion.ing_run current_run on current_run.run_id=:run
+          where x.scope_id=:s and x.reason='TOO_LARGE'
+          and prior_run.publication_id is not distinct from current_run.publication_id
+          and x.publication_ref=:pub and x.contract_sha256=:contract and x.mode=:m and x.page_limit=:limit
+          and x.start_cursor is not distinct from cast(:from as text)
+          and x.changed_since is not distinct from cast(:since as timestamptz) and x.reserved_bytes>:max)
+        """).param("s",scope).param("run",run).param("pub",publication).param("contract",contract).param("m",mode)
+        .param("limit",limit).param("from",from).param("since",since==null?null:since.toString()).param("max",max)
+        .query(Boolean.class).single();
+  }
+
+  /** Size of the previous reading is a hint. A competing download must first fit its entire known prefix. */
   boolean start(UUID scope,UUID run,String publication,String contract,Set<String> fields,String mode,String from,
       Instant since,int limit,Settings settings){
-    long expected=Math.max(settings.reserveBytes,db.sql("""
-        select coalesce((select stored_bytes from ouf_ingestion.api_copy where scope_id=:s and mode=:m and completed_at is not null
-          order by completed_at desc limit 1),0)
-        """).param("s",scope).param("m",mode).query(Long.class).single());
+    long previous=db.sql("""
+        select coalesce((select case when reason in ('SPACE','TOO_LARGE') then reserved_bytes else stored_bytes end
+          from ouf_ingestion.api_copy where scope_id=:s and mode=:m
+            and (completed_at is not null or reason in ('SPACE','TOO_LARGE') and publication_ref=:pub and contract_sha256=:contract)
+          order by started_at desc limit 1),0)
+        """).param("s",scope).param("m",mode).param("pub",publication).param("contract",contract).query(Long.class).single();
+    long expected=Math.max(settings.reserveBytes,previous>settings.maxBytes?0:previous);
     if(!room(null,expected,settings))return false;
+    // Retire the capacity veto only with admission of the replacement, under the same scope fence.
+    db.sql("update ouf_ingestion.api_copy set reason='TOO_LARGE_REPLACED' where scope_id=:s and mode=:m and reason='TOO_LARGE'")
+        .param("s",scope).param("m",mode).update();
     db.sql("""
         insert into ouf_ingestion.api_copy(copy_id,scope_id,started_run,publication_ref,state,contract_sha256,approved_fields,mode,
           start_cursor,changed_since,page_limit,next_cursor,reserved_bytes)
@@ -83,6 +108,11 @@ final class VerticalCopy {
         .param("fields",fields==null?null:text(fields)).param("m",mode).param("from",from)
         .param("since",since==null?null:since.toString()).param("limit",limit).param("reserved",expected).update();
     return true;
+  }
+
+  // A lower limit may already rule out the prefix saved by another instance.
+  void oversized(Copy copy){
+    discard(copy,"TOO_LARGE",copy.stored,Saved.TOO_LARGE);
   }
 
   /** The page has already been checked. Next is null only at the end of a reading that has no position to continue from. */
@@ -100,7 +130,12 @@ final class VerticalCopy {
         .param("c",copy.id).param("next",next).query(Boolean.class).single())return Saved.INCONSISTENT;
     byte[] content=bytes(body),proofs=bytes(page.copied().proofs());
     long stored=copy.stored+content.length+proofs.length;
-    if(stored>copy.reserved && !room(copy.id,stored,settings))return Saved.NO_SPACE;
+    if(stored>settings.maxBytes)return discard(copy,"TOO_LARGE",stored,Saved.TOO_LARGE);
+    if(stored>copy.reserved && !room(copy.id,stored,settings)){
+      // Still under the allocation lock. Yield only this unchecked download. Its neighbour can now
+      // grow, and the next attempt must reserve at least the prefix that would have fitted this page.
+      return discard(copy,"SPACE",stored,Saved.NO_SPACE);
+    }
     db.sql("""
         insert into ouf_ingestion.api_copy_page(copy_id,copy_page,from_cursor,body,proofs,rendered_schema,fields_sha256,
           schema_fields,schema_geometry)
@@ -109,6 +144,8 @@ final class VerticalCopy {
         .param("proofs",new String(proofs,StandardCharsets.UTF_8)).param("version",page.version()).param("fields",page.fields())
         .param("schema",text(page.schema()==null?null:page.schema().fields()))
         .param("geometry",text(page.schema()==null?null:page.schema().geometry())).update();
+    if(!more && "SNAPSHOT".equals(copy.mode) && repeatedObject(copy.id))
+      return discard(copy,"INCONSISTENT",stored,Saved.INCONSISTENT);
     int changed=db.sql("""
         update ouf_ingestion.api_copy set next_cursor=:next,page_count=page_count+1,item_count=item_count+:items,stored_bytes=:stored,
           reserved_bytes=greatest(reserved_bytes,:stored),snapshot_id=:id,snapshot_at=:at,changed_at=clock_timestamp()
@@ -117,13 +154,25 @@ final class VerticalCopy {
         .param("c",copy.id).param("pages",copy.pages).update();
     if(changed!=1)throw new IllegalStateException("ING_PARTITION_LEASE_LOST");
     if(more)return Saved.MORE;
-    if("SNAPSHOT".equals(copy.mode) && repeatedObject(copy.id))return Saved.INCONSISTENT;
     db.sql("update ouf_ingestion.api_copy set state='COMPLETE',completed_at=clock_timestamp(),changed_at=clock_timestamp() where copy_id=:c")
         .param("c",copy.id).update();
     LOG.atInfo().addKeyValue("event","VERTICAL_COPY_COMPLETE").addKeyValue("copyId",copy.id).addKeyValue("pages",copy.pages+1)
         .addKeyValue("bytes",stored).log("Copia della fonte completa. La fonte è libera");
     return Saved.COMPLETE;
   }
+  // reserved_bytes on a purged row is evidence of the required capacity. It never counts as space in use.
+  private Saved discard(Copy copy,String reason,long required,Saved result){
+    if(db.sql("""
+        update ouf_ingestion.api_copy set state='ABANDONED',reason=:reason,reserved_bytes=:required,
+          changed_at=clock_timestamp(),purged_at=clock_timestamp()
+        where copy_id=:id and state='DOWNLOADING' and page_count=:pages
+        """).param("id",copy.id).param("reason",reason).param("required",required)
+        .param("pages",copy.pages).update()!=1)
+      throw new IllegalStateException("ING_PARTITION_LEASE_LOST");
+    deletePages(copy.id);
+    return result;
+  }
+
   // A snapshot has every object once, over all its pages.
   private boolean repeatedObject(UUID copy){
     return db.sql("""
@@ -141,13 +190,13 @@ final class VerticalCopy {
         where p.copy_id=:c and p.from_cursor is not distinct from cast(:from as text)
         """).param("c",copy.id).param("from",from).query((rs,n)->new VerticalSourceAdapter.Page(tree(rs.getBytes(2)),
             rs.getString(4),rs.getString(5),epoch,new VerticalSourceAdapter.Schema(tree(rs.getString(6)),tree(rs.getString(7))),null,
-            copied(copy.id,rs.getInt(1),rs.getString(8),rs.getString(3)))).optional();
+            copied(copy.id,rs.getInt(1),rs.getString(8),rs.getString(3),copy.limit))).optional();
   }
-  static VerticalSourceAdapter.Copied copied(UUID copy,int number,String fields,String proofs){
+  static VerticalSourceAdapter.Copied copied(UUID copy,int number,String fields,String proofs,int limit){
     try{
       return new VerticalSourceAdapter.Copied(copy,number,
           fields==null?null:JSON.readValue(fields,new TypeReference<TreeSet<String>>(){}),
-          proofs==null?null:JSON.readValue(proofs,new TypeReference<List<VerticalSourceAdapter.Proof>>(){}));
+          proofs==null?null:JSON.readValue(proofs,new TypeReference<List<VerticalSourceAdapter.Proof>>(){}),limit);
     }catch(IOException invalid){throw VerticalSourceAdapter.badPage();}
   }
 
@@ -199,7 +248,10 @@ final class VerticalCopy {
     int removed=0;
     for(var copy:db.sql("select x.copy_id from ouf_ingestion.api_copy x where x.changed_at+:d*interval '1 second'<=clock_timestamp() and "+REMOVABLE)
         .param("d",settings.retention.toSeconds()).query(UUID.class).list())removed+=remove(copy);
-    db.sql("delete from ouf_ingestion.api_copy where greatest(purged_at,changed_at)+:d*interval '1 second'<=clock_timestamp() and purged_at is not null")
+    db.sql("""
+        delete from ouf_ingestion.api_copy where greatest(purged_at,changed_at)+:d*interval '1 second'<=clock_timestamp()
+          and purged_at is not null and reason is distinct from 'TOO_LARGE'
+        """)
         .param("d",settings.retention.toSeconds()).update();
     return removed;
   }
@@ -208,10 +260,10 @@ final class VerticalCopy {
   private boolean room(UUID copy,long wanted,Settings settings){
     lock();
     if(wanted>settings.maxBytes)return false;
-    if(used(copy)+wanted<=settings.maxBytes)return true;
+    if(used(copy)<=settings.maxBytes-wanted)return true;
     for(var old:db.sql("select x.copy_id from ouf_ingestion.api_copy x where "+REMOVABLE+" order by x.changed_at")
         .query(UUID.class).list()){
-      if(remove(old)>0 && used(copy)+wanted<=settings.maxBytes)return true;
+      if(remove(old)>0 && used(copy)<=settings.maxBytes-wanted)return true;
     }
     return false;
   }

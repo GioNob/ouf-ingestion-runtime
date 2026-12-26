@@ -47,18 +47,40 @@ Stati di una copia (`ouf_ingestion.api_copy`, codice in `VerticalCopy`):
 | `DOWNLOADING` | `COMPLETE` | È salvata l'ultima pagina e l'insieme è coerente: stesso snapshot, nessun oggetto o cursore ripetuto. |
 | `COMPLETE` | `APPLIED` | L'ultima pagina è passata ai controlli. |
 | `APPLIED` | `COMPLETE` | Una lettura per data interrotta ricomincia, dalla copia. |
-| `DOWNLOADING`, `COMPLETE` | `ABANDONED` | Cursore scaduto (410) a metà, contratto o posizione cambiati, autorizzazione ritirata. Le pagine si cancellano subito. |
+| `DOWNLOADING`, `COMPLETE` | `ABANDONED` | Cursore scaduto (410) a metà, incoerenza, contratto o posizione cambiati, autorizzazione ritirata. Le pagine si cancellano subito. |
+| `DOWNLOADING` | `ABANDONED` con motivo `SPACE` | La pagina entrerebbe da sola ma manca spazio condiviso. Chi non riesce a crescere cede la propria copia parziale e libera la prenotazione nella stessa transazione. |
+| `DOWNLOADING` | `ABANDONED` con motivo `TOO_LARGE` | Il prefisso da solo supera `max-bytes`. Pagine e prenotazione sono liberate. Il problema è segnalato con `ING_API_COPY_TOO_LARGE`. |
+| `ABANDONED` | nuova copia | Il lettore riparte dalla posizione confermata al prossimo tentativo autorizzato, con le condizioni di spazio descritte sotto. |
+| `APPLIED` | pagine eliminate | Scadenza o pressione sullo spazio, una volta concluso l'uso. |
+
+Il limite riguarda i byte dei corpi e delle prove. Prima di ogni avvio si prenota almeno `reserve-bytes`.
+La decisione sullo spazio è serializzata nel database. Dopo `SPACE` il tentativo successivo prenota anche lo spazio
+dell'ultima pagina richiesta, quindi aspetta localmente finché il prefisso noto non entra. Le pagine di una copia
+in verifica restano protette. Nessuna copia parziale sposta il cursore.
+
+Dopo `TOO_LARGE` resta il minimo richiesto in `reserved_bytes` sulla riga già liberata. La pulizia conserva questa
+informazione anche oltre la scadenza. I tentativi automatici verificano localmente se il limite basta o sono cambiati
+pubblicazione, contratto, dimensione della pagina o posizione di partenza. Solo allora riparte lo scarico. Un nuovo
+processo o una nuova esecuzione non bastano. Senza una di queste variazioni non si può osservare un eventuale
+ridimensionamento della fonte senza interrogarla.
 
 - La copia contiene solo i campi del profilo approvato. L'impronta di ogni elemento è quella dell'originale.
 - 410 a metà, snapshot cambiato o oggetti ripetuti: la copia si butta e lo scarico ricomincia da solo, ogni volta un po'
   più tardi. Un 410 sulla prima pagina riguarda la posizione già confermata e resta `POSITION_LOST`.
   Un lotto non riparte da una posizione: un 410 alla sua prima pagina è un'attesa.
 - Una pagina non valida, la fonte assente o lo spazio insufficiente sono attese con ripresa automatica.
-- Una nuova pubblicazione con lo stesso contratto e gli stessi campi usa la copia già scaricata.
+- Una nuova pubblicazione con lo stesso contratto e gli stessi campi usa la copia già scaricata. Per validare le
+  pagine della copia si usa il limite salvato in `page_limit`, anche se la pubblicazione lo ha cambiato.
+- Se l'ultima pagina contiene un identificativo duplicato nello snapshot, la transazione che lo rileva elimina anche
+  le pagine. Un arresto lascia l'ultimo prefisso coerente oppure la copia già abbandonata.
 - Scadenza: `copy.retention` dopo l'uso, mai mentre una pagina non è confermata o un avviso di schema è aperto. Se serve
   spazio, le copie già usate si cancellano prima, dalla più vecchia. Con la fonte disattivata si cancella tutto subito.
 - I lotti (`LotRuntime`) seguono la stessa regola nel loro giornale: tutte le pagine, poi la prima preparazione. La scelta
-  si fissa all'inizio del lotto. Le righe del giornale restano come prova del lotto e non seguono `copy.retention`.
+  si fissa all'inizio del lotto. Le righe del giornale non seguono `copy.retention`. Il ritiro o il veto registrato
+  dai titolari porta la copia del lotto a `WITHDRAWN`. Sotto il blocco della partizione si pubblica lo stato senza
+  righe, pagine, messaggi di consegna, valori distinti e cursore, conservando ricevute e avanzamento. Da questo stato
+  si riscrive il giornale. Se la riscrittura si interrompe, il primo accesso la completa. Un 403 di servizio lascia
+  i dati disponibili per la ripresa. La pulizia riguarda il giornale corrente del lotto, non gli archivi o i sistemi a valle.
 - Spegnere il parametro ferma le copie nuove; quelle cominciate finiscono. Prima di tornare a una versione precedente,
   spegnerlo e lasciare finire copie e lotti in corso. Il database impedisce alla versione precedente di prendere una fonte
   con pagine non confermate che esistono solo nella copia; per i lotti questa barriera non c'è.

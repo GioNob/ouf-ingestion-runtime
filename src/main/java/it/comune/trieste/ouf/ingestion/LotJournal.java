@@ -93,8 +93,10 @@ final class LotJournal {
   private ObjectNode readFile(Path file,String id){
     try{
       if(Files.notExists(file))return obj();
-      require(Files.size(file)<=limit);
+      long size=Files.size(file);
+      require(size<=limit || size<=limit+LotLog.SPARE && file.getFileName().toString().equals(id+".lot"));
       var stored=(ObjectNode)parse(Files.readAllBytes(file));
+      require(size<=limit || LotLog.withdrawn(stored));
       String hash=stored.remove("checksum").asText();
       require(h(stored).equals(hash) && id.equals(stored.has("controlId")?str(stored,"controlId"):partition(stored.path("lot"))));
       if(stored.has("journalVersion"))require(stored.get("journalVersion").isIntegralNumber());
