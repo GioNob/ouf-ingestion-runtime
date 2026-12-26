@@ -52,16 +52,15 @@ final class CsvKeys {
   }
 
   static List<String> names(JsonNode key){return key.valueStream().map(JsonNode::asText).toList();}
-  // ouf.csv-key.v1 keeps reader tags. Only an asset with a version uses stable value types.
-  static Tuple tuple(JsonNode row,List<String> fields,Map<String,String> readers,Set<String> invalid,boolean versioned){
+  static Tuple tuple(JsonNode row,List<String> fields,Map<String,String> readers,Set<String> invalid){
     var parts=new ArrayList<Part>(fields.size());
     for(String field:fields){
       var cell=row.path(field);
       if(CsvKeyPart.blank(cell))return null;
       String reader=readers.getOrDefault(field,"IDENTITY");
-      var value=CsvKeyPart.of(cell,reader,versioned);
+      var value=CsvKeyPart.of(cell,reader);
       if(value==null)invalid.add(field);
-      else parts.add(new Part(versioned?CsvKeyPart.type(reader):reader,value));
+      else parts.add(new Part(CsvKeyPart.type(reader),value));
     }
     return parts.size()==fields.size()?new Tuple(parts):null;
   }
@@ -206,7 +205,7 @@ final class CsvKeys {
           && !leaf.has("constructor") && !leaf.has("valueMapRef") && !leaf.has("nativeList") && !leaf.has("codelist"))
         properties.add(f);
     });
-    try{CsvKeyPlan.check(plan,leaves,versioned);}
+    try{CsvKeyPlan.check(plan,leaves);}
     catch(IllegalArgumentException rejected){issues.add(rejected.getMessage());}
   }
 
@@ -262,7 +261,7 @@ final class CsvKeys {
       long missing=step.key.stream().filter(f->CsvKeyPart.blank(row.path(f))).count();
       if(missing>0 && !(step.optional && missing==step.key.size()))complete=false;
       // Rows without a code are judged one by one: a linked code that cannot be read holds its row and no other.
-      if(numbered && missing==0 && tuple(row,step.key,readers,new HashSet<>(),versioned)==null)complete=false;
+      if(numbered && missing==0 && tuple(row,step.key,readers,new HashSet<>())==null)complete=false;
     }
     if(!complete){
       labels[i]="!NODE_KEY_MISSING";
@@ -274,7 +273,7 @@ final class CsvKeys {
       scope.observe(approved);
       ambiguous.set(i);
     }
-    var identity=key.isEmpty()?null:tuple(row,key,readers,complete?invalid:new HashSet<>(),versioned);
+    var identity=key.isEmpty()?null:tuple(row,key,readers,complete?invalid:new HashSet<>());
     Origin origin=null;
     if(identity!=null){
       if("!IDENTICAL_COPY".equals(approved))guaranteed.add(key);
@@ -296,7 +295,7 @@ final class CsvKeys {
     if(!complete)return;
     if(origin!=null){
       for(String f:properties){
-        if(!CsvKeyPart.blank(row.path(f)) && CsvKeyPart.of(row.path(f),readers.get(f),versioned)==null){
+        if(!CsvKeyPart.blank(row.path(f)) && CsvKeyPart.of(row.path(f),readers.get(f))==null){
           if(origin.invalidProperties.isEmpty())origin.invalidProperties=new HashSet<>();
           origin.invalidProperties.add(f);
         }
@@ -304,7 +303,7 @@ final class CsvKeys {
     }
     Object owner=origin==null?new Object():origin;
     for(var step:steps){
-      var value=tuple(row,step.key,readers,invalid,versioned);
+      var value=tuple(row,step.key,readers,invalid);
       if(value==null)continue;
       if(numbered){
         if(step.shared!=null)step.shared.add(value,i,row);

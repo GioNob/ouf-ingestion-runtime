@@ -106,6 +106,16 @@ final class CsvLocalKey {
     if(!property)throw new Refusal("CSV_RECORD_PROPERTY_REQUIRED");
   }
 
+  static String digest(JsonNode scope,JsonNode group,CsvKeyPart.Tuple key){
+    // Preserve the text-only wire format. A tagged pair can never equal a text component.
+    var tuple=arr();
+    for(var part:key.parts()){
+      if("TEXT".equals(part.type()))tuple.add((String)part.value());
+      else tuple.addArray().add(part.type()).add(part.value().toString());
+    }
+    return digest(scope,group,tuple);
+  }
+
   static String digest(JsonNode scope,JsonNode group,JsonNode tuple){
     return h(arr().add(str(scope,"tenant")).add(str(scope,"sourceId")).add(str(group,"classIri")).add(tuple));
   }

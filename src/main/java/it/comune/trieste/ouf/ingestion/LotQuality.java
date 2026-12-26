@@ -203,12 +203,12 @@ final class LotQuality {
     private final LotRows.Held held;
     private final int limit;
     private final Map<String,JsonNode> groups=new HashMap<>();
-    private final Map<String,Map<String,ArrayNode>> localKeys=new HashMap<>();
+    private final Map<String,Map<String,CsvKeyPart.Tuple>> localKeys=new HashMap<>();
     private final Map<String,String> keyIssues=new HashMap<>();
     private final Map<String,String> readers=new HashMap<>();
     private final Map<String,CsvKeys.Population> csvKeys=new HashMap<>();
     // The proof that every component is necessary passes to the next edition of the list.
-    private final boolean inherited,versioned;
+    private final boolean inherited;
     private final Set<String> blocks=new TreeSet<>();
     private int rows,duplicates,represented;
     private boolean cardinality=true,unattributed;
@@ -223,8 +223,7 @@ final class LotQuality {
       this(bundle,lot,brief,version,false,LotBulkSettings.SINGLE_BYTES);
     }
     Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version,boolean fromTime,int limit){
-      versioned=version!=null && version.isObject();
-      inherited=versioned && "REPLACE".equals(str(version,"mode"));
+      inherited=version!=null && version.isObject() && "REPLACE".equals(str(version,"mode"));
       this.bundle=bundle;
       this.lot=lot;
       require(lot.required("scope").equals(bundle.required("scope"))
@@ -272,8 +271,9 @@ final class LotQuality {
           if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
         }
         if(!names.isEmpty()){
-          var tuple=LotCells.csvGroupKey(row.required("original"),names);
-          if(tuple.size()!=names.size()){
+          var fields=CsvKeys.names(names);
+          var tuple=CsvKeys.tuple(row.required("original"),fields,readers,new HashSet<>());
+          if(tuple==null){
             blocks.add("UNUSABLE_IDENTITY");
             if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
           }else{
@@ -285,11 +285,8 @@ final class LotQuality {
                 keyIssues.put(group,"CSV_LOCAL_KEY_MISMATCH");
               }
             }
-            var fields=CsvKeys.names(names);
-            var typed=CsvKeys.tuple(row.required("original"),fields,readers,new HashSet<>(),versioned);
             var population=population(definition);
-            if(typed==null)blocks.add("UNUSABLE_IDENTITY");
-            else if(population.index.putIfAbsent(typed,new CsvKeys.Origin(fields,rows,null))!=null){
+            if(population.index.putIfAbsent(tuple,new CsvKeys.Origin(fields,rows,null))!=null){
               duplicates++;
               if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
             }

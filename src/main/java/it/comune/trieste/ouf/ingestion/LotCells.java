@@ -132,8 +132,14 @@ final class LotCells {
       var key=plan.csv?csvGroupKey(input,group.path("key")):key(group.path("key"),List.of());
       if(key.size()!=group.path("key").size() || plan.csv && !usableIdentity(cells,identity))
         return row.put("block","UNUSABLE_IDENTITY");
-      if(!key.isEmpty())row.put("keyHash",plan.localKey?CsvLocalKey.digest(plan.bundle.required("scope"),group,key)
-          :h(arr().add(group.path("id")).add(key)));
+      if(!key.isEmpty() && plan.localKey){
+        var fields=CsvKeys.names(group.path("key"));
+        var readers=new HashMap<String,String>();
+        for(String field:fields)readers.put(field,plan.fields.get(field).path("reader").asText("IDENTITY"));
+        var typed=CsvKeys.tuple(input,fields,readers,new HashSet<>());
+        if(typed==null)return row.put("block","UNUSABLE_IDENTITY");
+        row.put("keyHash",CsvLocalKey.digest(plan.bundle.required("scope"),group,typed));
+      }else if(!key.isEmpty())row.put("keyHash",h(arr().add(group.path("id")).add(key)));
       row.put("cardinality",cardinality);
       project();
       return row;

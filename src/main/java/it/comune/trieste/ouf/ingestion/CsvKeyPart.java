@@ -39,10 +39,8 @@ final class CsvKeyPart {
   }
 
   /** A failed conversion is not an identity. A value map uses the source code. */
-  static Object of(JsonNode cell,String reader,boolean versioned) {
+  static Object of(JsonNode cell,String reader) {
     String text=CellWhitespace.trim(cell.textValue());
-    if(!versioned && ("IDENTITY".equals(reader) || "VALUE_MAP_V1".equals(reader) || "VALUE_MAP_V2".equals(reader)))
-      return text;
     try { return read(text,reader); }
     catch (DateTimeException | NumberFormatException unreadable) { return null; }
   }
@@ -68,7 +66,8 @@ final class CsvKeyPart {
     String text=cell.textValue();
     if (transformations.isArray()) text=LotCells.transform(CellWhitespace.trim(text),transformations);
     if ("IDENTITY".equals(reader)) return text;
-    var value=of(TextNode.valueOf(text),reader,false);
+    if ("VALUE_MAP_V1".equals(reader) || "VALUE_MAP_V2".equals(reader)) return CellWhitespace.trim(text);
+    var value=of(TextNode.valueOf(text),reader);
     return value==null?null:value.toString();
   }
 

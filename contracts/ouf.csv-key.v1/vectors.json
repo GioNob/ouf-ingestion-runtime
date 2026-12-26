@@ -91,6 +91,22 @@
       "nodes": [],
       "valueMaps": []
     },
+    "text-vs-integer": {
+      "grain": "fixture",
+      "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
+      "groups": [
+        {"action":"INCLUDE","id":"A","scope":"S","key":["X"],"reason":"fixture","when":[{"field":"G","in":["A"]}],"classIri":"urn:class:A"},
+        {"action":"INCLUDE","id":"B","scope":"S","key":["Y"],"reason":"fixture","when":[{"field":"G","in":["B"]}],"classIri":"urn:class:B"}
+      ],
+      "leaves": [
+        {"field":"G","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:G"}},
+        {"field":"X","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:X"}},
+        {"field":"Y","action":"INCLUDE","reader":"INTEGER_V1","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"IDENTITY","propertyIri":"urn:field:Y"}},
+        {"field":"Z","action":"INCLUDE","reader":"IDENTITY","verdict":"FIT","reason":"fixture","dataAccessLabel":"RESTRICTED","accessReason":"Riservata per difetto.","policyRef":"urn:ouf:csv:access:v1","alternatives":[],"dependsOn":[],"evidenceRefs":["file"],"target":{"node":"record","direction":"FORWARD","role":"PROPERTY","propertyIri":"urn:field:Z"}}
+      ],
+      "nodes": [],
+      "valueMaps": []
+    },
     "column-and-class-ignored": {
       "grain": "fixture",
       "roots": {"record":"urn:record","dataset":"http://www.w3.org/ns/dcat#Dataset"},
@@ -613,7 +629,8 @@
     {"id":"group-in-identity","rows":[["A","1"],["A","2"],["B","1"],["B","2"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"group-in-identity"},
     {"id":"integer","rows":[["A","7"],["A","07"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"integer"},
     {"id":"text","rows":[["A","7"],["A","07"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"text"},
-    {"id":"reader-tags","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"reader-tags"},
+    {"id":"reader-tags","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"reader-tags"},
+    {"id":"text-vs-integer","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"text-vs-integer"},
     {"id":"column-and-class-ignored","rows":[["A","7",null],["B",null,"7"]],"expect":{"held":[0,1],"issues":[],"outcome":"HELD","code":"NO_RECORD_GROUP"},"plan":"column-and-class-ignored"},
     {"id":"different-scopes","rows":[["A","7"],["B","7"]],"expect":{"held":[],"issues":[],"outcome":"PASS","code":null},"plan":"different-scopes"},
     {"id":"three-times","rows":[["A","1"],["B","1"],["A","1"],["A","2"]],"expect":{"held":[0,1,2],"issues":[],"outcome":"PASS","code":null},"plan":"shared"},

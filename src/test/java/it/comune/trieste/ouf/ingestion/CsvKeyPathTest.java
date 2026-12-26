@@ -22,7 +22,7 @@ class CsvKeyPathTest {
     for(var c:doc.required("cases"))for(boolean bulk:List.of(false,true))
       tests.add(DynamicTest.dynamicTest(str(c,"id")+" bulk="+bulk,
           ()->exercise(doc.required("plans").required(str(c,"plan")),c,bulk,null)));
-    assertEquals(106,tests.size());
+    assertEquals(108,tests.size());
     return tests;
   }
 

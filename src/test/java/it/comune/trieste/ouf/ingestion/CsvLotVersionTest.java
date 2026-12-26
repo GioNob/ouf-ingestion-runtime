@@ -199,12 +199,12 @@ class CsvLotVersionTest {
     assertThrows(IllegalArgumentException.class,()->CsvVersion.continuity(renamed,sample));
   }
 
-  @Test void readerTagsMergeOnlyForVersionedLists()throws Exception{
+  @Test void sameNumberMergesWithOrWithoutVersion()throws Exception{
     var rows=new String[][]{{"A","7",null},{"B",null,"007"}};
     var approved=arr().add("!KEY_REPEATED").add("!KEY_REPEATED");
     var result=judged("reader-tags",rows,approved,vector("01-new").at("/asset/version"));
     assertArrayEquals(new String[]{"!KEY_REPEATED","!KEY_REPEATED"},result.labels());
-    assertEquals(2,judged("reader-tags",rows,arr().add("A").add("B"),null).entered());
+    assertArrayEquals(result.labels(),judged("reader-tags",rows,approved,null).labels());
   }
 
   @Test void typedKeysAndMinimalitySpanGroups()throws Exception{

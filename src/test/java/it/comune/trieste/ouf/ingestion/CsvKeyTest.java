@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 
 class CsvKeyTest {
   private static CsvKeyPart.Tuple key(String value,String reader){
-    return CsvKeys.tuple(obj().put("x",value),List.of("x"),Map.of("x",reader),new HashSet<>(),true);
+    return CsvKeys.tuple(obj().put("x",value),List.of("x"),Map.of("x",reader),new HashSet<>());
   }
 
   @Test void formatsShareAnIdentityOnlyWithinTheirValueType(){
@@ -25,6 +25,14 @@ class CsvKeyTest {
     assertNotEquals(instant,key("2026-01-01","DATE_ISO_V1"));
     assertEquals(true,key("si","BOOLEAN_IT_V1").parts().getFirst().value());
     assertNull(key("POINT(0 1)","WKT_V1"));
+  }
+
+  @Test void localDigestUsesTypeAndValue(){
+    var scope=obj().put("tenant","t").put("sourceId","s");
+    var group=obj().put("classIri","urn:class");
+    var number=CsvLocalKey.digest(scope,group,key("007","INTEGER_V1"));
+    assertEquals(number,CsvLocalKey.digest(scope,group,key("7","INTEGER_GROUP_DOT_V1")));
+    assertNotEquals(number,CsvLocalKey.digest(scope,group,key("7","IDENTITY")));
   }
 
   @Test void sameScopeAcrossGroups(){
@@ -46,10 +54,10 @@ class CsvKeyTest {
     assertEquals("sha256:e017b275a59fc014f8d7cf89209dacfd6dd3a0f9c5b889ef3cf84894fbee561e",
         digest(Files.readAllBytes(ROOT.resolve("CONTRATTO.md"))));
     var bytes=Files.readAllBytes(ROOT.resolve("vectors.json"));
-    assertEquals("sha256:09ed3833812eba5d187cfb9bd7b4fe8e8263321e2a59a1732540c8d527b8e8cc",digest(bytes));
+    assertEquals("sha256:f76a0d923ab4c401f174d0511732a0878a55acd9ea479436b7047490d0799efd",digest(bytes));
     var doc=parse(bytes);
     var header=doc.at("/conventions/header");
-    assertEquals(53,doc.required("cases").size());
+    assertEquals(54,doc.required("cases").size());
     for(var c:doc.required("cases"))for(boolean reverse:List.of(false,true)){
       var plan=doc.required("plans").required(str(c,"plan"));
       var expected=c.required("expect");
