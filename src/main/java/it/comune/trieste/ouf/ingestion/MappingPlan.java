@@ -23,6 +23,7 @@ final class MappingPlan {
   final boolean controlled,v2;
   final Map<String,CodelistV2> v2Resolvers=new HashMap<>();
   private final JsonNode model;
+  CsvKeys csvKeys(JsonNode approved){return CsvKeys.forFile(model,approved);}
   final Set<String> required=new HashSet<>();
   final boolean csv;
   final boolean localKey;

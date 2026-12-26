@@ -26,17 +26,17 @@ final class LotCells {
   }
   static ObjectNode blocked(String code){return obj().put("block",code);}
 
-  // Only Onboarding classifies the row. Readability is known before projecting out any columns.
+  // CsvKeys verified the approval on the whole file before this projection. Replay uses that same ordinal.
   ObjectNode csv(byte[] raw,String acquired,JsonNode asset,int ordinal,boolean unreadable){
     require(plan.csv);
     String approved=asset.required("rowGroups").required(ordinal).textValue();
     require(approved!=null && (!approved.startsWith("!") || MappingAuthority.csvCode(approved)));
     if(unreadable!=MappingAuthority.unreadable(approved))
-      throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
+      throw new CsvKeys.Difference();
     var trace=read(raw,false,acquired,MappingAuthority.csvCode(approved)?approved:null);
     if(trace.has("original")){
-      require(trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
-          && approved.equals(str(trace,"group")));
+      if(!trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
+          || !approved.equals(trace.path("group").textValue()))throw new CsvKeys.Difference();
       if(unreadable)trace.put("unreadable",true);
     }
     return trace;
@@ -97,18 +97,12 @@ final class LotCells {
       row.put("rawHash",plan.csv?h(input):digest(raw));
       if(code!=null)return row.put("group",code).put("excluded",code);
       if(!plan.csv)row.put("raw",Base64.getEncoder().encodeToString(raw));
-      JsonNode group=null,residual=null;
-      for(var g:plan.bundle.path("groups")){
-        if(plan.csv && g.required("when").isEmpty()){
-          require(residual==null);
-          residual=g;
-          continue;
-        }
+      JsonNode group=plan.csv?CsvKeys.group(plan.bundle.path("groups"),input):null;
+      if(!plan.csv)for(var g:plan.bundle.path("groups")){
         boolean matches=true;
         for(var test:g.path("when"))matches&=has(test.path("in"),get(str(test,"field"),List.of()));
         if(matches){require(group==null);group=g;}
       }
-      if(group==null)group=residual;
       require(group!=null);
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
@@ -222,22 +216,6 @@ final class LotCells {
     }
     return values;
   }
-  // Compare after the reader alone, before value maps or property transformations (as in Semantic).
-  static ArrayNode csvComparison(ArrayNode raw,JsonNode fields,Map<String,String> readers){
-    var typed=raw;
-    for(int i=0;i<fields.size();i++){
-      String reader=readers.get(fields.get(i).textValue());
-      if(reader==null)continue;
-      try{
-        var value=readValue(reader,raw.get(i));
-        if(typed==raw)typed=arr().addAll(raw);
-        typed.set(i,value);
-      }catch(IllegalArgumentException | ArithmeticException invalid){
-        // The cell already reports the format error. Keep its spelling for diagnostics.
-      }
-    }
-    return typed;
-  }
   private ArrayNode key(JsonNode fields,List<Integer> index){
     var values=arr();
     for(var f:fields)for(var cell:cells){
@@ -282,7 +260,7 @@ final class LotCells {
         if(node!=null){
           var part=node.path("path").get(step-1);
           var key=key(part.path("key"),index);
-          if(key.size()!=part.path("key").size() && !(key.isEmpty() && part.path("optionalKey").asBoolean())){
+          if(key.size()!=part.path("key").size() && !(key.isEmpty() && part.path("optionalKey").asBoolean() && !(plan.csv && part.has("recordGroup")))){
             row.put("block","UNUSABLE_IDENTITY");
             projections.removeAll();
             return;

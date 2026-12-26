@@ -94,7 +94,7 @@ class CsvLotTest {
       assertFalse(row.has("block") || row.has("contributions"));
     }
     asset.putArray("rowHashes").add(h(obj()));
-    assertThrows(IllegalArgumentException.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,false));
+    assertThrows(CsvKeys.Difference.class,()->new LotCells(p,Map.of()).csv(canonical(empty),null,asset,0,false));
   }
 
   @Test void disabledMappingContextHasNoWorker(){

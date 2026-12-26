@@ -18,7 +18,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   static boolean soon(int status){return status==425 || status>=500 && status!=504;}
   enum Reason {
     TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
-    DATABASE(false), CONFIGURATION(false), INTERNAL(false),
+    DATABASE(false), CONFIGURATION(false), INTERNAL(false), CSV_APPROVAL_MISMATCH(false),
     REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true);
     final boolean definitive;
     Reason(boolean definitive){this.definitive=definitive;}
@@ -67,6 +67,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   /** A null failure is an operation that outlived its lease. */
   static LotFailure of(RuntimeException failure){
     return switch(failure){
+      case CsvKeys.Difference mismatch -> new LotFailure(Reason.CSV_APPROVAL_MISMATCH,null);
       case null -> new LotFailure(Reason.PENDING,null);
       case CodelistExchange.Refusal refused -> new LotFailure(Reason.INVALID,null);
       case LotBulkContract.Refused refused -> 

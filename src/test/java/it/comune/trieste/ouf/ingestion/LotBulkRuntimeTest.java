@@ -102,9 +102,11 @@ class LotBulkRuntimeTest {
     var hashes=arr();
     var groups=arr();
     for(int i=0;i<rows;i++){
-      var row=obj().put("id_sede",i==shape.unnamed?"":"S"+i).put("titolo","Modulo "+(shape.unique>1?i:i%1000));
-      for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?i:i%(100*n)));
       String label=code.apply(i);
+      int value="!IDENTICAL_COPY".equals(label)?1:i;
+      String id="!KEY_REPEATED".equals(label)?"collision":"S"+value;
+      var row=obj().put("id_sede",i==shape.unnamed?"":id).put("titolo","Modulo "+(shape.unique>1?value:value%1000));
+      for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?value:value%(100*n)));
       if("!COLUMN_COUNT".equals(label) || "!HEADER_REPEATED".equals(label)){
         input.append("!COLUMN_COUNT".equals(label)?"short\n":header);
         for(String field:row.properties().stream().map(Map.Entry::getKey).toList())row.putNull(field);
@@ -340,11 +342,9 @@ class LotBulkRuntimeTest {
     var csv=file(dir,total,bulk?settings(4):LotBulkSettings.OFF,new Shape(2,-1,1),i->switch(i){
       case 0 -> "!COLUMN_COUNT";
       case 1,1024 -> null;
-      case 2 -> "!NODE_KEY_MISSING";
+      case 2 -> "!KEY_MISSING";
       case 511,1025 -> "!HEADER_REPEATED";
-      case 512 -> "!KEY_MISSING";
-      case 513 -> "!KEY_REPEATED";
-      case 514 -> "!NO_GROUP";
+      case 510,513 -> "!KEY_REPEATED";
       case 515 -> "!IDENTICAL_COPY";
       default -> "!NOT_A_RECORD";
     });
@@ -382,7 +382,7 @@ class LotBulkRuntimeTest {
     assertEquals(total,out.required("rows").intValue());
     assertEquals(2,out.required("represented").intValue());
     assertEquals(8,out.required("handoffCount").intValue());
-    assertEquals(8,out.required("excluded").size());
+    assertEquals(6,out.required("excluded").size());
     assertEquals(total-2,out.required("excluded").valueStream().mapToInt(e->e.required("count").intValue()).sum());
   }
 
@@ -778,13 +778,20 @@ class LotBulkRuntimeTest {
     assertEquals(List.of(),udp.calls);
     assertTrue(Files.notExists(source(csv)) || !csv.lifecycle.state().has("original"));
   }
-  @Test void aRowReadInAnotherWayStopsTheLot()throws Exception{
+  @Test void aDifferentRowHashWaitsBeforeDelivery()throws Exception{
     var csv=file(dir,120,settings(60),new Shape(-1,100,1));
     var udp=new Services(csv);
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,4);
     assertEquals(List.of("original"),udp.calls);
-    assertEquals("INVALID",csv.lifecycle.state().at("/hold/reason").textValue());
+    assertWaiting(csv.lifecycle.state());
+  }
+  private static void assertWaiting(JsonNode state){
+    assertFalse(state.has("hold") || state.has("finished") || state.has("outcome"));
+    assertTrue(state.path("jobs").valueStream().anyMatch(job->
+        "CSV_APPROVAL_MISMATCH".equals(job.path("reason").textValue()) && job.has("due") && !job.has("stop")),
+        ()->state.path("jobs").toString());
+    assertEquals("WAITING",LotNotice.of(state).path("state").asText());
   }
   private static Path source(CsvDispatchTest csv){
     return csv.dir.resolve(LotJournal.partition(csv.owners.grant.required("lot"))+".source");
@@ -826,16 +833,25 @@ class LotBulkRuntimeTest {
     assertEquals(8,udp.times("group"));
   }
 
-  /** A row has no key. Both owners know it, and no element leaves. */
-  @Test void aBlockedRowIsDeclaredAndNothingElseLeaves()throws Exception{
-    var csv=file(dir,120,settings(60),new Shape(100,-1,1));
-    var udp=new Services(csv);
-    var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
-    run(csv,()->worker,4);
-    var state=csv.lifecycle.state();
-    assertEquals(List.of("original","udp","onboarding"),udp.calls,()->state.path("jobs")+" "+state.path("hold"));
-    assertEquals("BLOCKED",udp.outcome.path("status").textValue());
-    assertFalse(state.required("jobs").has("manifest"));
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void approvedAsIncomingButMissingItsKeyWaitsAcrossRestart(boolean bulk)throws Exception{
+    var csv=file(dir,600,bulk?settings(60):LotBulkSettings.OFF,new Shape(550,-1,1));
+    var udp=bulk?new Services(csv):null;
+    if(!bulk)csv.lifecycle=csv.new Lifecycle();
+    for(int seconds:List.of(0,60,14400)){
+      var clock=Clock.fixed(csv.now.plusSeconds(seconds),ZoneOffset.UTC);
+      run(csv,()->worker(csv,clock,16),4);
+      var state=csv.lifecycle.state();
+      if(seconds<3600)assertWaiting(state);
+      else{
+        // After the one-hour grant, even the retry must wait for fresh authority.
+        assertEquals("WAITING",LotNotice.of(state).path("state").asText());
+        assertFalse(state.has("hold") || state.has("finished"));
+      }
+      assertFalse(state.required("jobs").has("manifest"));
+      if(bulk)assertEquals(List.of("original"),udp.calls);
+      else assertTrue(csv.lifecycle.attempts.isEmpty());
+    }
   }
 
   @Test void twoLotsShareTheProcess()throws Exception{

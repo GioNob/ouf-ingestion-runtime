@@ -41,6 +41,7 @@ final class LotNotice {
     if(state==LotRetry.State.RUNNING)return notice;
     notice.put("reason",job.path("reason").asText(LotFailure.Reason.INTERNAL.name()))
         .put("since",Instant.ofEpochSecond(job.path("since").asLong()).toString());
+    if("CSV_APPROVAL_MISMATCH".equals(notice.path("reason").textValue()))notice.put("reason","CONFIGURATION");
     if(state==LotRetry.State.WAITING)
       notice.put("nextAttemptAt",Instant.ofEpochSecond(
           Math.max(job.path("due").asLong(),job.path("notBefore").asLong())).toString());

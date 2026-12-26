@@ -95,6 +95,11 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   // all-file admission behavior without retaining the full table in the heap.
   private RecordCursor csvCursor(ExecutionBundle b,byte[] bytes,List<String> keys,Limits limits,long resume){
     var evidenceFields=Set.copyOf(RowProvenance.compile(b.configuration()).fields().values());
+    var reading=csvMode==CsvMode.V2?Reading.ACTIVE.get():null;
+    var labels=reading==null?null:reading.asset.required("rowGroups");
+    var judgment=reading==null?null:reading.plan.csvKeys(labels);
+    // Lot identity comes from the approved group. The adapter only addresses file ordinals.
+    if(reading!=null)keys=List.of();
     long count=0;Set<String> ids=new HashSet<>();
     try(CSVParser parser=csvParser(b,bytes,limits)){
       int headers=parser.getHeaderNames().size();
@@ -103,10 +108,26 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       while((record=nextRecord(records,headers))!=null){
         if(count>=limits.rows)throw error("ING_MANAGED_TOO_MANY_ROWS",ErrorClass.DATA);
         SourceRecord row=csvRecord(b,record,headers,keys,limits,evidenceFields,count+1);
-        if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
+        if(judgment!=null){
+          int i=Math.toIntExact(count);
+          if(i>=labels.size())throw new CsvKeys.Difference();
+          var selected=MappingInput.selected(reading.plan.fields.keySet(),row.payload());
+          if(!LotJson.digest(selected).equals(reading.asset.path("rowHashes").path(i).textValue()))
+            throw new CsvKeys.Difference();
+          String problem=unreadable(row)?(record.size()<headers || !emptyFrom(record,headers)
+              ?"!COLUMN_COUNT":"!HEADER_REPEATED"):null;
+          var cells=LotJson.obj();
+          record.toMap().forEach((field,value)->cells.put(field,"".equals(value)?null:value));
+          judgment.add(i,cells,problem,labels.get(i).textValue());
+        }else if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         count++;
       }
-    }catch(AdapterException e){throw e;}catch(IOException|RuntimeException e){throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);}
+    }catch(CsvKeys.Difference | AdapterException e){throw e;}
+    catch(IOException|RuntimeException e){
+      if(judgment!=null)throw new CsvKeys.Difference();
+      throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);
+    }
+    if(judgment!=null)judgment.finish().verify(labels);
     if(resume>count)throw error("ING_CHECKPOINT_OUT_OF_RANGE",ErrorClass.CONFIGURATION);
     return new CsvCursor(b,bytes,keys,limits,evidenceFields,resume);
   }
