@@ -158,6 +158,17 @@ class CsvListNumberedTest {
     });
   }
 
+  /** UDP takes away the outer spaces before it transforms a cell, and refuses the row if the value is another one. */
+  @ParameterizedTest @ValueSource(strings={"a b "," a b","a b"})
+  void outerSpacesAreNotPartOfATransformedValue(String text){
+    var c=numbered(ordinary());
+    c.withObject(PLAN+"/leaves/1").putArray("transformations").add("UPPER_ASCII_V1");
+    var plan=install(c);
+    var header=c.at("/evidence/model/source/projection/header");
+    var row=new LotCells(plan,Map.of()).read(canonical(obj().put(header.get(0).asText(),"1").put(header.get(1).asText(),text)));
+    assertEquals("A B",row.at("/cells/1/value").textValue());
+  }
+
   @Test void resolutionMatchesTheKindOfPlan(){
     var keyed=ordinary();
     install(keyed);
@@ -254,7 +265,7 @@ class CsvListNumberedTest {
   /** Shared with Onboarding: the label given here to every row must be the one that was approved. */
   @TestFactory List<DynamicTest> linkedRowsOfTheSharedTable()throws Exception{
     byte[] bytes=Files.readAllBytes(Path.of("contracts/ouf.csv-linked-rows.v1/vectors.json"));
-    assertEquals("sha256:3f5a5e4407df672d7d3f0450279b6b72c713b0e78045e4dc2e2b68fee70da89c",digest(bytes));
+    assertEquals("sha256:4d9d2310db5371f2609a4bd758c6d48e8ebc59961ad4dd17a3dc51fee55b106c",digest(bytes));
     var doc=parse(bytes);
     var tests=new ArrayList<DynamicTest>();
     for(var c:doc.required("cases"))for(boolean reverse:List.of(false,true))

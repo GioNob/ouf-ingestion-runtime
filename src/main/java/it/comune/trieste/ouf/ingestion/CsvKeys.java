@@ -255,6 +255,8 @@ final class CsvKeys {
     for(var step:steps){
       long missing=step.key.stream().filter(f->CsvKeyPart.blank(row.path(f))).count();
       if(missing>0 && !(step.optional && missing==step.key.size()))complete=false;
+      // Rows without a code are judged one by one: a linked code that cannot be read holds its row and no other.
+      if(numbered && missing==0 && tuple(row,step.key,readers,new HashSet<>())==null)complete=false;
     }
     if(!complete){
       labels[i]="!NODE_KEY_MISSING";
@@ -333,7 +335,7 @@ final class CsvKeys {
       for(int i=next[first];i>=0;i=next[i])
         labels[i]=labels[first].startsWith("!")?labels[first]:"!IDENTICAL_COPY";
     }
-    for(var step:steps)if(step.shared!=null && Collections.disjoint(step.key,invalid))step.shared.hold(labels);
+    for(var step:steps)if(step.shared!=null)step.shared.hold(labels);
     int entered=0;
     for(String label:labels){
       var g=groups.get(label);
