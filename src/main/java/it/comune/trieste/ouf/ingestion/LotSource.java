@@ -63,7 +63,8 @@ final class LotSource {
   static boolean usableId(JsonNode item){
     String id=item.path("id").textValue();
     return id!=null && !id.isBlank() && id.codePointCount(0,id.length())<=256
-        && id.codePoints().noneMatch(Character::isISOControl);
+        // Half of a UTF-16 pair cannot be written, hashed or sent.
+        && id.codePoints().noneMatch(c->Character.isISOControl(c) || Character.getType(c)==Character.SURROGATE);
   }
   static void validate(JsonNode item,boolean fromTime){
     require(usableId(item));

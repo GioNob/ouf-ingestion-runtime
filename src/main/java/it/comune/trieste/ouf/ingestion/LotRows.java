@@ -186,11 +186,13 @@ final class LotRows {
         if(revision>latest){latest=revision;current.clear();}
         if(revision==latest)current.add(i);
       }
-      boolean same=name.startsWith(DELETE) || current.stream().map(versions::get).distinct().count()==1;
+      boolean withdrawal=name.startsWith(DELETE);
+      boolean same=withdrawal || current.stream().map(versions::get).distinct().count()==1;
       Integer kept=sent.orElse(!same?null:current.stream().filter(this::live).findFirst().orElse(null));
       for(int i:all){
         if(!live(i) || Objects.equals(i,kept))continue;
-        String reason=kept!=null && versions.get(i).equals(versions.get(kept))?"DUPLICATE_OBJECT"
+        // A withdrawal already sent and another one say the same thing. A doubt would keep the object for ever.
+        String reason=kept!=null && (versions.get(i).equals(versions.get(kept)) || withdrawal && !sent.isEmpty())?"DUPLICATE_OBJECT"
             :sent.isEmpty() && !current.contains(i)?"OLDER_OBJECT":same && sent.isEmpty()?"DUPLICATE_OBJECT":"CONFLICTING_OBJECT";
         isolate(i,reason,List.of(name));
       }
