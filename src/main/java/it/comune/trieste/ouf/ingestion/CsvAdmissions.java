@@ -221,6 +221,7 @@ final class CsvAdmissions {
     try{
       published=owner.admit(entry.scope);
       refused=false;
+    }catch(MappingWithdrawals.Unreadable known){ // Reported once, when it was found.
     }catch(RuntimeException failure){LOG.warn("ING_CSV_PUBLICATION_UNAVAILABLE");}
     finally{settle(entry,published,refused);}
   }

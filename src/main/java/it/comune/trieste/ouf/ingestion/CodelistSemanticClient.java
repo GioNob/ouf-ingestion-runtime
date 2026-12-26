@@ -17,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 @ConditionalOnProperty(name={"ouf.ingestion.codelist-v1-enabled","ouf.ingestion.codelist-semantic-enabled"},havingValue="true")
 final class CodelistSemanticClient {
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(CodelistSemanticClient.class);
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final CodelistGateway gateway;
@@ -167,7 +168,17 @@ final class CodelistSemanticClient {
     return value;
   }
 
-  private record Pending(String key,long fence,JsonNode pin){}
+  private record Pending(String key,long fence,byte[] pin){}
+  /** A read that cannot be understood goes behind the others: at the head of the queue it would stop them all. */
+  private void postpone(Pending read){
+    var first=db.query("""
+        with before as (select read_key,incident_open from ouf_ingestion.codelist_read where read_key=? for update)
+        update ouf_ingestion.codelist_read r set due=clock_timestamp()+interval '900 seconds',incident_open=true
+        from before b where r.read_key=b.read_key and r.fence=? returning not b.incident_open
+        """,(r,n)->r.getBoolean(1),read.key,read.fence);
+    if(first.contains(true))LOG.atError().addKeyValue("event","ING_CODELIST_READ_UNREADABLE").addKeyValue("read",read.key)
+        .log("A codelist read cannot be understood: it waits, the others go on");
+  }
   // Only a read may resume in the background. A fresh authorized CHECK still owns attestation.
   void resumeV2(boolean v2,boolean v3,java.util.function.Consumer<JsonNode> authorize){
     var pending=db.query("""
@@ -175,18 +186,27 @@ final class CodelistSemanticClient {
         where retry_tenant=? and retry_v2 is not null and refused is null and due<=clock_timestamp()
           and (convert_from(retry_v2,'UTF8')::jsonb #>> '{request,extensions,0}') in (?,?)
         order by due,read_key limit 1
-        """,(r,n)->new Pending(r.getString(1),r.getLong(2),parse(r.getBytes(3))),tenant,
+        """,(r,n)->new Pending(r.getString(1),r.getLong(2),r.getBytes(3)),tenant,
         v2?CodelistV2.PROFILE:null,v3?CodelistV3.PROFILE:null);
     if(pending.isEmpty())return;
     var read=pending.getFirst();
-    var pin=read.pin();
-    var scope=pin.required("scope");
-    String source=str(scope,"sourceId"),name=str(pin,"name");
-    var request=pin.required("request");
-    require(tenant.equals(str(scope,"tenant")) && CodelistV2Exchange.selected(request)
-        && read.key.equals(h(arr().add(tenant).add(source).add(name).add(request))));
+    JsonNode pin,request;
+    String source,name,digest;
     try{
-      fetch(source,name,request,str(pin,"digest"),null,pin,read.fence,authorize);
+      pin=parse(read.pin);
+      var scope=pin.required("scope");
+      source=str(scope,"sourceId");
+      name=str(pin,"name");
+      digest=str(pin,"digest");
+      request=pin.required("request");
+      require(tenant.equals(str(scope,"tenant")) && CodelistV2Exchange.selected(request)
+          && read.key.equals(h(arr().add(tenant).add(source).add(name).add(request))));
+    }catch(IllegalArgumentException unreadable){
+      postpone(read);
+      return;
+    }
+    try{
+      fetch(source,name,request,digest,null,pin,read.fence,authorize);
     }catch(LotRuntime.Transient | CodelistExchange.Refusal paused){
       // The fenced read row owns its deadline and incident, including across restart.
     }

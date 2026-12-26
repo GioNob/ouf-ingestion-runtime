@@ -70,6 +70,31 @@ un riavvio si ricostruisce dal database e dal journal.
   secondi. Un'altra replica riceve come prima un guasto temporaneo.
 - Allo spegnimento non ne partono altre. Quelle in corso hanno 10 secondi per finire.
 
+## Decisioni che questa versione non sa leggere
+
+L'inbox può contenere una decisione scritta in una forma che questa versione non accetta:
+un titolare inatteso, un campo in più o in meno. Non decide mai per le altre fonti e non vale
+mai come un sì. Macchina a stati di una fonte (`MappingWithdrawals.Inbox`):
+
+| Stato | Evento | Diventa |
+|---|---|---|
+| Aperta | Trovata una sua decisione non leggibile | Ferma: ammissioni e lotti in attesa `CONFIGURATION`, un solo avviso `ING_DECISION_UNREADABLE` nel registro |
+| Ferma | Arriva la stessa decisione in forma leggibile | Vale quella decisione, sì o no |
+| Ferma, si sa a quale mappatura e a quale numero si riferiva | Arriva una decisione leggibile con lo stesso numero | Vale quella decisione, sì o no |
+| Ferma, non si sa a che cosa si riferiva | Arriva un sì deciso dopo la scoperta | Aperta |
+| Ferma | Ritiro o rifiuto leggibile | Chiusa `REVOKED`, come sempre |
+
+- Le altre mappature della stessa fonte ripartono con il primo sì leggibile arrivato dopo la
+  scoperta. Quella interessata aspetta la sua decisione.
+- La decisione giusta può arrivare con lo stesso `eventId` o con uno nuovo. Alla domanda
+  «è arrivata?» si risponde di no, così il titolare la rimanda. La forma vecchia resta
+  nell'inbox sotto `superseded`. Nessun intervento sul database.
+- Se manca la fonte non si può dire chi fermare: resta l'avviso `ING_DECISION_SOURCE_UNKNOWN`
+  e nessuna fonte si ferma.
+
+Anche una riserva illeggibile (`ING_RESERVATION_UNREADABLE`) e una lettura di lista
+illeggibile (`ING_CODELIST_READ_UNREADABLE`) aspettano da sole.
+
 ## Attesa e chiusura di ammissioni, lotti e comandi
 
 `LotFailure` è l'unica classificazione degli errori, `LotRetry` l'unica macchina

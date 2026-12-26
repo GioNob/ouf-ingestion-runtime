@@ -9,6 +9,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -393,13 +394,43 @@ class PeriodicReservationRepository {
 
   /** The CSV reservations not yet activated and with a valid proof, by name. A renewed one comes back into the list. */
   List<JsonNode> waitingCsv(String tenant,String after,int size){
+    var found=new ArrayList<JsonNode>();
+    // A full page as long as there are others: a reservation that cannot be read does not hide those after it.
+    boolean more=true;
+    while(more && found.size()<size){
+      int missing=size-found.size();
+      var rows=waitingRows(tenant,after,missing);
+      more=rows.size()==missing;
+      for(var row:rows){
+        try{
+          var scope=parse(row.scope.getBytes(StandardCharsets.UTF_8));
+          str(scope,"tenant");
+          str(scope,"sourceId");
+          str(scope,"bundleRef");
+          require(PeriodicPreflight.name(scope).equals(row.name));
+          found.add(scope);
+        }catch(IllegalArgumentException | NullPointerException unreadable){
+          if(unreadableNames.add(row.name))
+            LOG.atError().addKeyValue("event","ING_RESERVATION_UNREADABLE").addKeyValue("reservation",row.name)
+                .log("A reservation cannot be read: it is not admitted, the others go on");
+        }
+      }
+      if(!rows.isEmpty())after=rows.getLast().name;
+    }
+    return found;
+  }
+  private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(PeriodicReservationRepository.class);
+  /** Already reported by this process. */
+  private final Set<String> unreadableNames=java.util.concurrent.ConcurrentHashMap.newKeySet();
+  private record Waiting(String name,String scope){}
+  private List<Waiting> waitingRows(String tenant,String after,int size){
     return db.sql("""
-        select (preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
+        select preflight_name,(preflight_json->'scope')::text from ouf_ingestion.periodic_reservation
         where tenant_id=:tenant and preflight_name>:after and csv_binding is not null
           and csv_owner_hash=preflight_hash and csv_activated_at is null and conflict_hash is null and verification_block_code is null
           and coalesce(csv_renewal_until,expires_at)>clock_timestamp() order by preflight_name limit :size
         """).param("tenant",tenant).param("after",after).param("size",size)
-        .query((rs,n)->parse(rs.getString(1).getBytes(StandardCharsets.UTF_8))).list();
+        .query((rs,n)->new Waiting(rs.getString(1),rs.getString(2))).list();
   }
 
   CsvPublication csv(JsonNode scope,String partition){

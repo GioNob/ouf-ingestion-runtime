@@ -67,6 +67,20 @@ final class LotNotice {
         ?Optional.of(new String(canonical(s.get("notice")),java.nio.charset.StandardCharsets.US_ASCII)):Optional.empty());
   }
 
+  /** Sends a wait that no check carries, until it is received once. The next attempt of the same wait is not news. */
+  static void tell(LotJournal journal,JsonNode scope,Runnable send){
+    var wait=journal.control(key(scope),s->{
+      var current=obj().put("reason",s.path("notice").path("reason").asText()).put("since",s.path("notice").path("since").asText());
+      return current.equals(s.path("told"))?null:current;
+    });
+    if(wait==null)return;
+    send.run();
+    journal.control(key(scope),s->{
+      s.set("told",wait);
+      return null;
+    });
+  }
+
   /** When the notice of a closed lot is due again. Long.MAX_VALUE: never. */
   static long repeats(LotJournal journal,JsonNode scope){
     return journal.control(key(scope),s->s.get("repeat") instanceof ObjectNode repeat?repeat.path("due").asLong():Long.MAX_VALUE);

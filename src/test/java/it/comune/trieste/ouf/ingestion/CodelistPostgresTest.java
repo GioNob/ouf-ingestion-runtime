@@ -326,6 +326,30 @@ class CodelistPostgresTest {
     assertEquals(403,assertThrows(CodelistExchange.Refusal.class,()->store.result(mandate)).status);
   }
 
+  /** The first of the queue cannot be understood: the next one is read all the same. */
+  @Test void anUnreadableReadGoesBehindTheOthers()throws Exception{
+    var f=CodelistV2ScaleTest.synthetic(1);
+    String tenant="synthetic-"+UUID.randomUUID();
+    var mapping=v2Mapping(f,tenant);
+    var gateway=mock(CodelistGateway.class);
+    var client=new CodelistSemanticClient(db,tx,gateway,tenant,536870912);
+    when(gateway.post(anyString(),any())).thenThrow(new LotRuntime.Transient(null));
+    assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping));
+    String profile=CodelistV2.PROFILE;
+    db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where retry_tenant=?",tenant);
+    String bad="unreadable-"+tenant;
+    db.update("insert into ouf_ingestion.codelist_read(read_key,fence,due,retry_tenant,retry_v2) values(?,1,now()-interval '1 hour',?,?)",
+        bad,tenant,canonical(obj().set("request",obj().set("extensions",arr().add(profile)))));
+    clearInvocations(gateway);
+    client.resumeV2(true,false,pin->{});
+    verify(gateway,never()).post(anyString(),any());
+    assertTrue(db.queryForObject("""
+        select incident_open and due>now()+interval '10 minutes' from ouf_ingestion.codelist_read where read_key=?
+        """,Boolean.class,bad));
+    client.resumeV2(true,false,pin->{});
+    verify(gateway,atLeastOnce()).post(anyString(),any());
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints={400,409,410,422})
   void v2RefusalClosesOnlyTheReadAndNewCheckCanFetchTheSameDigest(int status)throws Exception{

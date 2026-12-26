@@ -82,7 +82,7 @@ ridimensionamento della fonte senza interrogarla.
   si riscrive il giornale. Se la riscrittura si interrompe, il primo accesso la completa. Un 403 di servizio lascia
   i dati disponibili per la ripresa. Un lotto fermo, per errore o in attesa, non svolge operazioni: ogni
   `copy.withdrawal-ms` si guarda se il ritiro è registrato e lo si chiede ai titolari, uno per volta. Solo un ritiro
-  accertato toglie i dati, e nessun lavoro riparte. Se i titolari non rispondono si riprova. Un lotto finito conserva
+  accertato, o la fine del consenso (il titolare risponde `allowed=false`), toglie i dati, e nessun lavoro riparte. Se i titolari non rispondono si riprova. Un lotto finito conserva
   le righe. La pulizia riguarda il giornale corrente del lotto, non gli archivi o i sistemi a valle.
 - Spegnere il parametro ferma le copie nuove; quelle cominciate finiscono. Prima di tornare a una versione precedente,
   spegnerlo e lasciare finire copie e lotti in corso. Il database impedisce alla versione precedente di prendere una fonte

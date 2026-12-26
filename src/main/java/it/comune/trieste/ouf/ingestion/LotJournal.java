@@ -174,7 +174,13 @@ final class LotJournal {
           .map(name->name.substring(0,64)).distinct().toList();
       for(String id:ids){
         var next=interrupted(id);
-        var old=next==null?readFile(directory.resolve(id+".control"),id):next;
+        ObjectNode old;
+        try{old=next==null?readFile(directory.resolve(id+".control"),id):next;}
+        catch(IllegalArgumentException | ClassCastException | NullPointerException damaged){
+          // Its name is the source it may belong to: only that one stays closed.
+          root.withObject("/legacyBlocked").put(id,true);
+          continue;
+        }
         if(!old.has("withdrawn") && !old.has("gap") && !old.has("conflict"))continue;
         if(old.has("conflict") || old.has("gap"))root.withObject("/legacyBlocked").put(id,true);
         for(var event:old.path("events")){
