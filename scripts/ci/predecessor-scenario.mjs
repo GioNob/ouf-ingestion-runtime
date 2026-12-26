@@ -29,6 +29,28 @@ assert.equal(await sql("select to_regnamespace('ouf_ingestion') is null"), 't', 
 const fixture = await startFixture(fixtureDir);
 let running;
 
+async function reportReadinessFailure() {
+  // Never print response bodies, log messages or exec errors (they may include credentials).
+  try {
+    const response = await fetch(base + '/actuator/health/readiness', { signal: AbortSignal.timeout(2000) });
+    const health = await response.json().catch(() => null);
+    const component = health?.components?.ingestionReadiness;
+    const status = value => ['UP', 'DOWN', 'OUT_OF_SERVICE', 'UNKNOWN'].includes(value) ? value : 'unavailable';
+    const reason = component?.details?.reason;
+    console.error('Readiness', response.status, status(health?.status), 'ingestionReadiness', status(component?.status),
+      ['ING_SCHEMA_COMPATIBILITY_FAILED', 'ING_DB_READINESS_FAILED'].includes(reason) ? reason : 'no known reason');
+  } catch {
+    console.error('Readiness unavailable');
+  }
+  try {
+    const { stdout, stderr } = await exec('docker', ['logs', '--tail', '250', running], { timeout: 5000 });
+    const errors = (stdout + '\n' + stderr).match(/\b(?:[A-Z][A-Za-z0-9]{0,80}(?:Exception|Error)|ERROR|FATAL)\b/g) ?? [];
+    console.error('Recent container error types', errors.slice(-10).join(', ') || 'none found');
+  } catch {
+    console.error('Container diagnostics unavailable');
+  }
+}
+
 async function waitFor(label, condition) {
   console.log(label);
   const deadline = Date.now() + 120000;
@@ -171,6 +193,7 @@ try {
   await start('new');
   const upgradedHistory = await history('new');
   const rollbackMigrations = upgradedHistory.length - oldHistory.length;
+  console.log('Future SQL migrations for predecessor:', rollbackMigrations);
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the predecessor migrations');
   assert.equal(oldHistory.at(-1).version, oldVersions.at(-1));
   assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), newVersions.slice(oldVersions.length));
@@ -684,6 +707,7 @@ try {
   assert.deepEqual(await history('new', [probe]), nextHistory, 'history changed after candidate restart');
   console.log('PASS: candidate ready after next-release migration (FUTURE_MIGRATIONS_PRESENT, 1).');
 } catch (error) {
+  if (running) await reportReadinessFailure();
   // Keep failure evidence to schema versions, states and owner error codes.
   for (const query of [
     'select version, success from flyway_schema_history where version is not null order by installed_rank desc limit 1',
