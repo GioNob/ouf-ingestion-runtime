@@ -295,7 +295,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    var request=builder.build();
    boolean exchange=ExchangeScope.active();
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):lists && Set.of(409,410,422).contains(info.statusCode())?new BoundedBody(4096):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
+       ?new BoundedBody(maxResponseBytes):lists?ExecutionGatewayClient.errorBody(4096):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
@@ -325,7 +325,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      if(error!=null && "SEM_REFERENCE_BATCH_TOO_LARGE".equals(error.path("code").asText()))throw new ReferenceBatch.TooLarge();
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
-   if(lists && Set.of(409,410,422).contains(status))throw CsvLists.refusal(status,(byte[])body,response.body());
+   if(lists && (Set.of(403,409,410,413,422,429).contains(status) || serverError))
+    throw CsvLists.refusal(status,(byte[])body,response.body(),response.headers().allValues("Retry-After"));
    if(status!=expected){
     if(ExchangeScope.active() && !lists){
       var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_ACTIVATION_GATEWAY_"+status);
@@ -333,7 +334,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
       throw failure;
     }
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-    if(retry && (periodic || CANDIDATE.equals(scope) || lists) && response.headers().firstValue("Retry-After").isPresent()){
+    if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }

@@ -149,7 +149,8 @@ final class LotRuntime {
       var assigned=periodic?PeriodicGeneration.next(grant,s):null;
       store.requireUnused(lot);
       if(s.has("lot")){
-        require(periodic==s.path("periodic").booleanValue() && s.path("finished").asBoolean() && !s.has("revoked")
+        require(periodic==s.path("periodic").booleanValue() && s.path("finished").asBoolean()
+            && (!s.has("revoked") || CsvSuccession.released(s))
             && !str(s.path("lot"),"lotId").equals(str(lot,"lotId"))
             && lot.path("sequenceNo").longValue()==s.at("/lot/sequenceNo").longValue()
                 +(csv!=null && csv.versioned() && s.has("csvStopped")?0:1));
@@ -183,6 +184,7 @@ final class LotRuntime {
       s.putArray("pages");
       return null;
     });
+    if(csv!=null && csv.versioned())store.csvOrigin(lot);
   }
   void revoke(JsonNode lot){
     store.always(LotJournal.partition(lot),s->{

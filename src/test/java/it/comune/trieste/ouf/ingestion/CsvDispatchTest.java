@@ -57,7 +57,7 @@ class CsvDispatchTest {
   int headStatus=200,grantStatus=200,heads,posts;
   IOException lost;
   private boolean bodyFailure,grantPending;
-  private Map<String,List<String>> waitHeaders=Map.of("Retry-After",List.of("180"));
+  Map<String,List<String>> waitHeaders=Map.of("Retry-After",List.of("180"));
   private Consumer<String> beforeRead=path->{};
   private CompletableFuture<HttpResponse<byte[]>> pendingGrant;
   private Runnable beforeGrant=()->{};
@@ -83,6 +83,13 @@ class CsvDispatchTest {
   private ObjectNode vector;
   boolean localKeyEnabled;
   JsonNode listPage;
+  /** The answer to the next questions about the lists, when it is not the page. */
+  int listStatus=200;
+  byte[] listReply;
+  Map<String,List<String>> listHeaders=Map.of();
+  int listReads;
+  Runnable beforeList=()->{};
+  long confirmed=25000;
   private final List<String> notices=new ArrayList<>();
 
   private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
@@ -118,7 +125,7 @@ class CsvDispatchTest {
     owners=new MappingActivation.Gateway(c,tenant,this::exchange){
       @Override JsonNode candidate(JsonNode request,LotCredentials credentials){
         assertEquals(dir.resolve("csv"),credentials.directory());
-        return CsvWorkersPostgresTest.approved(request);
+        return CsvWorkersPostgresTest.approved(request).put("validUntil",System.currentTimeMillis()+confirmed);
       }
       @Override JsonNode grant(JsonNode request,LotCredentials credentials){
         beforeGrant.run();
@@ -1045,8 +1052,22 @@ class CsvDispatchTest {
       assertEquals(3,request.size());
       for(String k:List.of("comparisonRef","comparisonHash","groupNo"))assertEquals(listPage.required(k),request.required(k));
       assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
-      when(response.statusCode()).thenReturn(200);
-      when(response.body()).thenReturn(canonical(listPage));
+      listReads++;
+      beforeList.run();
+      when(response.statusCode()).thenReturn(listStatus);
+      when(response.headers()).thenReturn(HttpHeaders.of(listHeaders,(k,v)->true));
+      if(listStatus==200)when(response.body()).thenReturn(canonical(listPage));
+      else{
+        // Through the real handler: the client must choose to keep the body of this status.
+        var info=mock(HttpResponse.ResponseInfo.class);
+        when(info.statusCode()).thenReturn(listStatus);
+        var body=handler.apply(info);
+        body.onSubscribe(mock(Flow.Subscription.class));
+        if(listReply!=null)body.onNext(List.of(java.nio.ByteBuffer.wrap(listReply)));
+        body.onComplete();
+        var kept=body.getBody().toCompletableFuture().join();
+        when(response.body()).thenReturn(kept);
+      }
     }else if(http.uri().getPath().equals("/api/internal/v1/udp/lot-head/INGESTION")){
       heads++;
       assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());

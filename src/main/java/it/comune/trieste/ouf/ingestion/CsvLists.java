@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.time.*;
 import java.util.*;
-import java.util.function.Function;
+import java.util.function.*;
 
 /** One immutable, independently restartable list page per candidate and group number. */
 final class CsvLists {
@@ -13,28 +13,41 @@ final class CsvLists {
   static final int LIMIT=1<<20;
   static final String PATH="/api/internal/v1/udp/csv-version/lists";
 
-  // A conflict without a readable verdict proves neither expiry nor a change of base.
-  static RuntimeException refusal(int status,byte[] query,byte[] reply){
-    try{
+  /**
+   * The status decides first: an overload or a fault is a wait, whatever its body says. A refusal needs a body of the
+   * contract, about this comparison and with the status of its code. Without one nothing is proven, and it is asked again.
+   */
+  static RuntimeException refusal(int status,byte[] query,byte[] reply){return refusal(status,query,reply,List.of());}
+  static RuntimeException refusal(int status,byte[] query,byte[] reply,List<String> after){
+    if(status!=429 && status<500)try{
       var answer=PeriodicPreflight.parseObject(reply);
+      JsonNode terminal=null;
       if(answer.has("comparisonRef")){
         CsvVersion.shape("result",answer);
-        require(answer.required("comparisonRef").equals(parse(query).required("comparisonRef"))
-            && answer.has("code"));
+        require(answer.required("comparisonRef").equals(parse(query).required("comparisonRef")));
+        terminal=answer;
       }else{
         CsvVersion.shape("failure",answer);
         require("REJECTED".equals(str(answer,"status")));
       }
       String code=str(answer,"code");
-      if(status==409 && "CSV_BASE_CHANGED".equals(code))return new CsvVersion.BaseChanged();
-      if(status==410 && Set.of("CSV_EXPIRED","CSV_WITHDRAWN").contains(code)
-          || status==409 && Set.of("CSV_DRIFT","CSV_GROUP_CONFLICT","CSV_REF").contains(code)
-          || status==422)return invalid();
-    }catch(RuntimeException malformed){return new LotRuntime.Transient(null);}
-    return new LotRuntime.Transient(null);
+      require(CsvVersion.status(code)==status);
+      return "CSV_BASE_CHANGED".equals(code)?new CsvVersion.BaseChanged(terminal):new CsvVersion.Refused(status,code,terminal);
+    }catch(RuntimeException unproven){ /* A wait. */ }
+    boolean service=status==403 || status==429 || status>=500;
+    return new LotRuntime.Transient(CodelistExchange.retryAfter(after),
+        service?RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,null,null):null,service?status:0);
   }
 
+  /** What surrounds the reading: the mandate under which a page is saved, and who is told of a spent window. */
+  record Watch(Consumer<Runnable> fence,Consumer<Boolean> spent){
+    static final Watch NONE=new Watch(Runnable::run,open->{});
+  }
   static ObjectNode collect(LotJournal journal,String hash,JsonNode asset,Function<JsonNode,JsonNode> fetch,Runnable authorize){
+    return collect(journal,hash,asset,fetch,authorize,Watch.NONE);
+  }
+  static ObjectNode collect(LotJournal journal,String hash,JsonNode asset,Function<JsonNode,JsonNode> fetch,Runnable authorize,
+      Watch watch){
     var lists=obj();
     var hashes=lists.putArray("rowHashes");
     var labels=lists.putArray("rowGroups");
@@ -45,7 +58,7 @@ final class CsvLists {
       for(String field:List.of("comparisonRef","comparisonHash"))query.set(field,version.required(field));
       var key=arr().add("csv-version-lists").add(hash).add(number);
       int first=hashes.size();
-      var page=read(journal,key,query,first,rows,fetch,authorize);
+      var page=read(journal,key,query,first,rows,fetch,authorize,watch);
       for(var item:page.required("items")){
         hashes.add(item.required("rowHash"));
         labels.add(item.required("group"));
@@ -58,13 +71,13 @@ final class CsvLists {
   private static long now(){return Instant.now().getEpochSecond();}
 
   private static JsonNode read(LotJournal journal,JsonNode key,JsonNode query,int first,int rows,
-      Function<JsonNode,JsonNode> fetch,Runnable authorize){
+      Function<JsonNode,JsonNode> fetch,Runnable authorize,Watch watch){
     String token=UUID.randomUUID().toString();
     var saved=journal.control(key,s->{
       if(s.has("page"))return s.required("page");
       long at=now();
       if(LotRetry.state(s,at)!=LotRetry.State.READY)
-        throw new LotRuntime.Transient(Duration.ofSeconds(Math.max(1,LotRetry.wake(s,at)-at)));
+        throw new LotRuntime.Transient(Duration.ofSeconds(Math.max(1,LotRetry.wake(s,at)-at)),null,s.path("status").asInt());
       s.put("csvVersion",true);
       LotRetry.claim(s,token,at,15,false);
       return (JsonNode)null;
@@ -79,26 +92,36 @@ final class CsvLists {
       var page=fetch.apply(query);
       check(query,page,first,rows);
       authorize.run();
-      journal.control(key,s->{
+      var alerted=new boolean[1];
+      // The mandate may have been withdrawn while UDP was answering. Nothing more of that source is kept.
+      watch.fence.accept(()->journal.control(key,s->{
         if(!token.equals(s.path("token").textValue()) || now()>=s.path("due").asLong())
           throw new LotRuntime.Transient(null);
         s.set("page",page);
-        s.remove(List.of("token","due"));
+        s.remove(List.of("token","due","status"));
+        alerted[0]=s.has("alert");
         LotRetry.progress(s);
         return null;
-      });
+      }));
+      if(alerted[0])watch.spent.accept(false);
       return page;
     }catch(RuntimeException failure){
       var verdict=LotFailure.of(failure);
+      int status=failure instanceof LotRuntime.Transient wait?wait.status:0;
+      var spent=new boolean[1];
       long delay=journal.control(key,s->{
         if(!token.equals(s.path("token").textValue()))return 1L;
         s.remove("token");
-        if(verdict.definitive()){s.remove("due");return 0L;}
+        spent[0]=s.has("alert");
+        if(verdict.definitive()){s.remove(List.of("due","alert","status"));return 0L;}
         LotRetry.pause(s,verdict,now());
+        s.put("status",status);
+        spent[0]=s.has("alert");
         return Math.max(1,s.path("due").asLong()-now());
       });
+      if(spent[0])watch.spent.accept(delay>0);
       if(delay==0)throw failure;
-      throw new LotRuntime.Transient(Duration.ofSeconds(delay),failure);
+      throw new LotRuntime.Transient(Duration.ofSeconds(delay),failure,status);
     }
   }
 
@@ -136,8 +159,9 @@ final class CsvLists {
       }
     }
     var counts=candidate.at("/asset/version/confirmedCounts");
-    require(held==counts.required("heldRows").intValue()
-        && represented==counts.required("new").intValue()+counts.required("recognized").intValue());
+    if(held!=counts.required("heldRows").intValue()
+        || represented!=counts.required("new").intValue()+counts.required("recognized").intValue())
+      throw new CsvVersion.Refused(422,"CSV_COUNTS");
   }
 
   /** Runtime view only. H(candidate) always consumes the unexpanded wire asset. */

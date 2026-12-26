@@ -46,6 +46,10 @@ class CsvIngressPostgresTest {
     var active=new CsvPublication(first,"part-0",binding);
     long until=System.currentTimeMillis()+25000;
     assertTrue(reservations.receive(first,"part-0",until));
+    // Only the time of the confirmation is over: another one is asked for, and nothing is refused.
+    var late=assertThrows(RuntimeException.class,()->reservations.checked(active,System.currentTimeMillis()-1));
+    assertFalse(late instanceof IllegalArgumentException);
+    assertThrows(IllegalArgumentException.class,()->reservations.checked(new CsvPublication(first,"part-1",binding),1));
     reservations.checked(active,until);
     reservations.activated(active);
     db.sql("update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp() where preflight_name=:name")

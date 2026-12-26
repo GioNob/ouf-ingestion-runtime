@@ -22,8 +22,10 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     query.properties().forEach(e->require(e.getValue().equals(answer.required(e.getKey()))));
     var until=answer.required("validUntil");
     long now=System.currentTimeMillis();
-    require(until.isIntegralNumber() && until.canConvertToLong() && until.longValue()>now
+    require(until.isIntegralNumber() && until.canConvertToLong()
         && until.longValue()<=now+30000 && until.longValue()<=proof.expiresAt().toEpochMilli());
+    // It ended on the way: the approval stands, and is confirmed again.
+    if(until.longValue()<=now)throw new LotRuntime.Transient(null);
     return until.longValue();
   }
 
@@ -73,18 +75,10 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
   }
 
   JsonNode request(UUID publication,JsonNode base,UUID lotId,UUID runId){
-    require(base.isObject() && base.size()==7 && proof.scope().equals(base.required("scope"))
-        && partition.equals(str(base,"partitionKey")) && !lotId.equals(runId));
+    require(CsvSuccession.readable(base,proof.scope(),partition) && !lotId.equals(runId));
     long seq=LotFeed.position(base.required("sequenceNo"));
     if(versioned())CsvSuccession.base(binding.required("csvVersion"),base);
-    if(seq==0){
-      for(String k:List.of("lotId","ingestionRunId","outcomeHash","visibleHash"))require(base.required(k).isNull());
-    }else{
-      require(!id(base,"lotId").equals(id(base,"ingestionRunId"))
-          && !id(base,"lotId").equals(lotId) && !id(base,"ingestionRunId").equals(runId)
-          && str(base,"outcomeHash").matches("sha256:[0-9a-f]{64}")
-          && h(arr().add("visible").add(base.required("outcomeHash"))).equals(str(base,"visibleHash")));
-    }
+    if(seq>0)require(!id(base,"lotId").equals(lotId) && !id(base,"ingestionRunId").equals(runId));
     var lot=obj().put("partitionKey",partition).put("lotId",lotId.toString()).put("ingestionRunId",runId.toString())
         .put("sequenceNo",Math.addExact(seq,1));
     lot.set("scope",proof.scope());

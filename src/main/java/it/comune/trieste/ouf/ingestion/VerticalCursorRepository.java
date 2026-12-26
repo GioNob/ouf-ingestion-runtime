@@ -228,6 +228,30 @@ public class VerticalCursorRepository {
           and (lock_version>=:version or status='DISMISSED'))
         """).param("id",id).param("run",run).param("version",event.required("version").longValue()).query(Boolean.class).single());
   }
+  /** One durable issue for each outage of a CSV publication. It has no run: the lot is in the journal. */
+  public void csvIssue(JsonNode scope,JsonNode event){
+    String key=LotJson.str(event,"key");
+    long opened=event.required("opened").longValue(),version=event.required("version").longValue();
+    LotJson.require(key.equals("csv:"+LotJson.h(scope).substring(7)));
+    UUID id=UUID.nameUUIDFromBytes(LotJson.canonical(LotJson.arr().add("csv-retry").add(scope).add(opened)));
+    int written=db.sql("""
+        insert into ouf_ingestion.runtime_issue as issue
+          (issue_id,tenant_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id,status,
+           created_at,resolved_at,lock_version)
+        values(:id,:tenant,:source,:type,'ERROR','ING_CSV_RETRY_EXHAUSTED',:ref,:key,:state,
+          to_timestamp(:opened),case when :state='RESOLVED' then to_timestamp(:ended) end,:version)
+        on conflict(issue_id) do update set status=excluded.status,resolved_at=excluded.resolved_at,
+          lock_version=excluded.lock_version
+        where issue.lock_version<excluded.lock_version and issue.status<>'DISMISSED'
+        """).param("id",id).param("tenant",LotJson.str(scope,"tenant")).param("source",LotJson.str(scope,"sourceId"))
+        .param("type",LotJson.str(scope,"typeCode")).param("ref",key+":"+opened).param("key",key)
+        .param("state",LotJson.str(event,"state")).param("opened",opened).param("ended",event.path("ended").asLong())
+        .param("version",version).update();
+    if(written==0)LotJson.require(db.sql("""
+        select exists(select 1 from ouf_ingestion.runtime_issue where issue_id=:id
+          and (lock_version>=:version or status='DISMISSED'))
+        """).param("id",id).param("version",version).query(Boolean.class).single());
+  }
   private void issue(Lease l,String code){
     db.sql("""
       insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)

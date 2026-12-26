@@ -160,6 +160,40 @@ final class MappingApi {
     }
     return out.toString();
   }
+  /** Contract ouf.csv-version.v1: a wait and a refusal have different shapes, and the caller reads which one it is. */
+  static ResponseEntity<Map<String,String>> versioned(Exception failure){
+    if(failure instanceof CsvVersion.Refused refused)
+      return refusal(Set.of("CSV_KEY_CHANGE","CSV_RENAME").contains(refused.code)?"ROW_ARGUMENTS":refused.code);
+    if(failure instanceof CsvLocalKey.Refusal || failure instanceof CsvPropertyConflict){
+      String code=failure.getMessage();
+      return refusal(CSV_CODES.contains(code)?code:"ROW_ARGUMENTS");
+    }
+    int status=LotFailure.response(failure,422);
+    if(status>=500){
+      java.time.Duration after=null;
+      int answered=0;
+      if(failure instanceof RuntimeException wait){
+        after=LotFailure.of(wait).after();
+        answered=wait instanceof LotRuntime.Transient t?t.status:wait instanceof RuntimePorts.GatewayFailure f?f.httpStatus():0;
+      }
+      boolean limited=answered==429;
+      return ResponseEntity.status(limited?429:503).cacheControl(CacheControl.noStore())
+          .header("Retry-After",Long.toString(after==null?5:RetryPolicy.seconds(after)))
+          .body(Map.of("status","WAITING","code",limited?"RATE_LIMITED":"CSV_SERVICE_WAIT"));
+    }
+    if(status==403)return refusal("CSV_AUTHORITY");
+    return refusal(failure instanceof RuntimeException closed?switch(LotFailure.of(closed).reason()){
+      case REVOKED -> "CSV_WITHDRAWN";
+      case EXPIRED -> "CSV_EXPIRED";
+      default -> "ROW_ARGUMENTS";
+    }:"ROW_ARGUMENTS");
+  }
+  private static final Set<String> CSV_CODES=Set.of("CSV_LOCAL_KEY_USAGE","CSV_LOCAL_KEY_INVALID","CSV_LOCAL_KEY_MATERIALIZED",
+      "CSV_RECORD_PROPERTY_REQUIRED","ROW_EXECUTION_PINS");
+  private static ResponseEntity<Map<String,String>> refusal(String code){
+    return ResponseEntity.status(CsvVersion.status(code)).cacheControl(CacheControl.noStore())
+        .body(Map.of("status","REJECTED","code",code));
+  }
   @ExceptionHandler({RuntimeException.class,IOException.class})
   ResponseEntity<Map<String,String>> refused(Exception failure,HttpServletRequest request){
     LOG.warn("ING_MAPPING_REFUSED path={} cause={}",request.getRequestURI(),trace(failure));
@@ -172,17 +206,7 @@ final class MappingApi {
     if(failure instanceof MappingAccess.InvalidChoice)
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",failure.getMessage()));
     if(Boolean.TRUE.equals(request.getAttribute("csvVersion"))){
-      if(failure instanceof CsvVersion.NoEntries)
-        return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code","CSV_ALL_ROWS_QUARANTINED"));
-      if(failure instanceof CsvVersion.BaseChanged)
-        return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(Map.of("code","CSV_BASE_CHANGED"));
-      if(failure instanceof LotRuntime.Transient busy)
-        return ResponseEntity.status(503).cacheControl(CacheControl.noStore())
-            .header("Retry-After",Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after)))
-            .body(Map.of("code","CSV_SERVICE_WAIT"));
-      if(failure instanceof FrozenContractValidator.ContractViolation || failure instanceof IllegalArgumentException
-          && "ING_MAPPING_BUNDLE_INVALID".equals(failure.getMessage()))
-        return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code","ROW_ARGUMENTS"));
+      return versioned(failure);
     }
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
       var response=ResponseEntity.status(LotFailure.response(failure,422)).cacheControl(CacheControl.noStore());

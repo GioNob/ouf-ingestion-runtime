@@ -77,7 +77,9 @@ class CsvLotVersionTest {
     state.set("csvHeader",sample.required("header"));
     state.set("csvBase",sample.at("/request/base"));
     state.putObject("bundle").set("onboardingVersionId",sample.required("practice"));
+    var counts=sample.at("/asset/version/confirmedCounts");
     state.putObject("outcome").put("status","COMPLETE").put("outcomeHash",str(sample,"outcomeHash"))
+        .put("represented",counts.path("new").asInt()+counts.path("recognized").asInt())
         .set("lot",state.required("lot"));
     var jobs=state.putObject("jobs");
     jobs.putObject("measure").set("receipt",sample.required("outcomeHash"));
@@ -227,6 +229,12 @@ class CsvLotVersionTest {
     journal().csvSource(lot,true,true);
     journal().csvSource(lot,true,false);
     var elsewhere=lot.deepCopy().put("partitionKey","other");
+    // An activation that never reached its commit holds the place of nobody.
+    journal().csvSource(elsewhere,true,false);
+    journal().csvSource(lot.deepCopy().put("lotId",UUID.randomUUID().toString()),true,false);
+    journal().update(LotJournal.partition(lot),s->{s.set("lot",lot);return null;});
+    assertThrows(CsvVersion.BaseChanged.class,()->journal().csvSource(elsewhere,true,false));
+    journal().csvOrigin(lot);
     assertThrows(CsvVersion.BaseChanged.class,()->journal().csvSource(elsewhere,true,false));
     var other=lot.deepCopy().put("lotId",UUID.randomUUID().toString());
     assertThrows(LotRuntime.Transient.class,()->journal().csvSource(other,true,false));
@@ -273,13 +281,16 @@ class CsvLotVersionTest {
     assertEquals(1,count.get());
   }
 
+  private java.util.function.Consumer<CsvDispatchTest> prepare=csv->{};
+  private String practice="Punto";
+  private int ceased;
   private CsvDispatchTest runtime(boolean bulk,JsonNode prior)throws Exception{
     var fixture=CsvLocalKeyTest.vector("V1");
     var candidate=CsvLocalKeyTest.candidate(fixture.required("revision2"));
     if(prior!=null){
       String old=str(candidate.required("mapping"),"onboardingVersionId");
       candidate=(ObjectNode)parse(candidate.toString().replace(old,UUID.randomUUID().toString())
-          .replace("urn:fixture:prisma:Modulo","urn:fixture:prisma:Punto").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+          .replace("urn:fixture:prisma:Modulo","urn:fixture:prisma:"+practice).getBytes(java.nio.charset.StandardCharsets.UTF_8));
       CsvColumnAccessTest.bind(candidate);
     }
     var csv=new CsvDispatchTest();
@@ -296,7 +307,7 @@ class CsvLotVersionTest {
     plan.putArray("nodes");
     plan.withObject("/groups/0/key/0").put("field","id_sede");
     version.put("identityPlanHash",h(plan));
-    version.withObject("/confirmedCounts").put("new",1).put("recognized",prior==null?0:1).put("heldRows",prior==null?1:0);
+    version.withObject("/confirmedCounts").put("new",1).put("recognized",prior==null?0:1).put("heldRows",prior==null?1:0).put("ceased",ceased);
     if(prior!=null){
       version.set("basePracticeRef",prior.at("/bundle/onboardingVersionId"));
       version.set("basePublicationRef",prior.at("/lot/scope/bundleRef"));
@@ -309,6 +320,7 @@ class CsvLotVersionTest {
     csv.listPage=page;
     asset.put("rows",2).put("groupCount",1).put("groupsHash",h(arr().add(obj().put("groupNo",1).put("itemsHash",h(items)))))
         .put("rowHashesHash",h(hashes)).put("rowGroupsHash",h(labels)).set("version",version);
+    prepare.accept(csv);
     csv.setupCandidate(candidate,str(fixture,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8));
     if(prior!=null){
       var head=(ObjectNode)PeriodicAssent.result(prior.required("lot"),str(prior.required("outcome"),"outcomeHash"));
@@ -452,5 +464,201 @@ class CsvLotVersionTest {
     assertEquals(reason,str(row,"excluded"));
     assertEquals(h(data),str(row,"rawHash"));
     assertFalse(row.has("contributions"));
+  }
+
+  @Test void countsThatDoNotCoverTheBaseAreRefusedBeforeTheGrant()throws Exception{
+    var next=vector("02-corrected");
+    next.withObject("/asset/version/confirmedCounts").put("ceased",2);
+    var refused=assertThrows(IllegalArgumentException.class,
+        ()->CsvSuccession.check(journal(),publication(next),next.required("request"),completed(vector("01-new"))));
+    assertEquals("CSV_COUNTS",refused.getMessage());
+  }
+
+  private ObjectNode finished()throws Exception{
+    var csv=runtime(false,null);
+    for(int step=0;step<48;step++)csv.worker(step*30L).poll();
+    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+    return csv.lifecycle.state();
+  }
+
+  @Test void wrongCountsAreRefusedAlreadyAtTheCheck()throws Exception{
+    var prior=finished();
+    ceased=2;
+    practice="Conteggi";
+    assertEquals("CSV_COUNTS",assertThrows(IllegalArgumentException.class,()->runtime(false,prior)).getMessage());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"EMPTY","NO_HASH","OTHER_SCOPE","TORN_ORIGIN"})
+  void anIncompleteHeadIsAskedAgainWithTheSameCommand(String how)throws Exception{
+    var csv=runtime(false,null);
+    csv.lost=new java.io.EOFException();
+    csv.worker(0).poll();
+    var command=CsvPublication.commandKey(csv.scope);
+    var saved=journal().control(command,ObjectNode::deepCopy).required("request");
+    var right=csv.base;
+    ObjectNode spoiled=right.deepCopy();
+    switch(how){
+      case "EMPTY" -> spoiled.removeAll();
+      case "NO_HASH" -> spoiled.remove("outcomeHash");
+      case "OTHER_SCOPE" -> spoiled.withObject("/scope").put("sourceId","other");
+      default -> spoiled.put("lotId",UUID.randomUUID().toString());
+    }
+    csv.base=spoiled;
+    for(int second:List.of(40,400))csv.worker(second).poll();
+    assertFalse(csv.admission().has("stop"),csv.admission()::toString);
+    csv.base=right;
+    for(int step=0;step<48;step++)csv.worker(2000+step*30L).poll();
+    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+    assertEquals(saved.required("lot"),csv.lifecycle.state().required("lot"));
+  }
+
+  @Test void aConfirmationThatEndsDuringTheCheckIsAskedAgain()throws Exception{
+    var csv=runtime(false,null);
+    var grant=csv.installation.preventive(csv.scope);
+    csv.confirmed=300;
+    int reads=csv.listReads;
+    var slow=new java.util.concurrent.atomic.AtomicBoolean(true);
+    assertNotNull(csv.replica().compatibility(csv.checkedCandidate,grant,()->{
+      // Longer than the confirmation, once: a large file, or a busy database.
+      if(slow.getAndSet(false))java.util.concurrent.locks.LockSupport.parkNanos(400_000_000L);
+    }));
+    assertEquals(reads,csv.listReads);
+  }
+
+  @Test void aLateWorkerCannotRemoveTheFileOfTheNextLot()throws Exception{
+    var first=finished();
+    String id=LotJournal.partition(first.required("lot"));
+    first.put("transport",LotBulkRuntime.TRANSPORT);
+    var file=directory.resolve(id+".source");
+    journal().update(id,s->{
+      s.withObject("/lot").put("lotId",UUID.randomUUID().toString()).put("sequenceNo",2);
+      s.remove("finished");
+      return null;
+    });
+    Files.write(file,new byte[]{1});
+    var bulk=new LotBulkRuntime(journal(),null,java.time.Clock.systemUTC(),LotBulkRuntimeTest.settings(1));
+    bulk.closed(id,first);
+    assertTrue(Files.exists(file));
+    journal().update(id,s->{s.put("finished",true);return null;});
+    var last=journal().read(id).put("transport",LotBulkRuntime.TRANSPORT);
+    bulk.closed(id,last);
+    assertFalse(Files.exists(file));
+  }
+
+  @Test void anAttemptStoppedForEverLeavesItsPlaceOnlyWhenItsComparisonIsOver()throws Exception{
+    var prior=finished();
+    var stopped=runtime(false,prior);
+    for(int step=0;step<24 && !(stopped.committed!=null && stopped.lifecycle.state().has("outcome"));step++)stopped.worker(0).poll();
+    var old=stopped.lifecycle.state().required("lot");
+    stopped.worker(1).revoke(old);
+    practice="Corretto";
+    var next=runtime(false,prior);
+    var query=next.listPage;
+    for(int second:List.of(0,100))next.worker(second).poll();
+    assertEquals(0,next.posts); // READY, BOUND or APPLIED: it may still be promoted.
+    next.listStatus=410;
+    next.listReply=canonical(obj().put("comparisonRef",UUID.randomUUID().toString()).put("state","EXPIRED").put("code","CSV_EXPIRED"));
+    next.worker(1000).poll();
+    next.listReply=canonical(obj().put("status","REJECTED").put("code","CSV_EXPIRED"));
+    next.worker(2000).poll();
+    assertEquals(0,next.posts);
+    assertFalse(next.admission().has("stop"),next.admission()::toString);
+    next.listReply=canonical(obj().put("comparisonRef",str(query,"comparisonRef")).put("state","EXPIRED").put("code","CSV_EXPIRED"));
+    for(int step=0;step<48;step++)next.worker(4000+step*30L).poll();
+    var state=next.lifecycle.state();
+    assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
+    assertEquals(2,state.at("/lot/sequenceNo").asInt());
+    assertNotEquals(old.required("lotId"),state.at("/lot/lotId"));
+    var archived=next.installation.journal.evidence(old);
+    assertTrue(archived.path("revoked").asBoolean() && archived.has("csvTerminal"));
+    assertEquals(prior.required("lot"),next.installation.journal.promoted(state.required("csvBase")).required("lot"));
+  }
+
+  @Test void aWithdrawalWhileTheListsArriveKeepsNothingMore()throws Exception{
+    prepare=csv->csv.beforeList=()->journal().control(csv.scope,s->{s.put("revoked",true);return null;});
+    assertThrows(RuntimeException.class,()->runtime(false,null));
+    try(var files=Files.list(directory)){
+      for(var file:files.filter(p->p.toString().endsWith(".control")).toList())
+        assertFalse(parse(Files.readAllBytes(file)).has("page"),file::toString);
+    }
+  }
+
+  private static org.springframework.http.ResponseEntity<Map<String,String>> answered(RuntimeException failure){
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST","/");
+    request.setAttribute("csvVersion",true);
+    return new MappingApi(null,null).refused(failure,request);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource(nullValues="-",value={
+      // status, body, Retry-After, answered status, state, code, wait in seconds
+      "403,-,-,503,WAITING,CSV_SERVICE_WAIT,1",
+      "403,CSV_AUTHORITY,-,403,REJECTED,CSV_AUTHORITY,0",
+      "409,CSV_BASE_CHANGED,-,409,REJECTED,CSV_BASE_CHANGED,0",
+      "409,CSV_DRIFT,-,409,REJECTED,CSV_DRIFT,0",
+      "409,CSV_EXPIRED,-,503,WAITING,CSV_SERVICE_WAIT,1",
+      "409,-,-,503,WAITING,CSV_SERVICE_WAIT,1",
+      "410,CSV_EXPIRED,-,410,REJECTED,CSV_EXPIRED,0",
+      "410,CSV_WITHDRAWN,-,410,REJECTED,CSV_WITHDRAWN,0",
+      "413,UDP_LOT_TOO_LARGE,-,413,REJECTED,UDP_LOT_TOO_LARGE,0",
+      "422,CSV_HASH,-,422,REJECTED,CSV_HASH,0",
+      "429,-,172800,429,WAITING,RATE_LIMITED,172800",
+      "429,CSV_EXPIRED,-,429,WAITING,RATE_LIMITED,1",
+      "429,-,soon,429,WAITING,RATE_LIMITED,1",
+      "500,CSV_HASH,-,503,WAITING,CSV_SERVICE_WAIT,1",
+      "503,-,172800,503,WAITING,CSV_SERVICE_WAIT,172800",
+      "503,-,soon,503,WAITING,CSV_SERVICE_WAIT,1"})
+  void theAnswerAboutTheListsKeepsItsStatusItsCodeAndItsTime(int status,String body,String after,int answered,String state,
+      String code,long wait)throws Exception{
+    prepare=csv->{
+      csv.listStatus=status;
+      if(body!=null)csv.listReply=canonical(obj().put("status","REJECTED").put("code",body));
+      if(after!=null)csv.listHeaders=Map.of("Retry-After",List.of(after));
+    };
+    var reply=answered(assertThrows(RuntimeException.class,()->runtime(false,null)));
+    assertEquals(answered,reply.getStatusCode().value());
+    var content=JSON.valueToTree(reply.getBody());
+    assertEquals(obj().put("status",state).put("code",code),content);
+    CsvVersion.shape("failure",content);
+    String seconds=reply.getHeaders().getFirst("Retry-After");
+    if(wait==0)assertNull(seconds);
+    else assertTrue(Long.parseLong(seconds)>=wait && Long.parseLong(seconds)<=wait+60,seconds);
+  }
+
+  @Test void aLongOutageIsOneIncidentUntilTheRecovery()throws Exception{
+    var csv=runtime(false,null);
+    csv.headStatus=503;
+    csv.waitHeaders=Map.of();
+    var key=arr().add("lot-state").add(csv.scope);
+    for(int hour=0;hour<=30;hour++)for(int part=0;part<3;part++)csv.worker(hour*3600L+part*1200L).poll();
+    assertFalse(csv.admission().has("stop"));
+    assertEquals("EXHAUSTED",str(csv.admission(),"alert"));
+    var open=journal().control(key,ObjectNode::deepCopy);
+    assertEquals("OPEN",open.at("/incident/state").asText());
+    assertEquals(1,open.path("issueDelivery").size());
+    csv.headStatus=200;
+    for(int step=0;step<48;step++)csv.worker(120000+step*30L).poll();
+    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+    var closed=journal().control(key,ObjectNode::deepCopy);
+    assertEquals("RESOLVED",closed.at("/incident/state").asText());
+    assertEquals(open.at("/incident/opened"),closed.at("/incident/opened"));
+    assertEquals(List.of("OPEN","RESOLVED"),closed.path("issueDelivery").valueStream()
+        .map(entry->entry.at("/event/state").asText()).toList());
+  }
+
+  @Test void theSwitchTurnedOffLeavesALotInProgressWhereItIs()throws Exception{
+    var csv=runtime(false,null);
+    for(int step=0;step<24 && !(csv.committed!=null && csv.lifecycle.state().has("outcome"));step++)csv.worker(0).poll();
+    var before=csv.lifecycle.state();
+    int effects=csv.lifecycle.effects.size();
+    var page=csv.listPage;
+    csv.listPage=null;
+    for(int second:List.of(30,60,5000))csv.worker(second).poll();
+    assertEquals(before,csv.lifecycle.state());
+    assertEquals(effects,csv.lifecycle.effects.size());
+    csv.listPage=page;
+    for(int step=0;step<48;step++)csv.worker(6000+step*30L).poll();
+    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
   }
 }

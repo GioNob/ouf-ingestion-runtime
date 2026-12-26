@@ -63,7 +63,8 @@ final class LotLog {
     State state=inspect(target,log);
     if(state==State.MISSING_HEAD)
       throw new IllegalStateException("ING_LOT_HEAD_MISSING_WITH_NONEMPTY_LOG");
-    if(state==State.EMPTY){
+    boolean first=state==State.EMPTY;
+    if(first){
       c=new Cursor(id);
     }else{
       require(Files.size(target)<=Math.max(limit+SPARE,512));
@@ -73,8 +74,11 @@ final class LotLog {
         c=rebuild(target,log,id,legacy.get());
       }else{
         require(raw.length<=512 && Arrays.equals(raw,canonical(head)));
-        var current=stamp(log);
-        if(c==null || !Arrays.equals(raw,canonical(c.head())) || !current.equals(c.stamp)){
+        boolean origin=Arrays.equals(raw,canonical(new Cursor(id).head()));
+        var current=origin?null:stamp(log);
+        // Nothing was ever committed. Whatever follows is a first writing that did not finish, and is written again.
+        if(origin)c=new Cursor(id);
+        else if(c==null || !Arrays.equals(raw,canonical(c.head())) || !current.equals(c.stamp)){
           c=replay(log,id,head.required("end").asLong());
           require(Arrays.equals(raw,canonical(c.head())));
           c.stamp=current;
@@ -93,7 +97,11 @@ final class LotLog {
       if(snapshot.length>limit+SPARE)throw new Full();
       LotJournal.publish(target,snapshot);
       c=rebuild(target,log,id,clean);
-    }else if(!changes.isEmpty())append(target,log,id,c,changes,spare?limit+SPARE:limit);
+    }else if(!changes.isEmpty()){
+      // The head of an empty log goes first: a stop during the first writing is then never taken for a lost head.
+      if(first)LotJournal.publish(target,canonical(c.head()),written);
+      append(target,log,id,c,changes,spare?limit+SPARE:limit);
+    }
     if(c.number>0)keep(target,c);
     return new LotJournal.Change<>(before,c.hash,result);
   }

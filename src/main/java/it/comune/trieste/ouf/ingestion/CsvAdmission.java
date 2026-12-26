@@ -50,6 +50,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
     if(state==LotRetry.State.CLOSED && "CSV_BASE_CHANGED".equals(s.path("errorCode").textValue()))
       notice.put("reason","CSV_BASE_CHANGED");
     LotNotice.save(journal,scope,null,notice,now());
+    LotNotice.csvIncident(journal,scope,notice,s.has("alert"),now());
   }
 
   private long now(){return clock.instant().getEpochSecond();}
@@ -153,7 +154,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             if(at>=s.path("due").asLong())yield null;
             denial.record(journal,scope);
           }
-          if(failure instanceof CsvVersion.BaseChanged)s.put("errorCode","CSV_BASE_CHANGED");
+          if(failure instanceof CsvVersion.Refused refused)s.put("errorCode",refused.code);
           if(verdict.definitive()){
             LotRetry.close(s,verdict.reason(),at);
             report(s,LotRetry.State.CLOSED);

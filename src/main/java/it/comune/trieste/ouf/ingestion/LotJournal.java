@@ -50,12 +50,20 @@ final class LotJournal {
     try{return Files.size(target)<=512?Files.readString(target):null;}
     catch(IOException missing){return null;}
   }
-  /** The approved file of the current lot. Onboarding serves it only until it has the outcome. */
-  void keep(String id,byte[] file){
-    require(id.matches("[0-9a-f]{64}"));
-    try{publish(directory.resolve(id+".source"),file);}
-    catch(IOException e){throw unavailable();}
+  /**
+   * The approved file of the current lot. Onboarding serves it only until it has the outcome. The copy has the name of the
+   * partition, so its owner is checked under the lock: a worker left behind neither saves nor removes that of its successor.
+   */
+  void keep(JsonNode lot,byte[] file){
+    String id=partition(lot);
+    always(id,s->{
+      if(!lot.equals(s.path("lot")) || over(s))throw new LotRuntime.Transient(null);
+      try{publish(directory.resolve(id+".source"),file);}
+      catch(IOException e){throw unavailable();}
+      return null;
+    });
   }
+  private static boolean over(JsonNode state){return state.path("finished").asBoolean() || state.has("revoked");}
   /** Null when there is no copy with exactly this content: another lot, or a damaged file. */
   byte[] kept(String id,String hash){
     require(id.matches("[0-9a-f]{64}"));
@@ -65,8 +73,14 @@ final class LotJournal {
     }catch(NoSuchFileException missing){return null;}
     catch(IOException e){throw unavailable();}
   }
-  void drop(String id){
-    require(id.matches("[0-9a-f]{64}"));
+  void drop(JsonNode lot){
+    String id=partition(lot);
+    always(id,s->{
+      if(lot.equals(s.path("lot")) && over(s))erase(id);
+      return null;
+    });
+  }
+  private void erase(String id){
     var file=directory.resolve(id+".source");
     try{
       Files.deleteIfExists(file);
@@ -246,28 +260,35 @@ final class LotJournal {
     return prior;
   }
 
-  // A different type or partition must not create another origin for this source.
-  void csvSource(JsonNode lot,boolean empty,boolean pin){
-    var scope=lot.required("scope");
-    var key=arr().add("csv-version-source").add(scope.required("tenant")).add(scope.required("sourceId"));
-    control(key,s->{
+  // A different type or partition must not create another origin for this source. Before the first commit the place is
+  // only held: an activation that never happened does not keep out a corrected practice.
+  void csvSource(JsonNode lot,boolean empty,boolean hold){
+    control(csvSourceKey(lot),s->{
       var id=partition(lot);
-      if(s.has("partition") && !id.equals(str(s,"partition")))throw new CsvVersion.BaseChanged();
+      var held=s.path("partition").asText(id);
+      if(!id.equals(held) && (s.has("origin") || read(held).has("lot")))throw new CsvVersion.BaseChanged();
       // After losing a journal never start a second origin, even if a restored UDP also says zero.
-      // An interrupted first activation may still finish its own command.
       if(empty && s.has("origin") && !s.required("origin").equals(lot.required("lotId")))
         throw new LotRuntime.Transient(null);
-      if(pin){
-        s.put("partition",id);
-        if(!s.has("origin"))s.set("origin",lot.required("lotId"));
-      }
+      if(hold)s.put("partition",id);
       return null;
     });
+  }
+  /** After the commit of the lot, and again at every replay. */
+  void csvOrigin(JsonNode lot){
+    control(csvSourceKey(lot),s->{
+      if(!s.has("origin"))s.put("partition",partition(lot)).set("origin",lot.required("lotId"));
+      return null;
+    });
+  }
+  private static JsonNode csvSourceKey(JsonNode lot){
+    var scope=lot.required("scope");
+    return arr().add("csv-version-source").add(scope.required("tenant")).add(scope.required("sourceId"));
   }
 
   void archive(ObjectNode old,JsonNode next){
     var prior=old.required("lot");
-    require(old.path("finished").booleanValue() && !old.has("revoked")
+    require(old.path("finished").booleanValue() && (!old.has("revoked") || CsvSuccession.released(old))
         && partition(prior).equals(partition(next)) && !str(prior,"lotId").equals(str(next,"lotId"))
         && LotFeed.position(next.required("sequenceNo"))==LotFeed.position(prior.required("sequenceNo"))
             +(old.has("csvStopped") && CsvSuccession.stopped(old)?0:1));
@@ -278,6 +299,8 @@ final class LotJournal {
       else require(parse(Files.readAllBytes(target)).equals(old.deepCopy().put("checksum",h(old))));
     }
     catch(IOException e){throw unavailable();}
+    // The copy of a finished lot. That of the next one has the same name.
+    if(old.has("csvGrantHash"))erase(partition(prior));
   }
   private void write(Path target,ObjectNode value)throws IOException{
     byte[] data=canonical(value.deepCopy().put("checksum",h(value)));

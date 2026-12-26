@@ -378,8 +378,12 @@ class PeriodicReservationRepository {
     checked(csv,validUntil);
     markEmission(csv.proof());
   }
+  /** Only the time of the confirmation is over. The same file is confirmed again. */
+  static final class ConfirmationExpired extends RuntimeException {
+    ConfirmationExpired(){super("ING_CSV_CONFIRMATION_EXPIRED");}
+  }
   void checked(CsvPublication csv,long validUntil){
-    require(db.sql("""
+    int updated=db.sql("""
         update ouf_ingestion.periodic_reservation
         set checked_at=coalesce(checked_at,clock_timestamp()),csv_binding=cast(:binding as jsonb),
             csv_renewal_checked_at=case when csv_renewal_hash=:hash
@@ -389,7 +393,17 @@ class PeriodicReservationRepository {
           and csv_owner_hash=preflight_hash and clock_timestamp()<to_timestamp(:until/1000.0)
           and (csv_binding is null or csv_binding=cast(:binding as jsonb))
         """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
-        .param("partition",csv.partition()).param("binding",csv.binding().toString()).param("until",validUntil).update()==1);
+        .param("partition",csv.partition()).param("binding",csv.binding().toString()).param("until",validUntil).update();
+    if(updated==1)return;
+    // Time alone refuses nothing. Everything else that differs is a refusal.
+    require(db.sql("""
+        select exists(select 1 from ouf_ingestion.periodic_reservation
+          where preflight_name=:name and coalesce(csv_renewal_hash,preflight_hash)=:hash and csv_partition=:partition
+            and conflict_hash is null and verification_block_code is null and csv_owner_hash=preflight_hash
+            and (csv_binding is null or csv_binding=cast(:binding as jsonb)))
+        """).param("name",PeriodicPreflight.name(csv.proof().scope())).param("hash",csv.proof().hash())
+        .param("partition",csv.partition()).param("binding",csv.binding().toString()).query(Boolean.class).single());
+    throw new ConfirmationExpired();
   }
 
   /** The CSV reservations not yet activated and with a valid proof, by name. A renewed one comes back into the list. */

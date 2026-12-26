@@ -195,6 +195,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       }
     }catch(IOException|RuntimeException refused){LOG.warn("ING_LOT_COMMAND_UNAVAILABLE");}
     withdraw();
+    issues();
     // Run discovery, periodic work and commands once per pass. Rotate after
     // every claim, including the last one before a time or tick boundary.
     long started=nanos.getAsLong();
@@ -222,6 +223,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         opening=false;
         try{
           var state=journal.read(id);
+          if(!state.has("lot"))continue; // A first activation that never finished.
           // A late worker must not advance its successor's job in this poll.
           boolean csv=state.has("csvGrantHash");
           if(csv && admissions.busy(state.at("/lot/scope")))continue;
@@ -278,6 +280,17 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     try{watch.next(clock.millis()).ifPresent(runtime::withdrawal);}
     catch(RuntimeException unknown){LOG.warn("ING_LOT_WITHDRAWAL_UNAVAILABLE");}
   }
+  // One publication for each pass. What cannot be written now stays in its queue.
+  private void issues(){
+    try{
+      var waiting=LotNotice.waitingIssues(journal);
+      if(waiting.isEmpty())return;
+      var scope=waiting.get(Math.floorMod(issue++,waiting.size()));
+      LotNotice.deliverIssue(journal,scope,clock,event->cursors.csvIssue(scope,event));
+      LotNotice.issuesDelivered(journal,scope);
+    }catch(RuntimeException unavailable){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
+  }
+  private int issue;
   // Only a new commit can move this lot again: keep nothing of it in memory.
   private void release(String id,JsonNode state){
     journal.forget(id);
@@ -324,7 +337,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   @Override public void report(JsonNode state){
     if(!state.has("csvGrantHash") && !state.path("periodic").asBoolean())return;
     try{
-      LotNotice.save(journal,state.at("/lot/scope"),state.at("/lot/lotId"),LotNotice.of(state),clock.instant().getEpochSecond());
+      var notice=LotNotice.of(state);
+      long now=clock.instant().getEpochSecond();
+      LotNotice.save(journal,state.at("/lot/scope"),state.at("/lot/lotId"),notice,now);
+      if(state.has("csvGrantHash"))
+        LotNotice.csvIncident(journal,state.at("/lot/scope"),notice,LotNotice.exhausted(state),now);
     }catch(RuntimeException unsaved){LOG.warn("ING_LOT_NOTICE_UNAVAILABLE");}
   }
 
@@ -353,6 +370,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     }else{
       var head=installation.csvHead(csv);
       request=csv.request(publication.get(),head,UUID.randomUUID(),UUID.randomUUID());
+      releaseStuck(csv,request.required("lot"));
       CsvSuccession.check(journal,csv,request,journal.read(LotJournal.partition(request.required("lot"))));
       fence.commit(check->journal.control(commandKey,s->{
         require(saved.equals(s));
@@ -370,9 +388,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     if(lot.equals(prior.path("lot"))){
       require(!prior.has("revoked") && prior.has("csvGrantHash"));
       verifyJournal(prior,null);
+      if(csv.versioned())journal.csvOrigin(lot);
       completeCsv(csv,request,fence);
       return true;
     }
+    if(releaseStuck(csv,lot))prior=journal.read(LotJournal.partition(lot));
     CsvSuccession.check(journal,csv,request,prior);
     if(csv.versioned() && saved.has("request"))CsvSuccession.sameHead(request,installation.csvHead(csv));
     require(csv.equals(installation.admitting(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
@@ -406,6 +426,28 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     round.consumed();
     completeCsv(csv,request,fence);
     return true;
+  }
+
+  /**
+   * An attempt stopped for ever keeps the place of the next one until the service that promotes says that it never will.
+   * UDP alone closes a comparison, by itself after its time. Every other answer leaves the place taken.
+   */
+  private boolean releaseStuck(CsvPublication csv,JsonNode next){
+    if(!csv.versioned())return false;
+    String id=LotJournal.partition(next);
+    var prior=journal.read(id);
+    if(next.equals(prior.path("lot")) || !CsvSuccession.stuck(prior,clock.instant().getEpochSecond()))return false;
+    JsonNode terminal;
+    try{
+      installation.csvLists(CsvSuccession.question(prior.required("csvVersion")));
+      return false;
+    }catch(CsvVersion.Refused refused){terminal=refused.terminal;}
+    if(terminal==null)return false;
+    return journal.always(id,s->{
+      if(!s.equals(prior))return false;
+      CsvSuccession.release(s,terminal);
+      return true;
+    }).value();
   }
 
   private void advanceCsv(JsonNode request,Stage stage,Runnable check){

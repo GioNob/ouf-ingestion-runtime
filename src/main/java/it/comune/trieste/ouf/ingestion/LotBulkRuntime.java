@@ -150,7 +150,7 @@ final class LotBulkRuntime {
   void closed(String id,JsonNode state){
     release(id);
     if(TRANSPORT.equals(state.path("transport").textValue()) && (state.path("finished").asBoolean() || state.has("revoked")))
-      store.drop(id);
+      store.drop(state.required("lot"));
   }
   synchronized void releaseIdle(){
     long now=clock.millis();
@@ -428,7 +428,7 @@ final class LotBulkRuntime {
     if(csv==null){
       csv=owner.file(s,plan,fence(c));
       ExecutionGatewayClient.verifyCsv(csv,Math.toIntExact(PublishedActivation.number(plan.execution.configuration(),"expectedSize")),hash);
-      store.keep(id,csv);
+      store.keep(lot,csv);
     }
     var work=new Work(lot,stamp,source,csv);
     work.used=clock.millis();

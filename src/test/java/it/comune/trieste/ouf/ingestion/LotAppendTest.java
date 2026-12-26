@@ -52,6 +52,31 @@ class LotAppendTest {
     }
   }
 
+  /** Stopped at every write of the first commit, also with half a frame: the next start finishes without anybody. */
+  @Test void firstCommitInterruptedAnywhereStartsAgain()throws Exception{
+    for(int torn=0;torn<2;torn++)for(int stop=1;;stop++){
+      for(var file:List.of(head(),log()))Files.deleteIfExists(file);
+      int last=stop;
+      var calls=new java.util.concurrent.atomic.AtomicInteger();
+      var journal=new LotJournal(dir,LIMIT,n->{
+        if(calls.incrementAndGet()==last)throw new IllegalStateException("stopped");
+      });
+      boolean done=false;
+      try{start(journal);done=true;}
+      catch(IllegalStateException interrupted){assertEquals("stopped",interrupted.getMessage());}
+      if(done){
+        assertTrue(stop>1);
+        break;
+      }
+      if(torn==1 && Files.exists(log()) && Files.size(log())>1)
+        Files.write(log(),Arrays.copyOf(Files.readAllBytes(log()),(int)Files.size(log())/2));
+      assertFalse(open().read(id).has("lot"));
+      start(open());
+      step(open(),0);
+      assertEquals(1,open().read(id).path("rows").size());
+    }
+  }
+
   @Test void missingHeadPreservesCompleteAndTornLogs()throws Exception{
     var j=open();
     start(j);

@@ -150,8 +150,11 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   }
 
   JsonNode csvHead(CsvPublication csv){
-    return publications.lotHead(csv.proof().scope(),csv.partition(),csvCredentials);
+    var head=publications.lotHead(csv.proof().scope(),csv.partition(),csvCredentials);
+    if(!CsvSuccession.readable(head,csv.proof().scope(),csv.partition()))throw new LotRuntime.Transient(null);
+    return head;
   }
+  JsonNode csvLists(JsonNode query){return publications.csvLists(query,csvCredentials);}
 
   JsonNode csvPair(JsonNode request,LotRuntime.Dispatch dispatch){
     return authority.pinned(request).orElseGet(()->publications.grant(request,csvCredentials.fenced(dispatch)));
@@ -468,18 +471,22 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());
     JsonNode lists=null;
+    var proof=dynamic?PeriodicPreflight.of(grant):null;
     if(versioned){
-      var proof=PeriodicPreflight.of(grant);
+      checkBase(candidate);
       CsvPublication.confirm(proof,publications,csvCredentials);
       lists=CsvLists.collect(journal,str(grant,"candidateHash"),candidate.required("asset"),
           query->{
             checkCsvAuthority(proof);
-            return publications.csvLists(query,csvCredentials);
-          },authorize);
+            return csvLists(query);
+          },authorize,new CsvLists.Watch(save->{
+            periodicIdentity.csvProof(scope,proof.body());
+            authority.preventive(proof,save);
+          },open->LotNotice.csvIncident(journal,scope,open,Instant.now().getEpochSecond())));
       // Reading a large comparison can outlive the short confirmation, never extend it locally.
       until=CsvPublication.confirm(proof,publications,csvCredentials);
     }
-    require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
+    require(preventive(scope).equals(grant));
     var attestation=versioned?authority.attestVersion(candidate,grant,authorize,lists)
         :periodic==null?authority.attest(candidate,grant,dynamic,authorize)
         :reservations.attest(periodic,exchange(grant),()->authority.attestPeriodic(candidate,periodic));
@@ -487,13 +494,34 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan,candidate.required("asset"));
       authority.preflightFile(csv.proof(),authorize);
       authorize.run();
-      reservations.checkedCsv(csv,until,exchange(grant),authorize);
+      for(int turn=1;;turn++){
+        // The confirmation lasts seconds, and writing the lists of a large file or waiting for the database may last longer.
+        if(System.currentTimeMillis()>=until)until=CsvPublication.confirm(proof,publications,csvCredentials);
+        try{
+          reservations.checkedCsv(csv,until,exchange(grant),authorize);
+          break;
+        }catch(PeriodicReservationRepository.ConfirmationExpired late){
+          if(turn==CONFIRMATIONS)throw new LotRuntime.Transient(null,late);
+          until=0;
+        }
+      }
       checkCsvAuthority(csv.proof());
-      require(System.currentTimeMillis()<until);
+      if(System.currentTimeMillis()>=until)CsvPublication.confirm(proof,publications,csvCredentials);
     }
     if(controlled)codelists.remember(plan.bundle);
     authorize.run();
     return attestation;
+  }
+  private static final int CONFIRMATIONS=3;
+  /** Before anybody approves it, when the lot that it replaces is in this journal. The admission checks it in every case. */
+  private void checkBase(JsonNode candidate){
+    var version=candidate.at("/asset/version");
+    if(!"REPLACE".equals(str(version,"mode")))return;
+    var lot=obj().put("partitionKey",csvPartition);
+    lot.set("scope",candidate.at("/mapping/scope"));
+    var known=journal.read(LotJournal.partition(lot));
+    if(known.path("finished").asBoolean() && known.has("csvVersion")
+        && version.required("baseOutcomeHash").equals(known.at("/outcome/outcomeHash")))CsvVersion.balance(version,known);
   }
   private LotCredentials csvCredentialsFor(JsonNode scope){
     require(csvEnabled() && !periodicSource(scope) && csvScope(scope));

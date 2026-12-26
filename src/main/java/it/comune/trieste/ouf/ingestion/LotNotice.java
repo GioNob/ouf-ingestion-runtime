@@ -96,6 +96,51 @@ final class LotNotice {
     });
   }
 
+  /** A CSV lot has no run. The publications with something to write are listed here, for the pass that writes it. */
+  private static final JsonNode ISSUES=arr().add("csv-issues");
+  static boolean exhausted(JsonNode state){
+    for(var job:state.path("jobs"))if(job.has("alert") && !job.has("receipt") && !job.has("done") && !job.has("stop"))return true;
+    return false;
+  }
+  /**
+   * One incident from the first spent window of a publication until it moves again or closes: CHECK, admission and lot
+   * follow one another. The attempts go on meanwhile, and a restart finds it open.
+   */
+  static void csvIncident(LotJournal journal,JsonNode scope,JsonNode notice,boolean spent,long now){
+    boolean waiting=LotRetry.State.WAITING.name().equals(str(notice,"state"));
+    if(waiting==spent)csvIncident(journal,scope,spent,now);
+  }
+  static void csvIncident(LotJournal journal,JsonNode scope,boolean open,long now){
+    journal.control(key(scope),s->{
+      var known=s.path("incident");
+      if("OPEN".equals(known.path("state").textValue())==open)return null;
+      long version=known.path("version").asLong()+1;
+      var incident=open?s.putObject("incident").put("key","csv:"+h(scope).substring(7)).put("state","OPEN").put("opened",now)
+          :s.withObject("/incident").put("state","RESOLVED").put("ended",now);
+      incident.put("version",version);
+      // Listed before it is queued: a stop between the two leaves an entry with nothing to do.
+      journal.control(ISSUES,index->{
+        index.withObject("/scopes").set(h(scope),scope);
+        return null;
+      });
+      enqueue(s,incident);
+      return null;
+    });
+  }
+  static java.util.List<JsonNode> waitingIssues(LotJournal journal){
+    if(journal.stamp(ISSUES)==null)return java.util.List.of();
+    return journal.control(ISSUES,index->java.util.List.copyOf(index.path("scopes").deepCopy().valueStream().toList()));
+  }
+  static void issuesDelivered(LotJournal journal,JsonNode scope){
+    journal.control(key(scope),s->{
+      if(s.path("issueDelivery").isEmpty())journal.control(ISSUES,index->{
+        index.withObject("/scopes").remove(h(scope));
+        return null;
+      });
+      return null;
+    });
+  }
+
   private static void enqueue(ObjectNode state,ObjectNode incident){
     var entry=state.withArray("issueDelivery").addObject().put("periodic",true);
     entry.set("event",incident.deepCopy());

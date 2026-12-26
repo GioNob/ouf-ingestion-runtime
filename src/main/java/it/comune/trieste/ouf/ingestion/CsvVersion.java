@@ -9,11 +9,45 @@ import java.util.*;
 /** Private CHECK evidence. Neither the delivery IDs nor the grant contain public identities. */
 final class CsvVersion {
   private CsvVersion(){}
-  static final class BaseChanged extends IllegalArgumentException {
-    BaseChanged(){super("CSV_BASE_CHANGED");}
+  /** A definitive verdict, with the status and the code of the contract. */
+  static class Refused extends IllegalArgumentException {
+    final int status;
+    final String code;
+    /** The final state of a comparison, when its owner sent one. */
+    final JsonNode terminal;
+    Refused(int status,String code){this(status,code,null);}
+    Refused(int status,String code,JsonNode terminal){
+      super(code);
+      this.status=status;
+      this.code=code;
+      this.terminal=terminal;
+    }
   }
-  static final class NoEntries extends IllegalArgumentException {
-    NoEntries(){super("CSV_ALL_ROWS_QUARANTINED");}
+  static final class BaseChanged extends Refused {
+    BaseChanged(){this(null);}
+    BaseChanged(JsonNode terminal){super(409,"CSV_BASE_CHANGED",terminal);}
+  }
+  static final class NoEntries extends Refused {
+    NoEntries(){super(422,"CSV_ALL_ROWS_QUARANTINED");}
+  }
+  /** The status that belongs to a code. */
+  static int status(String code){
+    return switch(code){
+      case "CSV_AUTHORITY" -> 403;
+      case "CSV_EXPIRED","CSV_WITHDRAWN" -> 410;
+      case "CSV_REF","CSV_DRIFT","CSV_GROUP_CONFLICT","CSV_INCOMPLETE","CSV_BASE_CHANGED" -> 409;
+      case "UDP_LOT_TOO_LARGE" -> 413;
+      default -> 422;
+    };
+  }
+  /** Every object of the base returns with its key, changes key, is kept or ceases: none is left out, none is invented. */
+  static void balance(JsonNode version,JsonNode previous){
+    var counts=version.required("confirmedCounts");
+    long told=(long)counts.required("recognized").intValue()-counts.required("returned").intValue()
+        +counts.required("kept").intValue()+counts.required("ceased").intValue();
+    long found=LotFeed.position(previous.required("outcome").required("represented"))
+        +previous.at("/csvVersion/confirmedCounts").required("kept").intValue();
+    if(told!=found)throw new Refused(422,"CSV_COUNTS");
   }
   static final String AMBIGUOUS="!NODE_IDENTITY_AMBIGUOUS";
 
