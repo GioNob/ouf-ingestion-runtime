@@ -15,6 +15,7 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   private enum CsvMode { HISTORICAL, V2 }
   private final CsvMode csvMode;
   private final JsonNode rowGroups;
+  private final boolean versioned;
   public ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects){this(objects,CsvMode.HISTORICAL,null);}
   static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects){
     return csvV2(objects,null);
@@ -22,7 +23,14 @@ public final class ManagedTabularAdapter implements AdapterSpi {
   static ManagedTabularAdapter csvV2(RuntimePorts.ManagedObjectPort objects,JsonNode rowGroups){
     return new ManagedTabularAdapter(objects,CsvMode.V2,rowGroups);
   }
+  static ManagedTabularAdapter csvVersion(RuntimePorts.ManagedObjectPort objects,JsonNode asset){
+    return new ManagedTabularAdapter(objects,CsvMode.V2,asset.required("rowGroups"),asset.has("version"));
+  }
   private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode,JsonNode rowGroups){
+    this(objects,mode,rowGroups,false);
+  }
+  private ManagedTabularAdapter(RuntimePorts.ManagedObjectPort objects,CsvMode mode,JsonNode rowGroups,boolean versioned){
+    this.versioned=versioned;
     this.objects=Objects.requireNonNull(objects);
     this.csvMode=mode;
     this.rowGroups=rowGroups;
@@ -166,7 +174,9 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     if(csvMode==CsvMode.V2 && !keys.isEmpty()){
       var reading=Reading.ACTIVE.get();
       var labels=reading==null?rowGroups:reading.asset.required("rowGroups");
-      if(unreadable || labels!=null && MappingAuthority.csvCode(labels.required(Math.toIntExact(ordinal-1)).asText()))
+      String label=unreadable || labels==null?"":labels.required(Math.toIntExact(ordinal-1)).asText();
+      if(unreadable || MappingAuthority.csvCode(label) || CsvVersion.AMBIGUOUS.equals(label)
+          && (reading==null?versioned:reading.asset.has("version")))
         keys=List.of(); // Only incoming records take part in the configured identity check.
     }
     String id=ManagedIdentity.sourceObjectId(b.sourceId(),required(b.configuration(),"expectedHash"),"csv",ordinal,row,keys,

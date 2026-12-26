@@ -30,14 +30,24 @@ final class LotCells {
   ObjectNode csv(byte[] raw,String acquired,JsonNode asset,int ordinal,boolean unreadable){
     require(plan.csv);
     String approved=asset.required("rowGroups").required(ordinal).textValue();
-    require(approved!=null && (!approved.startsWith("!") || MappingAuthority.csvCode(approved)));
+    boolean coded=approved!=null && (MappingAuthority.csvCode(approved)
+        || asset.has("version") && CsvVersion.AMBIGUOUS.equals(approved));
+    require(approved!=null && (!approved.startsWith("!") || coded));
     if(unreadable!=MappingAuthority.unreadable(approved))
       throw new IllegalStateException("ING_LOT_CONVERSION_DIFFERS");
-    var trace=read(raw,false,acquired,MappingAuthority.csvCode(approved)?approved:null);
+    var trace=read(raw,false,acquired,coded?approved:null,asset.has("version"));
     if(trace.has("original")){
       require(trace.required("rawHash").equals(asset.required("rowHashes").required(ordinal))
           && approved.equals(str(trace,"group")));
       if(unreadable)trace.put("unreadable",true);
+      if(!coded && asset.has("version"))for(var link:asset.at("/version/identityPlan/nodes")){
+        if(!link.has("singlePerParent") || link.path("singlePerParent").booleanValue())continue;
+        for(var part:trace.path("contributions")){
+          var projection=part.required("projection");
+          require(!link.required("node").equals(projection.path("node"))
+              || !link.required("step").equals(projection.path("step")));
+        }
+      }
     }
     return trace;
   }
@@ -48,9 +58,9 @@ final class LotCells {
     // The single-delivery forecast converts each record immediately after cursor.next().
     var reading=plan.csv?ManagedTabularAdapter.Reading.current(plan):null;
     if(reading!=null)return csv(raw,acquired,reading.asset,reading.last(),reading.unreadable(reading.last()));
-    return read(raw,apiItem,acquired,null);
+    return read(raw,apiItem,acquired,null,false);
   }
-  private ObjectNode read(byte[] raw,boolean apiItem,String acquired,String code){
+  private ObjectNode read(byte[] raw,boolean apiItem,String acquired,String code,boolean versioned){
     observedAt=acquired;
     try(var parser=JSON.createParser(raw)){
       require(parser.nextToken()==JsonToken.START_OBJECT);
@@ -113,7 +123,7 @@ final class LotCells {
       require(group!=null);
       row.put("group",str(group,"id"));
       if("EXCLUDE".equals(str(group,"action")))return row.put("excluded",str(group,"reason"));
-      var identity=plan.csv?csvIdentity(group.path("key"),plan.fields.values()):Set.<String>of();
+      var identity=plan.csv?csvIdentity(group.path("key"),versioned?List.of():plan.fields.values()):Set.<String>of();
       for(String f:plan.fields.keySet()){
         for(var index:indices(plan.csv?"":MappingPlan.context(f)))readCell(f,index,identity.contains(f));
       }

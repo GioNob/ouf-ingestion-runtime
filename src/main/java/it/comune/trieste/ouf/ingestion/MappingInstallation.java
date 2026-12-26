@@ -74,6 +74,8 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   private boolean executionReady;
   @Value("${ouf.ingestion.mapping-bundle.csv-local-key-enabled:false}")
   boolean csvLocalKeyEnabled;
+  @Value("${ouf.ingestion.mapping-bundle.csv-version-enabled:false}")
+  boolean csvVersionEnabled;
   @Value("${ouf.ingestion.mapping-bundle.links-choice:false}")
   boolean linksChoice;
   @Autowired(required=false) CodelistIndexCache codelists;
@@ -118,6 +120,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
   private CsvPublication reserved(JsonNode scope){
     require(csvEnabled() && !periodicSource(scope));
     var csv=reservations.csv(scope,csvPartition);
+    if(csv.versioned() && !csvVersionEnabled)throw new LotRuntime.Transient(null);
     require(csvLocalKeyEnabled || !csv.binding().has("localKeyLabels"));
     require(linksChoice || !csv.binding().has("openLinksV1"));
     return csv;
@@ -432,15 +435,17 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var scope=candidate.at("/mapping/scope");
     require(grant.equals(preventive(scope)));
     if(CodelistIndexCache.present(candidate.at("/mapping/include")))require(codelists!=null && codelists.enabled);
-    int rows=candidate.at("/asset/rowHashes").size();
+    boolean versioned=csvVersionEnabled && candidate.path("asset").has("version");
+    int rows=versioned?candidate.at("/asset/rows").intValue():candidate.at("/asset/rowHashes").size();
     var declared=candidate.at("/publication/extractionProfile/runtime/execution/maxRows");
     require(rows<=bulk.rows() && (rows==0 || declared.isMissingNode() || rows<=declared.intValue()));
-    var archive=MappingAuthority.candidateArchive(candidate,grant);
+    var archive=MappingAuthority.candidateArchive(candidate,grant,versioned);
     var nativeDoc=candidate.required("publication");
     require(nativeDoc.isObject() && !nativeDoc.has("bundle") && h(candidate).equals(str(grant,"candidateHash")));
     boolean dynamic=csvScope(scope);
+    require(!versioned || dynamic);
     if(dynamic)require("CSV".equals(candidate.at("/mapping/source/mode").textValue()));
-    long until=dynamic?CsvPublication.confirm(PeriodicPreflight.of(grant),publications,csvCredentials):0;
+    long until=dynamic && !versioned?CsvPublication.confirm(PeriodicPreflight.of(grant),publications,csvCredentials):0;
     // Reuse the native checksum/profile validation only. This disabled view has no
     // published identity and is never persisted, scheduled or included in H.
     var view=obj().put("sourceStatus","DISABLED").put("publicationId",UNPUBLISHED.toString())
@@ -452,7 +457,8 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var periodic=periodicScope(scope)?PeriodicPreflight.of(grant):null;
     boolean controlled=CodelistIndexCache.present(candidate.at("/mapping/include"));
     if(controlled){
-      if(v2)CodelistV2Exchange.validate("check",candidate);
+      if(versioned)CsvVersion.exchange(candidate,v2);
+      else if(v2)CodelistV2Exchange.validate("check",candidate);
       else CodelistExchange.validate("check",candidate);
       codelists.stage(candidate.required("mapping"));
     }
@@ -461,11 +467,24 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     if(plan.csv && plan.execution.configuration().get("expectedSize") instanceof Number size)
       FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());
+    JsonNode lists=null;
+    if(versioned){
+      var proof=PeriodicPreflight.of(grant);
+      CsvPublication.confirm(proof,publications,csvCredentials);
+      lists=CsvLists.collect(journal,str(grant,"candidateHash"),candidate.required("asset"),
+          query->{
+            checkCsvAuthority(proof);
+            return publications.csvLists(query,csvCredentials);
+          },authorize);
+      // Reading a large comparison can outlive the short confirmation, never extend it locally.
+      until=CsvPublication.confirm(proof,publications,csvCredentials);
+    }
     require(preventive(scope).equals(grant) && (!dynamic || System.currentTimeMillis()<until));
-    var attestation=periodic==null?authority.attest(candidate,grant,dynamic,authorize)
+    var attestation=versioned?authority.attestVersion(candidate,grant,authorize,lists)
+        :periodic==null?authority.attest(candidate,grant,dynamic,authorize)
         :reservations.attest(periodic,exchange(grant),()->authority.attestPeriodic(candidate,periodic));
     if(dynamic){
-      var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan);
+      var csv=CsvPublication.checked(PeriodicPreflight.of(grant),csvPartition,plan,candidate.required("asset"));
       authority.preflightFile(csv.proof(),authorize);
       authorize.run();
       reservations.checkedCsv(csv,until,exchange(grant),authorize);
@@ -626,7 +645,14 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       candidate.set("publication",publication.required("bundle"));
       candidate.set("mapping",mapping);
       candidate.set("evidence",without(doc,"attestations"));
-      if(csv)candidate.set("asset",authority.checkedAsset(str(grant,"candidateHash")));
+      if(csv){
+        var wire=authority.checkedAsset(str(grant,"candidateHash"));
+        candidate.set("asset",wire);
+        if(wire.has("version")){
+          require(csvVersionEnabled && grant.has("base"));
+          CsvVersion.verify(candidate,grant);
+        }
+      }
       require(h(candidate).equals(str(grant,"candidateHash")));
     }
     require("datalake.write".equals(str(grant,"lakeCapability")));
@@ -805,8 +831,12 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var selected=dynamic?csvCredentials:credentials;
     return selected.fenced(submit->authority.commit(grant,()->dispatch.start(submit)));
   }
-  // Resolve all inputs locally before even querying the live owners. A second
-  // valid lot can have identical file bytes but a different staging reference.
+  boolean checked(CsvPublication csv,MappingPlan plan){
+    var asset=csv.versioned()?authority.checkedAsset(str(csv.proof().body(),"candidateHash")):null;
+    return csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan,asset));
+  }
+
+  // Resolve all inputs locally before querying the owners. Equal bytes may have a different staging reference.
   private JsonNode original(CsvPublication csv,JsonNode lot,MappingPlan plan,boolean acquired){
     var scope=csv.proof().scope();
     var state=journal.read(LotJournal.partition(lot));
@@ -823,7 +853,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var b=plan.execution;
     var published=JSON.<JsonNode>valueToTree(b.configuration().get("publishedBundle"));
     var runtime=published.at("/extractionProfile/runtime");
-    require(h(grant).equals(str(state,"csvGrantHash")) && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan))
+    require(h(grant).equals(str(state,"csvGrantHash")) && checked(csv,plan)
         && str(scope,"sourceId").equals(b.sourceId()) && str(scope,"bundleRef").equals(CanonicalRecordPipeline.bundleRef(b))
         && str(grant,"publicationId").equals(b.configuration().get("publicationId"))
         && str(runtime,"stagingRef").equals(b.bindingRef())

@@ -168,20 +168,26 @@ final class CsvLocalKey {
     private String cursor,handoffsHash;
 
     Replay(JsonNode bundle,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache){
+      this(bundle,binding,grant,candidate,cache,null);
+    }
+    Replay(JsonNode bundle,JsonNode binding,JsonNode grant,JsonNode candidate,CodelistIndexCache cache,JsonNode expanded){
       this.bundle=bundle;
       this.binding=binding;
       candidateHash=grant.path("candidateHash").textValue();
-      var archive=MappingAuthority.candidateArchive(candidate,grant);
+      var archive=MappingAuthority.candidateArchive(candidate,grant,expanded!=null);
       boolean links=binding.path("openLinksV1").booleanValue();
       compile=()->new MappingPlan(bundle,archive,null,true,cache,links);
       var plan=compile.get();
       compiled=new SoftReference<>(plan);
       MappingInstallation.checkNative(candidate.required("publication"),plan);
       changes=MappingInput.listChanges(grant);
-      asset=candidate.required("asset");
+      asset=expanded==null?candidate.required("asset"):expanded;
+      if(expanded!=null)matches(binding.required("csvVersion").equals(asset.required("version"))
+          && h(candidate.required("asset")).equals(str(binding,"csvAssetHash")));
       hashes=asset.required("rowHashes");
-      labels=plan.access.labels();
-      matches(plan.localKey && labels.equals(binding.required("localKeyLabels")));
+      labels=plan.localKey?plan.access.labels():null;
+      matches(plan.localKey?labels.equals(binding.required("localKeyLabels")):
+          expanded!=null && !binding.has("localKeyLabels"));
     }
     boolean proves(JsonNode binding,JsonNode grant){
       return this.binding.equals(binding) && candidateHash!=null && candidateHash.equals(grant.path("candidateHash").textValue());
@@ -248,10 +254,11 @@ final class CsvLocalKey {
       boolean prepared=saved.path("prepared").booleanValue();
       boolean blocked=saved.path("blocked").booleanValue();
       matches(start<=end && ordinal<=end && end<=rows.size() && start==LotFeed.position(position.required("firstOrdinal"))
-          && !position.has("snapshot") && labels.equals(position.path("labels"))
+          && !position.has("snapshot") && (labels==null || labels.equals(position.path("labels")))
           && binding.required("fileProof").equals(position.path("fileProof"))
           && position.required("fileProof").equals(state.path("fileProof"))
           && position.required("unitProfileRef").equals(asset.path("unitProfileRef")));
+      if(labels==null)plan.access.handoff(plan,position.required("labels"));
       boolean closed=blocked || end==hashes.size();
       matches(saved.required("closed").isBoolean() && saved.path("closed").booleanValue()==closed
           && (p+1==pages.size() || prepared && !closed)
@@ -306,7 +313,7 @@ final class CsvLocalKey {
       var entry=LotHandoff.reconstruct(plan,lot,expected,part,metadata);
       if(!entry.message().equals(message)){
         // Preserve the contractual diagnostic, including for a substituted technical value.
-        verifyMessage(bundle,expected.required("original"),asset,message,lot,labels);
+        if(labels!=null)verifyMessage(bundle,expected.required("original"),asset,message,lot,labels);
         throw new Refusal("CSV_LOCAL_KEY_MISMATCH");
       }
       matches(entry.idempotencyKey().equals(str(job,"key"))

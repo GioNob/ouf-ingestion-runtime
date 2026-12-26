@@ -57,10 +57,10 @@ final class LotBulkFile implements AutoCloseable {
         && source.asset.required("fileHash").equals(source.plan.source.at("/observed/fileHash"))
         && source.asset.required("unitProfileRef").equals(source.position.required("unitProfileRef")));
     // The whole file is read once before its first row is delivered.
-    records=ManagedTabularAdapter.csvV2((ref,size,hash)->{
+    records=ManagedTabularAdapter.csvVersion((ref,size,hash)->{
       require(source.plan.execution.bindingRef().equals(ref) && csv.length==size && digest(csv).equals(hash));
       return csv;
-    },source.asset.required("rowGroups")).open(source.plan.execution,new AdapterSpi.Checkpoint(Map.of("ordinal",(long)from)));
+    },source.asset).open(source.plan.execution,new AdapterSpi.Checkpoint(Map.of("ordinal",(long)from)));
   }
 
   /** Null after the last row. */

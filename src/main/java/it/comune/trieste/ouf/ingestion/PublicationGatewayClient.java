@@ -68,6 +68,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    LotJson.require(query.length<=4096);
    return LotJson.JSON.valueToTree(exchange("/api/internal/v1/udp/lot-head/INGESTION",query,200,65536,credentials,HEAD_SCOPE));
  }
+ com.fasterxml.jackson.databind.JsonNode csvLists(com.fasterxml.jackson.databind.JsonNode query,LotCredentials credentials){
+   return LotJson.JSON.valueToTree(exchange(CsvLists.PATH,LotJson.canonical(query),
+       200,CsvLists.LIMIT,credentials,LotRuntime.WRITE));
+ }
  com.fasterxml.jackson.databind.JsonNode candidate(com.fasterxml.jackson.databind.JsonNode request,LotCredentials credentials){
    byte[] query=LotJson.canonical(request);
    LotJson.require(query.length<=4096 && tenant.equals(LotJson.str(request.required("scope"),"tenant")));
@@ -269,6 +273,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  private Map<String,Object> exchange(String path,Object body,int expected,int maxResponseBytes,LotCredentials credentials,
      String scope,boolean csvGrant,String lotState){
   boolean batch=path.equals(ReferenceBatch.PATH);
+  boolean lists=CsvLists.PATH.equals(path);
   boolean semantic=batch || path.startsWith("/api/semantic/v1/references:resolve?");
   boolean answer=answering.get()!=null;
   GatewayPacing.Lane lane=!semantic?null:answer?pacing.checks:pacing.references;
@@ -290,7 +295,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    var request=builder.build();
    boolean exchange=ExchangeScope.active();
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
+       ?new BoundedBody(maxResponseBytes):lists && Set.of(409,410,422).contains(info.statusCode())?new BoundedBody(4096):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
@@ -320,14 +325,15 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
      if(error!=null && "SEM_REFERENCE_BATCH_TOO_LARGE".equals(error.path("code").asText()))throw new ReferenceBatch.TooLarge();
     }catch(com.fasterxml.jackson.core.JsonProcessingException ignored){ /* Preserve the HTTP failure. */ }
    }
+   if(lists && Set.of(409,410,422).contains(status))throw CsvLists.refusal(status,(byte[])body,response.body());
    if(status!=expected){
-    if(ExchangeScope.active()){
+    if(ExchangeScope.active() && !lists){
       var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_ACTIVATION_GATEWAY_"+status);
       if(failure instanceof LotRuntime.Transient wait)pacing.exchangeWait(lane,response.headers(),wait);
       throw failure;
     }
     Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
-    if(retry && (periodic || CANDIDATE.equals(scope)) && response.headers().firstValue("Retry-After").isPresent()){
+    if(retry && (periodic || CANDIDATE.equals(scope) || lists) && response.headers().firstValue("Retry-After").isPresent()){
       Duration server=RetryPolicy.serverWait(response.headers(),java.time.Instant.now(),1,Duration.ofHours(24).toNanos());
       if(server.compareTo(wait)>0)wait=server;
     }
@@ -336,7 +342,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
         :null;
     throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,csvReadDelay);
    }
-   if(ExchangeScope.active() || (periodic || CANDIDATE.equals(scope)) && credentials!=null){
+   if(lists || ExchangeScope.active() || (periodic || CANDIDATE.equals(scope)) && credentials!=null){
     try{PeriodicPreflight.parseObject(response.body());}
     catch(IllegalArgumentException malformed){
       throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);

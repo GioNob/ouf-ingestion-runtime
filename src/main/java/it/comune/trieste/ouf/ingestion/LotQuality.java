@@ -183,7 +183,11 @@ final class LotQuality {
   }
 
   static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence){
-    var measured=new Rows(bundle,lot);
+    return measure(bundle,lot,rows,handoffs,refs,evidence,null);
+  }
+  static ObjectNode measure(JsonNode bundle,JsonNode lot,JsonNode rows,JsonNode handoffs,Evidence refs,ObjectNode evidence,
+                            JsonNode version){
+    var measured=new Rows(bundle,lot,false,version);
     var manifest=new TreeMap<String,JsonNode>();
     for(var msg:handoffs){
       var item=msg.required("item");
@@ -207,13 +211,16 @@ final class LotQuality {
     private final Map<String,Set<String>> identities=new HashMap<>();
     private final Map<String,String> readers=new HashMap<>();
     private final Map<String,Set<ArrayNode>> csvKeys=new HashMap<>();
+    private final CsvVersion.Keys versionKeys;
     private final Set<String> blocks=new TreeSet<>();
     private int rows,duplicates,represented;
     private boolean cardinality=true;
 
     Rows(JsonNode bundle,JsonNode lot){this(bundle,lot,false);}
     /** @param brief for the bulk delivery of a file: UDP compares the counts with the rows, and needs no list */
-    Rows(JsonNode bundle,JsonNode lot,boolean brief){
+    Rows(JsonNode bundle,JsonNode lot,boolean brief){this(bundle,lot,brief,null);}
+    Rows(JsonNode bundle,JsonNode lot,boolean brief,JsonNode version){
+      versionKeys=version==null?null:new CsvVersion.Keys(version);
       this.bundle=bundle;
       this.lot=lot;
       require(lot.required("scope").equals(bundle.required("scope"))
@@ -229,7 +236,7 @@ final class LotQuality {
       }
       if(csv)for(var group:bundle.required("groups")){
         groups.put(str(group,"id"),group);
-        identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),bundle.required("include")));
+        identities.put(str(group,"id"),LotCells.csvIdentity(group.path("key"),versionKeys==null?bundle.required("include"):List.of()));
       }
     }
     /** Different values that the outcome lists one by one, over all the columns. */
@@ -267,8 +274,15 @@ final class LotQuality {
                 keyIssues.put(group,"CSV_LOCAL_KEY_MISMATCH");
               }
             }
-            var typed=LotCells.csvComparison(tuple,names,readers);
-            if(!csvKeys.computeIfAbsent(group,k->new HashSet<>()).add(typed)){
+            ArrayNode typed;
+            if(versionKeys==null)typed=LotCells.csvComparison(tuple,names,readers);
+            else try{typed=versionKeys.typed(group,tuple);}
+            catch(IllegalArgumentException | ArithmeticException invalid){
+              blocks.add("UNUSABLE_IDENTITY");
+              typed=null;
+            }
+            String population=versionKeys==null?group:versionKeys.population(group);
+            if(typed!=null && !csvKeys.computeIfAbsent(population,k->new HashSet<>()).add(typed)){
               duplicates++;
               if(local)keyIssues.putIfAbsent(group,"KEY_COMPLETENESS_UNIQUENESS");
             }
@@ -286,7 +300,9 @@ final class LotQuality {
       for(String k:List.of("measures","anomalies","reviews","results","blocks","excluded"))out.putArray(k);
       if(local && represented==0)blocks.add("QUALITY_FAILED");
       // A held row may be the only witness that a key component is necessary.
-      boolean completeSample=!csv || excluded.keySet().stream().noneMatch(MappingAuthority::csvCode);
+      boolean completeSample=versionKeys!=null
+          ?!versionKeys.inherited && excluded.keySet().stream().noneMatch(reason->reason.startsWith("!"))
+          :!csv || excluded.keySet().stream().noneMatch(MappingAuthority::csvCode);
       if(completeSample && duplicates==0 && blocks.isEmpty())for(var entry:csvKeys.entrySet()){
         if(!minimal(entry.getValue())){
           blocks.add("QUALITY_FAILED");

@@ -59,7 +59,7 @@ final class LotRetry {
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
     boolean spent=spent(job,now);
-    if(spent && job.path("periodic").asBoolean()){
+    if(spent && oneWindow(job)){
       // No new window. A crash during this probe also leaves the slow cadence in force.
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1)
@@ -82,6 +82,11 @@ final class LotRetry {
     }
     job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",now+lease);
     return spent;
+  }
+
+  // Periodic runs and versioned lists never open a second window: once spent, one slow probe at a time.
+  private static boolean oneWindow(ObjectNode job){
+    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean();
   }
 
   private static boolean spent(ObjectNode job,long now){
@@ -111,7 +116,7 @@ final class LotRetry {
 
   /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
   static void pause(ObjectNode job,LotFailure failure,long now){
-    if(!job.path("periodic").asBoolean() && early(job,failure,now)){
+    if(!oneWindow(job) && early(job,failure,now)){
       int step=job.path(SOON).asInt();
       long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
@@ -136,7 +141,7 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if((job.path("periodic").asBoolean() || job.path("codelistV1").asBoolean()) && spent(job,now)){
+    if((oneWindow(job) || job.path("codelistV1").asBoolean()) && spent(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
     }

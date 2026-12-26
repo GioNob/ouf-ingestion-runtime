@@ -73,10 +73,16 @@ final class MappingApi {
   @PostMapping(value="/mapping-compatibility",consumes="application/json",produces="application/json")
   ResponseEntity<JsonNode> compatibility(HttpServletRequest request)throws IOException{
     require(!request.getHeaders("Idempotency-Key").hasMoreElements());
-    // The candidate lists the hash and the group of every row of its file.
+    // Versioned CHECK binds the lists by hash. They are read over the private UDP route.
     var candidate=body(request,installation.bulk.checkBytes());
     boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled(),installation.v3Enabled());
-    if(v2){
+    boolean versioned=installation.csvVersionEnabled && candidate.path("asset").has("version");
+    if(versioned)request.setAttribute("csvVersion",true);
+    if(versioned && (v2 || installation.exchange(candidate.path("evidence")))){
+      request.setAttribute("codelistExchange",true);
+      if(!v2)require(canonical(candidate).length<=CodelistExchange.ROUTES.at("/CHECK_I/requestBytes").intValue());
+      CsvVersion.exchange(candidate,v2);
+    }else if(v2){
       request.setAttribute("codelistExchange",true);
       CodelistV2Exchange.request("CHECK_I",candidate,List.of(),installation.bulk.checkBytes());
     }else if(installation.exchange(candidate.path("evidence"))){
@@ -90,7 +96,8 @@ final class MappingApi {
       CodelistV2Exchange.supported(v2 && grant.path("extensions").equals(candidate.at("/evidence/extensions")));
     if(installation.exchange(grant) && request.getAttribute("codelistExchange")==null){
       request.setAttribute("codelistExchange",true);
-      CodelistExchange.validate("check",candidate);
+      if(versioned)CsvVersion.exchange(candidate,false);
+      else CodelistExchange.validate("check",candidate);
     }
     var result=ExchangeScope.run(installation.exchange(grant),
         ()->MappingServiceIdentity.csvRequest(request)
@@ -164,6 +171,19 @@ final class MappingApi {
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",FileReadSettings.TOO_LARGE));
     if(failure instanceof MappingAccess.InvalidChoice)
       return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code",failure.getMessage()));
+    if(Boolean.TRUE.equals(request.getAttribute("csvVersion"))){
+      if(failure instanceof CsvVersion.NoEntries)
+        return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code","CSV_ALL_ROWS_QUARANTINED"));
+      if(failure instanceof CsvVersion.BaseChanged)
+        return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).body(Map.of("code","CSV_BASE_CHANGED"));
+      if(failure instanceof LotRuntime.Transient busy)
+        return ResponseEntity.status(503).cacheControl(CacheControl.noStore())
+            .header("Retry-After",Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after)))
+            .body(Map.of("code","CSV_SERVICE_WAIT"));
+      if(failure instanceof FrozenContractValidator.ContractViolation || failure instanceof IllegalArgumentException
+          && "ING_MAPPING_BUNDLE_INVALID".equals(failure.getMessage()))
+        return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(Map.of("code","ROW_ARGUMENTS"));
+    }
     if(Boolean.TRUE.equals(request.getAttribute("codelistExchange"))){
       var response=ResponseEntity.status(LotFailure.response(failure,422)).cacheControl(CacheControl.noStore());
       if(failure instanceof LotRuntime.Transient busy)

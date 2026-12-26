@@ -232,6 +232,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
           }
           if(csv){
             if(!installation.csvEnabled())continue;
+            if(state.has("csvVersion") && !installation.csvVersionEnabled)continue;
             if(!installation.csvLocalKeyEnabled && CsvLocalKey.present(state.at("/bundle/include")))continue;
             if(!installation.linksChoice && state.path("bundle").has("openLinksV1"))continue;
             // A committed UPDATE disappears from the list even if its response was lost.
@@ -352,7 +353,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     }else{
       var head=installation.csvHead(csv);
       request=csv.request(publication.get(),head,UUID.randomUUID(),UUID.randomUUID());
-      csv.predecessor(request,journal.read(LotJournal.partition(request.required("lot"))));
+      CsvSuccession.check(journal,csv,request,journal.read(LotJournal.partition(request.required("lot"))));
       fence.commit(check->journal.control(commandKey,s->{
         require(saved.equals(s));
         check.run();
@@ -372,7 +373,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       completeCsv(csv,request,fence);
       return true;
     }
-    csv.predecessor(request,prior);
+    CsvSuccession.check(journal,csv,request,prior);
+    if(csv.versioned() && saved.has("request"))CsvSuccession.sameHead(request,installation.csvHead(csv));
     require(csv.equals(installation.admitting(scope)) && request.required("publicationId").equals(intent.required("publicationId")));
     var live=installation.live(csv);
     var pair=installation.csvPair(request,submit->fence.commit(check->{
@@ -390,12 +392,13 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       advanceCsv(request,Stage.PROJECTED,check);
     }));
     var plan=installation.verify(lot);
-    require(plan.csv && csv.equals(CsvPublication.checked(csv.proof(),csv.partition(),plan)));
+    require(plan.csv && installation.checked(csv,plan));
     // The same grant, with the validity that the owners give it now.
     var grant=authority.run(lot,LotRuntime.READ);
     require(projected.equals(grant));
     authority.installed(lot,grant);
     boolean groups=bulk.chosen(plan);
+    if(csv.versioned())CsvSuccession.sameHead(request,installation.csvHead(csv));
     fence.commit(check->{
       require(csv.equals(installation.admitting(scope)));
       authority.commit(grant,()->runtime.activateCsv(csv,grant,groups,()->{check.run();reader.run();}));
@@ -669,7 +672,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         // A lot in groups has no rows here to prove: its own runtime compares them with the declared hashes.
         if(state.has("transport"))return;
         boolean local=csv.binding().has("localKeyLabels");
-        if(local && !state.has("bundle")){
+        if((local || csv.versioned()) && !state.has("bundle")){
           // Only the initial verify job may run without the frozen bundle.
           CsvLocalKey.matches(state.path("jobs").size()==1 && state.at("/jobs/verify").isObject()
               && !state.at("/jobs/verify").has("receipt") && state.path("rows").isEmpty()
@@ -677,10 +680,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         }
         if(state.has("bundle")){
           require(local==CsvLocalKey.present(state.at("/bundle/include")));
-          if(local){
+          if(local || csv.versioned()){
             var bundle=state.required("bundle");
             proofs.prove(LotJournal.partition(lot),head,installation.authority.assetStamp(grant),state,csv.binding(),grant,()->new CsvLocalKey.Replay(bundle,csv.binding(),
-                grant,installation.authority.checkedLocalCsv(grant,bundle),installation.codelists));
+                grant,installation.authority.checkedLocalCsv(grant,bundle),installation.codelists,csv.versioned()?asset(grant):null));
           }
         }
         if(state.has("outcome"))verifyCsvHead(csv,grant,state);
@@ -709,6 +712,11 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     var pair=installation.authority.pinned(request).orElseThrow(LotJson::invalid);
     var grant=installation.authority.resume(csv,request,pair,clock.instant());
     require(h(grant).equals(str(state,"csvGrantHash")));
+    require(csv.versioned()==state.has("csvVersion"));
+    if(csv.versioned()){
+      require(grant.required("base").equals(state.required("csvBase")));
+      for(String k:List.of("csvVersion","csvHeader","csvAssetHash"))require(csv.binding().required(k).equals(state.required(k)));
+    }
     installation.authority.installed(lot,grant);
     return grant;
   }
@@ -717,7 +725,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     require(state.has("csvGrantHash") && installation.csvScope(scope) && !installation.periodicScope(scope));
     return csvGrant(installation.csv(scope),state);
   }
-  @Override public JsonNode asset(JsonNode grant){return installation.authority.checkedAsset(str(grant,"candidateHash"));}
+  @Override public JsonNode asset(JsonNode grant){return installation.authority.deliveryAsset(str(grant,"candidateHash"));}
   @Override public Object stamp(JsonNode grant){return installation.authority.assetStamp(grant);}
   @Override public byte[] file(JsonNode state,MappingPlan plan,LotRuntime.Dispatch dispatch){
     return call(()->installation.file(state,plan,dispatch));
@@ -744,6 +752,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         && (job.path("attempts").asInt()>1 || job.has("session")));
     if(!replay && !LotRuntime.closingCsv(state))return;
     var head=call(()->installation.csvHead(csv));
+    if(csv.versioned() && LotRuntime.closingCsv(state) && grant.required("base").equals(head))
+      throw new LotRuntime.Transient(null);
     if(!grant.required("base").equals(head))PeriodicAssent.promoted(grant,state.required("outcome"),head);
   }
   @Override public void authorize(JsonNode lot,String capability){

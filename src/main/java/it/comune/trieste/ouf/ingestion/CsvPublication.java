@@ -45,11 +45,20 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
   static JsonNode commandKey(JsonNode scope){return arr().add("csv-request").add(scope);}
 
   static CsvPublication checked(PeriodicPreflight proof,String partition,MappingPlan plan){
+    return checked(proof,partition,plan,null);
+  }
+  boolean versioned(){return binding.has("csvVersion");}
+  static CsvPublication checked(PeriodicPreflight proof,String partition,MappingPlan plan,JsonNode asset){
     require(plan.csv && !partition.isBlank() && proof.scope().equals(plan.bundle.required("scope"))
         && proof.body().required("bundleHash").equals(plan.bundle.required("bundleHash")));
     var binding=obj();
     binding.set("revision",plan.bundle.at("/model/revision"));
     binding.set("configRevision",plan.bundle.required("configRevision"));
+    if(asset!=null && asset.has("version")){
+      binding.set("csvVersion",asset.required("version"));
+      binding.set("csvHeader",plan.source.at("/projection/header"));
+      binding.put("csvAssetHash",h(asset));
+    }
     // Private CHECK binding only. The grant and fileProof stay unchanged.
     if(plan.localKey)binding.set("localKeyLabels",plan.access.labels());
     if(plan.bundle.has("openLinksV1"))binding.put("openLinksV1",true);
@@ -67,6 +76,7 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
     require(base.isObject() && base.size()==7 && proof.scope().equals(base.required("scope"))
         && partition.equals(str(base,"partitionKey")) && !lotId.equals(runId));
     long seq=LotFeed.position(base.required("sequenceNo"));
+    if(versioned())CsvSuccession.base(binding.required("csvVersion"),base);
     if(seq==0){
       for(String k:List.of("lotId","ingestionRunId","outcomeHash","visibleHash"))require(base.required(k).isNull());
     }else{

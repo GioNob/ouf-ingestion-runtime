@@ -67,7 +67,8 @@ final class LotForecast {
     String acquiredAt=clock.instant().toString();
     var position=MappingInput.position(lot,plan,bundle,acquiredAt);
     var fields=List.copyOf(plan.fields.keySet());
-    var measured=new LotQuality.Rows(plan.bundle,lot);
+    var reading=ManagedTabularAdapter.Reading.current(plan);
+    var measured=new LotQuality.Rows(plan.bundle,lot,false,reading==null?null:reading.asset.get("version"));
     long bytes=canonical(plan.bundle).length;
     int elements=0,ordinal=0;
     try(var records=ManagedTabularAdapter.csvV2((ref,size,hash)->{
