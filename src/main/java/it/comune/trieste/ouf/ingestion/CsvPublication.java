@@ -16,13 +16,14 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
   static long confirm(PeriodicPreflight proof,PublicationGatewayClient owner,LotCredentials credentials){
     var query=obj();
     for(String k:List.of("scope","candidateHash","evidenceHash"))query.set(k,proof.body().required(k));
+    long asked=System.currentTimeMillis();
     var answer=owner.candidate(query,credentials);
     require(answer.isObject() && answer.size()==7 && "ouf.lot-candidate.v1".equals(str(answer,"contract"))
         && "CSV".equals(str(answer,"mode")) && "APPROVED".equals(str(answer,"state")));
     query.properties().forEach(e->require(e.getValue().equals(answer.required(e.getKey()))));
     var until=answer.required("validUntil");
     long now=System.currentTimeMillis();
-    require(until.isIntegralNumber() && until.canConvertToLong()
+    require(until.isIntegralNumber() && until.canConvertToLong() && until.longValue()>asked
         && until.longValue()<=now+30000 && until.longValue()<=proof.expiresAt().toEpochMilli());
     // It ended on the way: the approval stands, and is confirmed again.
     if(until.longValue()<=now)throw new LotRuntime.Transient(null);

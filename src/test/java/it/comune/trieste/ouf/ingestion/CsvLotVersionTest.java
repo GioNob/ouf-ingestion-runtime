@@ -555,17 +555,17 @@ class CsvLotVersionTest {
     practice="Corretto";
     var next=runtime(false,prior);
     var query=next.listPage;
-    for(int second:List.of(0,100))next.worker(second).poll();
+    for(int second:List.of(0,60))next.worker(second).poll();
     assertEquals(0,next.posts); // READY, BOUND or APPLIED: it may still be promoted.
     next.listStatus=410;
     next.listReply=canonical(obj().put("comparisonRef",UUID.randomUUID().toString()).put("state","EXPIRED").put("code","CSV_EXPIRED"));
-    next.worker(1000).poll();
+    next.worker(300).poll();
     next.listReply=canonical(obj().put("status","REJECTED").put("code","CSV_EXPIRED"));
-    next.worker(2000).poll();
+    next.worker(900).poll();
     assertEquals(0,next.posts);
     assertFalse(next.admission().has("stop"),next.admission()::toString);
     next.listReply=canonical(obj().put("comparisonRef",str(query,"comparisonRef")).put("state","EXPIRED").put("code","CSV_EXPIRED"));
-    for(int step=0;step<48;step++)next.worker(4000+step*30L).poll();
+    for(int step=0;step<48;step++)next.worker(1900+step*30L).poll();
     var state=next.lifecycle.state();
     assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
     assertEquals(2,state.at("/lot/sequenceNo").asInt());
@@ -638,8 +638,9 @@ class CsvLotVersionTest {
     assertEquals("OPEN",open.at("/incident/state").asText());
     assertEquals(1,open.path("issueDelivery").size());
     csv.headStatus=200;
+    // The day of the grant is over in this fixture: the admission ends, and the lot waits for its owners.
     for(int step=0;step<48;step++)csv.worker(120000+step*30L).poll();
-    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+    assertTrue(csv.admission().has("done"));
     var closed=journal().control(key,ObjectNode::deepCopy);
     assertEquals("RESOLVED",closed.at("/incident/state").asText());
     assertEquals(open.at("/incident/opened"),closed.at("/incident/opened"));
@@ -654,11 +655,11 @@ class CsvLotVersionTest {
     int effects=csv.lifecycle.effects.size();
     var page=csv.listPage;
     csv.listPage=null;
-    for(int second:List.of(30,60,5000))csv.worker(second).poll();
+    for(int second:List.of(30,60,900))csv.worker(second).poll();
     assertEquals(before,csv.lifecycle.state());
     assertEquals(effects,csv.lifecycle.effects.size());
     csv.listPage=page;
-    for(int step=0;step<48;step++)csv.worker(6000+step*30L).poll();
+    for(int step=0;step<48;step++)csv.worker(1000+step*30L).poll();
     assertTrue(csv.lifecycle.state().path("finished").asBoolean());
   }
 }

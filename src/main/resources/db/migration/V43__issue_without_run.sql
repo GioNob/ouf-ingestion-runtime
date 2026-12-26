@@ -1,4 +1,5 @@
 -- A CSV lot has no run. Its incident belongs to a tenant and a source, like the others.
+-- With a run, its present tenant still decides who reads the incident.
 ALTER TABLE ouf_ingestion.runtime_issue
   ADD COLUMN tenant_id text,
   ALTER COLUMN run_id DROP NOT NULL;
