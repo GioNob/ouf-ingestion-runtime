@@ -108,7 +108,7 @@ final class LotNotice {
    */
   static void csvIncident(LotJournal journal,JsonNode scope,JsonNode notice,boolean spent,long now){
     boolean waiting=LotRetry.State.WAITING.name().equals(str(notice,"state"));
-    if(waiting==spent)csvIncident(journal,scope,spent,now);
+    if(spent || !waiting)csvIncident(journal,scope,waiting,now);
   }
   static void csvIncident(LotJournal journal,JsonNode scope,boolean open,long now){
     journal.control(key(scope),s->{

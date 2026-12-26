@@ -129,7 +129,7 @@ public class IncidentSnapshotService {
     var stored=sql.sql("""
       select p.body::text as body from ouf_ingestion.incident_read_item p
       where p.session_id=:id and p.position>=:start and p.position<:end
-        and exists(select 1 from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id 
+        and exists(select 1 from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id
           where i.issue_id=cast(p.body->>'incident_id' as uuid) and coalesce(r.tenant_id,i.tenant_id)=:tenant)
       order by p.position limit :limit
       """).param("id",id).param("start",position).param("end",position+limit).param("tenant",actor.tenantId()).param("limit",limit).query().listOfRows();

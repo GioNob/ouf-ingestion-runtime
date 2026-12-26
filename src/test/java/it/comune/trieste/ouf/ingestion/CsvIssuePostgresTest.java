@@ -32,6 +32,15 @@ class CsvIssuePostgresTest {
     }
   }
 
+  @Test void aPublicationThatClosesIsNoLongerWaiting(){
+    var scope=obj().put("tenant","tenant-a").put("sourceId","s");
+    var journal=new LotJournal(dir,1<<20);
+    for(var state:List.of(LotRetry.State.WAITING,LotRetry.State.CLOSED))
+      LotNotice.csvIncident(journal,scope,LotNotice.notice(state,obj()),true,10);
+    JsonNode saved=journal.control(arr().add("lot-state").add(scope),s->s.required("incident").<JsonNode>deepCopy());
+    assertEquals("RESOLVED",saved.path("state").asText());
+  }
+
   @Test void oneIssueForEachOutageAcrossRestartsAndLostReplies(){
     String source="csv-"+UUID.randomUUID();
     JsonNode scope=obj().put("tenant","tenant-a").put("sourceId",source).put("typeCode","T").put("bundleRef","b").put("bundleVersion","1");
