@@ -127,7 +127,7 @@ final class LotBulkRuntime {
     final LotBulkItems items=new LotBulkItems();
     final ArrayNode groups=arr();
     LotBulkGroup open=new LotBulkGroup();
-    Measure(LotBulkFile.Source source){rows=new LotQuality.Rows(source.plan().bundle,source.lot(),true);}
+    Measure(LotBulkFile.Source source){rows=new LotQuality.Rows(source.plan().bundle,source.lot(),true,source.asset().get("version"));}
     void add(LotBulkFile.Row row){
       rows.add(row.trace());
       if(row.elements().isEmpty())return;
@@ -172,6 +172,7 @@ final class LotBulkRuntime {
       String token=UUID.randomUUID().toString();
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
       if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
+      if(s.has("csvVersion"))job.put("csvVersion",true);
       LotRetry.claim(job,token,now,LEASE,owner.exchangesEnabled());
       return new Claim(phase,token,now+LEASE,s.deepCopy());
     }
@@ -274,7 +275,7 @@ final class LotBulkRuntime {
     // Two independent deliveries. The groups wait for both.
     if(!done(jobs,Phase.UDP)&!done(jobs,Phase.ONBOARDING))return;
     if(!done(jobs,Phase.UDP) || !done(jobs,Phase.ONBOARDING))return;
-    if(!"COMPLETE".equals(s.at("/outcome/status").textValue()))return;
+    if(CsvSuccession.stop(s) || !"COMPLETE".equals(s.at("/outcome/status").textValue()))return;
     if(!s.required("groups").isEmpty()){
       if(!done(jobs,Phase.MANIFEST))return;
       if(!done(jobs,Phase.GROUPS))return;
@@ -361,7 +362,7 @@ final class LotBulkRuntime {
         case GROUPS -> groups(id,c,grant);
         case CLOSE -> {
           // UDP may still show the previous lot: promotion is its own work. Any other head is refused here.
-          owner.promoted(s);
+          if(!owner.promoted(s) && s.has("csvVersion"))throw new Transient(null);
           long received=0;
           for(var group:s.required("groups"))received+=group.has("receipt")?group.required("elements").longValue():0;
           require(received==s.at("/outcome/handoffCount").longValue());

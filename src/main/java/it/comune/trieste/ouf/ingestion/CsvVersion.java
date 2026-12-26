@@ -1,0 +1,237 @@
+package it.comune.trieste.ouf.ingestion;
+
+import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.io.IOException;
+import java.util.*;
+
+/** Private CHECK evidence. Neither the delivery IDs nor the grant contain public identities. */
+final class CsvVersion {
+  private CsvVersion(){}
+  static final class BaseChanged extends IllegalArgumentException {
+    BaseChanged(){super("CSV_BASE_CHANGED");}
+  }
+  static final class NoEntries extends IllegalArgumentException {
+    NoEntries(){super("CSV_ALL_ROWS_QUARANTINED");}
+  }
+  static final String AMBIGUOUS="!NODE_IDENTITY_AMBIGUOUS";
+
+  private static final class Schema {
+    static final JsonNode DOCUMENT=load();
+    private static JsonNode load(){
+      try(var in=CsvVersion.class.getResourceAsStream("/ouf.csv-version.v1.schema.json")){
+        return JSON.readTree(Objects.requireNonNull(in));
+      }catch(IOException bad){throw new IllegalStateException("ING_CSV_VERSION_SCHEMA");}
+    }
+  }
+  static void shape(String definition,JsonNode value){
+    // Use the extended dialect (including maximum, maxItems and uniqueItems).
+    CONTRACTS.exchange(Schema.DOCUMENT,definition,value);
+  }
+
+  // Keep the pinned exchange intact. Only its asset definition is replaced, and checked by the
+  // version schema in its own document so local references cannot resolve against the wrong profile.
+  private static final Map<JsonNode,JsonNode> exchanges=new IdentityHashMap<>();
+  static void exchange(JsonNode candidate,boolean v2){
+    shape("asset",candidate.required("asset"));
+    var original=!v2?CodelistExchange.SCHEMA:CodelistV2Exchange.third(candidate.path("evidence"))
+        ?CodelistV2Exchange.ThirdWire.SCHEMA:CodelistV2Exchange.Wire.SCHEMA;
+    JsonNode schema;
+    synchronized(exchanges){
+      schema=exchanges.computeIfAbsent(original,wire->{
+        ObjectNode copy=wire.deepCopy();
+        copy.withObject("/$defs").putObject("asset").put("type","object");
+        return copy;
+      });
+    }
+    CONTRACTS.exchange(schema,"check",CodelistExchange.withoutLinks(candidate));
+  }
+
+  static void verify(JsonNode candidate,JsonNode grant){
+    var asset=candidate.required("asset");
+    shape("asset",asset);
+    var version=asset.required("version");
+    var plan=version.required("identityPlan");
+    var mapping=candidate.required("mapping");
+    var source=candidate.at("/evidence/model/source");
+    var scope=mapping.required("scope");
+    require(h(candidate).equals(str(grant,"candidateHash")) && scope.equals(grant.required("scope"))
+        && "CSV".equals(str(source,"mode")) && asset.required("fileHash").equals(source.at("/observed/fileHash"))
+        && asset.required("unitProfileRef").equals(source.required("unitProfileRef"))
+        && asset.required("unitProfileRef").equals(mapping.at("/source/unitProfileRef"))
+        && asset.required("rows").equals(source.at("/observed/rowCount"))
+        && asset.path("groupCount").asInt()<=asset.path("rows").asInt()
+        && asset.path("groupCount").asInt()*1000L>=asset.path("rows").asInt()
+        && h(plan).equals(str(version,"identityPlanHash")));
+    var counts=version.required("confirmedCounts");
+    int recognized=counts.path("recognized").intValue();
+    int represented=counts.path("new").intValue()+recognized;
+    if(represented==0)throw new NoEntries();
+    require(represented+counts.path("heldRows").intValue()<=asset.path("rows").intValue()
+        && counts.path("returned").intValue()<=recognized
+        && (!version.path("confirmUncertainCessations").asBoolean() || counts.path("heldRows").intValue()>0));
+    var changes=renames(plan);
+    if("NEW".equals(str(version,"mode"))){
+      require(changes.isEmpty() && recognized==0 && counts.path("kept").intValue()==0 && counts.path("ceased").intValue()==0);
+    }else{
+      require(version.required("sourceId").equals(scope.required("sourceId"))
+          && !version.required("basePublicationRef").equals(scope.required("bundleRef"))
+          && !version.required("basePracticeRef").equals(mapping.required("onboardingVersionId"))
+          && version.required("confirmReplacement").booleanValue()==(recognized==0 && counts.path("ceased").intValue()>0));
+      for(String to:changes.values())require(has(source.at("/projection/header"),TextNode.valueOf(to)));
+    }
+    owners(mapping,plan);
+  }
+
+  private static void owners(JsonNode mapping,JsonNode plan){
+    var fields=new HashMap<String,String>();
+    var rootFields=new HashSet<String>();
+    for(var leaf:mapping.required("include")){
+      require(fields.put(str(leaf,"field"),leaf.path("reader").asText(""))==null);
+      if("record".equals(leaf.at("/target/node").textValue()) && (CsvLocalKey.technical(leaf)
+          || "IDENTITY".equals(leaf.at("/target/role").textValue()) && !leaf.at("/target/propertyIri").asText("").isBlank()))
+        rootFields.add(str(leaf,"field"));
+    }
+    var groups=new HashMap<String,JsonNode>();
+    var ids=new HashSet<String>();
+    for(var group:mapping.required("groups")){
+      String id=str(group,"id");
+      require(ids.add(id) && !id.startsWith("!") && !group.path("reason").asText().startsWith("!"));
+      if("INCLUDE".equals(str(group,"action")))groups.put(id,group);
+    }
+    String root=str(plan.at("/groups/0"),"roleRef");
+    var declared=new HashMap<String,JsonNode>();
+    for(var g:plan.required("groups")){
+      String id=str(g,"group");
+      var group=groups.get(id);
+      require(group!=null && declared.put(id,g)==null && root.equals(str(g,"roleRef"))
+          && group.required("scope").equals(g.required("scope")));
+      components(g,group,fields);
+      for(var part:g.required("key"))require(rootFields.contains(str(part,"field")));
+    }
+    require(groups.size()==declared.size());
+    var paths=new HashSet<List<String>>();
+    var roles=new HashSet<String>();
+    roles.add(root);
+    var links=new HashMap<List<String>,JsonNode>();
+    for(var link:plan.required("nodes")){
+      require(roles.add(str(link,"roleRef"))
+          && paths.add(List.of(str(link,"parentRoleRef"),str(link,"propertyIri"),str(link,"direction")))
+          && links.put(List.of(str(link,"node"),link.required("step").asText()),link)==null);
+    }
+    var parents=new HashMap<String,String>();
+    parents.put("record",root);
+    for(var node:mapping.path("nodes")){
+      var last=links.get(List.of(str(node,"id"),Integer.toString(node.required("path").size())));
+      require(last!=null && parents.put(str(node,"id"),str(last,"roleRef"))==null);
+    }
+    for(var node:mapping.path("nodes")){
+      String parent=parents.get(str(node,"parent"));
+      int i=0;
+      for(var step:node.required("path")){
+        var link=links.remove(List.of(str(node,"id"),Integer.toString(++i)));
+        require(link!=null && str(link,"parentRoleRef").equals(parent));
+        for(String name:List.of("direction","propertyIri","recordGroup"))
+          require(link.path(name).equals(step.path(name)));
+        if(step.required("key").isEmpty())require(link.has("singlePerParent") && !step.has("identityScope"));
+        else{
+          components(link,step,fields);
+          if(step.has("recordGroup")){
+            var dest=declared.get(str(step,"recordGroup"));
+            require(dest!=null && !step.path("optionalKey").asBoolean()
+                && "LOT".equals(step.path("identityScope").asText("LOT"))
+                && dest.required("key").size()==link.required("key").size());
+            for(int j=0;j<link.required("key").size();j++)
+              require(dest.path("key").get(j).path("reader").equals(link.path("key").get(j).path("reader")));
+          }else require(step.required("identityScope").equals(link.required("identityScope"))
+              && step.path("optionalKey").asBoolean()==link.required("optionalKey").booleanValue());
+        }
+        parent=str(link,"roleRef");
+      }
+    }
+    require(links.isEmpty());
+  }
+
+  private static void components(JsonNode owner,JsonNode definition,Map<String,String> fields){
+    var names=new HashSet<String>();
+    var refs=new HashSet<String>();
+    int i=0;
+    for(var part:owner.required("key")){
+      String field=str(part,"field");
+      require(names.add(field) && refs.add(str(part,"componentRef"))
+          && str(part,"reader").equals(fields.get(field))
+          && definition.required("key").required(i++).equals(part.required("field")));
+    }
+    require(i==definition.required("key").size());
+  }
+
+  /** One Rows instance is confined to one tenant and source. Component names and classes are not identities.
+   * Different widths cannot be equal. Compare projections of the same width for minimality. */
+  static final class Keys {
+    private final Map<String,JsonNode> keys=new HashMap<>();
+    private final Map<String,String> populations=new HashMap<>();
+    final boolean inherited;
+
+    Keys(JsonNode version){
+      inherited="REPLACE".equals(str(version,"mode"));
+      var first=new HashMap<List<String>,String>();
+      for(var group:version.at("/identityPlan/groups")){
+        String id=str(group,"group");
+        var key=group.required("key");
+        keys.put(id,key);
+        var scope=List.of(str(group,"roleRef"),str(group,"scope"),Integer.toString(key.size()));
+        populations.put(id,first.computeIfAbsent(scope,k->id));
+      }
+    }
+    String population(String group){return populations.get(group);}
+    ArrayNode typed(String group,ArrayNode raw){
+      var key=keys.get(group);
+      require(key!=null && key.size()==raw.size());
+      var parts=arr();
+      for(int i=0;i<key.size();i++){
+        String reader=str(key.get(i),"reader");
+        String text=raw.get(i).textValue();
+        Object value=switch(reader){
+          case "IDENTITY","VALUE_MAP_V1","VALUE_MAP_V2" -> text;
+          default -> ConfiguredValueTransform.resolve(reader).apply(text,0);
+        };
+        require(value!=null);
+        parts.addObject().put("reader",reader).set("value",JSON.valueToTree(value));
+      }
+      return parts;
+    }
+  }
+
+  private static Map<String,String> renames(JsonNode plan){
+    var changes=new HashMap<String,String>();
+    var targets=new HashSet<String>();
+    for(var change:plan.required("correspondences")){
+      String from=str(change,"from"),to=str(change,"to");
+      require("RENAME".equals(str(change,"kind")) && !from.equals(to)
+          && changes.put(from,to)==null && targets.add(to));
+    }
+    return changes;
+  }
+
+  static void continuity(JsonNode prior,JsonNode binding){
+    var current=binding.at("/csvVersion/identityPlan");
+    var changes=renames(current);
+    for(var entry:changes.entrySet())
+      require(has(prior.required("csvHeader"),TextNode.valueOf(entry.getKey()))
+          && has(binding.required("csvHeader"),TextNode.valueOf(entry.getValue())));
+    for(var from:changes.keySet())require(changes.containsValue(from)
+        || !has(binding.required("csvHeader"),TextNode.valueOf(from)));
+    for(var to:changes.values())require(changes.containsKey(to)
+        || !has(prior.required("csvHeader"),TextNode.valueOf(to)));
+    ObjectNode expected=prior.at("/csvVersion/identityPlan").deepCopy();
+    expected.set("correspondences",current.required("correspondences"));
+    // Simultaneous substitution, including swaps. Never infer a rename from matching values.
+    for(String name:List.of("groups","nodes"))
+      for(var owner:expected.required(name))for(var part:owner.path("key")){
+        String to=changes.get(str(part,"field"));
+        if(to!=null)((ObjectNode)part).put("field",to);
+      }
+    require(expected.equals(current));
+  }
+}

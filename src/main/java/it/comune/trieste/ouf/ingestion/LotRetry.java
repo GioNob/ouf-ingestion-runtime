@@ -59,7 +59,7 @@ final class LotRetry {
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
     boolean spent=spent(job,now);
-    if(spent && job.path("periodic").asBoolean()){
+    if(spent && (job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean())){
       // No new window. A crash during this probe also leaves the slow cadence in force.
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1)
@@ -115,7 +115,7 @@ final class LotRetry {
     pause(job,failure,now,true);
   }
   static void pause(ObjectNode job,LotFailure failure,long now,boolean hourly){
-    if(!job.path("periodic").asBoolean() && early(job,failure,now)){
+    if(!job.path("periodic").asBoolean() && !job.path("csvVersion").asBoolean() && early(job,failure,now)){
       int step=job.path(SOON).asInt();
       long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
@@ -139,7 +139,7 @@ final class LotRetry {
   static void pause(ObjectNode job,LotFailure.Reason reason,long now,long delay,Duration after,boolean hourly){
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
-    boolean periodic=job.path("periodic").asBoolean();
+    boolean periodic=job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean();
     boolean exact=periodic || job.path("codelistV1").asBoolean();
     if(exact && spent(job,now)){
       job.put("alert",EXHAUSTED);

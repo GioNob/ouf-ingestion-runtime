@@ -46,7 +46,10 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
   }
 
   private void report(ObjectNode s,LotRetry.State state){
-    LotNotice.save(journal,scope,null,LotNotice.notice(state,s),now());
+    var notice=LotNotice.notice(state,s);
+    if(state==LotRetry.State.CLOSED && "CSV_BASE_CHANGED".equals(s.path("errorCode").textValue()))
+      notice.put("reason","CSV_BASE_CHANGED");
+    LotNotice.save(journal,scope,null,notice,now());
   }
 
   private long now(){return clock.instant().getEpochSecond();}
@@ -94,6 +97,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
         }
         case READ -> {
           require(State.FOUND.name().equals(str(s,"state")));
+          if(evidence.path(2).has("csvVersion"))s.put("csvVersion",true);
           if(ExchangeScope.active())s.put("codelistV1",true);
           String binding=h(evidence);
           require(!s.has("binding") || binding.equals(str(s,"binding")));
@@ -149,6 +153,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             if(at>=s.path("due").asLong())yield null;
             denial.record(journal,scope);
           }
+          if(failure instanceof CsvVersion.BaseChanged)s.put("errorCode","CSV_BASE_CHANGED");
           if(verdict.definitive()){
             LotRetry.close(s,verdict.reason(),at);
             report(s,LotRetry.State.CLOSED);

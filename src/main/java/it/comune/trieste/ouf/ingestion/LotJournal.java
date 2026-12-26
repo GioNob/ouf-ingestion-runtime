@@ -233,11 +233,38 @@ final class LotJournal {
   void requireUnused(JsonNode next){
     require(Files.notExists(history(next)));
   }
+  ObjectNode promoted(JsonNode head){
+    var prior=readFile(history(head),partition(head));
+    if(prior.isEmpty())throw new LotRuntime.Transient(null);
+    require(head.required("lotId").equals(prior.at("/lot/lotId")));
+    return prior;
+  }
+
+  // A different type or partition must not create another origin for this source.
+  void csvSource(JsonNode lot,boolean empty,boolean pin){
+    var scope=lot.required("scope");
+    var key=arr().add("csv-version-source").add(scope.required("tenant")).add(scope.required("sourceId"));
+    control(key,s->{
+      var id=partition(lot);
+      if(s.has("partition") && !id.equals(str(s,"partition")))throw new CsvVersion.BaseChanged();
+      // After losing a journal never start a second origin, even if a restored UDP also says zero.
+      // An interrupted first activation may still finish its own command.
+      if(empty && s.has("origin") && !s.required("origin").equals(lot.required("lotId")))
+        throw new LotRuntime.Transient(null);
+      if(pin){
+        s.put("partition",id);
+        if(!s.has("origin"))s.set("origin",lot.required("lotId"));
+      }
+      return null;
+    });
+  }
+
   void archive(ObjectNode old,JsonNode next){
     var prior=old.required("lot");
     require(old.path("finished").booleanValue() && !old.has("revoked")
         && partition(prior).equals(partition(next)) && !str(prior,"lotId").equals(str(next,"lotId"))
-        && LotFeed.position(next.required("sequenceNo"))==LotFeed.position(prior.required("sequenceNo"))+1);
+        && LotFeed.position(next.required("sequenceNo"))==LotFeed.position(prior.required("sequenceNo"))
+            +(old.has("csvStopped") && CsvSuccession.stopped(old)?0:1));
     requireUnused(next);
     Path target=history(old.path("lot"));
     try{
@@ -248,6 +275,7 @@ final class LotJournal {
   }
   private void write(Path target,ObjectNode value)throws IOException{
     byte[] data=canonical(value.deepCopy().put("checksum",h(value)));
+    if(data.length>limit && (value.has("lists") || value.has("csvVersion")))throw new LotLog.Full();
     require(data.length<=limit);
     publish(target,data);
   }

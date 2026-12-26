@@ -89,7 +89,8 @@ final class LotNotice {
       s.remove("repeat");
       // A closed lot has no more live checks to carry its notice.
       if(LotRetry.State.CLOSED.name().equals(str(notice,"state"))
-          && (lotId!=null || LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue())))
+          && (lotId!=null || LotFailure.Reason.INVALID.name().equals(notice.path("reason").textValue())
+              || "CSV_BASE_CHANGED".equals(notice.path("reason").textValue())))
         LotRetry.initialize(s.putObject("repeat").put("start",now).put("due",now));
       return null;
     });

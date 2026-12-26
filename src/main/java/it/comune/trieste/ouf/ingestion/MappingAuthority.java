@@ -561,9 +561,13 @@ final class MappingAuthority {
     return id;
   }
   static MappingPlan.Archive candidateArchive(JsonNode candidate,JsonNode grant){
+    return candidateArchive(candidate,grant,false);
+  }
+  static MappingPlan.Archive candidateArchive(JsonNode candidate,JsonNode grant,boolean versions){
     if("CSV".equals(candidate.at("/mapping/source/mode").textValue())){
       exactFields(candidate,"publication","mapping","evidence","asset");
-      verifyAsset(candidate);
+      if(versions && candidate.path("asset").has("version"))CsvVersion.verify(candidate,grant);
+      else verifyAsset(candidate);
     }else exactFields(candidate,"publication","mapping","evidence");
     var doc=candidate.required("evidence");
     require(!doc.has("attestations"));
@@ -616,8 +620,9 @@ final class MappingAuthority {
           || lotState.required("csvGrantHash").equals(state.required("grantHash"))));
       return str(state.required("installed"),"candidateHash");
     });
-    return journal.control(assetKey(hash),state->state.required("asset"));
+    return journal.control(assetKey(hash),CsvLists::expand);
   }
+  JsonNode deliveryAsset(String hash){return journal.control(assetKey(hash),CsvLists::expand);}
   JsonNode checkedAsset(String hash){
     return journal.control(assetKey(hash),state->state.required("asset"));
   }
@@ -698,6 +703,13 @@ final class MappingAuthority {
     return attest(candidate,grant,csv,authorize,false);
   }
   private JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv,Runnable authorize,boolean periodic){
+    return attest(candidate,grant,csv,authorize,periodic,null);
+  }
+  JsonNode attestVersion(JsonNode candidate,JsonNode grant,Runnable authorize,JsonNode lists){
+    CsvLists.counts(candidate,lists);
+    return attest(candidate,grant,true,authorize,false,lists);
+  }
+  private JsonNode attest(JsonNode candidate,JsonNode grant,boolean csv,Runnable authorize,boolean periodic,JsonNode lists){
     String hash=h(candidate);
     require(hash.equals(str(grant,"candidateHash")));
     var doc=candidate.required("evidence");
@@ -733,8 +745,14 @@ final class MappingAuthority {
         authorize.run();
         var asset=candidate.required("asset");
         require(!state.has("asset") || asset.equals(state.required("asset")));
+        require(asset.has("version")==(lists!=null));
         state.set("asset",asset);
-        if(CsvLocalKey.present(candidate.at("/mapping/include"))){
+        if(lists!=null){
+          require(!state.has("lists") || lists.equals(state.required("lists")));
+          state.set("lists",lists);
+          CsvLists.expand(state);
+        }
+        if(lists!=null || CsvLocalKey.present(candidate.at("/mapping/include"))){
           state.set("evidence",doc);
           state.set("publication",candidate.required("publication"));
         }

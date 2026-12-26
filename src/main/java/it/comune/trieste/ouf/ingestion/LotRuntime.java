@@ -142,13 +142,17 @@ final class LotRuntime {
         if(periodic)PeriodicGeneration.journal(s).bind(s,grant);
         return null;
       }
-      if(csv!=null)csv.predecessor(grant,s);
+      if(csv!=null){
+        CsvSuccession.check(store,csv,grant,s);
+        if(csv.versioned())store.csvSource(lot,!s.has("lot"),true);
+      }
       var assigned=periodic?PeriodicGeneration.next(grant,s):null;
       store.requireUnused(lot);
       if(s.has("lot")){
         require(periodic==s.path("periodic").booleanValue() && s.path("finished").asBoolean() && !s.has("revoked")
             && !str(s.path("lot"),"lotId").equals(str(lot,"lotId"))
-            && lot.path("sequenceNo").longValue()==s.at("/lot/sequenceNo").longValue()+1);
+            && lot.path("sequenceNo").longValue()==s.at("/lot/sequenceNo").longValue()
+                +(csv!=null && csv.versioned() && s.has("csvStopped")?0:1));
         String priorSnapshot=periodic?str(s.at("/pages/0/position/snapshot"),"snapshotId"):null;
         store.archive(s,lot);
         s.removeAll();
@@ -158,6 +162,10 @@ final class LotRuntime {
       consume.run();
       s.set("lot",lot.deepCopy());
       if(csv!=null)s.put("csvGrantHash",h(grant));
+      if(csv!=null && csv.versioned()){
+        s.set("csvBase",grant.required("base"));
+        for(String name:List.of("csvVersion","csvHeader","csvAssetHash"))s.set(name,csv.binding().required(name));
+      }
       if(periodic)s.put("periodic",true).put("scopeId",assigned.scopeId().toString())
           .put("snapshotGeneration",assigned.generation()).put("basePage",assigned.basePage()).put("grantHash",h(grant));
       var verify=s.putObject("jobs").putObject("verify");
@@ -293,7 +301,8 @@ final class LotRuntime {
       // CSV items exist from RAW preparation, even while measurement or delivery is paused.
       if(!s.has("csvGrantHash"))
         jobs.fieldNames().forEachRemaining(k->{if(k.startsWith("item-"))order.add(k);});
-      else if(s.has("outcome") && outcomeDelivered(jobs))CsvDelivery.order(s,order,now);
+      else if(s.has("outcome") && outcomeDelivered(jobs)
+          && (!s.has("csvVersion") || "COMPLETE".equals(s.at("/outcome/status").textValue())))CsvDelivery.order(s,order,now);
     }
     String token=UUID.randomUUID().toString();
     var items=new LinkedHashMap<String,ObjectNode>();
@@ -320,6 +329,7 @@ final class LotRuntime {
     if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
     if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
     if(s.path("periodic").asBoolean())job.put("periodic",true);
+    if(s.has("csvVersion"))job.put("csvVersion",true);
     // Classifying a received page continues the same source attempt under a fresh fence.
     if("read".equals(name) && job.remove("received")!=null){
       require(s.has("incoming"));
@@ -743,7 +753,7 @@ final class LotRuntime {
         require(s.path("closed").asBoolean());
         var proof=obj();
         var refs=owner.evidence(lot);
-        var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof);
+        var outcome=LotQuality.measure(s.required("bundle"),lot,s.path("rows"),s.path("handoffs"),refs,proof,s.get("csvVersion"));
         LotForecast.outcome(canonical(outcome).length,owner.maxOutcomeBytes());
         return (state,job)->{
           state.set("evidence",proof);
@@ -1334,6 +1344,7 @@ final class LotRuntime {
     }
   }
   private static void advance(ObjectNode s){
+    if(CsvSuccession.stop(s))return;
     var jobs=s.withObject("/jobs");
     int prefix=s.path("prefix").asInt();
     boolean vertical=s.path("vertical").asBoolean();

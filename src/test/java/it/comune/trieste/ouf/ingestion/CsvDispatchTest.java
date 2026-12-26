@@ -82,6 +82,7 @@ class CsvDispatchTest {
   private HttpHeaders routeHeaders=GatewayPacing.NO_HEADERS;
   private ObjectNode vector;
   boolean localKeyEnabled;
+  JsonNode listPage;
   private final List<String> notices=new ArrayList<>();
 
   private String token(String name,Map<String,Object> extra)throws Exception{return token(name,extra,now.plusSeconds(3600));}
@@ -249,6 +250,7 @@ class CsvDispatchTest {
         null,"",false,true,true);
     i.configureCsv(partition,CsvWorkersPostgresTest.csvDirectory(dir),"https://exchange.invalid");
     i.csvLocalKeyEnabled=localKeyEnabled;
+    i.csvVersionEnabled=listPage!=null;
     i.bulk=bulk;
     return i;
   }
@@ -1007,7 +1009,13 @@ class CsvDispatchTest {
     var request=parse(bytes);
     var response=(HttpResponse<byte[]>)mock(HttpResponse.class);
     when(response.sslSession()).thenReturn(Optional.of(session));
-    if(http.uri().getPath().equals("/api/internal/v1/udp/lot-head/INGESTION")){
+    if(http.uri().getPath().equals("/api/internal/v1/udp/csv-version/lists")){
+      assertEquals(3,request.size());
+      for(String k:List.of("comparisonRef","comparisonHash","groupNo"))assertEquals(listPage.required(k),request.required(k));
+      assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
+      when(response.statusCode()).thenReturn(200);
+      when(response.body()).thenReturn(canonical(listPage));
+    }else if(http.uri().getPath().equals("/api/internal/v1/udp/lot-head/INGESTION")){
       heads++;
       assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
       assertEquals(obj().put("partitionKey",partition).set("scope",scope),request);
