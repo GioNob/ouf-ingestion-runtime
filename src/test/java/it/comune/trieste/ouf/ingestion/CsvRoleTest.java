@@ -67,8 +67,8 @@ class CsvRoleTest {
         JsonNode kept=null;
         for(String wrong:List.of(reader,udp)){
           var invalid=body.deepCopy().put("scope",arr().add("MAPPING_READ").add(bundle).add(wrong).toString());
-          assertThrows(kept==null?MappingWithdrawals.Unreadable.class:MappingWithdrawals.Collision.class,
-              ()->inbox.exchange("AUTHORIZATION",true,false,invalid,id));
+          var refused=assertThrows(RuntimeException.class,()->inbox.exchange("AUTHORIZATION",true,false,invalid,id));
+          assertEquals(kept==null?MappingWithdrawals.Unreadable.class:MappingWithdrawals.Collision.class,refused.getClass());
           if(kept==null)kept=invalid;
           assertThrows(MappingWithdrawals.Unreadable.class,()->inbox.check(scope,0));
         }
