@@ -295,6 +295,8 @@ final class CsvLocalKey {
     private ObjectNode staged(JsonNode lot,JsonNode saved,int page,int ordinal,boolean blocked){
       boolean unreadable=saved.path("unreadable").booleanValue();
       matches(unreadable==MappingAuthority.unreadable(asset.required("rowGroups").required(ordinal).textValue()));
+      // The file has the approved values: other ones here come from a changed journal, not from a different judgment.
+      matches(!saved.has("original") || h(saved.required("original")).equals(hashes.required(ordinal).textValue()));
       ObjectNode expected;
       try{
         expected=saved.has("original")?new LotCells(plan,changes).csv(canonical(saved.required("original")),
