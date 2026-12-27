@@ -309,9 +309,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var request=builder.build();
    boolean exchange=ExchangeScope.active();
-   boolean csvHead=HEAD_SCOPE.equals(scope) && credentials!=null && credentials.tenant()!=null;
+   boolean csv=credentials!=null && credentials.tenant()!=null;
+   boolean csvHead=HEAD_SCOPE.equals(scope) && csv;
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):lists || csvHead && info.statusCode()==409?ExecutionGatewayClient.errorBody(4096)
+       ?new BoundedBody(maxResponseBytes):lists || csv && (info.statusCode()==409 || info.statusCode()==400)?ExecutionGatewayClient.errorBody(4096)
        :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
@@ -341,9 +342,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(csvHead && status==409){
      // This read has no submitted content to conflict with. Only UDP can declare the installation closed.
      CsvPublication.checkInstallation(response.body());
-     throw new LotRuntime.Transient(CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
    }
    if(status!=expected){
+    if(csv && status>=400 && status<500 && status!=408 && status!=425 && status!=429){
+      String service=csvHead || path.contains("/udp/")?"UDP":path.contains("/authorization/")?"Authorization":"Onboarding";
+      throw LotFailure.csvHttp(scope,service,status,csvHead?null:response.body(),
+          CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
+    }
     if(ExchangeScope.active() && !lists){
       var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_ACTIVATION_GATEWAY_"+status);
       if(failure instanceof LotRuntime.Transient wait)pacing.exchangeWait(lane,response.headers(),wait);

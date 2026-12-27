@@ -56,6 +56,36 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
     return this;
   }
 
+  // Only authenticated CSV calls use this fallback, after route-specific proofs and reconciliation.
+  static RuntimeException csvHttp(String phase,String service,int status,byte[] body,Duration after){
+    String code=null;
+    if(body!=null && (status==400 || status==409))try{
+      code=PeriodicPreflight.parseObject(body).path("code").textValue();
+    }catch(RuntimeException malformed){ /* No evidence of different content. */ }
+    boolean content=code!=null && switch(status){
+      case 400 -> Set.of("ROW_ARGUMENTS","CSV_HASH","UDP_LOT_HEADER_INVALID").contains(code);
+      case 409 -> switch(phase){
+        case "original" -> Set.of("UDP_RAW_PIN_DRIFT","UDP_LAKE_OBJECT_QUARANTINED").contains(code);
+        case "handoff" -> Set.of("UDP_HANDOFF_IDEMPOTENCY_CONFLICT","UDP_HANDOFF_EVIDENCE_CONFLICT",
+            "UDP_LOT_CONFLICT","UDP_LOT_STALE_BASE","UDP_LOT_RUN_REUSED").contains(code);
+        case "outcome" -> "UDP_LOT_OUTCOME_CONFLICT".equals(code);
+        default -> "Onboarding".equals(service) && Set.of("CSV_DRIFT","CSV_GROUP_CONFLICT").contains(code);
+      };
+      default -> false;
+    };
+    boolean changing=status==409 && ("UDP_RAW_REFERENCE_CHANGED".equals(code) || "UDP_LOT_PREDECESSOR_PENDING".equals(code));
+    trace(phase,service,status,content || changing?code:null);
+    if(content || status==413 || status==422)
+      return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null);
+    return new LotRuntime.Transient(after,null,status);
+  }
+
+  static void trace(String phase,String service,int status,String knownCode){
+    org.slf4j.LoggerFactory.getLogger(LotFailure.class).atWarn().addKeyValue("phase",phase)
+        .addKeyValue("service",service).addKeyValue("status",status)
+        .addKeyValue("code",knownCode==null?"HTTP_"+status:knownCode).log("CSV request refused");
+  }
+
   static boolean policyUnavailable(Exception failure){
     return failure instanceof SecurityException && ("STALE_POLICY_BUNDLE".equals(failure.getMessage())
         || "NO_POLICY_BUNDLE".equals(failure.getMessage()));
@@ -107,7 +137,12 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
           new LotFailure(gateway(cause),wait.after,soon(cause.httpStatus()));
       // Approved work resumes by itself when the installation gives more memory. A new CHECK is refused with the reason.
       case LotRuntime.Transient wait when CodelistMemory.tooLarge(wait) -> new LotFailure(Reason.CONFIGURATION,wait.after);
+      case LotRuntime.Transient wait when wait.status==401 -> new LotFailure(Reason.TOKEN,wait.after);
       case LotRuntime.Transient wait when wait.status==403 -> new LotFailure(Reason.ACCESS,wait.after);
+      case LotRuntime.Transient wait when wait.status>=400 && wait.status<500 && !RetryPolicy.waitForService(wait.status) ->
+          new LotFailure(Reason.CONFIGURATION,wait.after);
+      case LotRuntime.Transient wait when RetryPolicy.waitForService(wait.status) ->
+          new LotFailure(Reason.SERVICE,wait.after,soon(wait.status));
       case LotLog.Full full -> new LotFailure(Reason.CONFIGURATION,null);
       case LotRuntime.Transient wait -> new LotFailure(Reason.PENDING,wait.after,soon(wait.status));
       case RuntimePorts.GatewayFailure f -> new LotFailure(gateway(f),f.retryAfter().orElse(null),soon(f.httpStatus()));

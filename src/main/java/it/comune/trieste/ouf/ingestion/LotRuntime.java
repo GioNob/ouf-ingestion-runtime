@@ -632,7 +632,9 @@ final class LotRuntime {
     try{return send.get();}
     catch(CodelistExchange.Refusal|RuntimePorts.GatewayFailure refused){
       int status=refused instanceof CodelistExchange.Refusal r?r.status:((RuntimePorts.GatewayFailure)refused).httpStatus();
-      if(csv && status==422)throw new LotBulkContract.Refused(LotBulkContract.Action.STOP,status,"HTTP_422",null);
+      if(csv && (status==413 || status==422 || status==400 && refused instanceof RuntimePorts.GatewayFailure
+          && LotFailure.of(refused).definitive()))
+        throw new LotBulkContract.Refused(LotBulkContract.Action.STOP,status,"HTTP_"+status,null);
       if(!Set.of(400,404,405,413,415,422).contains(status))throw refused;
       LOG.atError().addKeyValue("event","LOT_OUTCOME_REFUSED").addKeyValue("status",status)
           .log("Esito del lotto rifiutato da un servizio ouf. Il lotto resta in attesa e la consegna riprende da sola");

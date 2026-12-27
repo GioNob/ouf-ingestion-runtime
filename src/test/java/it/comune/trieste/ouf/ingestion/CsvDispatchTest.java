@@ -732,7 +732,7 @@ class CsvDispatchTest {
     assertEquals(1,sends.get());
     deniedRoute=null;
     assertTrue(lifecycle.state().path("jobs").findValues("stop").isEmpty(),lifecycle.state().path("jobs")::toString);
-    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("SERVICE"));
+    assertTrue(lifecycle.state().path("jobs").findValuesAsText("reason").contains("CONFIGURATION"));
     finishOnce(240);
   }
 
@@ -792,6 +792,7 @@ class CsvDispatchTest {
     readyForRows();
     deniedRoute=LotRuntime.HANDOFF;
     routeStatus=409;
+    routeBody=canonical(obj().put("code","UDP_HANDOFF_IDEMPOTENCY_CONFLICT"));
     worker(0).poll();
     deniedRoute=null;
     assertEquals("INVALID",lifecycle.state().at("/jobs/item-0/reason").asText());
@@ -1643,7 +1644,7 @@ class CsvDispatchTest {
     assertEquals(0,lifecycle.handoffs);
   }
 
-  /** 400 is a disagreement between services: once it is repaired the lot goes on by itself. 409 records another outcome. */
+  /** 400 is a disagreement between services: once it is repaired the lot goes on by itself. An untyped conflict also needs investigation. */
   @ParameterizedTest @ValueSource(ints={400,413,422,409})
   void aRefusedOutcomeStopsOnlyForContentOrConflict(int status){
     lifecycle=new Lifecycle();
@@ -1653,7 +1654,7 @@ class CsvDispatchTest {
     worker(0).poll();
     lifecycle.refusal=0;
     var refused=lifecycle.state();
-    boolean terminal=status==409 || status==422;
+    boolean terminal=status==413 || status==422;
     assertEquals(terminal,refused.has("hold"));
     assertEquals(terminal,refused.at("/jobs/udp").has("stop"));
     for(int step=1;step<20;step++)worker(step*20L).poll();
@@ -2000,11 +2001,14 @@ class CsvDispatchTest {
     assertTrue(notices.contains("CLOSEDLOT_INSTALL_HELD"),notices::toString);
   }
 
-  @ParameterizedTest @ValueSource(ints={403,409,503})
-  void headNeedsAnExplicitVerdict(int status){
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"400,CONFIGURATION","401,TOKEN","403,ACCESS","404,CONFIGURATION",
+      "409,CONFIGURATION","429,SERVICE","503,SERVICE"})
+  void headNeedsAnExplicitVerdict(int status,String reason){
     headStatus=status;
     headError=obj().put("code",status==409?"UNKNOWN":"LOT_INSTALL_HELD");
     worker(0).poll();
+    assertEquals(reason,admission().path("reason").asText());
     assertFalse(admission().has("stop"));
     worker(179).poll();
     assertEquals(1,heads);
@@ -2025,6 +2029,8 @@ class CsvDispatchTest {
     assertFalse(admission().has("stop"));
     assertEquals("EXHAUSTED",admission().path("alert").textValue());
     worker(480).poll();
+    assertEquals(2,heads);
+    worker(1141).poll();
     assertTrue(admission().has("done"));
     assertEquals(3,heads);
     assertEquals(1,posts);

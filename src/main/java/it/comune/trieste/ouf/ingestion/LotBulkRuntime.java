@@ -623,11 +623,9 @@ final class LotBulkRuntime {
       case SPLIT -> {
         var declared=s.required("groups").required(index);
         List<LotBulkGroup> halves;
+        // Once indivisible, dropping the row would change the approved manifest.
         try(var rows=work.read(declared.required("firstRow").intValue(),false,row->row<=declared.required("lastRow").intValue())){
           halves=compose(rows,declared).halves();
-        }catch(LotBulkGroup.TooLarge one){
-          // The contract admits this row: the limit is that of something on the way.
-          throw new RuntimePorts.GatewayFailure("ING_LOT_ROW_REFUSED",AdapterSpi.ErrorClass.CONFIGURATION);
         }
         yield (state,job)->{
           var groups=state.withArray("groups");

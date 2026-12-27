@@ -501,7 +501,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           if(status==expected)return new BoundedBody(limit,false,heard::now);
         }
         if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
-        if(status==409 && LotRuntime.UDP.equals(path) && credentials!=null && credentials.tenant()!=null)
+        if((status==409 || status==400) && credentials!=null && credentials.tenant()!=null)
           return errorBody(4096);
         if(exchange){
           boolean details=source && (status==401 || status==403 || status==410 || status==429 || status==502 || status==503)
@@ -567,6 +567,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(status==409 && credentials!=null && credentials.tenant()!=null
           && (LotRuntime.UDP.equals(path) || LotRuntime.HANDOFF.equals(path)))CsvPublication.checkInstallation(response.body());
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
+      if(credentials!=null && credentials.tenant()!=null && status>=400 && status<500
+          && status!=408 && status!=425 && status!=429){
+        boolean file=path.startsWith("/internal/object-storage/");
+        String service=file?"ObjectStorage":LotRuntime.ONBOARDING.equals(path)?"Onboarding":"UDP";
+        String phase=lake?"original":LotRuntime.HANDOFF.equals(path)?"handoff":lotPost?"outcome":file?"file":"read";
+        throw LotFailure.csvHttp(phase,service,status,response.body(),
+            CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
+      }
       if(ExchangeScope.active()){
         if(rawRoute && status==409 && rawChanging(false,response.body()))
           throw new LotRuntime.Transient(CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));

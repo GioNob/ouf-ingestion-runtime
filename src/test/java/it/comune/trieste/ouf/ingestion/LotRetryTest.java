@@ -12,6 +12,47 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LotRetryTest {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"400,CONFIGURATION","401,TOKEN","403,ACCESS","404,CONFIGURATION",
+      "409,CONFIGURATION","413,INVALID","422,INVALID","429,SERVICE","500,SERVICE"})
+  void csvRefusalAcrossPhases(int status,LotFailure.Reason expected){
+    byte[] unknown=canonical(obj().put("code","UNKNOWN"));
+    assertEquals(expected,LotFailure.of(CsvLists.refusal(status,unknown,unknown)).reason());
+    for(var route:LotBulkContract.Route.values()){
+      var failure=LotBulkContract.refused(route,status,unknown,null);
+      if(route==LotBulkContract.Route.GROUP && status==413)
+        assertEquals(LotBulkContract.Action.SPLIT,failure.action);
+      else assertEquals(expected,LotFailure.of(failure).reason(),route.name());
+    }
+    for(String phase:java.util.List.of("publication","mapping","evidence","decision","mandate","file","head","handoff")){
+      var verdict=LotFailure.of(LotFailure.csvHttp(phase,"UDP",status,unknown,null));
+      assertEquals(expected,verdict.reason(),phase);
+      if(verdict.definitive())continue;
+      var job=obj().put("csv",true);
+      LotRetry.initialize(job);
+      long start=now();
+      for(int i=0;i<12;i++){
+        LotRetry.pause(job,verdict,now());
+        assertEquals(start,job.required("since").asLong());
+        if(expected!=LotFailure.Reason.SERVICE)assertTrue(job.required("due").asLong()-now()<=72);
+        resume(job);
+      }
+      assertEquals(expected.name(),LotNotice.notice(LotRetry.State.WAITING,job).path("reason").asText());
+      LotRetry.progress(job);
+      assertFalse(job.has("reason"));
+    }
+  }
+
+  @Test void unreadableSuccessIsTemporaryAndUntrustedCodesStayOutOfTheJournal(){
+    var malformed=new RuntimePorts.GatewayFailure(LotFailure.ILLEGIBLE,AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    assertEquals(LotFailure.Reason.SERVICE,LotFailure.of(malformed).reason());
+    for(var route:LotBulkContract.Route.values()){
+      var error=LotBulkContract.refused(route,409,canonical(obj().put("code","PRIVATE_CELL")),null);
+      assertNull(error.code);
+      assertEquals(LotFailure.Reason.CONFIGURATION,error.reason());
+    }
+  }
+
   @TempDir Path dir;
   private LotJournal journal(){return new LotJournal(dir,2000000);}
   private Clock clock=LotRecovery.clock(4);

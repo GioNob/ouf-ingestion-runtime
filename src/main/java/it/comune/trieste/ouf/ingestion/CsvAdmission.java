@@ -167,6 +167,7 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
             yield State.INTERVENTION_REQUIRED;
           }
           if(verdict.reason()==LotFailure.Reason.DATABASE || s.has("intent"))s.put("reconciling",true);
+          s.put("csv",true);
           LotRetry.pause(s,verdict,at);
           report(s,LotRetry.State.WAITING);
           yield State.PAUSED;

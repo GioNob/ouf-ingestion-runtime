@@ -156,6 +156,13 @@ final class LotRetry {
     }
     int streak=Math.incrementExact(job.required(STREAK).intValue());
     job.put(STREAK,streak);
+    // CSV permission and routing repairs should be observed within one minute plus jitter.
+    boolean administrative=switch(failure.reason()){
+      case TOKEN,ACCESS,CONFIGURATION,TLS -> true;
+      default -> false;
+    };
+    if(administrative && (job.path("csv").asBoolean() || job.path("csvVersion").asBoolean()))
+      streak=Math.min(streak,3);
     pause(job,failure.reason(),now,delay(streak,failure.after()),failure.after());
   }
 

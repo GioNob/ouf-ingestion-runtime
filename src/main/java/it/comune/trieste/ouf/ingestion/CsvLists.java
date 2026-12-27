@@ -19,7 +19,7 @@ final class CsvLists {
    */
   static RuntimeException refusal(int status,byte[] query,byte[] reply){return refusal(status,query,reply,List.of());}
   static RuntimeException refusal(int status,byte[] query,byte[] reply,List<String> after){
-    if(status==403 || !RetryPolicy.waitForService(status))try{
+    if(!RetryPolicy.waitForService(status))try{
       var answer=PeriodicPreflight.parseObject(reply);
       JsonNode terminal=null;
       if(answer.has("comparisonRef")){
@@ -31,14 +31,17 @@ final class CsvLists {
         require("REJECTED".equals(str(answer,"status")));
       }
       String code=str(answer,"code");
+      if(status==400 && Set.of("ROW_ARGUMENTS","CSV_HASH").contains(code)){
+        LotFailure.trace("lists","UDP",status,code);
+        return new CsvVersion.Refused(422,code);
+      }
       require(CsvVersion.status(code)==status);
+      LotFailure.trace("lists","UDP",status,code);
       return "CSV_BASE_CHANGED".equals(code)?new CsvVersion.BaseChanged(terminal):new CsvVersion.Refused(status,code,terminal);
     }catch(RuntimeException unproven){ /* A wait. */ }
-    boolean service=RetryPolicy.waitForService(status);
-    // A status of the contract without its proof says nothing more. Any other one keeps its own reason.
-    boolean silent=Set.of(409,410,413,422).contains(status);
-    return new LotRuntime.Transient(CodelistExchange.retryAfter(after),
-        silent?null:RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,null,null),service?status:0);
+    LotFailure.trace("lists","UDP",status,null);
+    if(status==413 || status==422)return new CsvVersion.Refused(status,status==413?"UDP_LOT_TOO_LARGE":"ROW_ARGUMENTS");
+    return new LotRuntime.Transient(CodelistExchange.retryAfter(after),null,status);
   }
 
   /** What surrounds the reading: the mandate under which a page is saved, and who is told of a spent window. */

@@ -186,8 +186,13 @@ class CsvWorkersPostgresTest {
         return obj().put("objectRef","lake://"+UUID.nameUUIDFromBytes(data)).put("contentHash",previous)
             .put("typeCode",type).put("durable",true).put("state","VERIFIED");
       }
+      boolean denied;
       @Override JsonNode postLot(String route,JsonNode doc,String key,LotCredentials credentials,String hash){
         owners.effect();
+        if(vector==null && UDP.equals(route) && !denied){
+          denied=true;
+          throw LotFailure.csvHttp("outcome","UDP",403,new byte[0],null);
+        }
         if(HANDOFF.equals(route)){
           var labels=arr();
           labels.addObject().put("labelId","OPEN");
@@ -325,7 +330,7 @@ class CsvWorkersPostgresTest {
     if(links)count*=2; // Each row contributes the root and one linked object.
     assertEquals(2,owners.requests);assertEquals(count,raw.size());assertEquals(count+2,sent.size());
     assertEquals(2,state.at("/jobs/item-0/attempts").asInt());
-    assertEquals(2,state.at("/jobs/udp/attempts").asInt());
+    assertEquals(vector==null?3:2,state.at("/jobs/udp/attempts").asInt());
     assertEquals(2,state.at("/jobs/onboarding/attempts").asInt());
     assertEquals(sent.get(UDP+state.at("/outcome/outcomeHash").asText()),state.required("outcome"));
     assertEquals(sent.get(ONBOARDING+state.at("/outcome/outcomeHash").asText()),state.required("outcome"));

@@ -71,7 +71,8 @@ final class LotBulkContract {
         case STOP -> LotFailure.Reason.INVALID;
         case PERMISSION -> status==401?LotFailure.Reason.TOKEN:LotFailure.Reason.ACCESS;
         case WAIT_RELEASE -> LotFailure.Reason.CONFIGURATION;
-        case RETRY_SAME,READ_STATE -> LotFailure.Reason.SERVICE;
+        case READ_STATE -> LotFailure.Reason.CONFIGURATION;
+        case RETRY_SAME -> LotFailure.Reason.SERVICE;
         // The previous lot is still closing. The other codes say, as in the single delivery, that this one lost its place.
         case AS_SINGLE -> PREDECESSOR.equals(code)?LotFailure.Reason.PENDING:LotFailure.Reason.INVALID;
         default -> LotFailure.Reason.PENDING;
@@ -162,15 +163,22 @@ final class LotBulkContract {
 
   static Refused refused(Route route,int status,byte[] body,Duration after){
     String code=null;
-    try{code=JSON.readTree(body).path("code").textValue();}
-    catch(IOException | RuntimeException none){/* The Gateway and the proxies answer without a code. */}
-    return new Refused(action(route,status,code),status,code,after);
+    try{code=PeriodicPreflight.parseObject(body).path("code").textValue();}
+    catch(RuntimeException none){/* The Gateway and the proxies answer without a code. */}
+    var action=action(route,status,code);
+    boolean known="UDP_LOT_OUTCOME_CONFLICT".equals(code) || "ROW_ARGUMENTS".equals(code) || "OUTCOME_SCHEMA".equals(code);
+    for(var error:ROUTES.required("errors"))if(error.path("code").asText("").equals(code))known=true;
+    if(!known)code=null;
+    LotFailure.trace(route.name(),route==Route.ONBOARDING?"Onboarding":"UDP",status,code);
+    return new Refused(action,status,code,after);
   }
   static Action action(Route route,int status,String code){
     if(RetryPolicy.waitForService(status) && status!=401 && status!=403)return Action.RETRY_SAME;
     if(route.outcome()){
       if(status==401 || status==403)return Action.PERMISSION;
-      return status==409 || status==422?Action.STOP:Action.WAIT_RELEASE;
+      if(status==409 && "UDP_LOT_OUTCOME_CONFLICT".equals(code))return Action.STOP;
+      if(status==400 && "ROW_ARGUMENTS".equals(code))return Action.STOP;
+      return status==413 || status==422?Action.STOP:Action.WAIT_RELEASE;
     }
     for(var e:ROUTES.required("errors")){
       if(e.required("status").isTextual() || e.required("status").intValue()!=status
@@ -179,6 +187,7 @@ final class LotBulkContract {
     }
     // A proxy on the way has a lower limit than the contract: a smaller group can pass.
     if(status==413 && route==Route.GROUP)return Action.SPLIT;
+    if(status==413 || status==422)return Action.STOP;
     // Any other refusal is a disagreement between services. Nobody can correct it in the file.
     return Action.WAIT_RELEASE;
   }
