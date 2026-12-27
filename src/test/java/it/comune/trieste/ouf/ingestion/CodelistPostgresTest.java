@@ -260,7 +260,8 @@ class CodelistPostgresTest {
         update ouf_ingestion.periodic_reservation set expires_at=clock_timestamp()-interval '1 second',
           verification_attempts=7,verification_block_code=? where preflight_name=?
         ""","ING_ACTIVATION_GATEWAY_"+status,name);
-    if(status==403 || status==422){
+    // An untyped 403 of a service proves no revocation: only the judged request stays closed.
+    if(status==422){
       assertFalse(reservations.exchange(next,null,0));
       return;
     }
