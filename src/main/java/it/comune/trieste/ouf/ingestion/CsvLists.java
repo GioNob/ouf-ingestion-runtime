@@ -19,7 +19,7 @@ final class CsvLists {
    */
   static RuntimeException refusal(int status,byte[] query,byte[] reply){return refusal(status,query,reply,List.of());}
   static RuntimeException refusal(int status,byte[] query,byte[] reply,List<String> after){
-    if(status!=429 && status<500)try{
+    if(status==403 || !RetryPolicy.waitForService(status))try{
       var answer=PeriodicPreflight.parseObject(reply);
       JsonNode terminal=null;
       if(answer.has("comparisonRef")){
@@ -34,7 +34,7 @@ final class CsvLists {
       require(CsvVersion.status(code)==status);
       return "CSV_BASE_CHANGED".equals(code)?new CsvVersion.BaseChanged(terminal):new CsvVersion.Refused(status,code,terminal);
     }catch(RuntimeException unproven){ /* A wait. */ }
-    boolean service=status==403 || status==429 || status>=500;
+    boolean service=RetryPolicy.waitForService(status);
     // A status of the contract without its proof says nothing more. Any other one keeps its own reason.
     boolean silent=Set.of(409,410,413,422).contains(status);
     return new LotRuntime.Transient(CodelistExchange.retryAfter(after),

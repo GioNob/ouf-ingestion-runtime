@@ -151,7 +151,7 @@ final class LotBulkContract {
     return new Refused(action(route,status,code),status,code,after);
   }
   static Action action(Route route,int status,String code){
-    if(status>=500 || status==408 || status==425 || status==429)return Action.RETRY_SAME;
+    if(RetryPolicy.waitForService(status) && status!=401 && status!=403)return Action.RETRY_SAME;
     if(route.outcome()){
       if(status==401 || status==403)return Action.PERMISSION;
       // Only 409 says that a different outcome is recorded.

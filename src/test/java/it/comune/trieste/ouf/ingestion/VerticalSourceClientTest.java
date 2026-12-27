@@ -138,7 +138,7 @@ class VerticalSourceClientTest {
         f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
     answer(403,"",Map.of());
     assertThatThrownBy(()->client.read("t","src",run,HANDOFF)).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,
-        f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.AUTH_ROUTE));
+        f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
   }
   @Test void rejectedOccurrenceHasItsOwnIdempotentRequestAndExactDurableReceipt()throws Exception{
     String reference="api-page:"+UUID.randomUUID()+"/2/0",digest="b".repeat(64);
@@ -195,17 +195,17 @@ class VerticalSourceClientTest {
         });
     answer(401,Map.of("code","SOURCE_CREDENTIAL_REJECTED"),Map.of());
     assertThatThrownBy(()->client.fetchPage("gateway://sources/fixture",Map.of(),"corr",Duration.ofSeconds(5)))
-        .isInstanceOfSatisfying(RuntimePorts.SourceFailure.class,f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.AUTH_ROUTE));
+        .isInstanceOfSatisfying(RuntimePorts.SourceFailure.class,f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
     assertThatThrownBy(()->client.fetchPage("gateway://other/x",Map.of(),"corr",Duration.ofSeconds(5)))
         .hasMessage("ING_GATEWAY_BINDING_REQUIRED");
   }
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({
     "410,SOURCE_CURSOR_EXPIRED,CONFIGURATION", "429,SOURCE_RATE_LIMITED,TRANSIENT_SOURCE",
-    "503,SOURCE_UNAVAILABLE,TRANSIENT_SOURCE", "502,SOURCE_CREDENTIAL_REJECTED,CONFIGURATION",
-    "502,SOURCE_RESPONSE_TOO_LARGE,CONFIGURATION", "403,SOURCE_BINDING_NOT_ALLOWED,AUTH_ROUTE",
-    "502,SOURCE_RESPONSE_INVALID,CONFIGURATION", "422,SOURCE_REQUEST_REJECTED,CONFIGURATION",
-    "403,SOURCE_ADMISSION_DENIED,AUTH_ROUTE", "400,SOURCE_REQUEST_INVALID,CONFIGURATION"})
+    "503,SOURCE_UNAVAILABLE,TRANSIENT_SOURCE", "502,SOURCE_CREDENTIAL_REJECTED,TRANSIENT_SOURCE",
+    "502,SOURCE_RESPONSE_TOO_LARGE,TRANSIENT_SOURCE", "403,SOURCE_BINDING_NOT_ALLOWED,TRANSIENT_SOURCE",
+    "502,SOURCE_RESPONSE_INVALID,TRANSIENT_SOURCE", "422,SOURCE_REQUEST_REJECTED,CONFIGURATION",
+    "403,SOURCE_ADMISSION_DENIED,TRANSIENT_SOURCE", "400,SOURCE_REQUEST_INVALID,CONFIGURATION"})
   void typedSourceErrorsKeepOwnerEvidence(int status,RuntimePorts.SourceCode code,AdapterSpi.ErrorClass classification)throws Exception{
     var body=Map.of("code",code.name(),"reason","owner-reason");
     byte[] expected=json.writeValueAsBytes(body);

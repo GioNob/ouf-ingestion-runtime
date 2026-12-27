@@ -230,8 +230,9 @@ public final class CanonicalRecordPipeline {
     if(code==null)return Disposition.UNKNOWN;
     // Gateway or UDP refused the request before any lake effect (auth, route, size, input or hash check).
     if(code.matches("ING_(EXECUTION_)?GATEWAY_(400|401|403|404|413|422|429)"))return Disposition.UNSENT;
-    // The service is not available: the same key replays the same content. UDP names an unusable entry explicitly.
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_(408|425|5[0-9]{2})"))return Disposition.RETRY;
+    // An ambiguous service failure is reconciled with the original key.
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_[0-9]{3}")
+        && RetryPolicy.waitForService(Integer.parseInt(code.substring(code.length()-3))))return Disposition.RETRY;
     if(code.matches("ING_(EXECUTION_)?GATEWAY_4[0-9]{2}"))return Disposition.ABORT;
     if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.HUMAN;
     return switch(code){

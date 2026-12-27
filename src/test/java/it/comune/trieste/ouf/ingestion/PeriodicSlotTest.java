@@ -252,7 +252,7 @@ class PeriodicSlotTest {
         db.sql("update ouf_ingestion.ing_schedule set periodic_block_code=:block where source_id=:s")
             .param("block",block).param("s",source).update();
         schedules.reconcile(publication,p,reservations.beginVerification(p).orElseThrow(),until);
-        assertEquals(code==403 || code==422?block:"",db.sql("""
+        assertEquals(code==422?block:"",db.sql("""
             select coalesce(periodic_block_code,'') from ouf_ingestion.ing_schedule where source_id=:s
             """).param("s",source).query(String.class).single());
         status.setRollbackOnly();

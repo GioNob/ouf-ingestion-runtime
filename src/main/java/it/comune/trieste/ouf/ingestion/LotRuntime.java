@@ -1123,7 +1123,7 @@ final class LotRuntime {
   }
   private static boolean cursorExpired(RuntimeException failure){
     var cause=failure instanceof Transient?failure.getCause():failure;
-    return cause instanceof RuntimePorts.SourceFailure f?f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED
+    return cause instanceof RuntimePorts.SourceFailure f?f.status==410 && f.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED
             && !"EPOCH_CHANGED".equals(f.reason)
         :cause instanceof RuntimePorts.GatewayFailure g && "ING_EXECUTION_GATEWAY_410".equals(g.safeCode());
   }

@@ -173,7 +173,7 @@ class ReferenceBatchTest {
       }
     }
     var excessive=HttpHeaders.of(Map.of("Retry-After",List.of("9999999999999999999999")),(k,v)->true);
-    assertThat(RetryPolicy.serverWait(excessive,now,pace,cap)).isEqualTo(Duration.ofSeconds(14));
+    assertThat(RetryPolicy.serverWait(excessive,now,pace,cap)).isBetween(Duration.ofMillis(250),Duration.ofMillis(300));
     assertThat(RetryPolicy.serverWait(GatewayPacing.NO_HEADERS,now,pace,cap)).isBetween(Duration.ofMillis(250),Duration.ofMillis(300));
   }
 

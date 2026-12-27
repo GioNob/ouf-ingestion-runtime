@@ -7,16 +7,22 @@ import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.ThreadLocalRandom;
 
-/** OUF finite automatic retry profile v1. Durations include time spent doing I/O. */
+/** OUF automatic retry profile v1. Durations include time spent doing I/O. */
 final class RetryPolicy {
   static final int ATTEMPTS = 128, SECONDS = 86400;
   private static final long[] BACKOFF = {5, 15, 60, 300, 900};
   static final int LONGEST = BACKOFF.length;
   private RetryPolicy() {}
 
+  // A service identity failure does not prove a withdrawal of the mandate.
+  static boolean waitForService(int status) {
+    return status==401 || status==403 || status==408 || status==425 || status==429 || status>=500 && status<600;
+  }
+
   static long delay(int attempt, long minimum, Duration retryAfter) {
     long base = Math.max(minimum, BACKOFF[Math.clamp(attempt - 1, 0, BACKOFF.length - 1)]);
     long delay = base + ThreadLocalRandom.current().nextLong(base / 5 + 1);
+    delay = Math.min(delay, BACKOFF[LONGEST-1]);
     if (retryAfter == null) return delay;
     return Math.max(delay, seconds(retryAfter));
   }
@@ -30,19 +36,22 @@ final class RetryPolicy {
     return wait.getSeconds()+(wait.getNano()==0?0:1);
   }
 
+  static Duration retryAfter(java.util.List<String> values,Instant now){
+    if(values==null || values.size()!=1)return null;
+    String header=values.getFirst().strip();
+    try{
+      Duration wait=header.matches("[0-9]+")?Duration.ofSeconds(Long.parseLong(header)):
+          Duration.between(now,ZonedDateTime.parse(header,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+      // An unusable date (beyond year 9999) must never overflow the durable timestamp.
+      return wait.isPositive() && wait.getSeconds()<253402300799L-now.getEpochSecond()?wait:null;
+    }catch(NumberFormatException | java.time.DateTimeException invalid){return null;}
+  }
+
   // The caller uses this same sample for its lane and its durable retry.
   static Duration serverWait(HttpHeaders headers, Instant now, long fallbackNanos, long capNanos) {
     Long nanos = null;
-    String value = headers.firstValue("Retry-After").orElse("").strip();
-    if (value.matches("[0-9]+")) {
-      nanos = boundedNanos(new BigDecimal(value), capNanos);
-    } else if (!value.isEmpty()) {
-      try {
-        Instant at = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
-        Duration wait = Duration.between(now, at);
-        nanos = wait.isNegative() ? 0L : wait.compareTo(Duration.ofNanos(capNanos)) >= 0 ? capNanos : wait.toNanos();
-      } catch (java.time.format.DateTimeParseException invalid) { /* Try quota headers. */ }
-    }
+    Duration requested=retryAfter(headers.allValues("Retry-After"),now);
+    if(requested!=null)nanos=requested.compareTo(Duration.ofNanos(capNanos))>=0?capNanos:requested.toNanos();
     if (nanos == null) nanos = resetNanos(headers, "X-RateLimit-", now, capNanos);
     if (nanos == null) nanos = resetNanos(headers, "RateLimit-", now, capNanos);
     long base = Math.clamp(nanos == null ? fallbackNanos : nanos, 1L, capNanos);

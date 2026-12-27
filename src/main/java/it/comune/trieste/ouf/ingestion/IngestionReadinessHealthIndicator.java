@@ -69,7 +69,15 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
   private final DataSource source;
   public IngestionReadinessHealthIndicator(DataSource source){this.source=source;}
 
+  private IamDiscovery iam;
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void bindDecoder(org.springframework.security.oauth2.jwt.JwtDecoder decoder){
+    if(decoder instanceof IamDiscovery discovery)iam=discovery;
+  }
+
   @Override public Health health(){
+    if(iam!=null && !iam.ready())
+      return Health.down().withDetail("reason","INGESTION_IAM_UNAVAILABLE").build();
     try(Connection connection=source.getConnection()){
       connection.setReadOnly(true);
       connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);

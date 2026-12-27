@@ -51,8 +51,7 @@ public final class RuntimePorts {private RuntimePorts(){}
   public static class GatewayFailure extends RuntimeException {
     static GatewayFailure http(String prefix,int status,Duration wait,Duration csvReadDelay){
       String code=prefix+status;
-      var type=status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE
-          :wait!=null?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
+      var type=RetryPolicy.waitForService(status) || wait!=null?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION;
       return new GatewayFailure(code,type,wait,status,csvReadDelay);
     }
     private final int httpStatus;

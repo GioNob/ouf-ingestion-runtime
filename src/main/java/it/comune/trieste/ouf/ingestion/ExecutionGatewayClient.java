@@ -277,7 +277,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         pending.cancel(true);
         for(Throwable cause=lost;cause!=null;cause=cause.getCause())
           if(cause instanceof javax.net.ssl.SSLHandshakeException)
-            throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
+            throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       }
       credentials.verify(response);
@@ -494,8 +494,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
               || rawRoute && status==409 || outcomeRead && status==404;
           return errorBody(details?65536:0);
         }
-        return lake && status>=500?new BoundedBody(limit):source || rawRoute && status==409 || outcomeRead && status==404
-          ?new BoundedBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
+        return source || rawRoute && status==409 || outcomeRead && status==404
+          ?errorBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
       }));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     return ()->receive(path,body,expected,timeout,source,idempotencyKey,credentials,pending,lane,quota,heard);
@@ -526,7 +526,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         if(cause instanceof IOException && "ING_RESPONSE_LIMIT".equals(cause.getMessage()))
           throw failure(row?"ING_ROW_ACK_UNCONFIRMED":"ING_RESPONSE_LIMIT",(lake||row)?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION);
         if(cause instanceof javax.net.ssl.SSLHandshakeException)
-          throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);
+          throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         transportFailure|=cause instanceof IOException;
       }
       if(credentials!=null && e instanceof TimeoutException && (body==null || source || idempotencyKey!=null))
@@ -546,9 +546,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(status==202)throw new LotRuntime.Announced(pacing.announcementWait(response.headers()));
     }
     boolean lotPost=LotRuntime.HANDOFF.equals(path)||LotRuntime.UDP.equals(path)||LotRuntime.ONBOARDING.equals(path);
-    boolean csvRetry=credentials!=null && credentials.tenant()!=null && status>=500 && status<600
-        && (body==null || idempotencyKey!=null);
-    boolean retry=csvRetry || (lotPost && (status==408 || status==202)) || ((lake||row) && status==408) || status==429 || status==502 || status==503 || status==504
+    boolean retry=RetryPolicy.waitForService(status) || (lotPost && status==202)
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected && !((notice||conflictReport) && status==200)){
@@ -570,8 +568,6 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         throw failure;
       }
       if(source)throw sourceError(response);
-      if(lake && status>=500 && duplicateNotUsable(response.body()))
-        throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
       if(rawRoute && status==409 && rawChanging(lake,response.body()))
         throw new RuntimePorts.GatewayFailure(LotFailure.RAW_CHANGING,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
             pacing.retryDelay(lane,response.headers()));
@@ -592,46 +588,29 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   /** ouf.source-api.v1 §2.2: typed source errors keep code, reason, schema, epoch and retryAfter. */
   private RuntimePorts.GatewayFailure sourceError(HttpResponse<byte[]> response){
     int status=response.statusCode();
-    var permanent=status==401||status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION;
-    // An untyped 429/502/503/504 comes from the Gateway itself: transient, never a durable block.
-    boolean gatewayTransient=Set.of(429,502,503,504).contains(status);
-    String header=response.headers().firstValue("Retry-After").orElse("").strip();
-    long headerSeconds;
-    try{
-      headerSeconds=header.matches("[0-9]+")?unsignedSeconds(header):
-          RetryPolicy.seconds(Duration.between(java.time.Instant.now(),java.time.ZonedDateTime.parse(header,
-              java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()));
-    }catch(java.time.DateTimeException invalid){headerSeconds=0;}
+    boolean transientError=RetryPolicy.waitForService(status);
+    Duration header=CodelistExchange.retryAfter(response.headers().allValues("Retry-After"));
     RuntimePorts.SourceCode code;
     com.fasterxml.jackson.databind.JsonNode node=null;
     try{
       node=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
       code=RuntimePorts.SourceCode.valueOf(node.path("code").asText());
     }catch(IOException|RuntimeException untyped){
-      if(gatewayTransient)return new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_"+status,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
-          headerSeconds>0?Duration.ofSeconds(headerSeconds):null);
-      // Not the source: the Gateway answered for itself. The status says whether to wait.
-      return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null);
+      return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,transientError?header:null,null);
     }
-    boolean transientError=(status==429 && code==RuntimePorts.SourceCode.SOURCE_RATE_LIMITED)
-        || (status==503 && code==RuntimePorts.SourceCode.SOURCE_UNAVAILABLE);
     Duration wait=null;
     if(transientError){
       var declared=node.path("retryAfter");
       String text=declared.isIntegralNumber()?declared.asText():declared.isTextual()?declared.textValue():"";
-      long seconds=Math.max(headerSeconds,text.matches("[0-9]+")?unsignedSeconds(text):0);
-      if(seconds>0)wait=Duration.ofSeconds(seconds);
+      Duration body=text.matches("[0-9]+")?CodelistExchange.retryAfter(List.of(text)):null;
+      wait=body!=null && (header==null || body.compareTo(header)>0)?body:header;
     }
     return new RuntimePorts.SourceFailure(status,code,node.path("reason").textValue(),
         node.path("schemaVersion").asText(response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null)),
         node.path("epoch").asText(response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null)),response.body(),
-        transientError?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:permanent,wait);
+        transientError?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION,wait);
   }
 
-  private static long unsignedSeconds(String digits){
-    try{return Long.parseLong(digits);}
-    catch(NumberFormatException overflow){return Long.MAX_VALUE;}
-  }
 
   // Conflicts that end alone: the RAW reference is read again, the previous lot can still be promoted.
   private static final java.util.Set<String> UDP_WAITS=java.util.Set.of("UDP_RAW_REFERENCE_CHANGED","UDP_LOT_PREDECESSOR_PENDING");
@@ -645,14 +624,6 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(error!=null)code=error.path("code").textValue();
     }catch(IOException malformed){/* The same as a missing code. */}
     return code==null?lake:UDP_WAITS.contains(code);
-  }
-  private boolean duplicateNotUsable(byte[] body){
-    try {
-      var error=json.readTree(body);
-      if(error!=null)for(String field:List.of("code","errorCode","message","detail"))
-        if("UDP_LAKE_DUPLICATE_NOT_USABLE".equals(error.path(field).asText()))return true;
-    }catch(IOException malformed){/* Keep the classified HTTP status. */}
-    return false;
   }
 
   @SuppressWarnings("unchecked") private Map<String,Object> decode(byte[] value){try{return json.readValue(value,Map.class);}catch(IOException e){throw new IllegalArgumentException("ING_EXECUTION_RECEIPT_INVALID");}}

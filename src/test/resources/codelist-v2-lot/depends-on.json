@@ -1466,7 +1466,15 @@
         "codes" : 7,
         "occurrences" : 8
       },
-      "outcomeHash" : "sha256:138bb8f5841984694f325057a9a71ec9e5006077ef8461428f538b46b6ae28b5"
+      "heldRows" : {
+        "contract" : "ouf.held-rows.v1",
+        "rows" : 0,
+        "withoutId" : 0,
+        "complete" : true,
+        "ids" : [ ],
+        "excludedIds" : [ ]
+      },
+      "outcomeHash" : "sha256:659b573909a93d7e1b62d38181b6c61a6277b34da985ca5c8e655cc686f54275"
     },
     "handoffs" : [ {
       "contract" : "ouf.lot-handoff.v1",

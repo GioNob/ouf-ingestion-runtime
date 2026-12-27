@@ -71,20 +71,12 @@ final class CodelistExchange {
   // A service 403 proves nothing about the mandate (D-155): policies and identities are reloaded while it works.
   // A withdrawal has its own answer or event, and closes from there.
   static RuntimeException failure(int code,List<String> after,String reason){
-    if(code>=400 && code<500 && !Set.of(401,403,408,425,429).contains(code))
+    if(code>=400 && code<500 && !RetryPolicy.waitForService(code))
       return new Refusal(code,reason,retryAfter(after));
     return new LotRuntime.Transient(retryAfter(after),null,code);
   }
   static Duration retryAfter(List<String> values){
-    if(values.size()!=1)return null;
-    String header=values.getFirst().strip();
-    try{
-      var now=java.time.Instant.now();
-      Duration wait=header.matches("[0-9]+")?Duration.ofSeconds(Long.parseLong(header)):
-          Duration.between(now,java.time.ZonedDateTime.parse(header,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
-      // An unusable date (beyond year 9999) must never overflow the durable timestamp.
-      return wait.isPositive() && wait.getSeconds()<253402300799L-now.getEpochSecond()?wait:null;
-    }catch(NumberFormatException | java.time.DateTimeException invalid){return null;}
+    return RetryPolicy.retryAfter(values,java.time.Instant.now());
   }
   static String legacyKey(JsonNode mandate){
     return h(arr().add(str(mandate,"lotRef")).add(str(mandate,"generation")));

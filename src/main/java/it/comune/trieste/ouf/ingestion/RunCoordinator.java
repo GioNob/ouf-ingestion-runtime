@@ -41,17 +41,12 @@ public class RunCoordinator {
     if(failure instanceof ValuePins.BindingFailure pin)return new Failure(pin.getMessage(),AdapterSpi.ErrorClass.CONFIGURATION,null,pin);
     if(failure instanceof AdapterSpi.AdapterException a)return new Failure(a.code(),a.errorClass(),a.retryAfter().orElse(null));
     if(failure instanceof RuntimePorts.GatewayFailure g)
-      return new Failure(g.safeCode(),passing(g.httpStatus())?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:g.errorClass(),g.retryAfter().orElse(null));
+      return new Failure(g.safeCode(),g.errorClass(),g.retryAfter().orElse(null));
     if(failure instanceof LotRuntime.Transient wait)return new Failure("ING_DEPENDENCY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,wait.after);
     if(DatabaseFailure.transientDatabase(failure))return new Failure("ING_DATABASE_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
     String code=failure.getMessage()!=null&&failure.getMessage().matches("ING_[A-Z0-9_]{1,76}")?failure.getMessage():"ING_PREFLIGHT_FAILED";
     return new Failure(code,AdapterSpi.ErrorClass.CONFIGURATION,null);
   }
-  /**
-   * The service or our identity is not available now. A 403 of a service proves no withdrawal: that one comes from the
-   * publication, disabled, replaced or missing. 404 and the other answers judge the request.
-   */
-  private static boolean passing(int status){return status>=500 || Set.of(401,403,408,425,429).contains(status);}
   record Failure(String code,AdapterSpi.ErrorClass errorClass,Duration retryAfter,ValuePins.BindingFailure reference){
     Failure(String code,AdapterSpi.ErrorClass type,Duration retryAfter){this(code,type,retryAfter,null);}
     Failure { if(code==null || !code.matches("ING_[A-Z0-9_]{1,76}"))code="ING_RUNTIME_FAILURE"; }

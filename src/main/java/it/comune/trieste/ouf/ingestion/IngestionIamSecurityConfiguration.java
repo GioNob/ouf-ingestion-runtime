@@ -53,9 +53,15 @@ public class IngestionIamSecurityConfiguration {
     if (!"https".equals(location.getScheme()) || location.getHost()==null || location.getUserInfo()!=null
         || location.getQuery()!=null || location.getFragment()!=null || audience.isBlank())
       throw new IllegalStateException("INGESTION_IAM_BINDING_REQUIRED");
-    var decoder = NimbusJwtDecoder.withIssuerLocation(issuer).build();
-    decoder.setJwtValidator(validators(issuer, audience));
-    return decoder;
+    return new IamDiscovery(java.time.Clock.systemUTC(),Thread::startVirtualThread,()->{
+      var requests=new org.springframework.http.client.SimpleClientHttpRequestFactory();
+      requests.setConnectTimeout(5000);
+      requests.setReadTimeout(5000);
+      var decoder=NimbusJwtDecoder.withIssuerLocation(issuer)
+          .restOperations(new org.springframework.web.client.RestTemplate(requests)).build();
+      decoder.setJwtValidator(validators(issuer,audience));
+      return decoder;
+    });
   }
 
 

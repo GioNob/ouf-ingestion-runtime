@@ -49,17 +49,16 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
       try(InputStream input=response.body()){
         if(ExchangeScope.active() && (status<200 || status>=300))
           throw CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_GATEWAY_"+status);
+        if(status<200 || status>=300)throw classified(status,response.headers());
         byte[] bytes=input.readNBytes(maxResponseBytes+1);if(bytes.length>maxResponseBytes)throw failure("ING_GATEWAY_RESPONSE_TOO_LARGE",AdapterSpi.ErrorClass.DATA,null);
-        if(status>=200&&status<300)return bytes;
+        return bytes;
       }
-      throw classified(status,response.headers());
     }catch(RuntimePorts.GatewayFailure e){throw e;}catch(HttpTimeoutException|ConnectException e){throw failure("ING_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,GatewayPacing.NO_HEADERS));}catch(InterruptedException e){Thread.currentThread().interrupt();throw failure("ING_GATEWAY_INTERRUPTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);}catch(IOException e){throw failure("ING_GATEWAY_IO_FAILURE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,GatewayPacing.NO_HEADERS));}
   }
 
   private RuntimePorts.GatewayFailure classified(int status,HttpHeaders headers){
-    if(status==408||status==429||status>=500)return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,headers));
-    if(status==401||status==403)return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.AUTH_ROUTE,null);
-    return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.CONFIGURATION,null);
+    Duration wait=RetryPolicy.waitForService(status)?pacing.retryDelay(null,headers):null;
+    return RuntimePorts.GatewayFailure.http("ING_GATEWAY_",status,wait,null);
   }
 
   private static RuntimePorts.GatewayFailure failure(String code,AdapterSpi.ErrorClass type,Duration retry){return new RuntimePorts.GatewayFailure(code,type,retry);}

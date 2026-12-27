@@ -603,7 +603,7 @@ class ManagedRepeatabilityRuntimeTest {
         case "non-durable" -> "ING_DATALAKE_NOT_DURABLE";
         case "wrong-hash" -> "ING_LAKE_CONTENT_DIVERGED";
         case "conflict" -> "ING_EXECUTION_GATEWAY_409";
-        case "unusable" -> "ING_LAKE_OBJECT_UNUSABLE";
+        case "unusable" -> "ING_EXECUTION_GATEWAY_500";
         default -> throw new AssertionError(fault);
       };
       assertThat(writes).hasSize(3);
@@ -618,7 +618,7 @@ class ManagedRepeatabilityRuntimeTest {
           """).param("r",run).query().singleRow()).containsEntry("error_code",cause).containsEntry("partition_key","default")
           .containsEntry("sequence_no","1").containsEntry("effect","curated");
       assertThat(acquire()).isEmpty();
-      if(Set.of("conflict","wrong-hash","unusable").contains(fault)){
+      if(Set.of("conflict","wrong-hash").contains(fault)){
         assertThat(status()).containsEntry("lake_next_action","ABORT_REQUIRED").containsEntry("recoveryAction","HUMAN_ABORT_REQUIRED");
         assertThatThrownBy(()->controls().resume(run,0,human,"resume")).hasMessage("ING_LAKE_ABORT_REQUIRED");
         controls().abort(run,0,human,"abort");

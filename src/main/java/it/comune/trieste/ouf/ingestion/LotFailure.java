@@ -130,6 +130,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
 
   private static Reason gateway(RuntimePorts.GatewayFailure f){
     String code=f.safeCode();
+    if(f instanceof RuntimePorts.SourceFailure source && RetryPolicy.waitForService(source.status))return Reason.SERVICE;
     if(f.errorClass()==AdapterSpi.ErrorClass.DATA || INVALID_CONTENT.contains(code))return Reason.INVALID;
     if(RAW_CHANGING.equals(code) || ILLEGIBLE.equals(code))return Reason.SERVICE;
     // Only the execution routes carry the content of the lot. 409 is a recorded, different content on every route.

@@ -17,7 +17,9 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 class PeriodicReservationRepository {
   // Also recognize blocks written after V37 by a worker still on the previous version.
-  static final String RETRYABLE_BLOCK="^ING_ACTIVATION_GATEWAY_(401|408|425|429|5[0-9]{2})$";
+  static final String RETRYABLE_BLOCK=java.util.stream.IntStream.range(400,600)
+      .filter(RetryPolicy::waitForService).mapToObj(status->Integer.toString(status))
+      .collect(java.util.stream.Collectors.joining("|","^ING_ACTIVATION_GATEWAY_(",")$"));
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
   private boolean codelists;
   private final JdbcClient db;

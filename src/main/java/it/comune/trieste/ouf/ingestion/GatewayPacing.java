@@ -68,9 +68,12 @@ final class GatewayPacing {
   }
 
   Duration retryDelay(Lane lane, HttpHeaders headers) {
-    Duration wait = RetryPolicy.serverWait(headers, Instant.now(), lane == null ? otherInterval : lane.interval, capNanos);
+    Instant now=Instant.now();
+    Duration wait = RetryPolicy.serverWait(headers, now, lane == null ? otherInterval : lane.interval, capNanos);
     if (lane != null) lane.postpone(nanos.getAsLong(), wait.toNanos());
-    return wait;
+    // The local lane has a cap. The operation must still respect a longer server deadline.
+    Duration requested=RetryPolicy.retryAfter(headers.allValues("Retry-After"),now);
+    return requested!=null && requested.compareTo(wait)>0?requested:wait;
   }
 
   // Remaining capacity paces the lane but does not forbid replay after the first receipt.

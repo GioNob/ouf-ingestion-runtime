@@ -16,6 +16,23 @@ import org.springframework.test.context.*;
   @Autowired IngestionReadinessHealthIndicator readiness;
   @Autowired JdbcTemplate admin;
 
+  @Test void discoveryGatesDatabaseReadiness(){
+    var health=new IngestionReadinessHealthIndicator(admin.getDataSource());
+    var clock=org.mockito.Mockito.mock(java.time.Clock.class);
+    org.mockito.Mockito.when(clock.instant()).thenReturn(java.time.Instant.EPOCH);
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    var iam=new IamDiscovery(clock,Runnable::run,()->{
+      if(calls.getAndIncrement()==0)throw new IllegalStateException();
+      return token->{throw new org.springframework.security.oauth2.jwt.BadJwtException("invalid");};
+    });
+    health.bindDecoder(iam);
+    iam.probe();
+    assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+    org.mockito.Mockito.when(clock.instant()).thenReturn(java.time.Instant.EPOCH.plusSeconds(6));
+    iam.probe();
+    assertThat(health.health().getStatus()).isEqualTo(Status.UP);
+  }
+
   @Test void readinessRequiresAuthenticatedPostgresAndSuccessfulFlyway() {
     var versions = admin.queryForList("""
         SELECT version FROM ouf_ingestion.flyway_schema_history

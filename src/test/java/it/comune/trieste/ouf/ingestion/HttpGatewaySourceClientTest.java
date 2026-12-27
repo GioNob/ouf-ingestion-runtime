@@ -41,7 +41,7 @@ class HttpGatewaySourceClientTest {
   }
 
   @Test void classifiesAuthenticationAndAuthorizationFailures(){
-    respond(401,"unauthorized");assertFailure(AdapterSpi.ErrorClass.AUTH_ROUTE,"ING_GATEWAY_401");respond(403,"forbidden");assertFailure(AdapterSpi.ErrorClass.AUTH_ROUTE,"ING_GATEWAY_403");
+    respond(401,"unauthorized");assertFailure(AdapterSpi.ErrorClass.TRANSIENT_SOURCE,"ING_GATEWAY_401");respond(403,"forbidden");assertFailure(AdapterSpi.ErrorClass.TRANSIENT_SOURCE,"ING_GATEWAY_403");
   }
 
   @Test void classifiesMissingGovernedBindingAsConfiguration(){

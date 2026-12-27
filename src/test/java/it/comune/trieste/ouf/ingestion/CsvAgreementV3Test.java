@@ -147,6 +147,23 @@ class CsvAgreementV3Test {
     }
   }
 
+  @Test void outcomeCopiesMatchContractBytes()throws Exception{
+    String name="csv-lot-outcomes-v3.json";
+    try(var contracts=Files.walk(Path.of("contracts"));var resources=Files.walk(Path.of("src"))){
+      var authorities=contracts.filter(p->p.endsWith(name)).toList();
+      org.junit.jupiter.api.Assumptions.assumeFalse(authorities.isEmpty(),"Missing contracts/**/"+name);
+      assertEquals(1,authorities.size());
+      byte[] expected=lfBytes(authorities.getFirst());
+      var copies=resources.filter(p->p.endsWith(name)).toList();
+      assertTrue(copies.contains(ROOT.resolveSibling(name)));
+      for(var copy:copies)assertArrayEquals(expected,lfBytes(copy),copy.toString());
+    }
+  }
+
+  private static byte[] lfBytes(Path path)throws Exception{
+    return Files.readString(path).replace("\r\n","\n").getBytes(StandardCharsets.UTF_8);
+  }
+
   @Test void onboardingOutcomesAndGeneratedManifests()throws Exception{
     var reference=parse(Files.readAllBytes(ROOT.resolveSibling("csv-lot-outcomes-v3.json")));
     assertEquals(27,reference.size());
