@@ -13,6 +13,16 @@ record CsvPublication(PeriodicPreflight proof,String partition,JsonNode binding)
 
   static final String CONTENT_SCOPE="ouf.internal.object-storage.read";
 
+  /** Only a conflict from UDP with this exact code closes the installation for the entire lot. */
+  static void checkInstallation(byte[] body){
+    if(body==null)return;
+    JsonNode reply;
+    try{reply=PeriodicPreflight.parseObject(body);}
+    catch(IllegalArgumentException unreadable){return;}
+    if("LOT_INSTALL_HELD".equals(reply.path("code").textValue()))
+      throw new CsvVersion.Refused(409,"LOT_INSTALL_HELD");
+  }
+
   static long confirm(PeriodicPreflight proof,PublicationGatewayClient owner,LotCredentials credentials){
     var query=obj();
     for(String k:List.of("scope","candidateHash","evidenceHash"))query.set(k,proof.body().required(k));

@@ -639,20 +639,28 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var grant=authority.run(lot,MappingAuthority.EVIDENCE);
     require(grant.has("dueAt")==(periodic!=null));
     var scope=lot.required("scope");
-    if(periodic==null){
-      boolean dynamic=csvScope(scope);
-      require(dynamic==grant.has("base"));
-      if(dynamic)requireCsvGrant(csv(scope),grant);
-    }
+    boolean dynamic=periodic==null && csvScope(scope);
+    if(periodic==null)require(dynamic==grant.has("base"));
+    var reservation=dynamic?csv(scope):null;
+    if(dynamic)requireCsvGrant(reservation,grant);
+    var version=dynamic?reservation.binding().get("csvVersion"):null;
     var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
     MappingAuthority.capability(grant,LotRuntime.READ);
     String key=identity(grant,str(grant,"publicationId"));
     Supplier<JsonNode> current=()->{
       var active=runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected);
-      // While a new version of a list is loaded, the old one stays active. The exact read is granted
-      // only to the active version and to the approved one that will replace it.
-      return !grant.has("base") || str(active,"publicationId").equals(str(grant,"publicationId"))?active:
-          runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+escape(str(scope,"bundleRef")),selected);
+      if(version==null)return active;
+      require(str(scope,"sourceId").equals(str(active,"sourceId")) && str(scope,"tenant").equals(str(active,"tenantId")));
+      if("DISABLED".equals(str(active,"sourceStatus")))throw new CsvVersion.Refused(410,"CSV_WITHDRAWN");
+      if(str(active,"publicationId").equals(str(grant,"publicationId")))return active;
+      // Only the approved predecessor may still be visible. Never reuse a previous permission
+      // to read the replacement, even when heldDocuments already has its immutable inputs.
+      var prior=publications.mappingPublication(active);
+      if(!"REPLACE".equals(str(version,"mode"))
+          || !CanonicalRecordPipeline.bundleRef(prior.execution()).equals(str(version,"basePublicationRef"))
+          || !active.required("onboardingVersionId").equals(version.required("basePracticeRef")))
+        throw new CsvVersion.BaseChanged();
+      return runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+escape(str(scope,"bundleRef")),selected);
     };
     BiFunction<Documents,JsonNode,MappingPlan> verify=(inputs,active)->resolve(lot,grant,periodic,inputs,active);
     if(selected!=csvCredentials)return verifiedDocuments(key,scope,selected,current,verify);
@@ -668,6 +676,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var plan=compiled!=null && compiled.approval.equals(approval) && Objects.equals(asset,compiled.asset)?compiled.plan.get():null;
     var archive=plan!=null?compiled.archive:MappingAuthority.archive(doc,grant);
     var active=publications.mappingPublication(current);
+    if(csv && grant.has("base") && !active.enabled())throw new CsvVersion.Refused(410,"CSV_WITHDRAWN");
     var publication=inputs.publication;
     var published=inputs.frozen;
     require(active.enabled() && active.equals(published)

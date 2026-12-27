@@ -19,7 +19,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   enum Reason {
     TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
     DATABASE(false), CONFIGURATION(false), INTERNAL(false), CSV_APPROVAL_MISMATCH(true),
-    REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true);
+    REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true), CSV_BASE_CHANGED(true), LOT_INSTALL_HELD(true);
     final boolean definitive;
     Reason(boolean definitive){this.definitive=definitive;}
   }
@@ -38,6 +38,9 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
 
   /** A service rejection, invalid response or configuration fault says nothing about the mandate. */
   LotFailure periodic(RuntimeException failure){
+    // A changed source head alone does not authorize removal of a periodic snapshot.
+    if(failure instanceof IllegalArgumentException && MappingWithdrawals.HEAD_CHANGED.equals(failure.getMessage()))
+      return new LotFailure(Reason.INVALID,null);
     if(reason!=Reason.INVALID)return this;
     var cause=failure instanceof LotRuntime.Transient?failure.getCause():failure;
     if(cause instanceof RuntimePorts.GatewayFailure f){
@@ -85,6 +88,11 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   static LotFailure of(RuntimeException failure){
     return switch(failure){
       case CsvKeys.Difference mismatch -> new LotFailure(Reason.CSV_APPROVAL_MISMATCH,null);
+      case CsvVersion.BaseChanged changed -> new LotFailure(Reason.CSV_BASE_CHANGED,null);
+      case CsvVersion.Refused refused when "LOT_INSTALL_HELD".equals(refused.code) -> new LotFailure(Reason.LOT_INSTALL_HELD,null);
+      case CsvVersion.Refused refused when "CSV_WITHDRAWN".equals(refused.code) -> new LotFailure(Reason.REVOKED,null);
+      case IllegalArgumentException changed when MappingWithdrawals.HEAD_CHANGED.equals(changed.getMessage()) ->
+          new LotFailure(Reason.REVOKED,null);
       case null -> new LotFailure(Reason.PENDING,null);
       case CodelistExchange.Refusal refused -> new LotFailure(Reason.INVALID,null);
       case LotBulkContract.Refused refused -> 
@@ -137,7 +145,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
     }
     if(f.errorClass()==AdapterSpi.ErrorClass.DATA || INVALID_CONTENT.contains(code))return Reason.INVALID;
     if(RAW_CHANGING.equals(code) || ILLEGIBLE.equals(code))return Reason.SERVICE;
-    // Only the execution routes carry the content of the lot. 409 is a recorded, different content on every route.
+    // Reads with their own conflict contract (CSV lists and head) have already classified their replies.
     if(f.httpStatus()==409 || Set.of(400,413,422).contains(f.httpStatus()) && code.startsWith("ING_EXECUTION_"))
       return Reason.INVALID;
     if(f.httpStatus()==401 || code.contains("TOKEN"))return Reason.TOKEN;

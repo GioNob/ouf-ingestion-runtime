@@ -25,6 +25,12 @@ class CsvWorkersPostgresTest {
   @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
   @TempDir Path dir;
 
+  @org.junit.jupiter.api.Test void twoPracticesOfOneSource()throws Exception{
+    var scenario=new CsvLotVersionTest();
+    scenario.directory=dir;
+    scenario.twoPractices(reservations);
+  }
+
   static String apiDirectory(Path dir){
     try{return Files.createDirectories(dir.resolve("api")).toString();}
     catch(java.io.IOException e){throw new AssertionError(e);}

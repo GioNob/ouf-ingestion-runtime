@@ -309,8 +309,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var request=builder.build();
    boolean exchange=ExchangeScope.active();
+   boolean csvHead=HEAD_SCOPE.equals(scope) && credentials!=null && credentials.tenant()!=null;
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):lists?ExecutionGatewayClient.errorBody(4096):exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
+       ?new BoundedBody(maxResponseBytes):lists || csvHead && info.statusCode()==409?ExecutionGatewayClient.errorBody(4096)
+       :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
@@ -336,6 +338,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    }
    if(lists && status!=expected)
     throw CsvLists.refusal(status,(byte[])body,response.body(),response.headers().allValues("Retry-After"));
+   if(csvHead && status==409){
+     // This read has no submitted content to conflict with. Only UDP can declare the installation closed.
+     CsvPublication.checkInstallation(response.body());
+     throw new LotRuntime.Transient(CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
+   }
    if(status!=expected){
     if(ExchangeScope.active() && !lists){
       var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_ACTIVATION_GATEWAY_"+status);

@@ -55,6 +55,8 @@ class CsvDispatchTest {
         CsvRoleTest.readers(tenant,udpReader,readers));
   }
   int headStatus=200,grantStatus=200,heads,posts;
+  ObjectNode visible,headError;
+  int exactStatus=200;
   IOException lost;
   private boolean bodyFailure,grantPending;
   Map<String,List<String>> waitHeaders=Map.of("Retry-After",List.of("180"));
@@ -123,6 +125,7 @@ class CsvDispatchTest {
     session=mock(SSLSession.class);
     when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{leaf});
     base=CsvGrantVectors.head(scope,partition);
+    var publications=new PublicationGatewayClient(JSON,"https://test.invalid","unused",tenant,this::exchange);
     owners=new MappingActivation.Gateway(c,tenant,this::exchange){
       @Override JsonNode candidate(JsonNode request,LotCredentials credentials){
         assertEquals(dir.resolve("csv"),credentials.directory());
@@ -147,6 +150,8 @@ class CsvDispatchTest {
         calls.merge(path.split("[?]")[0],1,Integer::sum);
         beforeRead.accept(path);
         if(path.endsWith("/active"))beforeActive.run();
+        if(visible!=null && path.contains("/publications/"))
+          return publications.mappingDocument(path,credentials,capability,lotState);
         if(withdrawn && (path.contains("/active") || path.contains("/mapping-evidence/")))
           throw new RuntimePorts.GatewayFailure("HTTP_403",AdapterSpi.ErrorClass.AUTH_ROUTE);
         var result=super.mappingDocument(path,credentials,capability,lotState);
@@ -1044,12 +1049,34 @@ class CsvDispatchTest {
     return body.getBody().toCompletableFuture().join();
   }
 
+  private static byte[] received(HttpResponse.BodyHandler<byte[]> handler,int status,JsonNode reply){
+    var info=mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(status);
+    var body=handler.apply(info);
+    body.onSubscribe(mock(Flow.Subscription.class));
+    body.onNext(List.of(java.nio.ByteBuffer.wrap(canonical(reply))));
+    body.onComplete();
+    return body.getBody().toCompletableFuture().join();
+  }
+
   @SuppressWarnings("unchecked")
   private CompletableFuture<HttpResponse<byte[]>> exchange(HttpRequest http,HttpResponse.BodyHandler<byte[]> handler){
-    var bytes=requestBody(http);
-    var request=parse(bytes);
     var response=(HttpResponse<byte[]>)mock(HttpResponse.class);
     when(response.sslSession()).thenReturn(Optional.of(session));
+    if(http.method().equals("GET")){
+      String root="/api/onboarding/v1/runtime/publications/";
+      boolean active=http.uri().getPath().equals(root+str(scope,"sourceId")+"/active");
+      if(!active)assertEquals(root+"resolve?bundleRef="+str(scope,"bundleRef"),http.uri().getPath()+"?"+http.uri().getQuery());
+      int status=active?200:exactStatus;
+      if(status==0)return CompletableFuture.failedFuture(new EOFException());
+      var kept=received(handler,status,active?visible:owners.resolved);
+      when(response.statusCode()).thenReturn(status);
+      when(response.headers()).thenReturn(GatewayPacing.NO_HEADERS);
+      when(response.body()).thenReturn(kept);
+      return CompletableFuture.completedFuture(response);
+    }
+    var bytes=requestBody(http);
+    var request=parse(bytes);
     if(http.uri().getPath().equals("/api/internal/v1/udp/csv-version/lists")){
       assertEquals(3,request.size());
       for(String k:List.of("comparisonRef","comparisonHash","groupNo"))assertEquals(listPage.required(k),request.required(k));
@@ -1076,7 +1103,8 @@ class CsvDispatchTest {
       assertEquals(obj().put("partitionKey",partition).set("scope",scope),request);
       when(response.statusCode()).thenReturn(headStatus);
       when(response.headers()).thenReturn(HttpHeaders.of(waitHeaders,(k,v)->true));
-      when(response.body()).thenReturn(canonical(lifecycle==null?base:lifecycle.head()));
+      var kept=received(handler,headStatus,headError!=null?headError:lifecycle==null?base:lifecycle.head());
+      when(response.body()).thenReturn(kept);
     }else{
       assertEquals("/api/internal/v1/onboarding/lot-grants",http.uri().getPath());
       assertThrows(LotRuntime.Transient.class,()->installation.journal.inbox(root->null));
@@ -1946,6 +1974,45 @@ class CsvDispatchTest {
     assertEquals(2,heads);
     assertEquals(1,posts);
     assertTrue(admission().has("done"));
+  }
+
+  @ParameterizedTest @ValueSource(strings={LotRuntime.UDP,LotRuntime.HANDOFF})
+  void heldInstallationStopsTheWholeLot(String route){
+    lifecycle=new Lifecycle();
+    deniedRoute=route;
+    routeStatus=409;
+    routeBody=canonical(obj().put("code","LOT_INSTALL_HELD"));
+    for(int step=0;step<24;step++)worker(step*30L).poll();
+    assertEquals("LOT_INSTALL_HELD",lifecycle.state().at("/hold/reason").textValue());
+    assertEquals(1,sends.get());
+    assertEquals(0,lifecycle.promotions);
+  }
+
+  @Test void heldInstallationIsReportedBeforeAnyGrant(){
+    headStatus=409;
+    headError=obj().put("code","LOT_INSTALL_HELD");
+    denied="ouf.onboarding.ingestion-decision.read"; // No grant yet. The owner still receives the notice.
+    worker(0).poll();
+    worker(240).poll();
+    assertEquals(1,heads);
+    assertEquals(0,posts);
+    assertTrue(admission().has("stop"));
+    assertTrue(notices.contains("CLOSEDLOT_INSTALL_HELD"),notices::toString);
+  }
+
+  @ParameterizedTest @ValueSource(ints={403,409,503})
+  void headNeedsAnExplicitVerdict(int status){
+    headStatus=status;
+    headError=obj().put("code",status==409?"UNKNOWN":"LOT_INSTALL_HELD");
+    worker(0).poll();
+    assertFalse(admission().has("stop"));
+    worker(179).poll();
+    assertEquals(1,heads);
+    headStatus=200;
+    headError=null;
+    worker(240).poll();
+    assertTrue(admission().has("done"));
+    assertEquals(1,posts);
   }
 
   @Test void pendingInstallationContinuesAfterASpentBudget(){

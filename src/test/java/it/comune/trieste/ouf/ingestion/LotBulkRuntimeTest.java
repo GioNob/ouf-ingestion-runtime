@@ -660,7 +660,7 @@ class LotBulkRuntimeTest {
     assertEquals("ING_LOT_ROW_REFUSED",state.at("/jobs/groups/errorCode").textValue());
   }
 
-  @ParameterizedTest @CsvSource({"original,409,UDP_ORIGINAL_CONFLICT","manifest,409,UDP_LOT_CONFLICT","manifest,409,UDP_LOT_STALE_BASE",
+  @ParameterizedTest @CsvSource({"group,409,LOT_INSTALL_HELD","original,409,UDP_ORIGINAL_CONFLICT","manifest,409,UDP_LOT_CONFLICT","manifest,409,UDP_LOT_STALE_BASE",
       "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_OUTCOME_CONFLICT","onboarding,422,OUTCOME_SCHEMA"})
   void aRefusalOfTheContentStopsTheLot(String call,int status,String code)throws Exception{
     var csv=file(dir,120,settings(60));
@@ -669,7 +669,7 @@ class LotBulkRuntimeTest {
     var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
     run(csv,()->worker,5);
     var state=csv.lifecycle.state();
-    assertEquals("INVALID",state.at("/hold/reason").textValue());
+    assertEquals(code.equals("LOT_INSTALL_HELD")?code:"INVALID",state.at("/hold/reason").textValue());
     assertEquals(code,state.at("/jobs/"+("group".equals(call)?"groups":call)+"/errorCode").textValue());
     assertTrue(udp.times(call)<=4);
     assertNull(udp.promoted);

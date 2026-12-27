@@ -15,6 +15,7 @@ import org.slf4j.*;
  * Every reader goes through Inbox, so that one event never decides for the other sources.
  */
 final class MappingWithdrawals {
+  static final String HEAD_CHANGED="ING_WITHDRAWAL_HEAD_CHANGED";
   static final class Collision extends IllegalArgumentException {}
   /** The source waits for a decision that can be read. It resumes by itself. */
   static final class Unreadable extends RuntimeException {
@@ -506,7 +507,8 @@ final class MappingWithdrawals {
       complete(decisions.complete());
       complete(withdrawals.size()>=head && (withdrawals.isEmpty() || withdrawals.lastKey()==withdrawals.size()));
       for(var stream:streams.values())complete(stream.lastKey()==stream.size());
-      if(exactHead)require(withdrawals.size()==expected);
+      // A complete, newer source withdrawal invalidates the mandate even if it named the previous bundle.
+      if(exactHead && withdrawals.size()!=expected)throw new IllegalArgumentException(HEAD_CHANGED);
       if(grant!=null){
         if(grant.has("base") && grant.has("fileProof") && !streams.containsKey("AUTHORIZATION"))
           throw new LotRuntime.Transient(null);

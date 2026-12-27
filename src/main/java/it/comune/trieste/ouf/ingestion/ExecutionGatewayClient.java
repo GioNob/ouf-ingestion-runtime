@@ -284,6 +284,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       int status=response.statusCode();
       if(lane!=null)lane.observeQuota(response.headers());
       if(status==200 || status==201)return LotBulkContract.reply(sent,response.body());
+      if(status==409 && credentials.tenant()!=null && sent.route()!=LotBulkContract.Route.ONBOARDING)
+        CsvPublication.checkInstallation(response.body());
       // A malformed Retry-After is no wait at all: the local ladder decides.
       throw LotBulkContract.refused(sent.route(),status,response.body(),
           CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
@@ -499,6 +501,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           if(status==expected)return new BoundedBody(limit,false,heard::now);
         }
         if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
+        if(status==409 && LotRuntime.UDP.equals(path) && credentials!=null && credentials.tenant()!=null)
+          return errorBody(4096);
         if(exchange){
           boolean details=source && (status==401 || status==403 || status==410 || status==429 || status==502 || status==503)
               || rawRoute && status==409 || outcomeRead && status==404;
@@ -560,6 +564,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         || (status==202 && (row||LEGACY_HANDOFF_PATH.equals(path))) || (row && (status==404 || status==405));
     if(lane!=null && !retry)lane.observeQuota(response.headers());
     if(status!=expected && !((notice||conflictReport) && status==200)){
+      if(status==409 && credentials!=null && credentials.tenant()!=null
+          && (LotRuntime.UDP.equals(path) || LotRuntime.HANDOFF.equals(path)))CsvPublication.checkInstallation(response.body());
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
       if(ExchangeScope.active()){
         if(rawRoute && status==409 && rawChanging(false,response.body()))

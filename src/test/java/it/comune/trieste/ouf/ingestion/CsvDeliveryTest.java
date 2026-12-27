@@ -196,7 +196,9 @@ class CsvDeliveryTest {
     assertEquals(CONTINUE,runtime.step(id));
     assertEquals(List.of(3),sends);
     assertFalse(item(3).has("stop"));
-    assertEquals(127,item(3).path("cumulative").asInt());
+    // One window only: the spent row goes on with the slow probe and keeps its count.
+    assertEquals(129,item(3).path("attempts").asInt());
+    assertEquals(0,item(3).path("cumulative").asInt());
     item(3).put("due",5000);
     for(int i=0;i<count;i++)assertEquals("ANNOUNCED",item(i).path("delivery").asText());
     seen.addAll(List.of(0,1,2,3));

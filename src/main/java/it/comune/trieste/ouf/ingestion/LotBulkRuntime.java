@@ -262,6 +262,7 @@ final class LotBulkRuntime {
       case LotBulkGroup.TooLarge row -> job.put("errorCode",row.getMessage()).put("errorRow",row.row).put("errorBytes",row.bytes);
       case Refused refused -> job.put("errorCode",refused.code==null?"HTTP_"+refused.status:refused.code);
       case CsvKeys.Difference mismatch -> job.put("errorCode",LotFailure.Reason.CSV_APPROVAL_MISMATCH.name());
+      case CsvVersion.Refused refused -> job.put("errorCode",refused.code);
       case CsvLocalKey.Refusal refused -> job.put("errorCode",refused.getMessage());
       case CsvPropertyConflict conflict -> job.put("errorCode",conflict.getMessage());
       case AdapterSpi.AdapterException f when f.errorLine()>0 -> job.put("errorCode",f.code()).put("errorLine",f.errorLine());

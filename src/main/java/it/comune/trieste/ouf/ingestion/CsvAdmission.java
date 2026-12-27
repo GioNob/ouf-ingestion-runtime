@@ -47,8 +47,6 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
 
   private void report(ObjectNode s,LotRetry.State state){
     var notice=LotNotice.notice(state,s);
-    if(state==LotRetry.State.CLOSED && "CSV_BASE_CHANGED".equals(s.path("errorCode").textValue()))
-      notice.put("reason","CSV_BASE_CHANGED");
     LotNotice.save(journal,scope,null,notice,now());
     LotNotice.csvIncident(journal,scope,notice,s.has("alert"),now());
   }

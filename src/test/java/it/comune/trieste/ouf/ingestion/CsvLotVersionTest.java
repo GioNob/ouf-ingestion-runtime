@@ -429,6 +429,11 @@ class CsvLotVersionTest {
     asset.put("rows",2).put("groupCount",1).put("groupsHash",h(arr().add(obj().put("groupNo",1).put("itemsHash",h(items)))))
         .put("rowHashesHash",h(hashes)).put("rowGroupsHash",h(labels)).set("version",version);
     prepare.accept(csv);
+    if(csv.repository!=null && prior==null){
+      // The unversioned PostgreSQL cases also use V1 in this database.
+      candidate.withObject("/publication").put("bundleId",UUID.randomUUID().toString());
+      CsvColumnAccessTest.seal(candidate);
+    }
     csv.setupCandidate(candidate,str(fixture,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8));
     if(prior!=null){
       var head=(ObjectNode)PeriodicAssent.result(prior.required("lot"),str(prior.required("outcome"),"outcomeHash"));
@@ -444,8 +449,11 @@ class CsvLotVersionTest {
   @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
   void restartAtEveryPollLostGrantAndChangedPackage(boolean bulk)throws Exception{
     JsonNode prior=null;
+    ObjectNode visible=null;
     for(int seq=1;seq<=2;seq++){
       var csv=runtime(bulk,prior);
+      csv.visible=visible;
+      if(prior==null)visible=csv.owners.active.deepCopy();
       csv.lost=new java.io.EOFException();
       for(int step=0;step<48;step++)csv.worker(step*30L).poll();
       assertEquals(2,csv.posts);
@@ -456,12 +464,119 @@ class CsvLotVersionTest {
       assertEquals(seq,state.at("/outcome/handoffCount").asInt());
       assertEquals(1,csv.lifecycle.promotions);
       if(prior!=null){
+        assertTrue(csv.calls.get("/api/onboarding/v1/runtime/publications/resolve")>1);
+        assertEquals(prior.at("/lot/scope/sourceId"),state.at("/lot/scope/sourceId"));
         assertNotEquals(prior.at("/lot/scope/bundleRef"),state.at("/lot/scope/bundleRef"));
         assertEquals(prior.at("/lot/scope/typeCode"),state.at("/lot/scope/typeCode"));
         assertEquals(prior.required("lot"),csv.installation.journal.evidence(prior.required("lot")).required("lot"));
       }
       prior=state;
     }
+  }
+
+  private CsvDispatchTest replacement(PeriodicReservationRepository repository)throws Exception{
+    prepare=csv->csv.repository=repository;
+    var first=runtime(false,null);
+    for(int step=0;step<48;step++)first.worker(step*30L).poll();
+    var prior=first.lifecycle.state();
+    assertTrue(prior.path("finished").asBoolean());
+    var next=runtime(false,prior);
+    next.visible=first.owners.active.deepCopy();
+    if(repository!=null){
+      assertEquals(first.scope,repository.csv(first.scope,first.partition).proof().scope());
+      assertEquals(List.of(next.scope),repository.waitingCsv(str(next.scope,"tenant"),"",1000));
+    }
+    return next;
+  }
+
+  void twoPractices(PeriodicReservationRepository repository)throws Exception{
+    var next=replacement(repository);
+    var old=next.visible.deepCopy();
+    for(int step=0;step<48;step++)next.worker(step*30L).poll();
+    assertEquals(old,next.visible);
+    assertEquals(1,next.lifecycle.promotions);
+    assertTrue(next.lifecycle.state().path("finished").asBoolean());
+    assertEquals(2,next.lifecycle.state().at("/lot/sequenceNo").asInt());
+    assertFalse(repository.waitingCsv(str(next.scope,"tenant"),"",1000).contains(next.scope));
+    assertEquals(next.scope,repository.csv(next.scope,next.partition).proof().scope());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints={0,503,403})
+  void exactReadResumesWithTheSameGrant(int status)throws Exception{
+    var csv=replacement(null);
+    csv.exactStatus=status;
+    csv.worker(0).poll();
+    assertEquals("PAUSED",str(csv.admission(),"state"));
+    assertTrue(csv.lifecycle.effects.isEmpty());
+    csv.exactStatus=200;
+    for(int step=1;step<=48;step++)csv.worker(240+step*30L).poll();
+    assertEquals(1,csv.posts);
+    assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+  }
+
+  @Test void firstVersionCannotContinueAfterItsSuccessorBecomesActive()throws Exception{
+    var csv=runtime(false,null);
+    csv.visible=csv.owners.active.deepCopy();
+    var worker=new MappingWorker(csv.installation,csv.execution,null,false,
+        java.time.Clock.fixed(csv.now,java.time.ZoneOffset.UTC));
+    worker.poll();
+    assertTrue(csv.lifecycle.state().at("/jobs/verify").has("receipt"));
+    var next=csv.visible.put("publicationId",UUID.randomUUID().toString()).put("publicationSequence",8)
+        .put("onboardingVersionId",UUID.randomUUID().toString());
+    var bundle=next.withObject("/bundle");
+    bundle.set("createdFromOnboardingVersion",next.required("onboardingVersionId"));
+    bundle.put("checksum",h(without(bundle,"checksum")));
+    next.set("checksum",bundle.required("checksum"));
+    csv.exactStatus=403;
+    worker.poll();
+    assertEquals("CSV_BASE_CHANGED",LotNotice.of(csv.lifecycle.state()).path("reason").textValue());
+    assertEquals(0,csv.downloads);
+    assertTrue(csv.lifecycle.effects.isEmpty());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"disabled","withdrawn","superseded","denied","lost"})
+  void warmChecksStillFenceTheReplacement(String change)throws Exception{
+    var csv=replacement(null);
+    var worker=new MappingWorker(csv.installation,csv.execution,null,false,
+        java.time.Clock.fixed(csv.now,java.time.ZoneOffset.UTC),1,30000,LotBlock.SINGLE);
+    for(int i=0;i<12 && csv.lifecycle.effects.isEmpty();i++)worker.poll();
+    assertFalse(csv.lifecycle.effects.isEmpty());
+    int effects=csv.lifecycle.effects.size();
+    String exact="/api/onboarding/v1/runtime/publications/resolve";
+    int reads=csv.calls.get(exact);
+    var old=csv.visible;
+    switch(change){
+      case "disabled" -> old.put("sourceStatus","DISABLED");
+      case "withdrawn" -> {
+        var event=obj().put("eventId",UUID.randomUUID().toString()).put("sequence",1)
+            .put("effectiveAt",csv.now.minusSeconds(1).toString());
+        event.set("version",old.required("onboardingVersionId"));
+        for(String field:List.of("tenant","sourceId"))event.set(field,csv.scope.required(field));
+        event.set("bundleRef",csv.checkedCandidate.at("/asset/version/basePublicationRef"));
+        csv.installation.authority.withdrawals.receive(event,str(event,"eventId"));
+      }
+      case "superseded" -> csv.visible=csv.owners.active.deepCopy().put("publicationId",UUID.randomUUID().toString());
+      case "denied" -> csv.lifecycle.veto="ONBOARDING";
+      case "lost" -> csv.exactStatus=0;
+    }
+    for(int i=0;i<12;i++)worker.poll();
+    assertEquals(effects,csv.lifecycle.effects.size());
+    assertEquals(0,csv.lifecycle.promotions);
+    var notice=LotNotice.of(csv.lifecycle.state());
+    if(change.equals("lost")){
+      assertTrue(csv.calls.get(exact)>reads);
+      assertEquals(1,csv.calls.get("/api/internal/v1/onboarding/mapping-evidence/resolve"));
+      assertEquals("WAITING",str(notice,"state"));
+      csv.exactStatus=200;
+      for(int step=1;step<=48;step++)csv.worker(240+step*30L).poll();
+      assertTrue(csv.lifecycle.state().path("finished").asBoolean());
+      assertTrue(csv.lifecycle.attempts.values().stream().allMatch(n->n==1));
+      return;
+    }
+    assertEquals("CLOSED",str(notice,"state"));
+    assertEquals(change.equals("superseded")?"CSV_BASE_CHANGED":"REVOKED",str(notice,"reason"));
   }
 
   @org.junit.jupiter.params.ParameterizedTest

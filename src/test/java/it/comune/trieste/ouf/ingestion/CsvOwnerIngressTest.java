@@ -240,7 +240,11 @@ class CsvOwnerIngressTest {
         "Object Storage",()->execution.lotCsv(bundle,csv,CsvPublication.CONTENT_SCOPE),
         "Data Lake",()->execution.lotRaw(lot,"type","object",new byte[]{1},"raw:"+"a".repeat(64),csv,"datalake.write"));
     // A RAW conflict that the store does not explain may be a RAW moved during the check: it waits.
-    calls.forEach((name,call)->assertAll(name,()->assertOwnerResponse(name.equals("Data Lake") && status==409?503:expected,assertThrows(RuntimePorts.GatewayFailure.class,call))));
+    calls.forEach((name,call)->assertAll(name,()->{
+      // Nothing was sent to conflict with: without the code of a refused installation the head waits.
+      if(name.equals("UDP head") && status==409)assertEquals(Duration.ofSeconds(180),assertThrows(LotRuntime.Transient.class,call).after);
+      else assertOwnerResponse(name.equals("Data Lake") && status==409?503:expected,assertThrows(RuntimePorts.GatewayFailure.class,call));
+    }));
     verify(http,times(4)).sendAsync(any(),any());
     doThrow(confirmation).when(gateway).candidate(any(),any());
     preflight(expected,Map.of(),"OWNER");

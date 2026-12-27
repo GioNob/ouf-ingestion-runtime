@@ -203,7 +203,7 @@ class OutboundFaultTest {
         "LotRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.outcome","LotBulkRuntime.groups"));
     assertEquals(expectedSends.stream().sorted().toList(),sends.stream().sorted().toList());
     assertEquals(List.of("MappingDecisions.gateway","MappingInstallation.fetch","MappingInstallation.fetch",
-        "MappingInstallation.resolve","MappingInstallation.runtimeEnvelope","MappingInstallation.runtimeEnvelope",
+        "MappingInstallation.resolve","MappingInstallation.resolve","MappingInstallation.runtimeEnvelope","MappingInstallation.runtimeEnvelope",
         "MappingInstallation.verifiedDocuments","MappingInstallation.verifyPeriodicPublication",
         "VerticalSourceAdapter.bootstrapBlock","VerticalSourceAdapter.fetch","VerticalSourceAdapter.fetch",
         "VerticalSourceAdapter.readSchema"),dynamic.stream().sorted().toList());
@@ -283,9 +283,9 @@ class OutboundFaultTest {
             assertInstanceOf(ReferenceBatch.EndpointUnavailable.class,error);
             continue;
           }
-          // Without a code of ouf.lot-bulk.v1 only a different outcome already recorded is a verdict on the content.
+          // Without a code of ouf.lot-bulk.v1 only a refused or already different outcome is a verdict on the content.
           // The lists have codes of their own: a status alone proves nothing about the comparison.
-          boolean refusal=route.equals("csvLists")?false:route.startsWith(BULK)?status==409 && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
+          boolean refusal=route.equals("csvLists")?false:route.startsWith(BULK)?(status==409 || status==422) && (route.endsWith("UDP") || route.endsWith("ONBOARDING"))
               :status>=400 && status<500 && !Set.of(401,403,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);
