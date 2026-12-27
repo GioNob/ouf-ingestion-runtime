@@ -647,7 +647,13 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     var selected=grant.has("base") && grant.has("fileProof")?csvCredentialsFor(scope):credentials;
     MappingAuthority.capability(grant,LotRuntime.READ);
     String key=identity(grant,str(grant,"publicationId"));
-    Supplier<JsonNode> current=()->runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected);
+    Supplier<JsonNode> current=()->{
+      var active=runtimeEnvelope(PUBLICATIONS+escape(str(scope,"sourceId"))+"/active",selected);
+      // While a new version of a list is loaded, the old one stays active. The exact read is granted
+      // only to the active version and to the approved one that will replace it.
+      return !grant.has("base") || str(active,"publicationId").equals(str(grant,"publicationId"))?active:
+          runtimeEnvelope(PUBLICATIONS+"resolve?bundleRef="+escape(str(scope,"bundleRef")),selected);
+    };
     BiFunction<Documents,JsonNode,MappingPlan> verify=(inputs,active)->resolve(lot,grant,periodic,inputs,active);
     if(selected!=csvCredentials)return verifiedDocuments(key,scope,selected,current,verify);
     return heldDocuments(key,inputs->MappingAuthority.until(grant,inputs.evidence),scope,selected,current,verify);
