@@ -85,13 +85,13 @@ class ServiceWaitTest {
     assertThrows(JwtException.class,()->decoder.decode("token"));
     assertEquals(0,attempts.get());
     for(int i=1;i<=130;i++){
-      when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(i*900L));
+      when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(i*73L));
       decoder.probe();
       decoder.probe();
       assertEquals(i,attempts.get());
       assertFalse(decoder.ready());
     }
-    when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(131*900L));
+    when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(131*73L));
     decoder.probe();
     assertTrue(decoder.ready());
     assertSame(jwt,decoder.decode("token"));

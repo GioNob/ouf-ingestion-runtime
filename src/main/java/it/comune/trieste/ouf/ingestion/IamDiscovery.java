@@ -50,7 +50,9 @@ final class IamDiscovery implements JwtDecoder {
           break;
         }
       }
-      step=Math.min(step+1,RetryPolicy.LONGEST);
+      // One local probe per process: at most a minute, or five when IAM asks for it, so a return is noticed soon.
+      step=Math.min(step+1,3);
+      if(after!=null && after.compareTo(java.time.Duration.ofMinutes(5))>0)after=java.time.Duration.ofMinutes(5);
       next=now.plusSeconds(RetryPolicy.delay(step,0,after));
     }finally{
       probing.set(false);
