@@ -42,7 +42,7 @@ class PeriodicCheckRetryAfterTest {
       return;
     }
     var result=api.exchangeFor(peers.source,"mapping-compatibility",peers.candidate,
-        null,peers.identity.onboarding,MappingAuthority.CHECK,null,fault.equals("500")?403:503,Map.of("source_id",peers.source));
+        null,peers.identity.onboarding,MappingAuthority.CHECK,null,503,Map.of("source_id",peers.source));
     var failure=assertInstanceOf(RuntimePorts.GatewayFailure.class,result.getResolvedException());
     assertEquals(fault.equals("unreadable")?"ING_WORKLOAD_TOKEN_UNREADABLE":"ING_ACTIVATION_GATEWAY_"+fault,failure.safeCode());
     assertNull(result.getResponse().getHeader("Retry-After"));

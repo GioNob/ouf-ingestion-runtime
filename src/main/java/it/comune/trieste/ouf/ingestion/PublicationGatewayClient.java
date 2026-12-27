@@ -79,6 +79,21 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
        credentials,CANDIDATE));
  }
  private static final String GRANT="ouf.onboarding.lot-grant.request", RECEIPT="ouf.source.api.run-receipt.report";
+ private static final String COMPATIBILITY="/api/internal/v1/onboarding/compatibility/ingestion-runtime";
+ // A wait schedules another owner operation, never an HTTP resend. Onboarding deduplicates
+ // grants and run receipts by H(canonical request) (CONFIGURATION_REGISTER, PeriodicPeers).
+ // Only OnboardingReadinessService.attempt may issue the attestation, after GET == ABSENT.
+ private enum Recovery { READ, SAME_KEY, CHECK_COMPATIBILITY }
+ private static Recovery recovery(String path,Object body,String scope){
+   if(body==null || path.equals(ReferenceBatch.PATH) || path.equals(CsvLists.PATH)
+       || path.equals("/api/internal/v1/udp/lot-head/INGESTION")
+       || path.equals("/api/internal/v1/onboarding/lot-candidates/resolve"))return Recovery.READ;
+   if(path.equals(COMPATIBILITY))return Recovery.CHECK_COMPATIBILITY;
+   if(GRANT.equals(scope) && path.equals("/api/internal/v1/onboarding/lot-grants")
+       || RECEIPT.equals(scope) && path.startsWith("/api/internal/v1/onboarding/source-api/run-receipts/"))
+     return Recovery.SAME_KEY;
+   throw new IllegalArgumentException("ING_ACTIVATION_WRITE_CONTRACT_REQUIRED");
+ }
 
  com.fasterxml.jackson.databind.JsonNode grant(com.fasterxml.jackson.databind.JsonNode request,LotCredentials credentials){
    return periodicWrite("/api/internal/v1/onboarding/lot-grants",request,credentials,GRANT);
@@ -259,8 +274,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   return get("/api/semantic/v1/references:resolve?semanticId="+escape(pin.id())+"&revisionId="+pin.revision()+"&publicationSetId="+pin.publication());
  }
  public Map<String,Object> frozenConfiguration(String source,UUID version,String hash){return getConfiguration("/api/internal/v1/onboarding/ingestion-configuration?sourceId="+escape(source)+"&onboardingVersionId="+version+"&configurationHash="+escape(hash));}
- public Map<String,Object> compatibility(String source,UUID version,String hash){return get("/api/internal/v1/onboarding/compatibility/ingestion-runtime?sourceId="+escape(source)+"&onboardingVersionId="+version+"&configurationHash="+escape(hash));}
- public Map<String,Object> attestCompatibility(String source,UUID version,String hash,long rows){return exchange("/api/internal/v1/onboarding/compatibility/ingestion-runtime",Map.of("sourceId",source,"onboardingVersionId",version.toString(),"configurationHash",hash,"compatible",true,"detail","Bounded frozen managed configuration probe PASS; validatedRows="+rows),201);}
+ public Map<String,Object> compatibility(String source,UUID version,String hash){return get(COMPATIBILITY+"?sourceId="+escape(source)+"&onboardingVersionId="+version+"&configurationHash="+escape(hash));}
+ Map<String,Object> attestCompatibility(String source,UUID version,String hash,long rows){return exchange(COMPATIBILITY,Map.of("sourceId",source,"onboardingVersionId",version.toString(),"configurationHash",hash,"compatible",true,"detail","Bounded frozen managed configuration probe PASS; validatedRows="+rows),201);}
  private Map<String,Object> get(String path){return exchange(path,null,200);}
  private Map<String,Object> getConfiguration(String path){return exchange(path,null,200,MAX_CONFIGURATION_RESPONSE_BYTES);}
  private Map<String,Object> exchange(String path,Object body,int expected){return exchange(path,body,expected,MAX_RESPONSE_BYTES);}
@@ -286,10 +301,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   try{String token=credentials==null?WorkloadTokenFile.read(tokenFile):credentials.read(gateway,scope);
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
    var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(patience)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
-   boolean writing=GRANT.equals(scope)||RECEIPT.equals(scope);
-   boolean periodic=writing || HEAD_SCOPE.equals(scope) || reads!=null
+   var recovery=recovery(path,body,scope);
+   boolean periodic=recovery==Recovery.SAME_KEY || HEAD_SCOPE.equals(scope) || reads!=null
        || scope!=null && scope.endsWith(".ingestion-decision.read");
-   if(writing)builder.header("Idempotency-Key",LotJson.digest((byte[])body));
+   if(recovery==Recovery.SAME_KEY)builder.header("Idempotency-Key",LotJson.digest((byte[])body));
    if(lotState!=null)builder.header(LotNotice.HEADER,lotState);
    if(body==null)builder.GET();else builder.header("Content-Type","application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body instanceof byte[] encoded?encoded:json.writeValueAsBytes(body)));
    var request=builder.build();
@@ -310,8 +325,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
-   boolean retry=RetryPolicy.waitForService(status);
-   if(lane!=null && !retry)lane.observeQuota(response.headers());
+   boolean waiting=RetryPolicy.waitForService(status);
+   if(lane!=null && !waiting)lane.observeQuota(response.headers());
    if(batch && (status==404 || status==405))throw new ReferenceBatch.EndpointUnavailable();
    if(batch && status==413){
     try{
@@ -327,7 +342,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
       if(failure instanceof LotRuntime.Transient wait)pacing.exchangeWait(lane,response.headers(),wait);
       throw failure;
     }
-    Duration wait=retry?pacing.retryDelay(lane,response.headers()):null;
+    Duration wait=waiting?pacing.retryDelay(lane,response.headers()):null;
     throw RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",status,wait,null);
    }
    if(lists || ExchangeScope.active() || (periodic || CANDIDATE.equals(scope)) && credentials!=null){

@@ -464,6 +464,16 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           .header("X-Correlation-ID",UUID.randomUUID().toString());
       if(body==null)builder.GET();
       else {
+        // A new POST needs an owner replay contract before the first send. The source POST
+        // reads only. Lake checks the body key, UDP the original handoffId (including api:).
+        // Row, lot, conflict and schema owners use the explicit headers below.
+        boolean repeatable=path.equals("/internal/sources/v1/fetch")
+            || lake && body instanceof Map<?,?> object && object.get("idempotencyKey") instanceof String key && !key.isBlank()
+            || LEGACY_HANDOFF_PATH.equals(path) && body instanceof Map<?,?> envelope && envelope.get("handoffId")!=null
+            || (row || LotRuntime.HANDOFF.equals(path) || outcome(path)) && idempotencyKey!=null && !idempotencyKey.isBlank()
+            || conflictReport && body instanceof Map<?,?> evidence && evidence.get("occurrenceRef")!=null
+            || notice && path.startsWith("/api/onboarding/v1/sources/");
+        if(!repeatable)throw failure("ING_EXECUTION_WRITE_CONTRACT_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
         byte[] encoded=json.writeValueAsBytes(body);
         if(!outcome(path) && (encoded.length>10_485_760 || credentials!=null && !lake && encoded.length>2097152))throw failure("ING_EXECUTION_REQUEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
         if(notice)builder.header("Idempotency-Key","schema-notice:"+hash(encoded));
@@ -490,7 +500,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         }
         if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
         if(exchange){
-          boolean details=source && (status==410 || status==429 || status==503)
+          boolean details=source && (status==401 || status==403 || status==410 || status==429 || status==502 || status==503)
               || rawRoute && status==409 || outcomeRead && status==404;
           return errorBody(details?65536:0);
         }
@@ -554,8 +564,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(ExchangeScope.active()){
         if(rawRoute && status==409 && rawChanging(false,response.body()))
           throw new LotRuntime.Transient(CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
-        if(source && status==410 && sourceError(response) instanceof RuntimePorts.SourceFailure typed
-            && typed.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED)throw typed;
+        if(source && sourceError(response) instanceof RuntimePorts.SourceFailure typed
+            && (RuntimePorts.SourceFailure.refused(status,typed.code)
+                || status==410 && typed.code==RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED))throw typed;
         var failure=CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_EXECUTION_GATEWAY_"+status);
         if(failure instanceof LotRuntime.Transient wait){
           pacing.exchangeWait(lane,response.headers(),wait);
@@ -596,11 +607,13 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     RuntimePorts.SourceCode code;
     com.fasterxml.jackson.databind.JsonNode node=null;
     try{
-      node=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
+      node=json.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(response.body());
       code=RuntimePorts.SourceCode.valueOf(node.path("code").asText());
     }catch(IOException|RuntimeException untyped){
       return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,transientError?header:null,null);
     }
+    if(RuntimePorts.SourceFailure.refused(status,code))transientError=false;
     Duration wait=null;
     if(transientError){
       var declared=node.path("retryAfter");
@@ -611,7 +624,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return new RuntimePorts.SourceFailure(status,code,node.path("reason").textValue(),
         node.path("schemaVersion").asText(response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null)),
         node.path("epoch").asText(response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null)),response.body(),
-        transientError?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION,wait);
+        transientError?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:
+            status==401 || status==403?AdapterSpi.ErrorClass.AUTH_ROUTE:AdapterSpi.ErrorClass.CONFIGURATION,wait);
   }
 
 

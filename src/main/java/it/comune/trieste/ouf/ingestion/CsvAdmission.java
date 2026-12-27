@@ -77,7 +77,15 @@ record CsvAdmission(LotJournal journal,JsonNode scope,Clock clock,String token) 
   private boolean apply(Event event,JsonNode evidence,RuntimeException failure,LotFailure verdict){
     return journal.control(key(scope),s->{
       long at=now();
-      if(event==Event.FOUND && LotRetry.reopen(s,at))MappingDecisions.CsvDenial.reopen(journal,scope);
+      if(event==Event.FOUND){
+        // A predecessor stop without a scheduled attempt may carry a stale floor from an earlier pause.
+        // Never clear a live Retry-After, a probe deadline or a terminal owner's decision.
+        boolean unscheduled=State.INTERVENTION_REQUIRED.name().equals(s.path("state").textValue()) && !s.has("due");
+        if(LotRetry.reopen(s,at)){
+          if(unscheduled)s.remove("notBefore");
+          MappingDecisions.CsvDenial.reopen(journal,scope);
+        }
+      }
       if(s.has("stop") || s.has("done")){
         if(event==Event.FOUND || event==Event.FAILURE)return false;
         throw new LotRuntime.Transient(null);

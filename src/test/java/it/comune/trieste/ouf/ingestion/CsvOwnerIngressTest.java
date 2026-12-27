@@ -205,7 +205,7 @@ class CsvOwnerIngressTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.CsvSource({"403,403","409,403","500,503","501,503","503,503","599,503"})
+  @org.junit.jupiter.params.provider.CsvSource({"403,503","409,403","500,503","501,503","503,503","599,503"})
   void csvOwnerResponses(int status,int expected)throws Exception{
     var policy=CsvRoleTest.readers(peers.tenant,"reader-u","reader-i");
     var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,()->policy);
@@ -256,8 +256,8 @@ class CsvOwnerIngressTest {
     if(status==500){
       var historical=assertThrows(RuntimePorts.GatewayFailure.class,
           ()->owner.lotHead(peers.scope,new LotCredentials(dir,peers.ingestionFingerprint)));
-      assertEquals(AdapterSpi.ErrorClass.CONFIGURATION,historical.errorClass());
-      assertEquals(403,MappingApi.failureResponse(historical,403,false).build().getStatusCode().value());
+      assertEquals(AdapterSpi.ErrorClass.TRANSIENT_SOURCE,historical.errorClass());
+      assertEquals(503,MappingApi.failureResponse(historical,403,false).build().getStatusCode().value());
     }
   }
 

@@ -17,6 +17,15 @@ public final class RuntimePorts {private RuntimePorts(){}
     SOURCE_CREDENTIAL_REJECTED, SOURCE_RESPONSE_TOO_LARGE, SOURCE_BINDING_NOT_ALLOWED,
     SOURCE_RESPONSE_INVALID, SOURCE_REQUEST_REJECTED, SOURCE_ADMISSION_DENIED, SOURCE_REQUEST_INVALID }
   public static final class SourceFailure extends GatewayFailure {
+    // VERTICAL_SOURCE_V1: only a matching owner code and status prove a refusal.
+    static boolean refused(int status,SourceCode code){
+      return switch(code){
+        case SOURCE_ADMISSION_DENIED,SOURCE_BINDING_NOT_ALLOWED -> status==403;
+        case SOURCE_CREDENTIAL_REJECTED -> status==401 || status==502;
+        case SOURCE_RESPONSE_TOO_LARGE -> status==502;
+        default -> false;
+      };
+    }
     public final int status;
     public final SourceCode code;
     public final String reason,schemaVersion,epoch;
