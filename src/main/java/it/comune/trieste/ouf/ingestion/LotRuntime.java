@@ -337,6 +337,7 @@ final class LotRuntime {
     if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
     if(s.path("periodic").asBoolean())job.put("periodic",true);
     if(s.has("csvVersion"))job.put("csvVersion",true);
+    else if(s.has("csvGrantHash"))job.put("csv",true);
     // Classifying a received page continues the same source attempt under a fresh fence.
     if("read".equals(name) && job.remove("received")!=null){
       require(s.has("incoming"));
@@ -626,15 +627,12 @@ final class LotRuntime {
     LOG.atWarn().addKeyValue("event","CSV_HELD").addKeyValue("reason",reason)
         .log("Lotto CSV sospeso. Richiesta nuova conferma in THS");
   }
-  /**
-   * The outcome is written and checked here, from data already accepted. Only 409 says that a different one is
-   * recorded. Any other refusal is a disagreement between services: nobody can correct it in the file, and the
-   * same outcome is delivered once the services agree again.
-   */
-  private static JsonNode deliver(Supplier<JsonNode> send){
+  /** A CSV outcome rejected for its content cannot change on replay. */
+  private static JsonNode deliver(boolean csv,Supplier<JsonNode> send){
     try{return send.get();}
     catch(CodelistExchange.Refusal|RuntimePorts.GatewayFailure refused){
       int status=refused instanceof CodelistExchange.Refusal r?r.status:((RuntimePorts.GatewayFailure)refused).httpStatus();
+      if(csv && status==422)throw new LotBulkContract.Refused(LotBulkContract.Action.STOP,status,"HTTP_422",null);
       if(!Set.of(400,404,405,413,415,422).contains(status))throw refused;
       LOG.atError().addKeyValue("event","LOT_OUTCOME_REFUSED").addKeyValue("status",status)
           .log("Esito del lotto rifiutato da un servizio ouf. Il lotto resta in attesa e la consegna riprende da sola");
@@ -648,6 +646,7 @@ final class LotRuntime {
     boolean periodic=c.snapshot.path("periodic").booleanValue();
     if(verdict.definitive()){
       LotRetry.close(job,verdict.reason(),at);
+      if(failure instanceof LotBulkContract.Refused refused)job.put("errorCode",refused.code);
       if(failure instanceof CsvLocalKey.Refusal || failure instanceof CsvPropertyConflict)
         job.put("errorCode",failure.getMessage());
       if("read".equals(c.name) && !c.snapshot.path("vertical").asBoolean()
@@ -788,10 +787,11 @@ final class LotRuntime {
         boolean udp=name.equals("udp");
         owner.authorize(lot,udp?UDP_WRITE:ONBOARDING_WRITE);
         var out=s.required("outcome");
-        var ack=deliver(()->owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c)));
-        acknowledged(ack.size()==3 && ack.path("duplicate").isBoolean() && ack.path("receiptRef").isTextual()
-            && !ack.path("receiptRef").asText().isBlank()
-            && str(out,"outcomeHash").equals(ack.path("outcomeHash").textValue()));
+        boolean csv=s.has("csvGrantHash");
+        var ack=deliver(csv,()->owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c)));
+        boolean valid=LotBulkContract.outcomeReceipt(ack,str(out,"outcomeHash"));
+        if(csv && !valid)throw LotBulkContract.invalidReply(ack);
+        acknowledged(valid);
         String receipt=str(ack,"receiptRef");
         return (Receipt)(state,job)->job.put("receipt",receipt);
       }

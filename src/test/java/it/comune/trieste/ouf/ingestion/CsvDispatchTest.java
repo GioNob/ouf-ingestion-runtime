@@ -176,6 +176,7 @@ class CsvDispatchTest {
     execution=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused",new GatewayPacing(key->null),false,files){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String capability){
         downloads++;
+        if(downloadUnavailable)throw new RuntimePorts.GatewayFailure("HTTP_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         downloadScope=capability;
         if(lifecycle!=null){
           assertTrue(lifecycle.rereads || lifecycle.outcome==null);
@@ -246,7 +247,7 @@ class CsvDispatchTest {
   }
 
   LotBulkSettings bulk=LotBulkSettings.OFF;
-  boolean altered;
+  boolean altered,downloadUnavailable;
   long journalBytes=33554432;
   FileReadSettings files=FileReadSettings.DEFAULT;
   MappingInstallation replica(){
@@ -1134,6 +1135,7 @@ class CsvDispatchTest {
     final Set<String> afterPromotion=new HashSet<>(),written=new HashSet<>();
     JsonNode outcome,promoted;
     int refusal;
+    boolean contradictory;
     boolean promoting,loseReplies,unavailable,laggingOwners,revokeInFlight,waitForList;
     int reads,handoffs,promotions,covered=1,block=size.effects();
     String veto,expectedReceipt;
@@ -1236,8 +1238,9 @@ class CsvDispatchTest {
         if(outcome==null)outcome=doc;
         assertEquals(outcome,doc);
         if(route.equals(LotRuntime.ONBOARDING))promoting=true;
-        ack.put("outcomeHash",key);
-        expectedReceipt=route.equals(LotRuntime.UDP)?"/jobs/udp/receipt":"/jobs/onboarding/receipt";
+        if(contradictory)ack.put("outcomeHash",h(obj()));
+        else ack.put("outcomeHash",key);
+        expectedReceipt=contradictory?null:route.equals(LotRuntime.UDP)?"/jobs/udp/receipt":"/jobs/onboarding/receipt";
       }
       if(loseReplies && attempt==1){
         expectedReceipt=null;
@@ -1603,9 +1606,18 @@ class CsvDispatchTest {
     assertEquals(6,lifecycle.effects.size());
   }
 
+  @Test void contradictoryOutcomeReceiptStops(){
+    lifecycle=new Lifecycle();
+    lifecycle.contradictory=true;
+    worker(0).poll();
+    for(int i=0;i<20 && !lifecycle.state().has("hold");i++)worker(i*10L).poll();
+    assertEquals("ING_LOT_REPLY_INVALID",lifecycle.state().at("/jobs/udp/errorCode").asText());
+    assertEquals(0,lifecycle.handoffs);
+  }
+
   /** 400 is a disagreement between services: once it is repaired the lot goes on by itself. 409 records another outcome. */
   @ParameterizedTest @ValueSource(ints={400,413,422,409})
-  void aRefusedOutcomeWaitsUnlessAnotherOneIsRecorded(int status){
+  void aRefusedOutcomeStopsOnlyForContentOrConflict(int status){
     lifecycle=new Lifecycle();
     worker(0).poll();
     for(int i=0;i<16 && !lifecycle.state().has("outcome");i++)worker(0).poll();
@@ -1613,11 +1625,12 @@ class CsvDispatchTest {
     worker(0).poll();
     lifecycle.refusal=0;
     var refused=lifecycle.state();
-    assertEquals(status==409,refused.has("hold"));
-    assertEquals(status==409,refused.at("/jobs/udp").has("stop"));
+    boolean terminal=status==409 || status==422;
+    assertEquals(terminal,refused.has("hold"));
+    assertEquals(terminal,refused.at("/jobs/udp").has("stop"));
     for(int step=1;step<20;step++)worker(step*20L).poll();
-    assertEquals(status!=409,lifecycle.state().path("finished").asBoolean());
-    if(status!=409)assertEquals(2,lifecycle.state().path("prefix").asInt());
+    assertEquals(!terminal,lifecycle.state().path("finished").asBoolean());
+    if(!terminal)assertEquals(2,lifecycle.state().path("prefix").asInt());
   }
 
   @Test void onboardingReceiptAloneCannotReleaseHandoffsWhileUdpIsRetrying(){

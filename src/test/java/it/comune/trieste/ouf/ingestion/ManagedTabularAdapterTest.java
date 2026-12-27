@@ -1,6 +1,8 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -129,6 +131,21 @@ class ManagedTabularAdapterTest {
     }
     labels.set(1,"all");
     assertThatThrownBy(()->adapter.open(b,null)).hasMessage("ING_MANAGED_DUPLICATE_IDENTITY");
+  }
+
+  @Test void v2OversizedTextDoesNotLoseNeighbours(){
+    var huge="z".repeat(1001);
+    var bytes=("id,value,ignored\n1,a,b\n2,"+huge+",b\n3,c,"+huge+"\n"+huge+",d,b\n5,e,b\n").getBytes(StandardCharsets.UTF_8);
+    var adapter=ManagedTabularAdapter.csvV2((ref,size,hash)->bytes);
+    try(var cursor=adapter.open(bundle("INTERNAL_MANAGED_CSV",bytes,Map.of("identityFields",List.of("id"))),null)){
+      assertEquals("1",cursor.next().orElseThrow().payload().get("id"));
+      var record=cursor.next().orElseThrow();
+      assertEquals(Map.of("cellType","OVERSIZED_TEXT"),record.payload().get("value"));
+      assertTrue(LotJson.parse(MappingInput.selected(List.of("value"),record.payload())).required("value").isNull());
+      assertEquals("c",cursor.next().orElseThrow().payload().get("value"));
+      assertTrue(ManagedTabularAdapter.unreadable(cursor.next().orElseThrow()));
+      assertEquals(5,cursor.next().orElseThrow().ordinal());
+    }
   }
 
   @Test void v2TrimsOnlyTheIdentity(){

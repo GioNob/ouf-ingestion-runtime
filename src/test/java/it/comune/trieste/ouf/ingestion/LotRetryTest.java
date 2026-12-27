@@ -41,15 +41,17 @@ class LotRetryTest {
     return Math.max(job.path("due").asLong(),job.path("notBefore").asLong());
   }
 
-  /** Without a codelist: a difference from the approval, an outage in between, the same difference. */
-  @Test void aDifferenceKeepsOneWindowUntilProgress(){
-    var differs=LotFailure.of(new CsvKeys.Difference());
+  /** Repeating cannot change a difference from the approval. Outages of a CSV keep one window until progress. */
+  @Test void aCsvKeepsOneWindowUntilProgress(){
+    assertTrue(LotFailure.of(new CsvKeys.Difference()).definitive());
     var job=job();
+    job.put("csv",true);
     long at=1000;
-    for(int i=0;i<RetryPolicy.ATTEMPTS;i++)at=fail(job,i==RetryPolicy.ATTEMPTS-1?NOT_YET:differs,at);
+    for(int i=0;i<RetryPolicy.ATTEMPTS;i++)at=fail(job,NOT_YET,at);
+    while(job.path("attempts").asInt()<RetryPolicy.ATTEMPTS)at=fail(job,NOT_YET,at);
     int attempts=job.path("attempts").asInt();
-    for(var failure:new LotFailure[]{NOT_YET,differs,NOT_YET,NOT_YET,differs}){
-      long next=fail(job,failure,at);
+    for(int i=0;i<5;i++){
+      long next=fail(job,NOT_YET,at);
       assertEquals("EXHAUSTED",str(job,"alert"));
       assertEquals(1000,job.path("start").asLong());
       assertEquals(++attempts,job.path("attempts").asInt());
@@ -58,7 +60,7 @@ class LotRetryTest {
     }
     LotRetry.progress(job);
     assertFalse(job.has("alert") || job.has("probeAfter"));
-    // Another operation that never differed opens its second window, as before.
+    // An operation outside a CSV opens its second window, as before.
     var other=job();
     other.put("attempts",RetryPolicy.ATTEMPTS).put("start",1000);
     fail(other,NOT_YET,2000);

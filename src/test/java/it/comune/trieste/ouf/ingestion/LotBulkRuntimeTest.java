@@ -107,12 +107,13 @@ class LotBulkRuntimeTest {
       String id="!KEY_REPEATED".equals(label)?"collision":"S"+value;
       var row=obj().put("id_sede",i==shape.unnamed?"":id).put("titolo","Modulo "+(shape.unique>1?value:value%1000));
       for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?value:value%(100*n)));
+      if("!KEY_MISSING".equals(label) && i!=shape.unnamed)row.put("id_sede","x".repeat(1_000_001));
       if("!COLUMN_COUNT".equals(label) || "!HEADER_REPEATED".equals(label)){
         input.append("!COLUMN_COUNT".equals(label)?"short\n":header);
         for(String field:row.properties().stream().map(Map.Entry::getKey).toList())row.putNull(field);
       }else input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
       // An empty cell is no value.
-      if(i==shape.unnamed)row.putNull("id_sede");
+      if(i==shape.unnamed || "!KEY_MISSING".equals(label))row.putNull("id_sede");
       hashes.add(i==shape.misread?h(obj()):h(row));
       groups.add(label==null?"all":label);
     }
@@ -660,7 +661,7 @@ class LotBulkRuntimeTest {
   }
 
   @ParameterizedTest @CsvSource({"original,409,UDP_ORIGINAL_CONFLICT","manifest,409,UDP_LOT_CONFLICT","manifest,409,UDP_LOT_STALE_BASE",
-      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_OUTCOME_CONFLICT"})
+      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_OUTCOME_CONFLICT","onboarding,422,OUTCOME_SCHEMA"})
   void aRefusalOfTheContentStopsTheLot(String call,int status,String code)throws Exception{
     var csv=file(dir,120,settings(60));
     var udp=new Services(csv);
@@ -775,6 +776,15 @@ class LotBulkRuntimeTest {
     assertFalse(finished(csv));
     if("group".equals(change))assertEquals("CSV_APPROVAL_MISMATCH",csv.lifecycle.state().at("/jobs/groups/reason").asText());
   }
+  @Test void oversizedKeyKeepsBothNeighbours()throws Exception{
+    var csv=file(dir,3,settings(60),Shape.PLAIN,i->i==1?"!KEY_MISSING":null);
+    var udp=new Services(csv);
+    run(csv,()->worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16),8);
+    complete(csv,udp,2);
+    assertEquals(Set.of(0L,2L),udp.elements.keySet());
+    assertEquals("!KEY_MISSING",csv.lifecycle.state().at("/outcome/excluded/0/reason").asText());
+  }
+
   @Test void anAlteredDownloadNeverLeaves()throws Exception{
     var csv=file(dir,120,settings(60));
     var udp=new Services(csv);
@@ -785,59 +795,21 @@ class LotBulkRuntimeTest {
     assertTrue(Files.notExists(source(csv)) || !csv.lifecycle.state().has("original"));
   }
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void mismatchSurvivesExpiry(boolean bulk)throws Exception{
+  void mismatchClosesAcrossRestart(boolean bulk)throws Exception{
     var csv=file(dir,120,bulk?settings(60):LotBulkSettings.OFF,new Shape(-1,100,1));
     var udp=new Services(csv);
     var time=new Time(csv.now);
-    String path=bulk?"/jobs/original":"/jobs/read";
-    var log=new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
-    var logger=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(LotRuntime.class);
-    log.start();
-    logger.addAppender(log);
-    try{
-      for(int round=0;round<4;round++){
-        var worker=worker(csv,time,16);
-        run(csv,()->worker,4);
-        var state=csv.lifecycle.state();
-        assertWaiting(state);
-        assertEquals("CSV_APPROVAL_MISMATCH",LotNotice.of(state).path("reason").asText());
-        if(round==0){
-          // Reach the boundary within the fixture's one-hour mandate.
-          csv.installation.journal.update(LotJournal.partition(csv.owners.grant.required("lot")),s->{
-            s.withObject(path).put("attempts",RetryPolicy.ATTEMPTS-1);
-            return null;
-          });
-        }else{
-          var job=state.at(path);
-          assertEquals("EXHAUSTED",job.path("alert").asText());
-          assertEquals(RetryPolicy.ATTEMPTS+round-1,job.path("attempts").asInt());
-          assertEquals(900,job.path("due").asLong()-time.instant().getEpochSecond());
-        }
-        assertEquals(round==0?0:1,log.list.stream().filter(e->e.getKeyValuePairs()!=null &&
-            e.getKeyValuePairs().stream().anyMatch(k->"LOT_STILL_WAITING".equals(k.value))).count());
-        time.now=time.now.plusSeconds(901);
-      }
-    }finally{
-      logger.detachAppender(log);
-      log.stop();
+    for(int round=0;round<4;round++){
+      run(csv,()->worker(csv,time,16),4);
+      assertMismatch(csv.lifecycle.state());
+      time.now=time.now.plusSeconds(901);
     }
     assertEquals(List.of(),udp.calls);
   }
-  @Test void aDifferentRowHashWaitsBeforeDelivery()throws Exception{
-    var csv=file(dir,120,settings(60),new Shape(-1,100,1));
-    var udp=new Services(csv);
-    var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
-    run(csv,()->worker,4);
-    // The whole file is judged before its original leaves.
-    assertEquals(List.of(),udp.calls);
-    assertWaiting(csv.lifecycle.state());
-  }
-  static void assertWaiting(JsonNode state){
-    assertFalse(state.has("hold") || state.has("finished") || state.has("outcome"));
-    assertTrue(state.path("jobs").valueStream().anyMatch(job->
-        "CSV_APPROVAL_MISMATCH".equals(job.path("reason").textValue()) && job.has("due") && !job.has("stop")),
-        ()->state.path("jobs").toString());
-    assertEquals("WAITING",LotNotice.of(state).path("state").asText());
+  static void assertMismatch(JsonNode state){
+    assertEquals("CLOSED",LotNotice.of(state).path("state").asText());
+    assertEquals("CSV_APPROVAL_MISMATCH",LotNotice.of(state).path("reason").asText());
+    assertFalse(state.has("outcome"));
   }
   private static Path source(CsvDispatchTest csv){
     return csv.dir.resolve(LotJournal.partition(csv.owners.grant.required("lot"))+".source");
@@ -880,7 +852,7 @@ class LotBulkRuntimeTest {
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void approvedAsIncomingButMissingItsKeyWaitsAcrossRestart(boolean bulk)throws Exception{
+  void approvedAsIncomingButMissingItsKeyClosesAcrossRestart(boolean bulk)throws Exception{
     var csv=file(dir,600,bulk?settings(60):LotBulkSettings.OFF,new Shape(550,-1,1));
     var udp=bulk?new Services(csv):null;
     if(!bulk)csv.lifecycle=csv.new Lifecycle();
@@ -888,12 +860,7 @@ class LotBulkRuntimeTest {
       var clock=Clock.fixed(csv.now.plusSeconds(seconds),ZoneOffset.UTC);
       run(csv,()->worker(csv,clock,16),4);
       var state=csv.lifecycle.state();
-      if(seconds<3600)assertWaiting(state);
-      else{
-        // After the one-hour grant, even the retry must wait for fresh authority.
-        assertEquals("WAITING",LotNotice.of(state).path("state").asText());
-        assertFalse(state.has("hold") || state.has("finished"));
-      }
+      assertMismatch(state);
       assertFalse(state.required("jobs").has("manifest"));
       if(bulk)assertEquals(List.of(),udp.calls);
       else assertTrue(csv.lifecycle.attempts.isEmpty());

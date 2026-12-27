@@ -175,6 +175,7 @@ final class LotBulkRuntime {
       if(s.path("journalVersion").asInt()==2)job.put("codelistV1",true);
       if(s.path("codelistV2").asBoolean())job.put("codelistV2",true);
       if(s.has("csvVersion"))job.put("csvVersion",true);
+      else job.put("csv",true);
       var warnings=new LotRetry.Warnings();
       warnings.claim(phase.job,job,token,now,LEASE,owner.exchangesEnabled());
       return new Claim(phase,token,now+LEASE,s.deepCopy(),warnings);
@@ -260,6 +261,7 @@ final class LotBulkRuntime {
     switch(failure){
       case LotBulkGroup.TooLarge row -> job.put("errorCode",row.getMessage()).put("errorRow",row.row).put("errorBytes",row.bytes);
       case Refused refused -> job.put("errorCode",refused.code==null?"HTTP_"+refused.status:refused.code);
+      case CsvKeys.Difference mismatch -> job.put("errorCode",LotFailure.Reason.CSV_APPROVAL_MISMATCH.name());
       case CsvLocalKey.Refusal refused -> job.put("errorCode",refused.getMessage());
       case CsvPropertyConflict conflict -> job.put("errorCode",conflict.getMessage());
       case AdapterSpi.AdapterException f when f.errorLine()>0 -> job.put("errorCode",f.code()).put("errorLine",f.errorLine());

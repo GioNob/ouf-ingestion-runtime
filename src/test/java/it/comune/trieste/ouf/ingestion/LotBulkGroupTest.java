@@ -175,7 +175,7 @@ class LotBulkGroupTest {
     labels.set(3,"!COLUMN_COUNT");
     var mismatch=assertThrows(IllegalStateException.class,()->rows(changed,0,true,null));
     assertEquals("ING_LOT_CONVERSION_DIFFERS",mismatch.getMessage());
-    assertFalse(LotFailure.of(mismatch).definitive());
+    assertTrue(LotFailure.of(mismatch).definitive());
   }
 
   /** The measure one row at a time is that of the single delivery, and so is the hash of all the items. */
@@ -264,7 +264,71 @@ class LotBulkGroupTest {
     var result=keys.finish();
     assertEquals("NODE_KEY_REPEATED",result.code());
     var failure=assertThrows(CsvKeys.Difference.class,()->result.verify(labels));
-    assertFalse(LotFailure.of(failure).definitive());
+    assertTrue(LotFailure.of(failure).definitive());
+  }
+
+  @Test void generatedOutcomeMatchesOnboarding775()throws Exception{
+    var random=new Random(775);
+    var lot=approved().source.lot();
+    var bundle=obj();
+    bundle.set("scope",lot.required("scope"));
+    bundle.set("bundleHash",lot.required("bundleHash"));
+    bundle.putObject("model").set("revision",lot.required("revision"));
+    bundle.putObject("source").put("mode","CSV");
+    bundle.putArray("groups").addObject().put("id","all").putArray("key");
+    bundle.putArray("obligations");
+    var refs=new LotQuality.Evidence("trace","measure","duplicate","raw","distinct");
+    for(String kind:List.of("baseline","title","cell","row")){
+      var cases=switch(kind){
+        case "title" -> List.of("Città","姓名","costo\u2003€","📦","Basic rate");
+        case "cell" -> List.of("","\u2003","29/02/2023","1,50","007","a\nb","9".repeat(257));
+        case "row" -> List.of("!COLUMN_COUNT","!HEADER_REPEATED","!IDENTICAL_COPY","!KEY_MISSING");
+        default -> List.of("ordinary");
+      };
+      for(String sample:cases)for(boolean brief:List.of(false,true)){
+        String field=kind.equals("title")?sample:"value";
+        bundle.putArray("include").addObject().put("field",field);
+        var measured=new LotQuality.Rows(bundle,lot,brief);
+        int target=1+random.nextInt(5);
+        var expected=new TreeMap<String,Integer>();
+        int represented=0,observations=0;
+        for(int i=0;i<7;i++){
+          if(i==target && kind.equals("row")){
+            measured.add(obj().put("excluded",sample));
+            continue;
+          }
+          represented++;
+          var row=obj().put("group","all");
+          var cell=row.putArray("cells").addObject().put("field",field);
+          String value=i==target && kind.equals("cell")?sample:"v"+(i%3);
+          if(!CellWhitespace.trim(value).isEmpty()){
+            cell.put("comparison",value).put("value",value);
+            expected.merge(h(TextNode.valueOf(value)),1,Integer::sum);
+            observations++;
+          }
+          measured.add(row);
+        }
+        var event=measured.finish(represented,h(arr()),refs,obj());
+        assertEquals(h(without(event,"outcomeHash")),str(event,"outcomeHash"));
+        assertEquals(lot,event.required("lot"));
+        assertEquals("COMPLETE",str(event,"status"));
+        assertEquals(7,event.required("rows").intValue());
+        assertEquals(represented,event.required("represented").intValue());
+        if(represented<7)assertEquals(arr().add(obj().put("reason",sample).put("count",1)),event.required("excluded"));
+        var measure=event.at("/measures/0");
+        assertEquals(field,str(measure,"field"));
+        assertEquals(observations,measure.required("observations").intValue());
+        assertEquals(represented-observations,measure.required("missing").intValue());
+        assertEquals(expected.size(),measure.required("distinct").intValue());
+        assertEquals(expected.size(),measure.at("/coverage/matched").intValue());
+        assertEquals(observations,measure.at("/coverage/matchedRows").intValue());
+        var distribution=arr();
+        if(!brief)expected.forEach((hash,count)->distribution.addObject().put("bucketHash",hash).put("count",count));
+        assertEquals(distribution,measure.required("distribution"));
+        // wt-763 SourceApiService.checkRowMetadata still rejects this legitimate mapping title.
+        assertEquals(field.equals("Basic rate"),str(measure,"field").matches("(?i)basic\\s+\\S.*"));
+      }
+    }
   }
 
   @Test void itemsAreHashedAsTheirJson(){
@@ -355,7 +419,19 @@ class LotBulkGroupTest {
     assertEquals(Duration.ofSeconds(3),refused.after);
   }
 
-  @Test void anAnswerThatProvesNothingIsAskedAgain()throws Exception{
+  @Test void outcomeRefusalAndMismatchedReceiptAreFinal(){
+    for(var route:List.of(Route.UDP,Route.ONBOARDING)){
+      assertEquals(Action.RETRY_SAME,LotBulkContract.action(route,503,null));
+      var sent=LotBulkContract.outcome(route,canonical(obj()),h(obj()));
+      var reply=obj().put("receiptRef","ack").put("duplicate",false).put("outcomeHash",h(arr()));
+      var failure=assertThrows(RuntimeException.class,()->LotBulkContract.reply(sent,canonical(reply)));
+      assertTrue(LotFailure.of(failure).definitive());
+      assertEquals(Action.STOP,LotBulkContract.action(route,422,"LOT_OUTCOME_INVALID"));
+      assertFalse(LotFailure.of(assertThrows(RuntimeException.class,()->LotBulkContract.reply(sent,new byte[0]))).definitive());
+    }
+  }
+
+  @Test void onlyIncompleteAnswersAreAskedAgain()throws Exception{
     var a=approved();
     byte[] body=canonical(a.vector.at("/groups/0/body"));
     String hash=a.vector.at("/groups/0/body/itemsHash").textValue();
@@ -363,9 +439,9 @@ class LotBulkGroupTest {
     var good=obj().put("receiptRef","10000000-0000-4000-8000-000000000001").put("itemsHash",hash).put("received",9).put("duplicate",false);
     good.putArray("rejected");
     assertEquals(good,LotBulkContract.reply(sent,canonical(good)));
-    for(var wrong:List.of(good.deepCopy().put("itemsHash",h(obj())),good.deepCopy().put("other",1),obj()))
-      assertEquals(AdapterSpi.ErrorClass.TRANSIENT_SOURCE,assertThrows(RuntimePorts.GatewayFailure.class,
-          ()->LotBulkContract.reply(sent,canonical(wrong))).errorClass());
+    for(var wrong:List.of(good.deepCopy().put("itemsHash",h(obj())),good.deepCopy().put("other",1)))
+      assertEquals(Action.STOP,assertThrows(Refused.class,()->LotBulkContract.reply(sent,canonical(wrong))).action);
+    assertThrows(RuntimePorts.GatewayFailure.class,()->LotBulkContract.reply(sent,canonical(obj())));
     assertThrows(RuntimePorts.GatewayFailure.class,()->LotBulkContract.reply(sent,Arrays.copyOf(canonical(good),40)));
   }
 }

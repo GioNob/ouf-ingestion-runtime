@@ -18,7 +18,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
   static boolean soon(int status){return status==425 || status>=500 && status!=504;}
   enum Reason {
     TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
-    DATABASE(false), CONFIGURATION(false), INTERNAL(false), CSV_APPROVAL_MISMATCH(false),
+    DATABASE(false), CONFIGURATION(false), INTERNAL(false), CSV_APPROVAL_MISMATCH(true),
     REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true);
     final boolean definitive;
     Reason(boolean definitive){this.definitive=definitive;}

@@ -117,14 +117,14 @@ public final class ManagedTabularAdapter implements AdapterSpi {
           String problem=unreadable(row)?(record.size()<headers || !emptyFrom(record,headers)
               ?"!COLUMN_COUNT":"!HEADER_REPEATED"):null;
           var cells=LotJson.obj();
-          record.toMap().forEach((field,value)->cells.put(field,"".equals(value)?null:value));
+          record.toMap().forEach((field,value)->cells.put(field,"".equals(value) || value.length()>limits.cellChars?null:value));
           judgment.add(i,cells,problem,labels.get(i).textValue());
         }else if(!ids.add(row.sourceObjectId()))throw error("ING_MANAGED_DUPLICATE_IDENTITY",ErrorClass.DATA);
         count++;
       }
     }catch(CsvKeys.Difference | AdapterException e){throw e;}
     catch(IOException|RuntimeException e){
-      if(judgment!=null)throw new CsvKeys.Difference();
+      if(judgment!=null)throw new LotRuntime.Transient(null);
       throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);
     }
     if(judgment!=null)judgment.finish().verify(labels);
@@ -182,11 +182,12 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     Map<String,Object> row=new LinkedHashMap<>();
     boolean unreadable=csvMode==CsvMode.V2 && unreadable(record,headers);
     if(unreadable)record.getParser().getHeaderNames().forEach(k->row.put(k,""));
-    else record.toMap().forEach((k,v)->row.put(k,evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
+    else record.toMap().forEach((k,v)->row.put(k,csvMode==CsvMode.V2 || evidenceFields.contains(k)?evidenceText(v,limits):checked(v,limits)));
     if(csvMode==CsvMode.HISTORICAL)ordinal=record.getRecordNumber();
     if(csvMode==CsvMode.V2 && !keys.isEmpty()){
       var reading=Reading.ACTIVE.get();
       var labels=reading==null?rowGroups:reading.asset.required("rowGroups");
+      if(keys.stream().anyMatch(k->row.get(k) instanceof Map))unreadable=true;
       if(unreadable || labels!=null && MappingAuthority.csvCode(labels.required(Math.toIntExact(ordinal-1)).asText()))
         keys=List.of(); // Only incoming records take part in the configured identity check.
     }

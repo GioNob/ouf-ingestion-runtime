@@ -21,7 +21,7 @@ final class LotRetry {
   private static final String STREAK="consecutiveFailures",STOP="INTERVENTION_REQUIRED";
   private static final long MAX_WAIT=CodelistExchange.PROBE_SECONDS;
   private static final long[] EARLY={1,2,4,8};
-  private static final String SOON="earlyWaits",DIFFERED="differed";
+  private static final String SOON="earlyWaits";
   private LotRetry(){}
 
   static State state(ObjectNode job,long now){
@@ -113,11 +113,9 @@ final class LotRetry {
     return spent;
   }
 
-  // Never a second window: once spent, one slow probe at a time. Periodic runs, versioned lists, and an operation that
-  // met a difference from the approval. That mark stays until progress or a new session of a person: an outage in between
-  // is a different reason, not a progress, and must not give the attempts back.
+  // A spent CSV or periodic operation keeps its history until progress.
   private static boolean oneWindow(ObjectNode job){
-    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean() || job.path(DIFFERED).asBoolean();
+    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean() || job.path("csv").asBoolean();
   }
 
   private static boolean spent(ObjectNode job,long now){
@@ -127,7 +125,7 @@ final class LotRetry {
 
   static void progress(ObjectNode job){
     job.put(STREAK,0);
-    job.remove(List.of("reason","since","alert","probeAfter",SOON,DIFFERED));
+    job.remove(List.of("reason","since","alert","probeAfter",SOON));
   }
 
   /** The peer answered that the result is not ready yet: no failure, but the wait keeps its beginning. */
@@ -147,7 +145,7 @@ final class LotRetry {
 
   /** RUNNING -> WAITING, with the reason and its beginning readable until the operation moves again. */
   static void pause(ObjectNode job,LotFailure failure,long now){
-    if(!oneWindow(job) && early(job,failure,now)){
+    if(!job.path("periodic").asBoolean() && !job.path("csvVersion").asBoolean() && early(job,failure,now)){
       int step=job.path(SOON).asInt();
       long base=EARLY[step],delay=base+ThreadLocalRandom.current().nextLong((base+1)/2+1);
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
@@ -182,7 +180,6 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if(reason==LotFailure.Reason.CSV_APPROVAL_MISMATCH)job.put(DIFFERED,true);
     if((oneWindow(job) || job.path("codelistV1").asBoolean()) && spent(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
@@ -211,7 +208,7 @@ final class LotRetry {
   }
 
   /** A new session of a person starts from nothing: only its own attempts count. */
-  static void renew(ObjectNode job){job.remove(List.of("stop","token","alert","reason","since","probeAfter",DIFFERED));}
+  static void renew(ObjectNode job){job.remove(List.of("stop","token","alert","reason","since","probeAfter"));}
 
   /** A person may grant a new session while the automatic attempts continue. */
   static boolean spent(ObjectNode job){

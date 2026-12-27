@@ -124,24 +124,40 @@ final class LotBulkContract {
     return common;
   }
 
-  /** An answer that is not of this contract proves nothing: the same request is sent again. */
+  /** A truncated response leaves the effect unknown. A readable but contradictory receipt is a refusal. */
   static JsonNode reply(Request sent,byte[] body){
     JsonNode answer;
     boolean ours;
     try{
       answer=parse(body);
+    }catch(IllegalArgumentException incomplete){
+      throw new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }
+    try{
       if(!sent.route.outcome())CONTRACTS.document(RESPONSES,sent.route.response,answer);
       ours=switch(sent.route){
         case ORIGINAL -> answer.path("part").intValue()==1 && answer.path("bytes").longValue()==sent.body.length
             && sent.hash().equals(str(answer,"contentHash"));
         case MANIFEST -> sent.hash().equals(str(answer,"manifestHash"));
         case GROUP -> sent.key().equals("group:"+str(answer,"itemsHash"));
-        case UDP,ONBOARDING -> answer.size()==3 && answer.path("duplicate").isBoolean()
-            && !str(answer,"receiptRef").isBlank() && sent.key().equals(str(answer,"outcomeHash"));
+        case UDP,ONBOARDING -> outcomeReceipt(answer,sent.key());
       };
-    }catch(RuntimeException malformed){ours=false;answer=null;}
-    if(!ours)throw new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }catch(FrozenContractValidator.ContractViolation | IllegalArgumentException malformed){ours=false;}
+    if(!ours)throw invalidReply(answer);
     return answer;
+  }
+
+  static RuntimeException invalidReply(JsonNode answer){
+    if(answer.isObject() && (answer.has("receiptRef") || answer.has("outcomeHash") || answer.has("itemsHash")
+        || answer.has("manifestHash") || answer.has("contentHash")))
+      return new Refused(Action.STOP,200,"ING_LOT_REPLY_INVALID",null);
+    return new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+  }
+
+  static boolean outcomeReceipt(JsonNode answer,String hash){
+    return answer.size()==3 && answer.path("duplicate").isBoolean()
+        && answer.path("receiptRef").isTextual() && !answer.path("receiptRef").asText().isBlank()
+        && hash.equals(answer.path("outcomeHash").textValue());
   }
 
   static Refused refused(Route route,int status,byte[] body,Duration after){
@@ -154,8 +170,7 @@ final class LotBulkContract {
     if(RetryPolicy.waitForService(status) && status!=401 && status!=403)return Action.RETRY_SAME;
     if(route.outcome()){
       if(status==401 || status==403)return Action.PERMISSION;
-      // Only 409 says that a different outcome is recorded.
-      return status==409?Action.STOP:Action.WAIT_RELEASE;
+      return status==409 || status==422?Action.STOP:Action.WAIT_RELEASE;
     }
     for(var e:ROUTES.required("errors")){
       if(e.required("status").isTextual() || e.required("status").intValue()!=status

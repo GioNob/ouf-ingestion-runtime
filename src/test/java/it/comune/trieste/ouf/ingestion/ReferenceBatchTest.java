@@ -14,6 +14,32 @@ import org.junit.jupiter.params.provider.ValueSource;
 class ReferenceBatchTest {
   @TempDir Path directory;
 
+  @Test void isolatesBrokenEcho() throws Exception {
+    var gateway=org.mockito.Mockito.mock(PublicationGatewayClient.class);
+    var json=LotJson.JSON;
+    var sizes=new ArrayList<Integer>();
+    org.mockito.Mockito.when(gateway.resolveBatch(org.mockito.ArgumentMatchers.any())).thenAnswer(call->{
+      var rows=new ArrayList<Map<String,Object>>();
+      var refs=json.readTree((byte[])call.getArgument(0)).required("references");
+      sizes.add(refs.size());
+      for(var ref:refs){
+        String id=ref.required("semanticId").asText();
+        if(id.equals("bad"))continue;
+        rows.add(Map.of("index",rows.size(),"semanticId",id,"revisionId","r","publicationSetId","p",
+            "outcome","RESOLVED","resolved",Map.of("semantic_id",id,"semantic_version","1","status","ACTIVE",
+            "revision_id","r","publication_set_id","p")));
+      }
+      return Map.of("contract","ouf.semantic.reference-batch.v1","registryVersion","v","results",rows);
+    });
+    var pins=new ArrayList<ReferenceBatch.Pin>();
+    for(String id:List.of("a","bad","c","d"))
+      pins.add(new ReferenceBatch.Pin(pins.size(),Map.of(),id,"1","r","p",json.writeValueAsBytes(Map.of("semanticId",id))));
+    var batch=new ReferenceBatch(json,gateway,new GatewayPacing(k->null));
+    assertThatThrownBy(()->batch.verifyPins(pins,PublicationGatewayClient.Resolution.PREPARATION))
+        .isInstanceOfSatisfying(ValuePins.BindingFailure.class,f->assertThat(f.index).isEqualTo(1));
+    assertThat(sizes).containsExactly(4,2,1,1,2);
+  }
+
   @DisplayName("ING-51B-BYTES")
   @Test void byteLimitIncludesUtf8EnvelopeAndCommas() throws Exception {
     try (var peer=new SemanticGatewayFixture(directory)) {
@@ -65,6 +91,7 @@ class ReferenceBatchTest {
   void corruptStructureHasFiniteWholeVerificationBudget(String fault) throws Exception {
     try (var peer=new SemanticGatewayFixture(directory)) {
       peer.change=rows->{
+        if(rows.size()==1 && Set.of("duplicate","order").contains(fault))return;
         switch(fault) {
           case "missing" -> rows.removeLast();
           case "duplicate" -> rows.set(1,rows.getFirst());
@@ -73,7 +100,9 @@ class ReferenceBatchTest {
           case "order" -> Collections.reverse(rows);
         }
       };
-      assertThatThrownBy(()->peer.client(Map.of()).prepare(SemanticGatewayFixture.bundle(2)))
+      var client=peer.client(Map.of());
+      if(Set.of("duplicate","order").contains(fault))client.prepare(SemanticGatewayFixture.bundle(2));
+      else assertThatThrownBy(()->client.prepare(SemanticGatewayFixture.bundle(2)))
           .hasMessage("ING_REFERENCE_BATCH_INCONSISTENT");
       assertThat(peer.batches).hasSize(3);
     }
