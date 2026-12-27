@@ -494,7 +494,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
               || rawRoute && status==409 || outcomeRead && status==404;
           return errorBody(details?65536:0);
         }
-        return source || rawRoute && status==409 || outcomeRead && status==404
+        return lake && status>=500 || source || rawRoute && status==409 || outcomeRead && status==404
           ?errorBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
       }));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
@@ -568,6 +568,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         throw failure;
       }
       if(source)throw sourceError(response);
+      // UDP names an entry that can never be used again: waiting would hide it.
+      if(lake && status>=500 && duplicateNotUsable(response.body()))
+        throw failure("ING_LAKE_OBJECT_UNUSABLE",AdapterSpi.ErrorClass.CONFIGURATION);
       if(rawRoute && status==409 && rawChanging(lake,response.body()))
         throw new RuntimePorts.GatewayFailure(LotFailure.RAW_CHANGING,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
             pacing.retryDelay(lane,response.headers()));
@@ -630,6 +633,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   static String hash(byte[] content){try{return "sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));}catch(Exception e){throw new IllegalStateException("ING_HASH_FAILED",e);}}
   private static String escape(String text){return URLEncoder.encode(text,StandardCharsets.UTF_8);}
   private static RuntimePorts.GatewayFailure failure(String code,AdapterSpi.ErrorClass type){return new RuntimePorts.GatewayFailure(code,type);}
+  private boolean duplicateNotUsable(byte[] body){
+    try {
+      var error=json.readTree(body);
+      if(error!=null)for(String field:List.of("code","errorCode","message","detail"))
+        if("UDP_LAKE_DUPLICATE_NOT_USABLE".equals(error.path(field).asText()))return true;
+    }catch(IOException malformed){/* Keep the classified HTTP status. */}
+    return false;
+  }
   // Error details may refine the status, but a failed read must never replace it.
   static HttpResponse.BodySubscriber<byte[]> errorBody(int limit){
     return new BoundedBody(limit,true);
