@@ -53,6 +53,23 @@ final class LotJson {
     written.update(digest);
     return hash(digest);
   }
+  // ouf.tls-identity.v1 for client leaves from authenticated TLS sessions only.
+  static String tlsIdentity(java.security.cert.X509Certificate leaf)throws java.security.cert.CertificateException{
+    leaf.checkValidity();
+    var uses=leaf.getExtendedKeyUsage();
+    require(uses!=null && uses.contains("1.3.6.1.5.5.7.3.2"));
+    String identity=null;
+    var names=leaf.getSubjectAlternativeNames();
+    if(names!=null)for(var name:names){
+      if(!Integer.valueOf(6).equals(name.getFirst()))continue;
+      String uri=(String)name.get(1);
+      if(!uri.startsWith("spiffe://"))continue;
+      require(identity==null && uri.matches("spiffe://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?/ouf/[a-z0-9][a-z0-9-]{0,62}"));
+      identity=uri;
+    }
+    return digest(identity==null?leaf.getEncoded():identity.getBytes(java.nio.charset.StandardCharsets.US_ASCII))
+        .substring("sha256:".length());
+  }
   static String digest(byte[] bytes){
     var digest=DIGEST.get();
     digest.update(bytes);

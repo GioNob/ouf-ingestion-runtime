@@ -55,6 +55,7 @@ final class PeriodicPeers {
   void rotate() throws Exception {
     if(gatewayCertificate==ingestionCertificate){
       gatewayCertificate=mock(X509Certificate.class);
+      when(gatewayCertificate.getExtendedKeyUsage()).thenReturn(List.of("1.3.6.1.5.5.7.3.2"));
       when(gatewayCertificate.getEncoded()).thenReturn(canonical(arr().add("third gateway")));
     }else gatewayCertificate=ingestionCertificate;
     identity=new MappingServiceIdentity(PeriodicIngress.DECODER,identity.onboarding,PeriodicIngress.AUTHORIZATION,

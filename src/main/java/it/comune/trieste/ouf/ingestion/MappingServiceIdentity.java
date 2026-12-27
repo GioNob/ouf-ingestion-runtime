@@ -65,8 +65,7 @@ final class MappingServiceIdentity {
         && principal.servicePrincipalId()!=null && !principal.servicePrincipalId().isBlank()
         && Set.of(capability).equals(principal.scopes()));
     try{
-      chain[0].checkValidity();
-      require(certificate.equals(digest(chain[0].getEncoded())));
+      require(certificate.equals("sha256:"+tlsIdentity(chain[0])));
     }catch(java.security.cert.CertificateException invalid){throw new SecurityException();}
     // The SDK principal does not expose source_id. Validate the same single bearer with the IAM decoder.
     var headers=Collections.list(request.getHeaders("Authorization"));

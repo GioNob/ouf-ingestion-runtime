@@ -118,6 +118,7 @@ class CsvDispatchTest {
       Files.writeString(Path.of(CsvWorkersPostgresTest.csvDirectory(dir)).resolve(name),token(name,Map.of()));
     Files.writeString(Path.of(CsvWorkersPostgresTest.apiDirectory(dir)).resolve(LotRuntime.WRITE),"synthetic");
     var leaf=mock(X509Certificate.class);
+    when(leaf.getExtendedKeyUsage()).thenReturn(List.of("1.3.6.1.5.5.7.3.2"));
     when(leaf.getEncoded()).thenReturn(new byte[]{1});
     session=mock(SSLSession.class);
     when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{leaf});

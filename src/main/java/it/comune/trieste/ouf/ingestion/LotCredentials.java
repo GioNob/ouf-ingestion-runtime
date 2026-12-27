@@ -98,8 +98,7 @@ record LotCredentials(Path directory,String certificateSha256,LotRuntime.Dispatc
       var chain=response.sslSession().orElseThrow().getLocalCertificates();
       require(chain!=null && chain.length>0 && chain[0] instanceof X509Certificate);
       var leaf=(X509Certificate)chain[0];
-      leaf.checkValidity();
-      require(certificateSha256.equals(digest(leaf.getEncoded())));
+      require(certificateSha256.equals("sha256:"+tlsIdentity(leaf)));
     }catch(java.security.cert.CertificateException | IllegalArgumentException | NoSuchElementException mismatch){
       throw unusable("ING_WORKLOAD_CERTIFICATE_MISMATCH");
     }

@@ -164,6 +164,7 @@ class PeriodicReservationTest {
     body.withObject("/scope").put("sourceId",source);
     var expiry=Instant.now().plusSeconds(3600).truncatedTo(ChronoUnit.MILLIS).toString();
     body.put("expiresAt",expiry).put("attestationExpiresAt",expiry);
+    body.put("gatewayCertificateSha256","sha256:"+tlsIdentity(TlsIdentityTest.leaf("primo")));
     var p = PeriodicPreflight.of(body);
     String tenant = str(p.scope(),"tenant");
     var profile = new PeriodicProfile(tenant,obj().set(source,obj().put("typeCode","Sportello")
@@ -195,7 +196,10 @@ class PeriodicReservationTest {
     assertThrows(LotRuntime.Transient.class,() -> r2.read(p.scope(),false));
     assertTrue(tx.execute(status -> r1.receive(p)).booleanValue());
     assertEquals(p.hash(),r2.read(p.scope(),false).hash());
-    assertTrue(tx.execute(status -> r2.receive(p)).booleanValue());
+    var renewed=PeriodicPreflight.of(body.deepCopy().put("gatewayCertificateSha256",
+        "sha256:"+tlsIdentity(TlsIdentityTest.leaf("rinnovato"))));
+    assertEquals(p.hash(),renewed.hash());
+    assertTrue(tx.execute(status -> r2.receive(renewed)).booleanValue());
     assertThrows(LotRuntime.Transient.class,() -> r2.read(p.scope(),true));
     r2.checked(p); // The mapping peer is simulated at the CHECK boundary.
     assertEquals(0,count(db,"api_time_zero",source));

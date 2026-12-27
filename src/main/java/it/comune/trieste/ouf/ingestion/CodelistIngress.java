@@ -61,8 +61,7 @@ final class CodelistIngress {
       try{
         var chain=(X509Certificate[])http.getAttribute("jakarta.servlet.request.X509Certificate");
         require(http.isSecure() && chain!=null && chain.length>0 && !tenant.isBlank()
-            && probeCert.equals(digest(chain[0].getEncoded())));
-        chain[0].checkValidity();
+            && probeCert.equals("sha256:"+tlsIdentity(chain[0])));
         for(String source:sources){
           if(!source.isBlank() && readyScope(tenant,source).equals(scope))return source;
         }
@@ -87,8 +86,7 @@ final class CodelistIngress {
             && !client.isBlank() && !udp.equals(onboarding) && client.equals(principal.servicePrincipalId())
             && tenant.equals(principal.tenantId()) && tenant.equals(str(request,"tenant"))
             && Set.of(capability).equals(principal.scopes()));
-        chain[0].checkValidity();
-        require(certificate.equals(digest(chain[0].getEncoded())));
+        require(certificate.equals("sha256:"+tlsIdentity(chain[0])));
         String source=str(request,"sourceId");
         if(!recovery){
           String token=header(http,"Authorization");
