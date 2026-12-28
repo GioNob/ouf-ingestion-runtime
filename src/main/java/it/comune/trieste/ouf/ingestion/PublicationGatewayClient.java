@@ -315,8 +315,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    boolean csv=credentials!=null && credentials.tenant()!=null;
    boolean csvHead=HEAD_SCOPE.equals(scope) && csv;
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):lists?ExecutionGatewayClient.errorBody(4096,info)
-       :csv && (info.statusCode()==409 || info.statusCode()==400)?ExecutionGatewayClient.errorBody(4096)
+       ?new BoundedBody(maxResponseBytes):lists || csv && info.statusCode()>=400?ExecutionGatewayClient.errorBody(4096,info)
        :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));

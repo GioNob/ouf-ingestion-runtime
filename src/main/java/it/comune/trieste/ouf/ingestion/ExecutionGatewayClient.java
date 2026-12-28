@@ -518,8 +518,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           if(status==expected)return new BoundedBody(limit,false,heard::now);
         }
         if(status==expected || ((notice||conflictReport) && status==200))return new BoundedBody(limit);
-        if((status==409 || status==400) && credentials!=null && credentials.tenant()!=null)
-          return errorBody(4096);
+        if(credentials!=null && credentials.tenant()!=null && status>=400)
+          return errorBody(lake && status>=500 || outcomeRead && status==404?65536:4096,info);
         if(exchange){
           boolean details=source && (status==401 || status==403 || status==410 || status==429 || status==502 || status==503)
               || rawRoute && status==409 || outcomeRead && status==404;
@@ -548,6 +548,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       throw failure("ING_EXECUTION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);
     }catch(TimeoutException|ExecutionException e){
       pending.cancel(true);
+      if(e.getCause() instanceof LotRuntime.Transient wait)throw wait;
       boolean transportFailure=false;
       for(Throwable cause=e;cause!=null;cause=cause.getCause()){
         if(cause instanceof HttpConnectTimeoutException || cause instanceof ConnectException || cause instanceof UnknownHostException)

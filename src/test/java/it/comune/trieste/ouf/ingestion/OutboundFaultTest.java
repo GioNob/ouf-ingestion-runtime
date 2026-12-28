@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static it.comune.trieste.ouf.ingestion.LotJson.*;
+import static it.comune.trieste.ouf.ingestion.LotFailure.Reason.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.sun.source.tree.*;
@@ -43,8 +44,9 @@ class OutboundFaultTest {
         .thenApply(bytes->new Reply<>(reply.statusCode(),reply.headers(),bytes));
   }
   private final Map<String,Runnable> routes=new LinkedHashMap<>();
+  private void register(Path dir)throws Exception{register(dir,false);}
   @SuppressWarnings("unchecked")
-  private void register(Path dir)throws Exception{
+  private void register(Path dir,boolean csv)throws Exception{
     var token=Files.writeString(dir.resolve("token"),"synthetic").toString();
     var env=new org.springframework.mock.env.MockEnvironment();
     var http=mock(HttpClient.class,withSettings().stubOnly());
@@ -77,20 +79,21 @@ class OutboundFaultTest {
           "https://gateway"+str(entry.getValue(),"path")).withProperty(prefix+"-token-file",token);
       routes.put(name,()->owner.post(name.equals("READ_CLOSED")?"READ":name,body));
     }
-    var credentials=spy(new LotCredentials(dir,"synthetic"));
-    doReturn("synthetic").when(credentials).read(any(),any());
-    doNothing().when(credentials).verify(any());
-    var pacing=new GatewayPacing(k->null);
-    for(String lane:List.of("lake","handoff","references","rowHandoff","checks","lotGroups"))
-      ReflectionTestUtils.setField(pacing,lane,mock(GatewayPacing.Lane.class,withSettings().stubOnly()));
     var proof=PeriodicPreflight.of(CodelistExchangeTest.fixture("PREFLIGHT").at("/request/body"));
     var scope=proof.scope();
     String tenant=str(scope,"tenant");
+    var credentials=spy(new LotCredentials(dir,"synthetic",LotRuntime.Dispatch.DIRECT,csv?tenant:null,null));
+    doReturn("synthetic").when(credentials).read(any(),any());
+    doNothing().when(credentials).verify(any());
+    doNothing().when(credentials).authorize(any(),any());
+    var pacing=new GatewayPacing(k->null);
+    for(String lane:List.of("lake","handoff","references","rowHandoff","checks","lotGroups"))
+      ReflectionTestUtils.setField(pacing,lane,mock(GatewayPacing.Lane.class,withSettings().stubOnly()));
     var p=new PublicationGatewayClient(JSON,"https://gateway",token,tenant,this::send,pacing);
     var q=obj().set("scope",scope);
     routes.put("candidate",()->p.candidate(q,credentials));
     routes.put("lotHead",()->p.lotHead(scope,credentials));
-    routes.put("csvLists",()->p.csvLists(obj().put("comparisonRef","ref").put("groupNo",1),credentials));
+    routes.put("csvLists",()->p.csvLists(obj().put("comparisonRef",COMPARISON).put("groupNo",1),credentials));
     routes.put("grant",()->p.grant(q,credentials));
     routes.put("receipt",()->p.receipt("src",q,credentials));
     routes.put("resolveBatch",()->p.resolveBatch(canonical(q)));
@@ -126,9 +129,12 @@ class OutboundFaultTest {
     String hash="1".repeat(64),id="api:"+hash;
     var doc=obj();
     doc.putObject("item").put("handoffId",id);
-    doc.putObject("payload").put("handoffId",id).put("apiObservation",true);
-    for(String path:List.of(LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING))
-      routes.put(path,()->e.postLot(path,doc,id,credentials,null));
+    doc.putObject("payload").put("handoffId",id);
+    if(!csv)doc.withObject("/payload").put("apiObservation",true);
+    routes.put(LotRuntime.HANDOFF,()->e.postLot(LotRuntime.HANDOFF,doc,csv?"handoff:"+hash:id,
+        credentials,csv?"sha256:"+hash:null));
+    for(String path:List.of(LotRuntime.UDP,LotRuntime.ONBOARDING))
+      routes.put(path,()->e.postLot(path,doc,csv?"sha256:"+hash:id,credentials,null));
     var group=lot.deepCopy().put("lotId",run.toString());
     for(var request:List.of(LotBulkContract.original(group,new byte[]{'a'}),LotBulkContract.group(group,"sha256:"+hash,new byte[]{'{'}),
         LotBulkContract.manifest(group,obj(),obj().put("ref","lake://"+run).put("contentHash","sha256:"+hash).put("bytes",1),arr(),"sha256:"+hash),
@@ -150,6 +156,7 @@ class OutboundFaultTest {
   }
 
   private static final String BULK="bulk ";
+  private static final String COMPARISON="10000000-0000-4000-8000-000000000001";
   private static final Set<String> TRANSPORT=Set.of("exchange","exchangeResponse","start","file","periodicWrite","get","getConfiguration");
   // The lot effects start in a block and wait later. Their waiting form is the route tested here.
   private static final Map<String,String> STARTED=Map.of("startLot","postLot","startRaw","lotRaw");
@@ -257,6 +264,98 @@ class OutboundFaultTest {
     assertDoesNotThrow(()->pacing.references.acquire());
   }
 
+  // Without a route-specific proof. A completed non-JSON reply is not an interrupted transfer.
+  private static LotFailure.Reason csvStatus(String route,int status,boolean interrupted){
+    if(status==401)return TOKEN;
+    if(status==403)return ACCESS;
+    if(interrupted)return PENDING;
+    if(status>=500 || status==408 || status==425 || status==429)return SERVICE;
+    if(status==413 && route.equals("lotHead"))return CONFIGURATION;
+    if(status==413 && route.equals(BULK+"GROUP"))return PENDING; // SPLIT, checked below
+    return status==413 || status==422?INVALID:CONFIGURATION;
+  }
+
+  // CSV credentials select a different contract even for the same URL inside ExchangeScope.
+  @Test void csvMatrix(@TempDir Path dir)throws Exception{
+    register(dir,true);
+    var csv=new ArrayList<>(List.of("candidate","lotHead","csvLists","grant","mapping-evidence","mapping-bundles",
+        "src/active","resolve?bundleRef=ref","verifySlot","onboarding","authorization","lotCsv","lotRaw",
+        "lotOutcomes","lotConclusions",LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING));
+    for(var route:LotBulkContract.Route.values())csv.add(BULK+route);
+    for(String route:csv){
+      for(int status:List.of(400,401,403,404,405,408,409,410,411,413,418,422,425,429,451,499,500,502,503,504,507,599)){
+        var plain=csvStatus(route,status,false);
+        csvError(route,status,null,csvStatus(route,status,true));
+        csvError(route,status,new byte[0],plain);
+        csvError(route,status,new byte[]{'{'},plain);
+        csvError(route,status,canonical(obj().put("code","UNKNOWN")),plain);
+        // A real code on the wrong route or with the wrong status is not proof.
+        boolean held=status==409 && Set.of("lotHead",LotRuntime.UDP,LotRuntime.HANDOFF,
+            BULK+"ORIGINAL",BULK+"MANIFEST",BULK+"GROUP",BULK+"UDP").contains(route);
+        csvError(route,status,canonical(obj().put("code","LOT_INSTALL_HELD")),held?LOT_INSTALL_HELD:plain);
+      }
+    }
+    for(String route:List.of("candidate","grant","mapping-evidence","mapping-bundles","src/active","verifySlot",
+        "resolve?bundleRef=ref","onboarding")){
+      csvError(route,400,canonical(obj().put("code","CSV_HASH")),INVALID);
+      csvError(route,409,canonical(obj().put("code","CSV_DRIFT")),INVALID);
+    }
+    csvError("authorization",409,canonical(obj().put("code","CSV_DRIFT")),CONFIGURATION);
+    csvError("lotRaw",409,canonical(obj().put("code","UDP_RAW_PIN_DRIFT")),INVALID);
+    csvError("lotRaw",409,canonical(obj().put("code","UDP_RAW_REFERENCE_CHANGED")),CONFIGURATION);
+    csvError(LotRuntime.HANDOFF,409,canonical(obj().put("code","UDP_HANDOFF_EVIDENCE_CONFLICT")),INVALID);
+    csvError(LotRuntime.HANDOFF,409,canonical(obj().put("code","UDP_LOT_PREDECESSOR_PENDING")),CONFIGURATION);
+    csvError("csvLists",400,canonical(obj().put("status","REJECTED").put("code","ROW_ARGUMENTS")),INVALID);
+    csvError("csvLists",409,canonical(obj().put("status","REJECTED").put("code","CSV_BASE_CHANGED")),CSV_BASE_CHANGED);
+    csvError("csvLists",410,canonical(obj().put("status","REJECTED").put("code","CSV_WITHDRAWN")),REVOKED);
+    var blocked=obj().put("state","BLOCKED").put("code","CSV_AUTHORITY");
+    csvError("csvLists",403,canonical(blocked.put("comparisonRef",UUID.randomUUID().toString())),ACCESS);
+    csvError("csvLists",403,canonical(blocked.put("comparisonRef",COMPARISON)),INVALID);
+    for(String route:List.of(LotRuntime.UDP,LotRuntime.ONBOARDING,BULK+"UDP",BULK+"ONBOARDING")){
+      boolean udp=route.equals(LotRuntime.UDP) || route.equals(BULK+"UDP");
+      csvError(route,400,canonical(obj().put("code","ROW_ARGUMENTS")),INVALID);
+      csvError(route,409,canonical(obj().put("code","UDP_LOT_CONFLICT")),udp?INVALID:CONFIGURATION);
+      csvError(route,409,canonical(obj().put("code","ONB_LOT_OUTCOME_CONFLICT")),udp?CONFIGURATION:INVALID);
+      if(!udp){
+        var receipt=obj().put("code","ONB_LOT_OUTCOME_CONFLICT").put("receiptRef","registered");
+        csvError(route,409,canonical(receipt.put("outcomeHash","sha256:"+"2".repeat(64))),INVALID);
+        reply=new Reply<>(409,GatewayPacing.NO_HEADERS,canonical(receipt.put("outcomeHash","sha256:"+"1".repeat(64))));
+        calls=0;
+        assertDoesNotThrow(routes.get(route)::run,route);
+        assertEquals(1,calls,route);
+      }
+    }
+    // Include each recovery action (resend the missing prerequisite, read state, split, etc.).
+    for(var rule:JSON.readTree(Files.readAllBytes(Path.of("contracts/ouf.lot-bulk.v1/routes.json"))).required("errors")){
+      if(rule.required("code").isNull())continue;
+      for(var route:rule.required("routes")){
+        var error=csvFailure(BULK+route.textValue(),rule.required("status").intValue(),
+            canonical(obj().set("code",rule.required("code"))));
+        assertEquals(str(rule,"action"),assertInstanceOf(LotBulkContract.Refused.class,error).action.name(),rule::toString);
+      }
+    }
+  }
+
+  private RuntimeException csvFailure(String route,int status,byte[] body){
+    var headers=HttpHeaders.of(Map.of("Retry-After",List.of("90001")),(k,v)->true);
+    reply=new Reply<>(status,headers,body);
+    calls=0;
+    var error=assertThrows(RuntimeException.class,routes.get(route)::run,route+" "+status);
+    assertEquals(1,calls,route);
+    return error;
+  }
+
+  private void csvError(String route,int status,byte[] body,LotFailure.Reason expected){
+    String label=route+" "+status+" "+(body==null?"interrupted":new String(body,java.nio.charset.StandardCharsets.UTF_8));
+    var error=csvFailure(route,status,body);
+    var failure=LotFailure.of(error);
+    assertEquals(expected,failure.reason(),label);
+    assertEquals(Set.of(INVALID,REVOKED,LOT_INSTALL_HELD,CSV_BASE_CHANGED).contains(expected),failure.definitive(),label);
+    if(!failure.definitive())assertEquals(Duration.ofSeconds(90001),failure.after(),label);
+    if(status==413 && route.equals(BULK+"GROUP") && body!=null)
+      assertEquals(LotBulkContract.Action.SPLIT,assertInstanceOf(LotBulkContract.Refused.class,error).action,label);
+  }
+
   @Test void matrix(@TempDir Path dir)throws Exception{
     register(dir);
     byte[] oversized=new byte[65537];
@@ -284,7 +383,7 @@ class OutboundFaultTest {
             continue;
           }
           boolean refusal=route.equals("csvLists") || route.startsWith(BULK)
-              ?!body.equals("unreadable") && (status==422 || status==413 && !route.equals(BULK+"GROUP"))
+              ?csvStatus(route,status,body.equals("unreadable"))==INVALID
               :status>=400 && status<500 && !Set.of(401,403,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);

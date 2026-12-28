@@ -44,8 +44,11 @@ class CodelistExchangeTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(ints={401,408,425,429,507,400,403,404,409,418,422,451,499})
-  void slotPublicationVerdict(int status){
+  @org.junit.jupiter.params.provider.CsvSource({
+      "401,TOKEN","408,SERVICE","425,SERVICE","429,SERVICE","507,SERVICE",
+      "400,CONFIGURATION","403,ACCESS","404,CONFIGURATION","409,CONFIGURATION","418,CONFIGURATION",
+      "413,INVALID","422,INVALID","451,CONFIGURATION","499,CONFIGURATION"})
+  void slotPublicationVerdict(int status,LotFailure.Reason reason){
     var proof=PeriodicPreflight.of(fixture("PREFLIGHT").at("/request/body"));
     var tenant=str(proof.scope(),"tenant");
     var installation=mock(MappingInstallation.class);
@@ -74,10 +77,11 @@ class CodelistExchangeTest {
     var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),tenant,"source",60,"worker");
     new PeriodicSlotRepository(db,null,JSON).failed(new PeriodicSlotRepository.Attempt(
         claim,null,1,null,null,null,proof.hash(),128),error);
-    boolean retry=Set.of(401,403,408,425,429,507).contains(status);
+    assertEquals(reason,LotFailure.of(error).reason());
+    boolean retry=reason!=LotFailure.Reason.INVALID;
     verify(update).param("retry",retry);
     verify(update).param("delay",retry?90001L:0L);
-    if(!retry)verify(update).param("code","ING_ACTIVATION_GATEWAY_"+status);
+    verify(update).param("code",retry?"ING_DEPENDENCY_UNAVAILABLE":"ING_EXECUTION_GATEWAY_"+status);
   }
 
   @Test void exchangeClassifiesEveryClientStatus(){
