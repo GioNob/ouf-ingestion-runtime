@@ -284,7 +284,7 @@ class OutboundFaultTest {
             continue;
           }
           boolean refusal=route.equals("csvLists") || route.startsWith(BULK)
-              ?status==422 || status==413 && !route.equals(BULK+"GROUP")
+              ?!body.equals("unreadable") && (status==422 || status==413 && !route.equals(BULK+"GROUP"))
               :status>=400 && status<500 && !Set.of(401,403,408,425,429).contains(status);
           var failure=LotFailure.of(error);
           assertEquals(refusal,failure.definitive(),label+" "+error);

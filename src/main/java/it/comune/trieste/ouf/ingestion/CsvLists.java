@@ -19,7 +19,7 @@ final class CsvLists {
    */
   static RuntimeException refusal(int status,byte[] query,byte[] reply){return refusal(status,query,reply,List.of());}
   static RuntimeException refusal(int status,byte[] query,byte[] reply,List<String> after){
-    if(!RetryPolicy.waitForService(status))try{
+    if(status==403 || !RetryPolicy.waitForService(status))try{
       var answer=PeriodicPreflight.parseObject(reply);
       JsonNode terminal=null;
       if(answer.has("comparisonRef")){
@@ -31,6 +31,7 @@ final class CsvLists {
         require("REJECTED".equals(str(answer,"status")));
       }
       String code=str(answer,"code");
+      if(status==403)require(terminal!=null && "BLOCKED".equals(str(terminal,"state")) && "CSV_AUTHORITY".equals(code));
       if(status==400 && Set.of("ROW_ARGUMENTS","CSV_HASH").contains(code)){
         LotFailure.trace("lists","UDP",status,code);
         return new CsvVersion.Refused(422,code);

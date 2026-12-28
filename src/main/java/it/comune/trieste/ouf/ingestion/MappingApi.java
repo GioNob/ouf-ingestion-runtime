@@ -75,8 +75,10 @@ final class MappingApi {
     require(!request.getHeaders("Idempotency-Key").hasMoreElements());
     // Versioned CHECK binds the lists by hash. They are read over the private UDP route.
     var candidate=body(request,installation.bulk.checkBytes());
+    boolean versioned=candidate.path("asset").has("version");
+    if(versioned && !installation.csvVersionEnabled)
+      return ResponseEntity.status(422).cacheControl(CacheControl.noStore()).body(obj().put("code","CSV_VERSION_DISABLED"));
     boolean v2=CodelistV2Exchange.check(candidate,installation.v2Enabled(),installation.v3Enabled());
-    boolean versioned=installation.csvVersionEnabled && candidate.path("asset").has("version");
     if(versioned)request.setAttribute("csvVersion",true);
     if(versioned && (v2 || installation.exchange(candidate.path("evidence")))){
       request.setAttribute("codelistExchange",true);
@@ -177,7 +179,7 @@ final class MappingApi {
         answered=wait instanceof LotRuntime.Transient t?t.status:wait instanceof RuntimePorts.GatewayFailure f?f.httpStatus():0;
       }
       boolean limited=answered==429;
-      return ResponseEntity.status(limited?429:503).cacheControl(CacheControl.noStore())
+      return ResponseEntity.status(limited || answered==401 || answered==403?answered:503).cacheControl(CacheControl.noStore())
           .header("Retry-After",Long.toString(after==null?5:RetryPolicy.seconds(after)))
           .body(Map.of("status","WAITING","code",limited?"RATE_LIMITED":"CSV_SERVICE_WAIT"));
     }

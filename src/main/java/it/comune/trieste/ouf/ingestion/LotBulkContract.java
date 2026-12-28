@@ -166,7 +166,7 @@ final class LotBulkContract {
     try{code=PeriodicPreflight.parseObject(body).path("code").textValue();}
     catch(RuntimeException none){/* The Gateway and the proxies answer without a code. */}
     var action=action(route,status,code);
-    boolean known="UDP_LOT_OUTCOME_CONFLICT".equals(code) || "ROW_ARGUMENTS".equals(code) || "OUTCOME_SCHEMA".equals(code);
+    boolean known="UDP_LOT_CONFLICT".equals(code) || "ROW_ARGUMENTS".equals(code) || "OUTCOME_SCHEMA".equals(code);
     for(var error:ROUTES.required("errors"))if(error.path("code").asText("").equals(code))known=true;
     if(!known)code=null;
     LotFailure.trace(route.name(),route==Route.ONBOARDING?"Onboarding":"UDP",status,code);
@@ -176,7 +176,7 @@ final class LotBulkContract {
     if(RetryPolicy.waitForService(status) && status!=401 && status!=403)return Action.RETRY_SAME;
     if(route.outcome()){
       if(status==401 || status==403)return Action.PERMISSION;
-      if(status==409 && "UDP_LOT_OUTCOME_CONFLICT".equals(code))return Action.STOP;
+      if(route==Route.UDP && status==409 && "UDP_LOT_CONFLICT".equals(code))return Action.STOP;
       if(status==400 && "ROW_ARGUMENTS".equals(code))return Action.STOP;
       return status==413 || status==422?Action.STOP:Action.WAIT_RELEASE;
     }

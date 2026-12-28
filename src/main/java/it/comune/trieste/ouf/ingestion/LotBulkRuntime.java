@@ -55,7 +55,8 @@ final class LotBulkRuntime {
   private record Claim(Phase phase,String token,long expiry,ObjectNode snapshot,LotRetry.Warnings warnings){}
   private interface Commit {void apply(ObjectNode s,ObjectNode job);}
   /** Receipts are saved whatever happened meanwhile. The rest needs a live lot. A failure excludes only the second. */
-  private record Step(Commit receipts,Commit then,RuntimeException failure){
+  private record Step(Commit receipts,Commit then,RuntimeException failure,Duration longest){
+    Step(Commit receipts,Commit then,RuntimeException failure){this(receipts,then,failure,null);}
     static final Commit NONE=(s,job)->{};
     static Step receipt(Commit c){return new Step(c,NONE,null);}
     static Step then(Commit c){return new Step(NONE,c,null);}
@@ -239,6 +240,8 @@ final class LotBulkRuntime {
         }else{
           if(received)LotRetry.progress(job);
           describe(job,failure);
+          if(step.longest!=null && (reason.after()==null || step.longest.compareTo(reason.after())>0))
+            reason=new LotFailure(reason.reason(),step.longest,reason.soon());
           c.warnings.pause(c.phase.job,job,reason,at);
         }
         owner.report(s);
@@ -560,9 +563,13 @@ final class LotBulkRuntime {
     // Among the answers in flight the most serious decides. The others are asked again.
     RuntimeException failure=null;
     int at=-1;
+    Duration longest=null;
     for(int n=0;n<results.size();n++){
       var one=results.get(n).failure();
-      if(one!=null && (failure==null || rank(one)<rank(failure) || rank(one)==rank(failure) && after(one)>after(failure))){
+      if(one==null)continue;
+      var delay=LotFailure.of(one).after();
+      if(delay!=null && (longest==null || delay.compareTo(longest)>0))longest=delay;
+      if(failure==null || rank(one)<rank(failure) || rank(one)==rank(failure) && after(one)>after(failure)){
         failure=one;
         at=missing.get(n);
       }
@@ -571,17 +578,21 @@ final class LotBulkRuntime {
     work.stopReading();
     try{
       var way=failure instanceof Refused refused?recover(s,refused,at,work):null;
-      return new Step(receipts,way==null?Step.NONE:way,way==null?failure:null);
+      return new Step(receipts,way==null?Step.NONE:way,way==null?failure:null,longest);
     }catch(RuntimeException unresolved){return new Step(receipts,Step.NONE,unresolved);}
   }
   private static int rank(RuntimeException failure){
-    if(!(failure instanceof Refused r))return LotFailure.of(failure).definitive()?0:4;
+    if(!(failure instanceof Refused r)){
+      var reason=LotFailure.of(failure).reason();
+      return reason.definitive?0:reason.administrative()?4:5;
+    }
     return switch(r.action){
       case STOP -> 0;
       case AS_SINGLE -> 1;
       case READ_STATE -> 2;
       case SPLIT,SEND_ORIGINAL,SEND_OUTCOME,SEND_MANIFEST -> 3;
-      case PERMISSION,WAIT_RELEASE,RETRY_SAME -> 4;
+      case PERMISSION,WAIT_RELEASE -> 4;
+      case RETRY_SAME -> 5;
     };
   }
   private static long after(RuntimeException failure){

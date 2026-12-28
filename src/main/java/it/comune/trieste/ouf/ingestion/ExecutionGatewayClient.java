@@ -264,7 +264,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(RuntimePorts.GatewayFailure classified){throw classified;}
     catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     var pending=LotCredentials.send(credentials,request,sent.route().scope,()->http.sendAsync(request,
-        info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536)));
+        info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536,info)));
     return ()->{
       HttpResponse<byte[]> response;
       try{response=pending.get(timeout.toMillis()+2000,TimeUnit.MILLISECONDS);}
@@ -275,6 +275,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       }catch(TimeoutException|ExecutionException lost){
         // The effect may have happened: only the same request, with its key, can tell.
         pending.cancel(true);
+        if(lost.getCause() instanceof LotRuntime.Transient wait)throw wait;
         for(Throwable cause=lost;cause!=null;cause=cause.getCause())
           if(cause instanceof javax.net.ssl.SSLHandshakeException)
             throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -673,9 +674,16 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   static HttpResponse.BodySubscriber<byte[]> errorBody(int limit){
     return new BoundedBody(limit,true);
   }
+  // A partial reply cannot prove a refusal of the lot. Keep any delay already received.
+  static HttpResponse.BodySubscriber<byte[]> errorBody(int limit,HttpResponse.ResponseInfo info){
+    var body=new BoundedBody(limit,true);
+    body.refusal=info;
+    return body;
+  }
   static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]>{
     private final int limit;private final CompletableFuture<byte[]> result=new CompletableFuture<>();private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();private Flow.Subscription subscription;
     private final boolean optional;
+    private HttpResponse.ResponseInfo refusal;
     BoundedBody(int limit){this(limit,false);}
     private final Runnable heard;
     private BoundedBody(int limit,boolean optional){this(limit,optional,()->{});}
@@ -696,7 +704,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       subscription.request(1);
     }
     public void onError(Throwable e){
-      if(optional)result.complete(new byte[0]);
+      if(refusal!=null)result.completeExceptionally(new LotRuntime.Transient(
+          CodelistExchange.retryAfter(refusal.headers().allValues("Retry-After"))));
+      else if(optional)result.complete(new byte[0]);
       else result.completeExceptionally(e);
     }
     public void onComplete(){result.complete(bytes.toByteArray());}

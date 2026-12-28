@@ -1837,7 +1837,7 @@ class CsvDispatchTest {
     assertFalse(installation.journal.control(scope,s->s.has("revoked")).booleanValue());
   }
 
-  @ParameterizedTest @ValueSource(strings={"otherLot","unavailable","base"})
+  @ParameterizedTest @ValueSource(strings={"otherLot","unavailable","sizeLimit","base"})
   void firstClosingRecheckReadsUdpEvenWithoutLostReplies(String head){
     lifecycle=new Lifecycle();
     for(int i=0;i<24 && lifecycle.promoted==null;i++)worker(0).poll();
@@ -1850,6 +1850,7 @@ class CsvDispatchTest {
     if(head.equals("otherLot"))((ObjectNode)lifecycle.promoted).put("lotId",UUID.randomUUID().toString());
     if(head.equals("base"))lifecycle.promoted=null;
     if(head.equals("unavailable"))headStatus=503;
+    if(head.equals("sizeLimit"))headStatus=413;
     worker(0).poll();
     assertEquals(reads+1,heads);
     if(!head.equals("base")){
@@ -1864,6 +1865,7 @@ class CsvDispatchTest {
         assertEquals(pending,lifecycle.state());
         return;
       }
+      if(head.equals("sizeLimit"))assertEquals("CONFIGURATION",pending.at("/jobs/recheck/reason").asText());
       assertTrue(pending.at("/jobs/recheck/due").asLong()>=now.getEpochSecond()+180);
       headStatus=200;
       worker(179).poll();

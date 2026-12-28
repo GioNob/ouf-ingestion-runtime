@@ -20,6 +20,7 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
     TOKEN(false), ACCESS(false), TLS(false), NETWORK(false), SERVICE(false), PENDING(false),
     DATABASE(false), CONFIGURATION(false), INTERNAL(false), CSV_APPROVAL_MISMATCH(true),
     REVOKED(true), EXPIRED(true), DISCARDED(true), INVALID(true), CSV_BASE_CHANGED(true), LOT_INSTALL_HELD(true);
+    boolean administrative(){return this==TOKEN || this==ACCESS || this==CONFIGURATION || this==TLS;}
     final boolean definitive;
     Reason(boolean definitive){this.definitive=definitive;}
   }
@@ -68,14 +69,14 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
         case "original" -> Set.of("UDP_RAW_PIN_DRIFT","UDP_LAKE_OBJECT_QUARANTINED").contains(code);
         case "handoff" -> Set.of("UDP_HANDOFF_IDEMPOTENCY_CONFLICT","UDP_HANDOFF_EVIDENCE_CONFLICT",
             "UDP_LOT_CONFLICT","UDP_LOT_STALE_BASE","UDP_LOT_RUN_REUSED").contains(code);
-        case "outcome" -> "UDP_LOT_OUTCOME_CONFLICT".equals(code);
+        case "outcome" -> "UDP".equals(service) && "UDP_LOT_CONFLICT".equals(code);
         default -> "Onboarding".equals(service) && Set.of("CSV_DRIFT","CSV_GROUP_CONFLICT").contains(code);
       };
       default -> false;
     };
     boolean changing=status==409 && ("UDP_RAW_REFERENCE_CHANGED".equals(code) || "UDP_LOT_PREDECESSOR_PENDING".equals(code));
     trace(phase,service,status,content || changing?code:null);
-    if(content || status==413 || status==422)
+    if(content || status==413 && !"head".equals(phase) || status==422)
       return RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,null,null);
     return new LotRuntime.Transient(after,null,status);
   }

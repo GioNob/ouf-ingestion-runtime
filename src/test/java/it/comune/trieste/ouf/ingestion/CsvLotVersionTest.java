@@ -23,6 +23,32 @@ class CsvLotVersionTest {
   }
   private LotJournal journal(){return new LotJournal(directory,1<<20);}
 
+  @Test void disabledCsvVersionPrecedesLegacyListValidation()throws Exception{
+    var installation=org.mockito.Mockito.mock(MappingInstallation.class);
+    installation.bulk=LotBulkSettings.OFF;
+    var candidate=vector("01-new").required("candidate");
+    org.mockito.Mockito.when(installation.exchange(candidate.required("evidence"))).thenReturn(true);
+    var request=new org.springframework.mock.web.MockHttpServletRequest("POST","/mapping-compatibility");
+    request.setContent(canonical(candidate));
+    var api=new MappingApi(installation,null);
+    var response=api.compatibility(request);
+    assertEquals(422,response.getStatusCode().value());
+    assertEquals(obj().put("code","CSV_VERSION_DISABLED"),response.getBody());
+  }
+
+  @Test void headSizeLimitWaitsForConfiguration()throws Exception{
+    var csv=runtime(false,null);
+    csv.headStatus=413;
+    csv.waitHeaders=Map.of("Retry-After",List.of("600"));
+    csv.worker(0).poll();
+    var paused=csv.admission();
+    assertEquals("CONFIGURATION",paused.path("reason").asText());
+    assertTrue(paused.path("due").asLong()>=csv.now.getEpochSecond()+600);
+    csv.headStatus=200;
+    csv.worker(900).poll();
+    assertTrue(csv.heads>1);
+  }
+
   @Test void checkIsClosedAndVersionIsOptIn()throws Exception{
     var sample=vector("01-new");
     var candidate=sample.withObject("/candidate");
@@ -492,7 +518,12 @@ class CsvLotVersionTest {
   void twoPractices(PeriodicReservationRepository repository)throws Exception{
     var next=replacement(repository);
     var old=next.visible.deepCopy();
-    for(int step=0;step<48;step++)next.worker(step*30L).poll();
+    next.headStatus=413;
+    next.worker(0).poll();
+    assertEquals("CONFIGURATION",next.admission().path("reason").asText());
+    assertEquals(List.of(next.scope),repository.waitingCsv(str(next.scope,"tenant"),"",1000));
+    next.headStatus=200;
+    for(int step=0;step<48;step++)next.worker(240+step*30L).poll();
     assertEquals(old,next.visible);
     assertEquals(1,next.lifecycle.promotions);
     assertTrue(next.lifecycle.state().path("finished").asBoolean());
@@ -769,7 +800,9 @@ class CsvLotVersionTest {
     assertFalse(Files.exists(file));
   }
 
-  @Test void anAttemptStoppedForEverLeavesItsPlaceOnlyWhenItsComparisonIsOver()throws Exception{
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"410,EXPIRED,CSV_EXPIRED","403,BLOCKED,CSV_AUTHORITY"})
+  void anAttemptStoppedForEverLeavesItsPlaceOnlyWhenItsComparisonIsOver(int status,String terminal,String code)throws Exception{
     var prior=finished();
     var stopped=runtime(false,prior);
     for(int step=0;step<24 && !(stopped.committed!=null && stopped.lifecycle.state().has("outcome"));step++)stopped.worker(0).poll();
@@ -780,15 +813,16 @@ class CsvLotVersionTest {
     var query=next.listPage;
     for(int second:List.of(0,60))next.worker(second).poll();
     assertEquals(0,next.posts); // READY, BOUND or APPLIED: it may still be promoted.
-    next.listStatus=410;
-    next.listReply=canonical(obj().put("comparisonRef",UUID.randomUUID().toString()).put("state","EXPIRED").put("code","CSV_EXPIRED"));
+    next.listStatus=status;
+    next.listReply=canonical(obj().put("comparisonRef",UUID.randomUUID().toString()).put("state",terminal).put("code",code));
     next.worker(300).poll();
-    next.listReply=canonical(obj().put("status","REJECTED").put("code","CSV_EXPIRED"));
+    next.listReply=canonical(obj().put("status","REJECTED").put("code",code));
     next.worker(900).poll();
     assertEquals(0,next.posts);
     assertFalse(next.admission().has("stop"),next.admission()::toString);
-    next.listReply=canonical(obj().put("comparisonRef",str(query,"comparisonRef")).put("state","EXPIRED").put("code","CSV_EXPIRED"));
+    next.listReply=canonical(obj().put("comparisonRef",str(query,"comparisonRef")).put("state",terminal).put("code",code));
     for(int step=0;step<48;step++)next.worker(1900+step*30L).poll();
+    assertNotNull(next.owners.grant);
     var state=next.lifecycle.state();
     assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
     assertEquals(2,state.at("/lot/sequenceNo").asInt());
@@ -817,8 +851,8 @@ class CsvLotVersionTest {
   @org.junit.jupiter.params.provider.CsvSource(nullValues="-",value={
       // status, body, Retry-After, answered status, state, code, wait in seconds
       "400,ROW_ARGUMENTS,-,422,REJECTED,ROW_ARGUMENTS,0",
-      "403,-,-,503,WAITING,CSV_SERVICE_WAIT,1",
-      "403,CSV_AUTHORITY,-,503,WAITING,CSV_SERVICE_WAIT,1",
+      "403,-,600,403,WAITING,CSV_SERVICE_WAIT,600",
+      "403,CSV_AUTHORITY,-,403,WAITING,CSV_SERVICE_WAIT,1",
       "409,CSV_BASE_CHANGED,-,409,REJECTED,CSV_BASE_CHANGED,0",
       "409,CSV_DRIFT,-,409,REJECTED,CSV_DRIFT,0",
       "409,CSV_EXPIRED,-,503,WAITING,CSV_SERVICE_WAIT,1",

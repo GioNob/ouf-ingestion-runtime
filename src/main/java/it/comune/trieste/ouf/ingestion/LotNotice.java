@@ -38,14 +38,23 @@ final class LotNotice {
       if(job.has("stop"))return notice(LotRetry.State.CLOSED,job);
       boolean announced=CsvDelivery.ANNOUNCED.name().equals(job.path("delivery").textValue())
           && LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue());
-      if(job.has("reason") && !announced && (waiting==null || periodic && job.has("alert") && !waiting.has("alert")
-          || (!periodic || job.has("alert")==waiting.has("alert")) && job.path("since").asLong()<waiting.path("since").asLong()))
+      if(job.has("reason") && !announced && (waiting==null || preferred(job,waiting,periodic)))
         waiting=job;
     }
     var result=waiting==null?notice(LotRetry.State.RUNNING,obj()):notice(LotRetry.State.WAITING,waiting);
     if(periodic && result.has("alert"))result.put("incidentKey","periodic:"+str(state.required("lot"),"ingestionRunId"));
     if(periodic && state.has("uncertainDelete"))result.put("rowWarning","UNCERTAIN_DELETE");
     return result;
+  }
+
+  private static boolean preferred(JsonNode job,JsonNode waiting,boolean periodic){
+    if(periodic && job.has("alert")!=waiting.has("alert"))return job.has("alert");
+    if(!periodic && administrative(job)!=administrative(waiting))return administrative(job);
+    return job.path("since").asLong()<waiting.path("since").asLong();
+  }
+  private static boolean administrative(JsonNode job){
+    for(var reason:LotFailure.Reason.values())if(reason.name().equals(job.path("reason").textValue()))return reason.administrative();
+    return false;
   }
 
   static ObjectNode notice(LotRetry.State state,JsonNode job){

@@ -312,12 +312,14 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    boolean csv=credentials!=null && credentials.tenant()!=null;
    boolean csvHead=HEAD_SCOPE.equals(scope) && csv;
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
-       ?new BoundedBody(maxResponseBytes):lists || csv && (info.statusCode()==409 || info.statusCode()==400)?ExecutionGatewayClient.errorBody(4096)
+       ?new BoundedBody(maxResponseBytes):lists?ExecutionGatewayClient.errorBody(4096,info)
+       :csv && (info.statusCode()==409 || info.statusCode()==400)?ExecutionGatewayClient.errorBody(4096)
        :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
    try{response=pending.get(patience+1,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
+     if(failed.getCause() instanceof LotRuntime.Transient wait)throw wait;
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw credentials==null?new PublicationResponseTooLarge()
            :new RuntimePorts.GatewayFailure(RESPONSE_TOO_LARGE,AdapterSpi.ErrorClass.CONFIGURATION);
@@ -346,7 +348,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    if(status!=expected){
     if(csv && status>=400 && status<500 && status!=408 && status!=425 && status!=429){
       String service=csvHead || path.contains("/udp/")?"UDP":path.contains("/authorization/")?"Authorization":"Onboarding";
-      throw LotFailure.csvHttp(scope,service,status,csvHead?null:response.body(),
+      throw LotFailure.csvHttp(csvHead?"head":scope,service,status,csvHead?null:response.body(),
           CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
     }
     if(ExchangeScope.active() && !lists){

@@ -633,6 +633,18 @@ class LotBulkRuntimeTest {
     complete(csv,udp,20);
   }
 
+  @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"5","600"})
+  void simultaneousWaitsKeepPermissionAndLongestDelay(String seconds)throws Exception{
+    var csv=file(dir,120,settings(60));
+    var udp=new Services(csv);
+    udp.before=c->!c.equals("group")?null:udp.times(c)==1
+        ?new Services.Reply(503,null,Map.of("Retry-After",List.of(seconds))):new Services.Reply(403,null);
+    worker(csv,new Time(csv.now),16).pollWithTimer(()->0L);
+    var job=csv.lifecycle.state().at("/jobs/groups");
+    assertEquals("ACCESS",job.path("reason").asText(),job::toString);
+    assertTrue(job.path("due").asLong()>=csv.now.getEpochSecond()+Long.parseLong(seconds));
+  }
+
   @Test void aGroupTooLargeIsDividedAndAnnouncedAgain()throws Exception{
     var csv=file(dir,120,settings(200));
     var udp=new Services(csv);
@@ -662,7 +674,7 @@ class LotBulkRuntimeTest {
   }
 
   @ParameterizedTest @CsvSource({"udp,413,UDP_LOT_TOO_LARGE","group,409,LOT_INSTALL_HELD","original,409,UDP_ORIGINAL_CONFLICT","manifest,409,UDP_LOT_CONFLICT","manifest,409,UDP_LOT_STALE_BASE",
-      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_OUTCOME_CONFLICT","onboarding,422,OUTCOME_SCHEMA"})
+      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_CONFLICT","onboarding,422,OUTCOME_SCHEMA"})
   void aRefusalOfTheContentStopsTheLot(String call,int status,String code)throws Exception{
     var csv=file(dir,120,settings(60));
     var udp=new Services(csv);

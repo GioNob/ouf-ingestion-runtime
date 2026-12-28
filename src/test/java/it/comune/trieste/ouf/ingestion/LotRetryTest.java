@@ -12,6 +12,34 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LotRetryTest {
+  @Test void interruptedErrorBodyCannotProveARefusal(){
+    var info=mock(java.net.http.HttpResponse.ResponseInfo.class);
+    when(info.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Retry-After",java.util.List.of("600")),(k,v)->true));
+    var body=ExecutionGatewayClient.errorBody(4096,info);
+    body.onError(new java.io.IOException());
+    var failure=assertThrows(java.util.concurrent.CompletionException.class,
+        ()->body.getBody().toCompletableFuture().join()).getCause();
+    assertEquals(Duration.ofSeconds(600),assertInstanceOf(LotRuntime.Transient.class,failure).after);
+  }
+
+  @Test void onlyUdpProvesItsOutcomeConflict(){
+    var conflict=canonical(obj().put("code","UDP_LOT_CONFLICT"));
+    assertTrue(LotFailure.of(LotFailure.csvHttp("outcome","UDP",409,conflict,null)).definitive());
+    for(var body:java.util.List.of(conflict,new byte[0])){
+      assertFalse(LotFailure.of(LotFailure.csvHttp("outcome","Onboarding",409,body,null)).definitive());
+      assertFalse(LotFailure.of(LotBulkContract.refused(LotBulkContract.Route.ONBOARDING,409,body,null)).definitive());
+    }
+  }
+
+  @Test void noticePrefersThePermissionWait(){
+    var state=obj();
+    var jobs=state.putObject("jobs");
+    jobs.putObject("a").put("reason","SERVICE").put("since",1).put("due",900);
+    jobs.putObject("b").put("reason","ACCESS").put("since",2).put("due",60);
+    assertEquals("ACCESS",LotNotice.of(state).path("reason").asText());
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({"400,CONFIGURATION","401,TOKEN","403,ACCESS","404,CONFIGURATION",
       "409,CONFIGURATION","413,INVALID","422,INVALID","429,SERVICE","500,SERVICE"})
@@ -24,7 +52,7 @@ class LotRetryTest {
         assertEquals(LotBulkContract.Action.SPLIT,failure.action);
       else assertEquals(expected,LotFailure.of(failure).reason(),route.name());
     }
-    for(String phase:java.util.List.of("publication","mapping","evidence","decision","mandate","file","head","handoff")){
+    for(String phase:java.util.List.of("publication","mapping","evidence","decision","mandate","file","handoff")){
       var verdict=LotFailure.of(LotFailure.csvHttp(phase,"UDP",status,unknown,null));
       assertEquals(expected,verdict.reason(),phase);
       if(verdict.definitive())continue;
