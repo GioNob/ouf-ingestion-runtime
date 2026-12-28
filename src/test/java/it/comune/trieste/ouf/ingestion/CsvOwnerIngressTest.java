@@ -206,7 +206,7 @@ class CsvOwnerIngressTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.CsvSource({"403,503","409,403","500,503","501,503","503,503","599,503"})
-  void csvOwnerResponses(int status,int expected)throws Exception{
+  void csvOwnerResponses(int status,int semanticStatus)throws Exception{
     var policy=CsvRoleTest.readers(peers.tenant,"reader-u","reader-i");
     var csv=LotCredentials.csv(dir.resolve("csv"),installation.credentials,peers.tenant,()->policy);
     for(String scope:List.of("ouf.onboarding.lot-candidate.read",LotRuntime.ONBOARDING_WRITE,LotRuntime.UDP_WRITE,
@@ -225,7 +225,7 @@ class CsvOwnerIngressTest {
     doReturn(CompletableFuture.completedFuture(reply)).when(http).sendAsync(any(),any());
     var execution=new ExecutionGatewayClient(JSON,null,peers.endpoint,"unused");
     org.springframework.test.util.ReflectionTestUtils.setField(execution,"http",http);
-    var confirmation=assertThrows(RuntimePorts.GatewayFailure.class,()->CsvPublication.confirm(proof,owner,csv));
+    var confirmation=assertOwnerWait(status,()->CsvPublication.confirm(proof,owner,csv));
     var outcome=obj().put("outcomeHash",h(candidate));
     var lot=obj().put("ingestionRunId",UUID.randomUUID().toString()).set("scope",proof.scope());
     var bundle=new ExecutionBundle("file","1",h(candidate),source,"INTERNAL_MANAGED_CSV","object://test/file",
@@ -239,23 +239,25 @@ class CsvOwnerIngressTest {
             csv,"ouf.authorization.ingestion-decision.read"),
         "Object Storage",()->execution.lotCsv(bundle,csv,CsvPublication.CONTENT_SCOPE),
         "Data Lake",()->execution.lotRaw(lot,"type","object",new byte[]{1},"raw:"+"a".repeat(64),csv,"datalake.write"));
-    // A RAW conflict that the store does not explain may be a RAW moved during the check: it waits.
     calls.forEach((name,call)->assertAll(name,()->{
-      // Nothing was sent to conflict with: without the code of a refused installation the head waits.
-      if(name.equals("UDP head") && status==409)assertEquals(Duration.ofSeconds(180),assertThrows(LotRuntime.Transient.class,call).after);
-      else assertOwnerResponse(name.equals("Data Lake") && status==409?503:expected,assertThrows(RuntimePorts.GatewayFailure.class,call));
+      if(name.equals("Onboarding outcome") && status==409){
+        var refusal=assertThrows(LotBulkContract.Refused.class,call);
+        assertEquals(LotBulkContract.Action.WAIT_RELEASE,refusal.action);
+        assertEquals(409,refusal.status);
+        assertEquals(Duration.ofSeconds(180),refusal.after);
+        assertFalse(LotFailure.of(refusal).definitive());
+      }else assertOwnerWait(status,call);
     }));
     verify(http,times(4)).sendAsync(any(),any());
     doThrow(confirmation).when(gateway).candidate(any(),any());
-    preflight(expected,Map.of(),"OWNER");
-    assertOwnerResponse(expected,confirmation);
+    preflight(503,Map.of(),"OWNER");
     verifyNoInteractions(repository);
     when(repository.csvReserved(proof.scope())).thenReturn(true);
     when(repository.confirmed(proof.scope())).thenReturn(true);
     when(repository.read(proof.scope(),false)).thenReturn(proof);
-    api.sendFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,expected,Map.of(),"OWNER");
+    api.sendFor(source,"mapping-compatibility",candidate,null,client,MappingAuthority.CHECK,null,503,Map.of(),"OWNER");
     verify(gateway,times(2)).candidate(any(),any());
-    assertAll(()->semanticCheck(reply,expected,false),()->semanticCheck(reply,expected,true));
+    assertAll(()->semanticCheck(reply,semanticStatus,false),()->semanticCheck(reply,semanticStatus,true));
     verify(repository,never()).checkedCsv(any(CsvPublication.class),anyLong(),anyBoolean(),any());
     if(status==500){
       var historical=assertThrows(RuntimePorts.GatewayFailure.class,
@@ -291,12 +293,24 @@ class CsvOwnerIngressTest {
     else assertNull(wait);
   }
 
-  private static void assertOwnerResponse(int status,RuntimePorts.GatewayFailure failure){
+  private static RuntimeException assertOwnerWait(int status,org.junit.jupiter.api.function.Executable call){
+    RuntimeException failure;
+    if(status==403 || status==409){
+      var wait=assertThrows(LotRuntime.Transient.class,call);
+      assertEquals(status,wait.status);
+      assertEquals(Duration.ofSeconds(180),wait.after);
+      assertEquals(status==403?LotFailure.Reason.ACCESS:LotFailure.Reason.CONFIGURATION,LotFailure.of(wait).reason());
+      failure=wait;
+    }else{
+      var gateway=assertThrows(RuntimePorts.GatewayFailure.class,call);
+      assertEquals(status,gateway.httpStatus());
+      failure=gateway;
+    }
+    assertFalse(LotFailure.of(failure).definitive());
     var response=MappingApi.failureResponse(failure,403,true).build();
-    assertEquals(status,response.getStatusCode().value());
-    var wait=response.getHeaders().getFirst("Retry-After");
-    if(status==503)assertTrue(Long.parseLong(wait)>=180);
-    else assertNull(wait);
+    assertEquals(503,response.getStatusCode().value());
+    assertTrue(Long.parseLong(response.getHeaders().getFirst("Retry-After"))>=180);
+    return failure;
   }
 
   @Test void transientOwnerWithoutDelayStillProvidesRetryAfter()throws Exception{

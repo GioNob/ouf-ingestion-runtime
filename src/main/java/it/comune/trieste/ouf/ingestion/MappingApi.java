@@ -145,6 +145,8 @@ final class MappingApi {
     var response=ResponseEntity.status(status).cacheControl(CacheControl.noStore());
     if(!csv)return response;
     if(database==DatabaseFailure.Kind.TRANSIENT || LotFailure.policyUnavailable(failure))response.header("Retry-After","5");
+    else if(status==503 && failure instanceof LotRuntime.Transient busy)
+      response.header("Retry-After",Long.toString(busy.after==null?5:RetryPolicy.seconds(busy.after)));
     else if(status==503 && failure instanceof RuntimePorts.GatewayFailure f)
       response.header("Retry-After",Long.toString(f.retryAfter().map(RetryPolicy::seconds).orElse(5L)));
     return response;

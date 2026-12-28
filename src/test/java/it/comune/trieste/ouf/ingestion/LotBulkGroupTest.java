@@ -409,13 +409,21 @@ class LotBulkGroupTest {
   }
 
   @ParameterizedTest @CsvSource(nullValues="-",value={"GROUP,500,-,RETRY_SAME","GROUP,502,-,RETRY_SAME","MANIFEST,503,-,RETRY_SAME",
-      "ORIGINAL,504,-,RETRY_SAME","GROUP,429,-,RETRY_SAME","GROUP,408,-,RETRY_SAME","GROUP,413,-,SPLIT","ORIGINAL,413,-,WAIT_RELEASE",
+      "ORIGINAL,504,-,RETRY_SAME","GROUP,429,-,RETRY_SAME","GROUP,408,-,RETRY_SAME","GROUP,413,-,SPLIT",
+      "ORIGINAL,409,UNKNOWN_CODE,WAIT_RELEASE","ONBOARDING,409,UNKNOWN_CODE,WAIT_RELEASE","UDP,409,UNKNOWN_CODE,WAIT_RELEASE",
       "GROUP,404,-,WAIT_RELEASE","GROUP,409,UNKNOWN_CODE,WAIT_RELEASE","GROUP,418,-,WAIT_RELEASE","GROUP,503,UDP_LOT_CLOSED,RETRY_SAME"})
   void anyOtherErrorIsAWait(Route route,int status,String code,Action action){
     byte[] body=code==null?"<html>".getBytes(StandardCharsets.UTF_8):canonical(obj().put("code",code));
     var refused=LotBulkContract.refused(route,status,body,Duration.ofSeconds(3));
     assertEquals(action,refused.action);
     assertNotEquals(LotFailure.Reason.INVALID,refused.reason());
+    assertEquals(Duration.ofSeconds(3),refused.after);
+  }
+
+  @Test void oversizedOriginalCannotBeSplit(){
+    var refused=LotBulkContract.refused(Route.ORIGINAL,413,"<html>".getBytes(StandardCharsets.UTF_8),Duration.ofSeconds(3));
+    assertEquals(Action.STOP,refused.action);
+    assertEquals(LotFailure.Reason.INVALID,refused.reason());
     assertEquals(Duration.ofSeconds(3),refused.after);
   }
 
