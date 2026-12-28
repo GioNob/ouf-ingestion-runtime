@@ -17,7 +17,13 @@ import org.springframework.stereotype.Service;
 @Service
 @ConditionalOnProperty(name="ouf.ingestion.gateway.base-url")
 public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySourcePort {
-  private final HttpClient http;private final URI endpoint;private final ObjectMapper json;private final Duration requestTimeout;private final int maxResponseBytes;private final GatewayPacing pacing;
+  private volatile HttpClient http;private final URI endpoint;private final ObjectMapper json;private final Duration requestTimeout;private final int maxResponseBytes;private final GatewayPacing pacing;
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
+    var timeout=http.connectTimeout().orElseThrow();
+    GatewayHttp.watch(bundles,bundle->http=GatewayHttp.client(timeout,bundle));
+  }
 
   public HttpGatewaySourceClient(ObjectMapper json,String endpoint,long connectTimeoutMs,long requestTimeoutMs,int maxResponseBytes){
     this(json,endpoint,connectTimeoutMs,requestTimeoutMs,maxResponseBytes,new GatewayPacing(key->null));
@@ -29,7 +35,7 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
       @Value("${ouf.ingestion.gateway.connect-timeout-ms:5000}") long connectTimeoutMs,
       @Value("${ouf.ingestion.gateway.request-timeout-ms:30000}") long requestTimeoutMs,
       @Value("${ouf.ingestion.gateway.max-response-bytes:50000000}") int maxResponseBytes,GatewayPacing pacing){
-    this(HttpClient.newBuilder().connectTimeout(positive(connectTimeoutMs,"ING_GATEWAY_CONNECT_TIMEOUT_INVALID")).followRedirects(HttpClient.Redirect.NEVER).build(),uri(endpoint),json,positive(requestTimeoutMs,"ING_GATEWAY_REQUEST_TIMEOUT_INVALID"),maxResponseBytes,pacing);
+    this(GatewayHttp.client(positive(connectTimeoutMs,"ING_GATEWAY_CONNECT_TIMEOUT_INVALID"),null),uri(endpoint),json,positive(requestTimeoutMs,"ING_GATEWAY_REQUEST_TIMEOUT_INVALID"),maxResponseBytes,pacing);
   }
 
   HttpGatewaySourceClient(HttpClient http,URI endpoint,ObjectMapper json,Duration requestTimeout,int maxResponseBytes,GatewayPacing pacing){

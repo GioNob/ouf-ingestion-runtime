@@ -115,11 +115,14 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  private static final int MAX_CONFIGURATION_RESPONSE_BYTES=3*1024*1024;
  private static final int MAX_PUBLICATION_PAGE_SIZE=20;
  private static final String RESPONSE_TOO_LARGE="ING_PUBLICATION_RESPONSE_TOO_LARGE";
- private final ObjectMapper json;private final URI gateway;private final Path tokenFile;private final String tenant;private final Transport transport;
+ private final ObjectMapper json;private final URI gateway;private final Path tokenFile;private final String tenant;private volatile Transport transport;
+ @Autowired(required=false)
+ void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
+  GatewayHttp.watch(bundles,bundle->transport=GatewayHttp.client(Duration.ofSeconds(3),bundle)::sendAsync);
+ }
  @Autowired
  public PublicationGatewayClient(ObjectMapper json,@Value("${ouf.ingestion.activation.gateway-url}") String gateway,@Value("${ouf.ingestion.activation.token-file}") String token,@Value("${ouf.ingestion.activation.tenant-id}") String tenant,GatewayPacing pacing){
-  this(json,gateway,token,tenant,HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-      .followRedirects(HttpClient.Redirect.NEVER).build()::sendAsync,pacing);
+  this(json,gateway,token,tenant,GatewayHttp.client(Duration.ofSeconds(3),null)::sendAsync,pacing);
  }
  PublicationGatewayClient(ObjectMapper json,String gateway,String token,String tenant,Transport transport){
   this(json,gateway,token,tenant,transport,new GatewayPacing(key->null));

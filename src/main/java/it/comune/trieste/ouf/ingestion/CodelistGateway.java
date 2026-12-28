@@ -17,8 +17,11 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name="ouf.ingestion.codelist-v1-enabled",havingValue="true")
 final class CodelistGateway implements CodelistPrepublicationReader.Source,CodelistRecoveryWorker.Owner {
   private final Environment env;
-  private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
-      .followRedirects(HttpClient.Redirect.NEVER).build();
+  private volatile HttpClient http=GatewayHttp.client(Duration.ofSeconds(3),null);
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
+    GatewayHttp.watch(bundles,bundle->http=GatewayHttp.client(Duration.ofSeconds(3),bundle));
+  }
   CodelistGateway(Environment env){this.env=env;}
 
   static void check(JsonNode request,JsonNode reply,long fence){

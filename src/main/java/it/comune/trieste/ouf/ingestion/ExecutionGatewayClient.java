@@ -28,7 +28,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   private static final String LEGACY_HANDOFF_PATH="/api/internal/v1/handoffs";
   private static final String ROW_HANDOFF_PATH="/rc3/row/v1/handoff";
   private static final String HANDOFF_CONTRACT="/contracts/rc3/handoff-payload-v1.json";
-  private final ObjectMapper json;private final RunExecutionRepository runs;private final URI gateway;private final Path token;private final HttpClient http;
+  private final ObjectMapper json;private final RunExecutionRepository runs;private final URI gateway;private final Path token;private volatile HttpClient http;
   private final GatewayPacing pacing;
   final FileReadSettings files;
   private URI exchangeGateway;
@@ -41,7 +41,14 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   private final boolean rowDeliveryEnabled;
   private final FrozenContractValidator contracts;
-  private final HttpClient sourceHttp=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+  private volatile HttpClient sourceHttp=GatewayHttp.client(null,null);
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
+    GatewayHttp.watch(bundles,bundle->{
+      http=GatewayHttp.client(files.connect(),bundle);
+      sourceHttp=GatewayHttp.client(null,bundle);
+    });
+  }
   ExecutionGatewayClient(ObjectMapper json,RunExecutionRepository runs,String url,String token){
     this(json,runs,url,token,new GatewayPacing(key->null));
   }
@@ -58,7 +65,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     this.pacing=pacing;this.json=json;this.runs=runs;this.gateway=URI.create(url);this.token=Path.of(token);
     this.rowDeliveryEnabled=rowDeliveryEnabled;this.contracts=new FrozenContractValidator(json);
     if(!Set.of("http","https").contains(gateway.getScheme())||gateway.getHost()==null||gateway.getUserInfo()!=null||gateway.getQuery()!=null||gateway.getFragment()!=null||!Set.of("","/").contains(gateway.getPath()))throw new IllegalArgumentException("ING_EXECUTION_GATEWAY_INVALID");
-    http=HttpClient.newBuilder().connectTimeout(files.connect()).followRedirects(HttpClient.Redirect.NEVER).build();
+    http=GatewayHttp.client(files.connect(),null);
   }
   public byte[] read(String ref,long size,String hash){
     if(size<1||!ref.matches("object://[a-z0-9._/-]+")||!hash.matches("sha256:[a-f0-9]{64}"))throw new IllegalArgumentException("ING_MANAGED_REFERENCE_INVALID");
@@ -704,8 +711,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       subscription.request(1);
     }
     public void onError(Throwable e){
-      if(refusal!=null)result.completeExceptionally(new LotRuntime.Transient(
-          CodelistExchange.retryAfter(refusal.headers().allValues("Retry-After"))));
+      if(refusal!=null){
+        int status=refusal.statusCode();
+        result.completeExceptionally(new LotRuntime.Transient(
+            CodelistExchange.retryAfter(refusal.headers().allValues("Retry-After")),null,
+            status==401 || status==403?status:0));
+      }
       else if(optional)result.complete(new byte[0]);
       else result.completeExceptionally(e);
     }

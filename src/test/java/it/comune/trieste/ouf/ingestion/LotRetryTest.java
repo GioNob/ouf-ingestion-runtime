@@ -12,15 +12,22 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LotRetryTest {
-  @Test void interruptedErrorBodyCannotProveARefusal(){
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"401,TOKEN","403,ACCESS","409,PENDING","422,PENDING"})
+  void interruptedErrorBodyCannotProveARefusal(int status,LotFailure.Reason reason){
     var info=mock(java.net.http.HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(status);
     when(info.headers()).thenReturn(java.net.http.HttpHeaders.of(
         java.util.Map.of("Retry-After",java.util.List.of("600")),(k,v)->true));
     var body=ExecutionGatewayClient.errorBody(4096,info);
     body.onError(new java.io.IOException());
     var failure=assertThrows(java.util.concurrent.CompletionException.class,
         ()->body.getBody().toCompletableFuture().join()).getCause();
-    assertEquals(Duration.ofSeconds(600),assertInstanceOf(LotRuntime.Transient.class,failure).after);
+    var wait=assertInstanceOf(LotRuntime.Transient.class,failure);
+    assertEquals(Duration.ofSeconds(600),wait.after);
+    assertEquals(reason,LotFailure.of(wait).reason());
+    assertEquals(reason==LotFailure.Reason.PENDING?0:status,wait.status);
+    assertFalse(LotFailure.of(wait).definitive());
   }
 
   @Test void onlyUdpProvesItsOutcomeConflict(){
