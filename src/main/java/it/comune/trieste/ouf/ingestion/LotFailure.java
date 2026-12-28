@@ -69,7 +69,8 @@ record LotFailure(Reason reason,Duration after,boolean soon) {
         case "original" -> Set.of("UDP_RAW_PIN_DRIFT","UDP_LAKE_OBJECT_QUARANTINED").contains(code);
         case "handoff" -> Set.of("UDP_HANDOFF_IDEMPOTENCY_CONFLICT","UDP_HANDOFF_EVIDENCE_CONFLICT",
             "UDP_LOT_CONFLICT","UDP_LOT_STALE_BASE","UDP_LOT_RUN_REUSED").contains(code);
-        case "outcome" -> "UDP".equals(service) && "UDP_LOT_CONFLICT".equals(code);
+        case "outcome" -> "UDP".equals(service) && "UDP_LOT_CONFLICT".equals(code)
+            || "Onboarding".equals(service) && LotBulkContract.ONB_CONFLICT.equals(code);
         default -> "Onboarding".equals(service) && Set.of("CSV_DRIFT","CSV_GROUP_CONFLICT").contains(code);
       };
       default -> false;

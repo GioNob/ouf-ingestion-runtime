@@ -674,7 +674,8 @@ class LotBulkRuntimeTest {
   }
 
   @ParameterizedTest @CsvSource({"udp,413,UDP_LOT_TOO_LARGE","group,409,LOT_INSTALL_HELD","original,409,UDP_ORIGINAL_CONFLICT","manifest,409,UDP_LOT_CONFLICT","manifest,409,UDP_LOT_STALE_BASE",
-      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_CONFLICT","onboarding,422,OUTCOME_SCHEMA"})
+      "group,422,UDP_LOT_HASH_MISMATCH","group,409,UDP_LOT_CONFLICT","udp,409,UDP_LOT_CONFLICT","onboarding,422,OUTCOME_SCHEMA",
+      "onboarding,409,ONB_LOT_OUTCOME_CONFLICT"})
   void aRefusalOfTheContentStopsTheLot(String call,int status,String code)throws Exception{
     var csv=file(dir,120,settings(60));
     var udp=new Services(csv);

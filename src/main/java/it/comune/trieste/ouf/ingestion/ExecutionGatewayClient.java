@@ -253,7 +253,13 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     LotJson.require(key!=null && !key.isBlank() && (outcome(route) || LotJson.canonical(document).length<=2097152));
     var response=start(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
         Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
-    return ()->reply(response.get().body());
+    return ()->{
+      var answer=response.get();
+      if(answer.statusCode()==409 && LotRuntime.ONBOARDING.equals(route))
+        return LotBulkContract.onboardingConflict(key,answer.body(),
+            CodelistExchange.retryAfter(answer.headers().allValues("Retry-After")));
+      return reply(answer.body());
+    };
   }
   /** Requests of the bulk delivery that can start now within the quota of their route. */
   int availableGroups(){return pacing.lotGroups.available();}
@@ -292,6 +298,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       int status=response.statusCode();
       if(lane!=null)lane.observeQuota(response.headers());
       if(status==200 || status==201)return LotBulkContract.reply(sent,response.body());
+      if(status==409 && sent.route()==LotBulkContract.Route.ONBOARDING)
+        return LotBulkContract.onboardingConflict(sent.key(),response.body(),
+            CodelistExchange.retryAfter(response.headers().allValues("Retry-After")));
       if(status==409 && credentials.tenant()!=null && sent.route()!=LotBulkContract.Route.ONBOARDING)
         CsvPublication.checkInstallation(response.body());
       // A malformed Retry-After is no wait at all: the local ladder decides.
@@ -577,6 +586,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(outcomeRead && status==404 && unknownHandoff(response.body()))throw new RuntimePorts.UdpOutcomePort.UnknownHandoff();
       if(credentials!=null && credentials.tenant()!=null && status>=400 && status<500
           && status!=408 && status!=425 && status!=429){
+        if(status==409 && LotRuntime.ONBOARDING.equals(path))return response;
         boolean file=path.startsWith("/internal/object-storage/");
         String service=file?"ObjectStorage":LotRuntime.ONBOARDING.equals(path)?"Onboarding":"UDP";
         String phase=lake?"original":LotRuntime.HANDOFF.equals(path)?"handoff":lotPost?"outcome":file?"file":"read";

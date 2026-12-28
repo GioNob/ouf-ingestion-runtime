@@ -161,12 +161,26 @@ final class LotBulkContract {
         && hash.equals(answer.path("outcomeHash").textValue());
   }
 
+  static final String ONB_CONFLICT="ONB_LOT_OUTCOME_CONFLICT";
+
+  static JsonNode onboardingConflict(String hash,byte[] body,Duration after){
+    var refusal=refused(Route.ONBOARDING,409,body,after);
+    if(!ONB_CONFLICT.equals(refusal.code))throw refusal;
+    var registered=PeriodicPreflight.parseObject(body);
+    var receipt=obj().put("duplicate",true);
+    receipt.set("receiptRef",registered.path("receiptRef"));
+    receipt.set("outcomeHash",registered.path("outcomeHash"));
+    if(!outcomeReceipt(receipt,hash))throw refusal;
+    return receipt;
+  }
+
   static Refused refused(Route route,int status,byte[] body,Duration after){
     String code=null;
     try{code=PeriodicPreflight.parseObject(body).path("code").textValue();}
     catch(RuntimeException none){/* The Gateway and the proxies answer without a code. */}
     var action=action(route,status,code);
-    boolean known="UDP_LOT_CONFLICT".equals(code) || "ROW_ARGUMENTS".equals(code) || "OUTCOME_SCHEMA".equals(code);
+    boolean known="UDP_LOT_CONFLICT".equals(code) || ONB_CONFLICT.equals(code)
+        || "ROW_ARGUMENTS".equals(code) || "OUTCOME_SCHEMA".equals(code);
     for(var error:ROUTES.required("errors"))if(error.path("code").asText("").equals(code))known=true;
     if(!known)code=null;
     LotFailure.trace(route.name(),route==Route.ONBOARDING?"Onboarding":"UDP",status,code);
@@ -177,6 +191,7 @@ final class LotBulkContract {
     if(route.outcome()){
       if(status==401 || status==403)return Action.PERMISSION;
       if(route==Route.UDP && status==409 && "UDP_LOT_CONFLICT".equals(code))return Action.STOP;
+      if(route==Route.ONBOARDING && status==409 && ONB_CONFLICT.equals(code))return Action.STOP;
       if(status==400 && "ROW_ARGUMENTS".equals(code))return Action.STOP;
       return status==413 || status==422?Action.STOP:Action.WAIT_RELEASE;
     }

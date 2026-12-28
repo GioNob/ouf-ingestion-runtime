@@ -366,11 +366,15 @@ class CsvDispatchTest {
     worker(0).poll();
     doReturn(List.of()).when(reservations).waitingCsv(anyString(),anyString(),anyInt());
     installation.journal.control(arr().add("csv-admission").add(scope),s->s.put("attempts",128));
-    worker(240).poll();
+    long due=admission().required("due").asLong()-now.getEpochSecond();
+    worker(due-1).poll();
+    verify(reservations,times(1)).activateCsv(any(),any());
+    worker(due).poll();
     assertTrue(admission().has("done"));
     assertFalse(admission().has("stop"));
-    assertEquals(now.getEpochSecond()+240,admission().path("start").asLong());
-    assertEquals(127,admission().path("cumulative").asInt());
+    assertEquals(now.getEpochSecond(),admission().required("start").asLong());
+    assertEquals(129,admission().required("attempts").asInt());
+    assertFalse(admission().has("cumulative"));
     verify(reservations,times(2)).activateCsv(any(),any());
   }
 

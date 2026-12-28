@@ -30,6 +30,24 @@ class LotRetryTest {
     assertFalse(LotFailure.of(wait).definitive());
   }
 
+  @Test void onlyTheRegisteredOutcomeCanBeAcknowledged(){
+    var body=canonical(obj().put("code","ONB_LOT_OUTCOME_CONFLICT").put("receiptRef","registered").put("outcomeHash","ours"));
+    var receipt=LotBulkContract.onboardingConflict("ours",body,null);
+    assertEquals("registered",receipt.required("receiptRef").asText());
+    assertTrue(receipt.required("duplicate").asBoolean());
+    var conflict=assertThrows(LotBulkContract.Refused.class,()->LotBulkContract.onboardingConflict("other",body,null));
+    assertEquals("ONB_LOT_OUTCOME_CONFLICT",conflict.code);
+    assertTrue(LotFailure.of(conflict).definitive());
+  }
+
+  @Test void onboardingProvesItsOwnOutcomeConflict(){
+    var body=canonical(obj().put("code","ONB_LOT_OUTCOME_CONFLICT"));
+    assertTrue(LotFailure.of(LotFailure.csvHttp("outcome","Onboarding",409,body,null)).definitive());
+    assertTrue(LotFailure.of(LotBulkContract.refused(LotBulkContract.Route.ONBOARDING,409,body,null)).definitive());
+    assertFalse(LotFailure.of(LotFailure.csvHttp("outcome","UDP",409,body,null)).definitive());
+    assertFalse(LotFailure.of(LotBulkContract.refused(LotBulkContract.Route.UDP,409,body,null)).definitive());
+  }
+
   @Test void onlyUdpProvesItsOutcomeConflict(){
     var conflict=canonical(obj().put("code","UDP_LOT_CONFLICT"));
     assertTrue(LotFailure.of(LotFailure.csvHttp("outcome","UDP",409,conflict,null)).definitive());
@@ -69,7 +87,7 @@ class LotRetryTest {
       for(int i=0;i<12;i++){
         LotRetry.pause(job,verdict,now());
         assertEquals(start,job.required("since").asLong());
-        if(expected!=LotFailure.Reason.SERVICE)assertTrue(job.required("due").asLong()-now()<=72);
+        if(expected.administrative())delay(job,i+1,i==0?5:i==1?15:60);
         resume(job);
       }
       assertEquals(expected.name(),LotNotice.notice(LotRetry.State.WAITING,job).path("reason").asText());
