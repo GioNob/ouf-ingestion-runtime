@@ -1008,6 +1008,9 @@ final class LotRuntime {
     boolean last=staged.closed || blocked;
     return (state,job)->{
       if(plan.csv)state.set("fileProof",staged.position.required("fileProof"));
+      // The first page opens and verifies the entire file. Later pages can reuse its cursor.
+      if(reading!=null && reading.relations()!=null && !state.has("csvRelations"))
+        state.set("csvRelations",reading.relations());
       state.withArray("rows").addAll(rows);
       var saved=state.withArray("pages").addObject().put("end",start+rows.size()).put("next",staged.next)
           .put("closed",last).put("blocked",blocked);

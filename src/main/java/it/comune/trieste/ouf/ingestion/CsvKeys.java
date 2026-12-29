@@ -69,16 +69,22 @@ final class CsvKeys {
     final List<String> key;
     final String target;
     final boolean optional;
+    final Reference reference;
     final Map<Tuple,Object> owners=new HashMap<>();
     boolean conflict;
     // Only for rows without a code, and only for the last step of a path. The steps before it have no values.
     Shared shared;
-    Step(JsonNode step){
+    Step(JsonNode step,Reference reference){
+      this.reference=reference;
       key=names(step.path("key"));
       target=step.path("recordGroup").textValue();
       optional=target==null && step.path("optionalKey").asBoolean();
     }
   }
+
+  // Only for a recordGroup covered by an approved QUARANTINE_RELATION projection.
+  // Resolve after the last row: a later duplicate can disqualify an earlier destination.
+  private record Reference(String node,int step,Tuple[] values){}
 
   /**
    * Rows without a code share the object that they name with the same key, as in UDP. It is one object only if they all
@@ -154,12 +160,15 @@ final class CsvKeys {
    * confirmed row by row: here it must be a row that the key alone would let in.
    */
   static CsvKeys forFile(JsonNode model,JsonNode approved,JsonNode version){
+    return forFile(model,approved,version,Map.of());
+  }
+  static CsvKeys forFile(JsonNode model,JsonNode approved,JsonNode version,Map<String,BitSet> isolated){
     boolean typed=model.path("evidence").valueStream().anyMatch(item->
         "csv-typed-v1".equals(item.path("id").asText()) &&
         Set.of("ouf.csv-reader-proofs.v1","ouf.csv-reader-proofs.v2","ouf.csv-reader-proofs.v3").contains(item.path("ref").asText()));
     var check=new CsvKeys(model.required("plan"),approved.size(),
         approved.valueStream().anyMatch(v->Set.of("!IDENTICAL_COPY","!NODE_KEY_MISSING",CsvVersion.AMBIGUOUS).contains(v.asText())),
-        version.isObject());
+        version.isObject(),isolated);
     check.inherited="REPLACE".equals(version.path("mode").textValue());
     if(typed)check.properties.removeIf(f->Set.of("INTEGER_V1","DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1")
         .contains(check.readers.get(f)));
@@ -169,9 +178,9 @@ final class CsvKeys {
   private final boolean versioned;
 
   CsvKeys(JsonNode plan,int count,boolean checkCopies){
-    this(plan,count,checkCopies,false);
+    this(plan,count,checkCopies,false,Map.of());
   }
-  private CsvKeys(JsonNode plan,int count,boolean checkCopies,boolean versioned){
+  private CsvKeys(JsonNode plan,int count,boolean checkCopies,boolean versioned,Map<String,BitSet> isolated){
     this.versioned=versioned;
     this.checkCopies=checkCopies;
     labels=new String[count];
@@ -191,14 +200,17 @@ final class CsvKeys {
     }
     // MappingPlan has already refused the plans that cannot be numbered.
     numbered=CsvKeyPlan.keyless(plan).equals(Set.of(true));
-    for(var node:plan.path("nodes"))for(var path:node.path("path")){
-      var step=new Step(path);
+    for(var node:plan.path("nodes"))for(int i=1;i<=node.path("path").size();i++){
+      var path=node.path("path").get(i-1);
+      String id=str(node,"id");
+      var positions=isolated.get(id);
+      var step=new Step(path,positions!=null && positions.get(i)?new Reference(id,i,new Tuple[count]):null);
       if(step.key.isEmpty())continue;
       components.addAll(step.key);
       steps.add(step);
-      if(numbered && path==node.path("path").get(node.path("path").size()-1))step.shared=new Shared(leaves.values().stream()
+      if(numbered && i==node.path("path").size())step.shared=new Shared(leaves.values().stream()
           .filter(leaf->node.path("id").equals(leaf.at("/target/node"))).toList(),count);
-      if(step.target!=null)destinations.computeIfAbsent(step.target,k->new HashSet<>());
+      if(step.target!=null && step.reference==null)destinations.computeIfAbsent(step.target,k->new HashSet<>());
     }
     leaves.forEach((f,leaf)->{
       if(!components.contains(f) && !Set.of("IDENTITY","TEXT_NFC_TRIM_V1").contains(readers.get(f))
@@ -305,6 +317,10 @@ final class CsvKeys {
     for(var step:steps){
       var value=tuple(row,step.key,readers,invalid);
       if(value==null)continue;
+      if(step.reference!=null){
+        step.reference.values[i]=value;
+        continue;
+      }
       if(numbered){
         if(step.shared!=null)step.shared.add(value,i,row);
         continue;
@@ -314,7 +330,7 @@ final class CsvKeys {
     }
   }
 
-  record Result(String[] labels,List<String> issues,int entered){
+  record Result(String[] labels,List<String> issues,int entered,JsonNode relations){
     String code(){return !issues.isEmpty()?issues.getFirst():entered==0?"NO_RECORD_GROUP":null;}
     void verify(JsonNode approved){
       if(code()!=null || approved.size()!=labels.length)throw new Difference();
@@ -349,7 +365,8 @@ final class CsvKeys {
     for(String field:readers.keySet())if(invalid.contains(field))issues.add("TARGET_VALUES_INVALID");
     var missing=new HashMap<String,Set<Tuple>>();
     int remaining=allowance.cardinality();
-    for(var step:steps)if(step.target!=null && groups.containsKey(step.target)
+    // Historical key-only contracts have no projection authorizing isolation.
+    for(var step:steps)if(step.reference==null && step.target!=null && groups.containsKey(step.target)
         && Collections.disjoint(step.key,invalid) && Collections.disjoint(groups.get(step.target).key,invalid)){
       var absent=missing.computeIfAbsent(step.target,k->new HashSet<>());
       for(var ref:step.owners.keySet())if(!destinations.get(step.target).contains(ref) && absent.add(ref))remaining--;
@@ -359,6 +376,31 @@ final class CsvKeys {
       issues.add("NODE_KEY_REPEATED");
     if(issues.isEmpty() && !inherited && !unattributed && scopes.values().stream().anyMatch(p->!p.minimal()))
       issues.add("KEY_NOT_MINIMAL");
-    return new Result(labels,List.copyOf(issues),entered);
+    return new Result(labels,List.copyOf(issues),entered,issues.isEmpty()?relations():null);
+  }
+
+  /** Private proof. The file and bundle already bind every ordinal and path to the exact original cells.
+   * Keep one bit per unresolved occurrence, never the cells or a list of candidate values. */
+  private JsonNode relations(){
+    var paths=arr();
+    long held=0;
+    for(var step:steps){
+      var ref=step.reference;
+      if(ref==null)continue;
+      var index=groups.get(step.target).population.index;
+      var unresolved=new BitSet();
+      for(int i=0;i<labels.length;i++){
+        if(ref.values[i]==null || !groups.containsKey(labels[i]))continue;
+        var target=index.get(ref.values[i]);
+        // A confirmed copy has one admitted representative. A collision has none.
+        // LotGraph.groupKey uses a single LOT identity across groups for versioned files.
+        if(target==null || !(versioned?groups.containsKey(labels[target.first]):step.target.equals(labels[target.first])))
+          unresolved.set(i);
+      }
+      held+=unresolved.cardinality();
+      paths.addObject().put("node",ref.node).put("step",ref.step)
+          .put("ordinals",Base64.getEncoder().encodeToString(unresolved.toByteArray()));
+    }
+    return paths.isEmpty()?null:obj().put("held",held).set("paths",paths);
   }
 }

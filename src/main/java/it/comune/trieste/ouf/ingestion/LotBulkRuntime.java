@@ -22,7 +22,7 @@ import java.util.function.Supplier;
  *
  * A blocked outcome stops after its two deliveries. The journal records facts: the original, the outcome, the groups and
  * their receipts. {@link #advance} derives from them the one phase that follows, and going back means removing a fact.
- * Nothing is recorded for an element or a row: after a crash the groups are composed again from the approved file, and
+ * Only ordinal bitmaps identify held relations. After a crash the groups are composed again from the approved file, and
  * must have the declared hashes. Every phase is a job of LotRetry: anything that is not a refusal waits and resumes.
  */
 final class LotBulkRuntime {
@@ -116,7 +116,9 @@ final class LotBulkRuntime {
       return new LotBulkFile(source,csv,from,trace,wanted,pool,2*settings.workers());
     }
     /** Opening the file reads it whole and compares every row with the approval. */
-    void judge(){read(0,false,row->false).close();}
+    JsonNode judge(){
+      try(var file=read(0,false,row->false)){return file.relations;}
+    }
     void stopReading(){
       if(rows!=null)rows.close();
       rows=null;
@@ -340,7 +342,7 @@ final class LotBulkRuntime {
           var work=work(id,c,grant);
           // UDP keeps the original for good. A file whose keys do not give the approved rows must not get there, as in
           // the single delivery, where nothing leaves before the whole file is judged.
-          work.judge();
+          var relations=work.judge();
           var receipt=owner.send(lot,LotBulkContract.original(lot,work.csv),fence(c)).get();
           yield Step.receipt((state,job)->{
             // Every payload names the original: with another reference it would not be the declared one.
@@ -348,6 +350,7 @@ final class LotBulkRuntime {
               throw new IllegalStateException("ING_LOT_ORIGINAL_DIFFERS");
             state.putObject("original").put("ref",str(receipt,"objectRef")).put("part",1)
                 .put("contentHash",str(receipt,"contentHash")).set("bytes",receipt.required("bytes"));
+            if(relations!=null)state.set("csvRelations",relations);
             job.put("receipt",str(receipt,"objectRef"));
           });
         }

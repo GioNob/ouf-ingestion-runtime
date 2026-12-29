@@ -37,6 +37,8 @@ public final class ManagedTabularAdapter implements AdapterSpi {
     private static final ThreadLocal<Reading> ACTIVE=new ThreadLocal<>();
     final MappingPlan plan;
     final JsonNode asset;
+    private JsonNode relations;
+    JsonNode relations(){return relations;}
     private final BitSet unreadable=new BitSet();
     private final int start;
     private int end;
@@ -127,7 +129,11 @@ public final class ManagedTabularAdapter implements AdapterSpi {
       if(judgment!=null)throw new LotRuntime.Transient(null);
       throw error("ING_MANAGED_CSV_INVALID",ErrorClass.DATA);
     }
-    if(judgment!=null)judgment.finish().verify(labels);
+    if(judgment!=null){
+      var result=judgment.finish();
+      result.verify(labels);
+      reading.relations=result.relations();
+    }
     if(resume>count)throw error("ING_CHECKPOINT_OUT_OF_RANGE",ErrorClass.CONFIGURATION);
     return new CsvCursor(b,bytes,keys,limits,evidenceFields,resume);
   }

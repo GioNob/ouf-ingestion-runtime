@@ -102,6 +102,7 @@ final class AcquisitionLotEvidence {
     hash(run,"managed_content_hash",state.at(bulk?"/fileProof/fileHash":"/pages/0/position/fileProof/fileHash"));
     for(String name:List.of("rows","represented","duplicateRows","handoffCount"))
       if(outcome.has(name))counts.put(name,outcome.path(name).asLong());
+    if(state.has("csvRelations"))counts.put("held_relations",LotFeed.position(state.at("/csvRelations/held")));
     if(v3 && outcome.has("measures"))for(String name:List.of("positive","negative","doubt","missing")){
       long total=outcome.path("measures").valueStream().mapToLong(m->m.at("/summary/rows/"+name).asLong()).sum();
       counts.put("codelist_"+name,total);

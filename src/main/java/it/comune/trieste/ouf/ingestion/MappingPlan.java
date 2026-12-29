@@ -23,7 +23,10 @@ final class MappingPlan {
   final boolean controlled,v2;
   final Map<String,CodelistV2> v2Resolvers=new HashMap<>();
   private final JsonNode model;
-  CsvKeys csvKeys(JsonNode asset){return CsvKeys.forFile(model,asset.required("rowGroups"),asset.path("version"));}
+  private final Map<String,BitSet> isolatedRelations=new HashMap<>();
+  CsvKeys csvKeys(JsonNode asset){
+    return CsvKeys.forFile(model,asset.required("rowGroups"),asset.path("version"),isolatedRelations);
+  }
   final Set<String> required=new HashSet<>();
   final boolean csv;
   final boolean numbered;
@@ -376,8 +379,11 @@ final class MappingPlan {
         for(var k:step.path("key"))require(fields.containsKey(k.asText()));
         strategy=step.path("key").isEmpty()?"OCCURRENCE":"CANONICAL_KEY";
       }
+      String disposition=str(p,"onNoMatch");
       require(strategy.equals(str(p,"resolutionStrategy"))
-          && ("CANONICAL_KEY".equals(strategy)?"QUARANTINE_RELATION":"NONE").equals(str(p,"onNoMatch")));
+          && ("CANONICAL_KEY".equals(strategy)?"QUARANTINE_RELATION":"NONE").equals(disposition));
+      if(csv && "QUARANTINE_RELATION".equals(disposition) && nodes.get(id).path("path").get(i-1).has("recordGroup"))
+        isolatedRelations.computeIfAbsent(id,k->new BitSet()).set(i);
     }
     require(types.size()==expected);
   }

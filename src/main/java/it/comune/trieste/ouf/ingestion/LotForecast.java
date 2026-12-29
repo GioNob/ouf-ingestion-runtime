@@ -75,6 +75,7 @@ final class LotForecast {
       require(bundle.bindingRef().equals(ref) && csv.length==size && digest(csv).equals(hash));
       return csv;
     }).open(bundle,new AdapterSpi.Checkpoint(Map.of("ordinal",0L)))){
+      if(reading!=null && reading.relations()!=null)bytes+=canonical(reading.relations()).length;
       for(var record=records.next();record.isPresent();record=records.next(),ordinal++){
         if(!clock.instant().isBefore(until))return null;
         var row=new LotCells(plan,changes).read(MappingInput.selected(fields,record.get().payload()),false,acquiredAt);

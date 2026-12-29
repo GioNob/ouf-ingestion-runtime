@@ -35,6 +35,7 @@ final class LotBulkFile implements AutoCloseable {
   private final List<String> fields;
   private final Set<String> common;
   private final AdapterSpi.RecordCursor records;
+  final JsonNode relations;
   private final ArrayDeque<Future<List<Row>>> converting=new ArrayDeque<>();
   private Iterator<Row> ready=Collections.emptyIterator();
   private int read;
@@ -57,10 +58,12 @@ final class LotBulkFile implements AutoCloseable {
         && source.asset.required("fileHash").equals(source.plan.source.at("/observed/fileHash"))
         && source.asset.required("unitProfileRef").equals(source.position.required("unitProfileRef")));
     // The whole file is read once before its first row is delivered.
-    records=new ManagedTabularAdapter.Reading(source.plan,source.asset,from).run(()->ManagedTabularAdapter.csvV2((ref,size,hash)->{
+    var reading=new ManagedTabularAdapter.Reading(source.plan,source.asset,from);
+    records=reading.run(()->ManagedTabularAdapter.csvV2((ref,size,hash)->{
       require(source.plan.execution.bindingRef().equals(ref) && csv.length==size && digest(csv).equals(hash));
       return csv;
     }).open(source.plan.execution,new AdapterSpi.Checkpoint(Map.of("ordinal",(long)from))));
+    relations=reading.relations();
   }
 
   /** Null after the last row. */

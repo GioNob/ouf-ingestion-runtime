@@ -25,6 +25,13 @@ class CsvWorkersPostgresTest {
   @Autowired org.springframework.jdbc.core.simple.JdbcClient db;
   @TempDir Path dir;
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void missingDestinationClosesTheReservation(boolean bulk)throws Exception{
+    var scenario=new CsvRelationTest();
+    scenario.dir=dir;
+    scenario.exercise(bulk,false,reservations);
+  }
+
   @org.junit.jupiter.api.Test void twoPracticesOfOneSource()throws Exception{
     var scenario=new CsvLotVersionTest();
     scenario.directory=dir;
