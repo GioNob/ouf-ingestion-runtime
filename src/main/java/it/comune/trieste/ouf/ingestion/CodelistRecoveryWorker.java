@@ -19,7 +19,7 @@ final class CodelistRecoveryWorker {
 
   interface Owner {
     JsonNode read(JsonNode request,long fence);
-    String probe(String operation,JsonNode request,String cursor,long fence);
+    JsonNode probeRead(JsonNode request,long fence);
   }
   @org.springframework.beans.factory.annotation.Autowired
   CodelistRecoveryWorker(CodelistRecoveryRepository db,CodelistIndexCache indexes,Optional<Owner> owner){
@@ -54,9 +54,14 @@ final class CodelistRecoveryWorker {
           && claim.source().equals(str(request,"sourceId")));
       var approved=indexes.target(request);
       if(claim.spent() || claim.attempts()>1){
-        String change=owner.probe("READ",request,null,claim.fence());
-        require(change!=null && !change.isBlank());
-        if(claim.spent()){db.resume(claim,change);return;}
+        var probe=owner.probeRead(request,claim.fence());
+        var state=probe.path("status").asText("");
+        if(CodelistExchange.TERMINAL_STATES.contains(state)){
+          db.finish(claim,completion(request,state,null));
+          return;
+        }
+        if(!"CURRENT".equals(state) || !probe.path("healthy").booleanValue())throw new LotRuntime.Transient(null);
+        if(claim.spent()){db.resume(claim,h(probe));return;}
       }
       var reply=owner.read(request,claim.fence());
       var status=str(reply,"status");

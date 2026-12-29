@@ -16,6 +16,24 @@ final class CodelistExchange {
     }catch(IOException failure){throw new IllegalStateException("ING_CODELIST_SCHEMA");}
   }
   static final JsonNode SCHEMA=manyRows(load("exchange.schema.json"));
+  static final Set<String> TERMINAL_STATES=Set.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET");
+  // Local alternative only. The frozen readyREAD remains the positive proof for older peers.
+  private static final JsonNode TERMINAL_READ=terminalRead();
+  private static JsonNode terminalRead(){
+    ObjectNode closed=SCHEMA.at("/$defs/readyREAD").deepCopy();
+    closed.withArray("required").add("contract");
+    var properties=closed.withObject("/properties");
+    properties.putObject("contract").put("const","ouf.codelist.probe-read-terminal.v1");
+    properties.putObject("healthy").put("const",false);
+    properties.putObject("status").set("enum",JSON.valueToTree(TERMINAL_STATES));
+    properties.withObject("/fence").put("minimum",1);
+    var definitions=shallow(SCHEMA.required("$defs"));
+    definitions.set("closedRead",closed);
+    return obj().set("$defs",definitions);
+  }
+  static void validateTerminalRead(JsonNode reply){
+    CONTRACTS.exchange(TERMINAL_READ,"closedRead",reply);
+  }
   /**
    * The frozen document describes files of 10000 rows. Larger ones differ only in the two lists of rows and in the
    * limit declared by Onboarding, up to the physical bound. The limit of the installation is checked by the caller.
@@ -61,7 +79,8 @@ final class CodelistExchange {
   static JsonNode response(String name,int status,JsonNode body){
     var r=ROUTES.required(name);
     require(status==r.required("success").intValue() && canonical(body).length<=r.required("responseBytes").intValue());
-    validate(str(r,"response"),body);
+    if("PROBE_READ".equals(name) && body.has("contract"))validateTerminalRead(body);
+    else validate(str(r,"response"),body);
     return body;
   }
   static void status(int code,List<String> after){

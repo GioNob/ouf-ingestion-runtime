@@ -23,6 +23,55 @@ class CodelistPostgresTest {
   @Autowired TransactionTemplate tx;
   @Autowired PeriodicReservationRepository reservations;
   @Autowired PeriodicScheduleRepository schedules;
+  @Autowired RuntimeIssueService issues;
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void revokedProbeResolvesTheSameIncidentAndSurvivesRestart(){
+    ObjectNode request=CodelistExchangeTest.fixture("RECHECK").at("/request/body").deepCopy();
+    String tenant="tenant-"+UUID.randomUUID();
+    request.put("tenant",tenant);
+    String source=str(request,"sourceId"),key=CodelistRecoveryWorker.key(request);
+    var actor=new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of(),"decision");
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    assertTrue(store.enqueue("RECOVERY",key,"UDP",request));
+    db.update("""
+        update ouf_ingestion.codelist_work set attempts=128,cumulative=128,started_at=now()-interval '25 hours',
+          due=now()-interval '2 days' where tenant=? and work_key=?
+        """,tenant,key);
+    var lost=store.claim("RECOVERY").orElseThrow();
+    assertTrue(lost.spent());
+    var opened=issues.search("OPEN",null,source,null,10,actor);
+    assertEquals(1,opened.size());
+    var id=(UUID)opened.getFirst().get("issue_id");
+    db.update("""
+        update ouf_ingestion.codelist_work set lease_until=now()-interval '1 minute',due=now()-interval '2 days'
+        where tenant=? and work_key=?
+        """,tenant,key);
+    var restarted=new CodelistRecoveryRepository(db,tx,2);
+    var claim=restarted.claim("RECOVERY").orElseThrow();
+    assertThrows(IllegalStateException.class,()->store.finish(lost,CodelistRecoveryWorker.completion(request,"DELETED",null)));
+    assertEquals("OPEN",issues.get(id,actor).get("status"));
+    var reply=CodelistRecoveryRuntimeTest.terminal("REVOKED",claim.fence()).put("requestHash",h(request));
+    var gateway=CodelistRecoveryRuntimeTest.gateway(request,reply,claim.fence());
+    new CodelistRecoveryWorker(restarted,mock(CodelistIndexCache.class),gateway).run(claim);
+    verify(gateway,never()).read(any(),anyLong());
+    assertTrue(db.queryForObject("""
+        select not incident_open and finished_at is not null and lease_until is null and reason='REVOKED'
+          and session_no=1 and spent and attempts=130 and cumulative=130
+        from ouf_ingestion.codelist_work where tenant=? and work_key=?
+        """,Boolean.class,tenant,key));
+    assertEquals(0,db.queryForObject("select count(*) from ouf_ingestion.codelist_history where tenant=?",Integer.class,tenant));
+    assertTrue(store.enqueue("RECOVERY",key,"UDP",request));
+    var event=store.result(request).orElseThrow();
+    assertEquals("REVOKED",str(event,"result"));
+    assertFalse(event.has("value"));
+    assertEquals("RESOLVED",issues.get(id,actor).get("status"));
+    assertEquals("Il vocabolario è stato ritirato.",issues.explain(id,actor).get("personMessage"));
+    assertEquals(List.of("OPEN","RESOLVED"),db.queryForList("""
+        select body->>'lifecycle_state' from ouf_ingestion.incident_transition
+        where tenant_id=? and issue_id=? order by issue_version
+        """,String.class,tenant,id));
+  }
 
   @Test @org.springframework.transaction.annotation.Transactional
   void unreadableRecoveryKeepsBytesAndDoesNotStarveNextSource(){
@@ -68,16 +117,16 @@ class CodelistPostgresTest {
     var worker=new CodelistRecoveryWorker(restarted,cache,owner);
     worker.tick();
     verifyNoInteractions(owner);
-    when(owner.probe(eq("READ"),any(),isNull(),anyLong()))
-        .thenThrow(new LotRuntime.Transient(null)).thenReturn("fresh");
+    when(owner.probeRead(any(),anyLong()))
+        .thenThrow(new LotRuntime.Transient(null)).thenReturn(CodelistExchangeTest.fixture("PROBE_READ").at("/response/body"));
     db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
     worker.tick();
     worker.tick();
-    verify(owner).probe(eq("READ"),any(),isNull(),anyLong());
+    verify(owner).probeRead(any(),anyLong());
     assertQuarterHour(tenant,key);
     db.update("update ouf_ingestion.codelist_work set due=now()-interval '1 minute' where tenant=? and work_key=?",tenant,key);
     worker.tick();
-    verify(owner,times(2)).probe(eq("READ"),any(),isNull(),anyLong());
+    verify(owner,times(2)).probeRead(any(),anyLong());
     verifyNoMoreInteractions(owner);
     var resumed=restarted.claim("RECOVERY").orElseThrow();
     assertFalse(resumed.spent());

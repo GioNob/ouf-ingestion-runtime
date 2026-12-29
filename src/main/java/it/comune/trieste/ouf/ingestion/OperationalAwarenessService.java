@@ -591,7 +591,23 @@ public class OperationalAwarenessService {
   }
   public Map<String,Object> envelope(String capability,List<Map<String,Object>> rows,TrustedAuthorizationContext.Context actor){
     var visible=new ArrayList<Map<String,Object>>();boolean partial=false;
-    for(var row:rows){if(!visible(capability,row,actor)){partial=true;continue;}var safe=new LinkedHashMap<>(row);safe.remove("evidence_ref");safe.put("visibility_class","TENANT_OPERATIONAL");safe.put("authorization_decision_ref",actor.decisionRef()+":"+capability);visible.add(safe);}
+    for(var row:rows){
+      if(!visible(capability,row,actor)){partial=true;continue;}
+      var safe=new LinkedHashMap<>(row);
+      safe.remove("evidence_ref");
+      safe.put("visibility_class","TENANT_OPERATIONAL");
+      safe.put("authorization_decision_ref",actor.decisionRef()+":"+capability);
+      // The live list and immutable cursor pages both pass here, before the page digest.
+      if(row.get("incident_id")!=null && row.get("error_code") instanceof String code){
+        String message=RuntimeIssueService.codelistMessage(code);
+        if(message!=null){
+          safe.put("impact_summary",message);
+          safe.put("action_required",false);
+          safe.put("dedup_key","codelist:"+row.get("incident_id"));
+        }
+      }
+      visible.add(safe);
+    }
     // An empty result must still be authorized for the requested operational collection.
     if(rows.isEmpty()&&!visible(capability,Map.of(),actor))partial=true;
     return Map.of("items",visible,"partial",partial,"authorization",partial?"REDACTED":"AUTHORIZED");

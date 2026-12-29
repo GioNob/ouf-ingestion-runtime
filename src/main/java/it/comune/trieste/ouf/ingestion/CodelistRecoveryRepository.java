@@ -168,7 +168,9 @@ final class CodelistRecoveryRepository {
     update(c,"prepared=?",canonical(completion));
   }
   void finish(Claim c,JsonNode result){
-    update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=null,incident_open=false",canonical(result));
+    String outcome=result.path("result").asText("");
+    String reason=CodelistExchange.TERMINAL_STATES.contains(outcome)?outcome:null;
+    update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=?,incident_open=false",canonical(result),reason);
   }
   // Rehydrate the V36 chain from immutable local pages, never by refetching a cursor.
   JsonNode restorePages(Claim c,JsonNode mandate){

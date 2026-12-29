@@ -60,13 +60,19 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
   }
   static JsonNode verify(JsonNode body,JsonNode reply){
     var request=body.required("request");
-    if(body.has("pin")){
+    if(body.has("pin") || reply.has("healthy")){
       try{
+        require("PROBE".equals(str(body,"action")));
         check(request,reply,body.required("fence").longValue());
         same(body,reply,"dependency","operation","pin");
-        require(reply.path("healthy").isBoolean() && reply.path("healthy").booleanValue()
-            && "CURRENT".equals(reply.path("status").asText()));
-      }catch(IllegalArgumentException invalid){throw new LotRuntime.Transient(null);}
+        if(reply.has("contract")){
+          require(request.has("target"));
+          validateTerminalRead(reply);
+        }else require(reply.path("healthy").isBoolean() && reply.path("healthy").booleanValue()
+            && "CURRENT".equals(reply.path("status").textValue()));
+      }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
+        throw new LotRuntime.Transient(null);
+      }
       return reply;
     }
     check(request,reply,body.required("fence").longValue());
@@ -90,8 +96,17 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     return call("SNAPSHOT",mandate,fence,cursor,false).required("page");
   }
   public JsonNode read(JsonNode request,long fence){return call("READ",request,fence,null,false);}
+  public JsonNode probeRead(JsonNode request,long fence){
+    try{return call("READ",request,fence,null,true);}
+    catch(Refusal rejected){
+      // Older relays can reject an unknown probe response with 409 or 413. Neither proves withdrawal.
+      throw new LotRuntime.Transient(rejected.after,null,rejected.status);
+    }
+  }
   public String probe(String operation,JsonNode request,String cursor,long fence){
-    return h(call(operation,request,fence,cursor,true));
+    var reply=call(operation,request,fence,cursor,true);
+    if(!reply.path("healthy").booleanValue())throw new LotRuntime.Transient(null);
+    return h(reply);
   }
 
   JsonNode post(String name,JsonNode body){
@@ -139,7 +154,8 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(after);}
       try{return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);}
       catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){
-        if(name.startsWith("PROBE_"))throw new LotRuntime.Transient(after);
+        if(name.startsWith("PROBE_") || "READ".equals(name) && bodyReceived.has("healthy"))
+          throw new LotRuntime.Transient(after);
         throw malformed;
       }
     }catch(InterruptedException interrupted){
