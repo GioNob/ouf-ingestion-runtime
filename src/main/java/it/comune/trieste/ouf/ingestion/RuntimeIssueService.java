@@ -11,11 +11,11 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class RuntimeIssueService {
   private final JdbcClient sql;private final ObjectMapper json;private final Long probeSeconds;
-  public RuntimeIssueService(JdbcClient sql,ObjectMapper json){this(sql,json,false,"PT1H");}
+  public RuntimeIssueService(JdbcClient sql,ObjectMapper json){this(sql,json,false,"PT15M");}
   @org.springframework.beans.factory.annotation.Autowired
   public RuntimeIssueService(JdbcClient sql,ObjectMapper json,
       @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.activation.enabled:false}") boolean probing,
-      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT1H}") String interval){
+      @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT15M}") String interval){
     this.sql=sql;this.json=json;this.probeSeconds=OperationalRecovery.probeSeconds(probing,interval);
   }
   public List<Map<String,Object>> search(String state,String severity,String source,UUID run,int limit,TrustedAuthorizationContext.Context actor){validate(state,severity);return sql.sql("select i.issue_id,i.run_id,i.source_id,i.type_code,i.severity,i.issue_code,i.evidence_ref,i.status,i.lock_version,i.quarantine_id,i.onboarding_review_ref,i.created_at,i.resolved_at from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id where coalesce(r.tenant_id,i.tenant_id)=:t and (cast(:s as text) is null or i.status=:s) and (cast(:v as text) is null or i.severity=:v) and (cast(:o as text) is null or i.source_id=:o) and (cast(:r as uuid) is null or i.run_id=:r) order by i.created_at desc limit :n").param("t",actor.tenantId()).param("s",state).param("v",severity).param("o",source).param("r",run).param("n",Math.max(1,Math.min(limit,200))).query().listOfRows();}

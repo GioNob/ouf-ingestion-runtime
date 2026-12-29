@@ -42,7 +42,9 @@ final class CodelistRecoveryWorker {
     return db.enqueue("RECOVERY",key(request),str(request.required("target"),"indexHash"),request);
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
-  void tick(){db.claim("RECOVERY").ifPresent(this::run);}
+  void tick(){
+    RetryPolicy.scheduled("ING_CODELIST_RECOVERY_DEFERRED",()->db.claim("RECOVERY").ifPresent(this::run));
+  }
   void run(CodelistRecoveryRepository.Claim claim){
     try{
       var request=claim.request();

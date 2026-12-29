@@ -143,7 +143,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     listing.scheduleWithFixedDelay(()->{
       // A task that throws is never run again.
       try{admit();}
-      catch(Error failure){LOG.error("ING_CSV_PUBLICATION_UNAVAILABLE",failure);}
+      catch(Error failure){LOG.error("ING_CSV_PUBLICATION_UNAVAILABLE");}
     },0,pollMs,TimeUnit.MILLISECONDS);
   }
   @PreDestroy void stop()throws InterruptedException{
@@ -212,16 +212,15 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
         int index=ready.removeFirst();
         next=(index+1)%ids.size();
         var id=ids.get(index);
-        var head=journal.head(id);
-        if(rest.resting(id,head,clock.instant().getEpochSecond())){
-          try{rest.notice(id).ifPresent(this::repeat);}
-          catch(RuntimeException blocked){LOG.warn("ING_LOT_PARTITION_UNAVAILABLE");}
-          continue;
-        }
-        // The first partition is always served: a slow one cannot reopen every pass unserved.
-        boolean guaranteed=opening;
-        opening=false;
         try{
+          var head=journal.head(id);
+          if(rest.resting(id,head,clock.instant().getEpochSecond())){
+            rest.notice(id).ifPresent(this::repeat);
+            continue;
+          }
+          // The first partition is always served, even after a slow directory scan.
+          boolean guaranteed=opening;
+          opening=false;
           var state=journal.read(id);
           if(!state.has("lot"))continue; // A first activation that never finished.
           // A late worker must not advance its successor's job in this poll.
@@ -605,15 +604,14 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
     boolean acquired=journal.control(key,s->{
       LotRetry.reopen(s,now);
       // The previous version kept the token of a paused command.
-      if(s.has("stop") || s.has("done") || s.path("due").asLong()>now)return false;
+      if(LotRetry.state(s,now)!=LotRetry.State.READY)return false;
       if(enabled && request.has("dueAt")){
-        if(LotRetry.state(s,now)!=LotRetry.State.READY)return false;
         // An older command may already be spent before its first profile-aware claim.
         if(controlled || opening && !s.has("codelistV1") && (s.path("attempts").asInt()>=RetryPolicy.ATTEMPTS
             || now-s.path("start").asLong(now)>=RetryPolicy.SECONDS))s.put("codelistV1",true);
       }
       if(request.has("dueAt")){
-        if(!localReplica(request.required("lot")) || LotRetry.state(s,now)!=LotRetry.State.READY)return false;
+        if(!localReplica(request.required("lot")))return false;
         s.put("periodic",true);
       }
       LotRetry.claim(s,token,now,90,enabled);

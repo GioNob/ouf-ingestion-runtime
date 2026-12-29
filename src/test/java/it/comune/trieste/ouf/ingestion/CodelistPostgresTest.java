@@ -24,6 +24,26 @@ class CodelistPostgresTest {
   @Autowired PeriodicReservationRepository reservations;
   @Autowired PeriodicScheduleRepository schedules;
 
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unreadableRecoveryKeepsBytesAndDoesNotStarveNextSource(){
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    var tenant="broken-"+UUID.randomUUID();
+    var bad=new byte[]{'{'};
+    db.update("""
+        insert into ouf_ingestion.codelist_work(tenant,source_id,work_key,kind,operation_id,dependency,request,due)
+        values(?,'bad','bad','RECOVERY',?,'UDP',?,now()-interval '2 days'),
+              (?,'good','good','RECOVERY',?,'UDP',?,now()-interval '1 day')
+        """,tenant,UUID.randomUUID(),bad,tenant,UUID.randomUUID(),canonical(obj()));
+    assertTrue(store.claim("RECOVERY").isEmpty());
+    assertTrue(db.queryForObject("""
+        select incident_open and request=? and reason='ING_CODELIST_STORED_UNREADABLE' and finished_at is null
+          and lease_until is null and due>now()+interval '14 minutes' and cumulative=1
+        from ouf_ingestion.codelist_work where tenant=? and work_key='bad'
+        """,Boolean.class,bad,tenant));
+    var restarted=new CodelistRecoveryRepository(db,tx,2);
+    assertEquals("good",restarted.claim("RECOVERY").orElseThrow().source());
+  }
+
   @Test void spentRecheckReservesOneProbeAcrossRestart(){
     var request=CodelistExchangeTest.fixture("RECHECK").at("/request/body");
     var owner=mock(CodelistRecoveryWorker.Owner.class);

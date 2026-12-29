@@ -39,13 +39,29 @@ public class RunCoordinator {
   }
   static Failure classify(RuntimeException failure){
     if(failure instanceof ValuePins.BindingFailure pin)return new Failure(pin.getMessage(),AdapterSpi.ErrorClass.CONFIGURATION,null,pin);
-    if(failure instanceof AdapterSpi.AdapterException a)return new Failure(a.code(),a.errorClass(),a.retryAfter().orElse(null));
-    if(failure instanceof RuntimePorts.GatewayFailure g)
-      return new Failure(g.safeCode(),g.errorClass(),g.retryAfter().orElse(null));
-    if(failure instanceof LotRuntime.Transient wait)return new Failure("ING_DEPENDENCY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,wait.after);
-    if(DatabaseFailure.transientDatabase(failure))return new Failure("ING_DATABASE_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
-    String code=failure.getMessage()!=null&&failure.getMessage().matches("ING_[A-Z0-9_]{1,76}")?failure.getMessage():"ING_PREFLIGHT_FAILED";
-    return new Failure(code,AdapterSpi.ErrorClass.CONFIGURATION,null);
+    String code=failure.getMessage()!=null && failure.getMessage().matches("ING_[A-Z0-9_]{1,76}")?failure.getMessage():"ING_PREFLIGHT_FAILED";
+    var verdict=LotFailure.of(failure);
+    var type=verdict.definitive()?AdapterSpi.ErrorClass.CONFIGURATION:AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+    Duration after=verdict.after();
+    if(failure instanceof AdapterSpi.AdapterException a){
+      code=a.code();
+      after=a.retryAfter().orElse(null);
+      if(verdict.definitive())type=a.errorClass();
+    }else if(failure instanceof RuntimePorts.GatewayFailure g){
+      code=g.safeCode();
+      if(verdict.definitive() && g.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)type=g.errorClass();
+      // Retain the owner's negative read and the lake's explicit reconciliation fence.
+      if(code.matches("ING_(EXECUTION_|ACTIVATION_)?GATEWAY_(400|404|409|410|413|422)")
+          || "ING_LAKE_RECONCILE_REQUIRED".equals(code) && g.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
+        type=AdapterSpi.ErrorClass.CONFIGURATION;
+    }else if(failure instanceof LotRuntime.Transient)code="ING_DEPENDENCY_UNAVAILABLE";
+    else if(failure instanceof org.springframework.dao.DataIntegrityViolationException)
+      type=AdapterSpi.ErrorClass.CONFIGURATION;
+    else if(DatabaseFailure.classify(failure)!=DatabaseFailure.Kind.OTHER)code="ING_DATABASE_UNAVAILABLE";
+    else if(Set.of("ING_LAKE_RECONCILE_REQUIRED","ING_LAKE_EVIDENCE_CONFLICT","ING_ACTIVE_PUBLICATION_CHANGED",
+        "ING_RECOVERY_BUDGET_EXHAUSTED","ING_RECOVERY_CLAIM_REQUIRED","ING_BUNDLE_SNAPSHOT_INVALID").contains(code))
+      type=AdapterSpi.ErrorClass.CONFIGURATION;
+    return new Failure(code,type,after);
   }
   record Failure(String code,AdapterSpi.ErrorClass errorClass,Duration retryAfter,ValuePins.BindingFailure reference){
     Failure(String code,AdapterSpi.ErrorClass type,Duration retryAfter){this(code,type,retryAfter,null);}

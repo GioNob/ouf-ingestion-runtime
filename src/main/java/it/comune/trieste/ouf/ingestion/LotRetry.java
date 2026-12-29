@@ -88,23 +88,19 @@ final class LotRetry {
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
     boolean spent=spent(job,now);
-    if(spent && oneWindow(job)){
+    if(spent(job))job.put("probeAfter",now+MAX_WAIT);
+    if(spent && (oneWindow(job) || job.path("codelistV1").asBoolean())){
       // No new window. A crash during this probe also leaves the slow cadence in force.
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1)
           .put("due",now+lease).put("probeAfter",now+MAX_WAIT);
       return first;
     }
-    if(spent && job.path("codelistV1").asBoolean()){
-      boolean first=!job.has("alert");
-      job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1).put("due",now+lease);
-      if(probe || job.path("codelistV2").asBoolean())job.put("probeAfter",now+MAX_WAIT);
-      return first;
-    }
     if(spent){
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
       int closed=Math.max(0,attempts-1);
       job.put("cumulative",job.path("cumulative").asLong()+closed).put("alert",EXHAUSTED);
+      job.put("probeAfter",now+MAX_WAIT);
       job.remove(List.of("maxAttempts","seconds"));
       attempts-=closed;
       start=now;
@@ -183,7 +179,7 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if((oneWindow(job) || job.path("codelistV1").asBoolean()) && spent(job,now)){
+    if(spent(job) || spent(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
     }
@@ -196,13 +192,10 @@ final class LotRetry {
   }
 
   static long delay(int streak,Duration after){
-    long delay=RetryPolicy.delay(streak,0,null);
-    // The random part must not push the last step beyond the maximum wait.
-    if(delay>MAX_WAIT)delay=2*MAX_WAIT-delay;
-    return after==null?delay:Math.max(delay,seconds(after));
+    return RetryPolicy.delay(streak,0,after);
   }
 
-  static long seconds(Duration after){return Math.min(RetryPolicy.SECONDS,RetryPolicy.seconds(after));}
+  static long seconds(Duration after){return RetryPolicy.seconds(after);}
 
   /** The stop stays readable to the previous version. The reason distinguishes a verdict of this one. */
   static void close(ObjectNode job,LotFailure.Reason reason,long now){
@@ -228,7 +221,7 @@ final class LotRetry {
   static boolean reopen(ObjectNode job,long now){
     if(!stoppedByPredecessor(job))return false;
     job.remove(List.of("stop","token","errorCode","errorLine","reason","since"));
-    job.put("due",now);
+    job.put("due",Math.max(now,job.path("due").asLong()));
     return true;
   }
 }

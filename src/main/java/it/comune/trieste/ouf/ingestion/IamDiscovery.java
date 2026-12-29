@@ -18,6 +18,14 @@ final class IamDiscovery implements JwtDecoder {
   private volatile JwtDecoder delegate;
   private volatile Instant next=Instant.MIN;
   private int step;
+  private DiscoveryRetry retries;
+  private String operation;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void recovery(DiscoveryRetry retries,@org.springframework.beans.factory.annotation.Value("${ouf.ingestion.iam.issuer}") String issuer){
+    this.retries=retries;
+    operation="iam:"+java.util.UUID.nameUUIDFromBytes(issuer.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
 
   IamDiscovery(Clock clock,Executor worker,Supplier<JwtDecoder> discover){
     this.clock=clock;
@@ -33,30 +41,44 @@ final class IamDiscovery implements JwtDecoder {
     try{
       worker.execute(this::attempt);
     }catch(RuntimeException unavailable){
-      probing.set(false);
-      throw unavailable;
+      try{defer(null,unavailable);}finally{probing.set(false);}
     }
   }
 
   private void attempt(){
+    DiscoveryRetry.Claim claim=null;
     try{
-      delegate=discover.get();
-    }catch(RuntimeException unavailable){
-      var now=clock.instant();
-      java.time.Duration after=null;
-      for(Throwable error=unavailable;error!=null;error=error.getCause()){
-        if(error instanceof RestClientResponseException response && response.getResponseHeaders()!=null){
-          after=RetryPolicy.retryAfter(response.getResponseHeaders().get("Retry-After"),now);
-          break;
-        }
+      if(retries!=null){
+        claim=retries.claim(operation).orElse(null);
+        if(claim==null)return;
       }
-      // One local probe per process: at most a minute, or five when IAM asks for it, so a return is noticed soon.
-      step=Math.min(step+1,3);
-      if(after!=null && after.compareTo(java.time.Duration.ofMinutes(5))>0)after=java.time.Duration.ofMinutes(5);
-      next=now.plusSeconds(RetryPolicy.delay(step,0,after));
+      var decoder=java.util.Objects.requireNonNull(discover.get());
+      if(claim==null || retries.success(claim,""))delegate=decoder;
+    }catch(RuntimeException unavailable){
+      defer(claim,unavailable);
     }finally{
       probing.set(false);
     }
+  }
+
+  private void defer(DiscoveryRetry.Claim claim,RuntimeException unavailable){
+    var now=clock.instant();
+    java.time.Duration after=null;
+    Throwable error=unavailable;
+    for(int depth=0;error!=null && depth<16;depth++,error=error.getCause()){
+      if(error instanceof RestClientResponseException response && response.getResponseHeaders()!=null){
+        after=RetryPolicy.retryAfter(response.getResponseHeaders().get("Retry-After"),now);
+        break;
+      }
+    }
+    if(claim!=null)try{
+      retries.failed(claim,after);
+      return;
+    }catch(RuntimeException databaseUnavailable){
+      // The durable claim still fences this attempt until its lease expires.
+    }
+    step=Math.min(step+1,RetryPolicy.LONGEST);
+    next=now.plusSeconds(RetryPolicy.delay(step,0,after));
   }
 
   @Override public Jwt decode(String token){

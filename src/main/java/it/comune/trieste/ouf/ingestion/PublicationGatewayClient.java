@@ -151,7 +151,10 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     throw new IllegalArgumentException("ING_PUBLICATION_PAGE_INVALID");
    var items=new ArrayList<Map<String,Object>>();
    for(Object row:list){
-    if(!(row instanceof Map<?,?> raw))throw new IllegalArgumentException("ING_PUBLICATION_PAGE_INVALID");
+    if(!(row instanceof Map<?,?> raw)){
+      org.slf4j.LoggerFactory.getLogger(getClass()).warn("ING_ACTIVATION_PUBLICATION_REJECTED");
+      continue;
+    }
     @SuppressWarnings("unchecked")var item=(Map<String,Object>)raw;
     items.add(item);
    }
@@ -175,7 +178,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   try{return decode(getConfiguration("/api/onboarding/v1/runtime/publications/"+escape(source)+"/active"));}
   catch(RuntimePorts.GatewayFailure refused){
    if(refused.httpStatus()!=403)throw refused;
-   throw new RuntimePorts.GatewayFailure("ING_PUBLICATION_OMITTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+   throw new RuntimePorts.GatewayFailure("ING_PUBLICATION_OMITTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,refused.retryAfter().orElse(null));
   }
  }
  com.fasterxml.jackson.databind.JsonNode mappingDocument(String path,LotCredentials credentials,String scope){

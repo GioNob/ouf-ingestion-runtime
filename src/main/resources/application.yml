@@ -48,7 +48,7 @@ ouf.ingestion.gateway-read:
 ouf.ingestion.recovery:
   human-decision-window: ${OUF_ING_RECOVERY_HUMAN_DECISION_WINDOW:PT24H}
   # After the ordinary attempts the same operation is asked again at this pace, until it answers.
-  probe-interval: ${OUF_ING_RECOVERY_PROBE_INTERVAL:PT1H}
+  probe-interval: ${OUF_ING_RECOVERY_PROBE_INTERVAL:PT15M}
   probe-poll: ${OUF_ING_RECOVERY_PROBE_POLL:PT1M}
 
 # Abilitare l'invio ROW solo dopo la ricevuta D-080 positiva del sito per immagini, configurazione e rotta effettive.

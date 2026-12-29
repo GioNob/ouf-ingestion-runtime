@@ -93,7 +93,9 @@ final class CodelistPrepublicationReader {
     return checkpoint;
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
-  void tick(){db.claim("FIRST_LOT").ifPresent(this::read);}
+  void tick(){
+    RetryPolicy.scheduled("ING_CODELIST_FIRST_LOT_DEFERRED",()->db.claim("FIRST_LOT").ifPresent(this::read));
+  }
   void read(CodelistRecoveryRepository.Claim claim){
     try{
       var saved=claim.request();

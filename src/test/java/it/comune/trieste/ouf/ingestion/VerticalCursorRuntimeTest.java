@@ -1019,7 +1019,7 @@ class VerticalCursorRuntimeTest {
         .param("h",handoff).query(String.class).single()).isEqualTo("CONFLICT");
   }
 
-  @Test void spentCodelistCursorKeepsItsQuarterHourDeadlineAcrossClaims(){
+  @Test void controlledCopyKeepsItsQuarterHourDeadlineEvenWithCodelistsDisabled(){
     var b=bundle();
     var claim=newRun();
     var lease=cursors.acquire(claim,b,VerticalSourceAdapter.profile(b)).orElseThrow();
@@ -1028,7 +1028,6 @@ class VerticalCursorRuntimeTest {
           retry_at=now()-interval '1 minute' where scope_id=:s
         """).param("s",lease.scope()).update();
     var enabled=new VerticalCursorRepository(db,durable,quarantine,json,runs);
-    org.springframework.test.util.ReflectionTestUtils.setField(enabled,"codelists",true);
     tx.executeWithoutResult(status->{
       assertThat(enabled.beginRead(lease,true)).isTrue();
       assertThat(enabled.beginRead(lease,true)).isFalse();
@@ -1041,7 +1040,6 @@ class VerticalCursorRuntimeTest {
     cursors.release(lease);
     runs.release(claim);
     var reader=new RunExecutionRepository(db,json);
-    org.springframework.test.util.ReflectionTestUtils.setField(reader,"codelists",true);
     assertThat(tx.execute(status->reader.claim("early",Duration.ofMinutes(2))).isEmpty()).isTrue();
     db.sql("update ouf_ingestion.api_cursor set retry_at=now()-interval '1 minute' where scope_id=:s")
         .param("s",lease.scope()).update();
@@ -1746,17 +1744,17 @@ class VerticalCursorRuntimeTest {
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
     verify(gateway,times(1)).schemaNoticeV4(eq(source),anyMap());
-    assertThat(db.sql("select stopped,retry_at<=clock_timestamp()+interval '900 seconds' as soon,attempts<128 as room from ouf_ingestion.api_schema_notice where notice_id=:id")
-      .param("id",notice).query().singleRow()).containsEntry("stopped",false).containsEntry("soon",true).containsEntry("room",true);
+    assertThat(db.sql("select stopped,retry_at between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '900 seconds' as slow,attempts=129 as preserved from ouf_ingestion.api_schema_notice where notice_id=:id")
+      .param("id",notice).query().singleRow()).containsEntry("stopped",false).containsEntry("slow",true).containsEntry("preserved",true);
     assertThat(state()).containsEntry("notice_id",notice).containsEntry("block_code","SCHEMA_CHANGED");
-    if(!oldStop)assertThat(noticeIssue()).isEqualTo("OPEN");
+    assertThat(noticeIssue()).isEqualTo("OPEN");
     db.sql("update ouf_ingestion.api_schema_notice set retry_at=clock_timestamp() where notice_id=:id").param("id",notice).update();
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
     new VerticalNoticeDispatcher(db,gateway,json).dispatch();
     verify(gateway,times(2)).schemaNoticeV4(eq(source),anyMap());
     assertThat(db.sql("select delivered_version=version from ouf_ingestion.api_schema_notice where notice_id=:id")
       .param("id",notice).query(Boolean.class).single()).isTrue();
-    if(!oldStop)assertThat(noticeIssue()).isEqualTo("RESOLVED");
+    assertThat(noticeIssue()).isEqualTo("RESOLVED");
   }
   private String noticeIssue(){
     return db.sql("select status from ouf_ingestion.runtime_issue where source_id=:source and issue_code='ING_SCHEMA_NOTICE_DELIVERY_DELAYED'")

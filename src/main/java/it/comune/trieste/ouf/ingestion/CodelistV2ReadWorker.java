@@ -21,10 +21,10 @@ final class CodelistV2ReadWorker {
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
   void tick(){
-    ExchangeScope.run(true,()->{
+    RetryPolicy.scheduled("ING_CODELIST_V2_READ_DEFERRED",()->ExchangeScope.run(true,()->{
       semantic.resumeV2(installation.v2Enabled(),installation.v3Enabled(),this::authorize);
       return null;
-    });
+    }));
   }
   void authorize(JsonNode pin){
     var scope=pin.required("scope");

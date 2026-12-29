@@ -1,6 +1,5 @@
 package it.comune.trieste.ouf.ingestion;
 
-import org.slf4j.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -9,7 +8,6 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(name="ouf.ingestion.vertical.enabled",havingValue="true")
 final class VerticalCopyCleaner {
-  private static final Logger LOG=LoggerFactory.getLogger(VerticalCopyCleaner.class);
   private final VerticalCursorRepository cursors;
   VerticalCopyCleaner(VerticalCursorRepository cursors){this.cursors=cursors;}
   @Scheduled(fixedDelayString="${ouf.ingestion.vertical.copy.clean-ms:60000}")
@@ -21,9 +19,6 @@ final class VerticalCopyCleaner {
     deferred(cursors::expireCopies);
   }
   private static void deferred(Runnable step){
-    try{step.run();}
-    catch(org.springframework.dao.DataAccessException unavailable){
-      LOG.warn("ING_VERTICAL_COPY_CLEAN_DEFERRED"); // The next round reads the same facts.
-    }
+    RetryPolicy.scheduled("ING_VERTICAL_COPY_CLEAN_DEFERRED",step);
   }
 }

@@ -173,12 +173,12 @@ public class DurablePipelineRepository {
         delivery_stop_reason=case when :terminal then 'ING_HANDOFF_DISPOSITION_REQUIRED'
             when :unproven or b.remaining<=0 or not b.authorized or clock_timestamp()+(:ms * interval '1 millisecond')>=b.deadline
             then 'ING_HANDOFF_BUDGET_EXHAUSTED' end,
-        last_error_code=:c,next_attempt_at=case when :ms>3155760000000 then 'infinity'::timestamptz else clock_timestamp()+(:ms * interval '1 millisecond') end,
+        last_error_code=:c,next_attempt_at=clock_timestamp()+(:ms * interval '1 millisecond'),
         lease_owner=null,lease_until=null
       from ouf_ingestion.handoff_delivery_budget b where b.handoff_id=:h and handoff_outbox.handoff_id=b.handoff_id
         and state='DELIVERING' and lease_owner=:w and lease_until>clock_timestamp()
       returning run_id,state
-      """).param("terminal",terminal).param("unproven",unproven(handoffId)).param("c",safeCode).param("ms",delay.getSeconds()>3155760000L?3155760000001L:delay.toMillis())
+      """).param("terminal",terminal).param("unproven",unproven(handoffId)).param("c",safeCode).param("ms",delay.toMillis())
       .param("h",handoffId).param("w",worker).query().listOfRows();
     if(!rows.isEmpty() && "FAILED_TERMINAL".equals(rows.getFirst().get("state")))block((UUID)rows.getFirst().get("run_id"));
   }

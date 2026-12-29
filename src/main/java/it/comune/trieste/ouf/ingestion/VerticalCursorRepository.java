@@ -21,8 +21,6 @@ public class VerticalCursorRepository {
   private final ObjectMapper json;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.schema-change-enabled:false}")
   private boolean schemaChangeEnabled;
-  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
-  private boolean codelists;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.enabled:false}")
   private boolean copyEnabled;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.max-bytes:2147483648}")
@@ -271,9 +269,11 @@ public class VerticalCursorRepository {
     if(controlled){
       return db.sql("""
         update ouf_ingestion.api_cursor set codelist_v1=true,retry_attempts=retry_attempts+1,
-          %sretry_started_at=coalesce(retry_started_at,clock_timestamp())
+          retry_at=case when retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+            then clock_timestamp()+interval '900 seconds' end,
+          retry_started_at=coalesce(retry_started_at,clock_timestamp())
         where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp())
-        """.formatted(codelists?"retry_at=case when retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp() then clock_timestamp()+interval '900 seconds' end,":""))
+        """)
           .param("s",l.scope).update()==1;
     }
     int changed=db.sql("""
@@ -305,8 +305,7 @@ public class VerticalCursorRepository {
     }
     long delay=RetryPolicy.delay(attempts,0,wait);
     db.sql("""
-      update ouf_ingestion.api_cursor set retry_run=:r,retry_at=case when :d>3155760000 then 'infinity'::timestamptz
-      else clock_timestamp()+:d*interval '1 second' end,incident_id=coalesce(incident_id,:i),
+      update ouf_ingestion.api_cursor set retry_run=:r,retry_at=clock_timestamp()+:d*interval '1 second',incident_id=coalesce(incident_id,:i),
       block_code=case when retry_attempts>=retry_limit or :d>=extract(epoch from retry_started_at+retry_seconds*interval '1 second'-clock_timestamp())
         or exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=recovery_session and %s)
       then 'RETRY_EXHAUSTED' else block_code end

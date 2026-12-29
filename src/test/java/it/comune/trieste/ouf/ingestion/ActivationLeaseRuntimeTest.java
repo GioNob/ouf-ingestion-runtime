@@ -24,13 +24,13 @@ class ActivationLeaseRuntimeTest {
   var a=PublishedActivation.decode(e,"tenant-a",PublishedActivationTest.JSON);activations.reconcile(a);return a;
  }
  private Map<String,Object> schedule(String source){
-  return db.sql("select state,activation_blocked,activation_failures,next_run_at-clock_timestamp()>interval '59 minutes' waits_an_hour from ouf_ingestion.ing_schedule where source_id=:s").param("s",source).query().singleRow();
+  return db.sql("select state,activation_blocked,activation_failures,next_run_at-clock_timestamp() between interval '14 minutes' and interval '15 minutes' waits_quarter_hour from ouf_ingestion.ing_schedule where source_id=:s").param("s",source).query().singleRow();
  }
  private void elapse(String source){
   db.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp(),activation_first_failure_at=clock_timestamp()-interval '25 hours' where source_id=:s").param("s",source).update();
  }
- /** Beyond the published budget the schedule asks once per hour, and the first answer resumes the cadence. */
- @Test void recurrentPreflightProbesHourlyAfterItsBudgetAndResumesAlone(){
+ /** Beyond the published budget the schedule asks every fifteen minutes, and the first answer resumes the cadence. */
+ @Test void recurrentPreflightProbesEveryQuarterHourAfterItsBudgetAndResumesAlone(){
   String source="lease-retry-"+UUID.randomUUID();var a=withoutRetries(source);
   var outage=new RunCoordinator.Failure("ING_GATEWAY_503",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
   for(int attempt=1;attempt<4;attempt++){
@@ -39,7 +39,7 @@ class ActivationLeaseRuntimeTest {
    assertThat(state.run(run)).containsEntry("state","FAILED");
    activations.reconcile(a);
    assertThat(schedule(source)).containsEntry("state","ACTIVE").containsEntry("activation_blocked",false)
-     .containsEntry("activation_failures",attempt).containsEntry("waits_an_hour",true);
+     .containsEntry("activation_failures",attempt).containsEntry("waits_quarter_hour",true);
    assertThat(state.claimDue("early",Duration.ofMinutes(2))).isEmpty();
    elapse(source);
   }

@@ -18,9 +18,7 @@ final class CodelistStorageWorker {
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-storage-poll-ms:60000}")
   void tick(){
-    try{semantic.storage.sweep(installation.authority.withdrawals.withdrawalSnapshot());}
-    catch(LotRuntime.Transient busy){
-      // Another writer holds the inbox. The next round reads the same durable facts.
-    }
+    RetryPolicy.scheduled("ING_CODELIST_STORAGE_DEFERRED",
+        ()->semantic.storage.sweep(installation.authority.withdrawals.withdrawalSnapshot()));
   }
 }

@@ -272,6 +272,7 @@ final class CodelistStorage {
   /** One snapshot of the vetoes for the whole sweep. Only one page of practices is resident. */
   void sweep(Predicate<JsonNode> withdrawn){
     String source="",name="";
+    int deferred=0;
     while(true){
       var held=db.query("""
           select p.source_id,p.practice,p.scope::text,
@@ -282,13 +283,22 @@ final class CodelistStorage {
       for(var one:held){
         source=one.source;
         name=one.name;
-        boolean gone=name.isEmpty()?legacyWithdrawn(source,withdrawn)
-            :withdrawn.test(parse(one.scope.getBytes(StandardCharsets.UTF_8)));
-        if(gone)release(source,name,"");
-        // A CHECK may have started again meanwhile. Recheck under the lock.
-        else if(one.abandoned)release(source,name," and "+EMPTY+" and "+UNNEEDED);
+        try{
+          boolean gone=name.isEmpty()?legacyWithdrawn(source,withdrawn)
+              :withdrawn.test(parse(one.scope.getBytes(StandardCharsets.UTF_8)));
+          if(gone)release(source,name,"");
+          // A CHECK may have started again meanwhile. Recheck under the lock.
+          else if(one.abandoned)release(source,name," and "+EMPTY+" and "+UNNEEDED);
+        }catch(RuntimeException unavailable){
+          // Keep this practice intact for the next sweep. Other practices have independent locks.
+          deferred++;
+        }
       }
-      if(held.size()<1000)return;
+      if(held.size()<1000){
+        if(deferred>0)org.slf4j.LoggerFactory.getLogger(CodelistStorage.class)
+            .warn("ING_CODELIST_PRACTICES_DEFERRED count={}",deferred);
+        return;
+      }
     }
   }
 

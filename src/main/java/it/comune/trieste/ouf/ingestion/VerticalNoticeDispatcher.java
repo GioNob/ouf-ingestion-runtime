@@ -2,7 +2,6 @@ package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.time.Duration;
 import java.util.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -11,7 +10,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * One bounded, versioned delivery. The claim commits before the Gateway request.
- * The notice is retried until delivered. Only a different owner notice stops it, with no window left open.
+ * The notice is retried until delivered. Only a proved refusal or a different owner notice stops it.
  */
 @Component
 @ConditionalOnProperty(name="ouf.ingestion.vertical.enabled",havingValue="true")
@@ -25,9 +24,13 @@ public class VerticalNoticeDispatcher {
   private record Claim(UUID id,long version,long delivered,int attempt,String source,String payload,boolean v4,UUID fence){}
   @Scheduled(fixedDelayString="${ouf.ingestion.execution.poll-delay-ms:1000}")
   public void dispatch(){
+    try{dispatchOne();}
+    catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("ING_SCHEMA_NOTICE_QUEUE_UNAVAILABLE");}
+  }
+  private void dispatchOne(){
     db.sql("""
-      update ouf_ingestion.api_schema_notice set stopped=false,attempts=0,started_at=clock_timestamp(),
-        retry_at=clock_timestamp() where stopped and started_at is not null
+      update ouf_ingestion.api_schema_notice set stopped=false
+      where stopped and started_at is not null and refusal_code is null
       """).update();
     db.sql("""
       insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)
@@ -50,10 +53,10 @@ public class VerticalNoticeDispatcher {
         order by n.retry_at nulls first,n.notice_id for update of n skip locked limit 1
       )
       update ouf_ingestion.api_schema_notice n set
-        started_at=case when n.attempts<128 and n.started_at+interval '24 hours'>clock_timestamp()+interval '12 seconds'
-          then n.started_at else clock_timestamp() end,
-        attempts=case when n.attempts<128 and n.started_at+interval '24 hours'>clock_timestamp()+interval '12 seconds'
-          then n.attempts else least(n.attempts,:longest) end+1,retry_at=clock_timestamp()+interval '30 seconds',dispatch_fence=:fence,
+        started_at=coalesce(n.started_at,clock_timestamp()),attempts=n.attempts+1,
+        dispatch_until=clock_timestamp()+interval '30 seconds',dispatch_fence=:fence,
+        retry_at=clock_timestamp()+case when n.attempts>=127 or n.started_at<=clock_timestamp()-interval '24 hours'
+          then interval '900 seconds' else interval '30 seconds' end,
         dispatch_version=case when dispatch_version>delivered_version then dispatch_version
           when delivered_version=0 then 1 else version end,
         dispatch_payload=case when dispatch_version>delivered_version then dispatch_payload
@@ -61,7 +64,7 @@ public class VerticalNoticeDispatcher {
       from candidate c where n.notice_id=c.notice_id
       returning n.notice_id,n.dispatch_version,n.delivered_version,n.attempts,c.source_id,n.dispatch_payload::text,
         n.suspended_mode is not null,n.dispatch_fence
-      """).param("longest",RetryPolicy.LONGEST).param("fence",UUID.randomUUID()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getLong(2),rs.getLong(3),rs.getInt(4),
+      """).param("fence",UUID.randomUUID()).query((rs,n)->new Claim(rs.getObject(1,UUID.class),rs.getLong(2),rs.getLong(3),rs.getInt(4),
           rs.getString(5),rs.getString(6),rs.getBoolean(7),rs.getObject(8,UUID.class))).optional();
     if(notice.isEmpty())return;
     var c=notice.get();
@@ -78,9 +81,9 @@ public class VerticalNoticeDispatcher {
           stopped=owner_notice_id is not null and owner_notice_id is distinct from :owner,
           owner_notice_id=coalesce(owner_notice_id,:owner),
           delivered_version=case when owner_notice_id is null or owner_notice_id=:owner then :v else delivered_version end,
-          attempts=0,started_at=null,retry_at=null,dispatch_version=null,dispatch_payload=null,dispatch_fence=null
+          attempts=0,started_at=null,retry_at=null,dispatch_version=null,dispatch_payload=null,dispatch_fence=null,dispatch_until=null
         where notice_id=:id and dispatch_fence=:fence and delivered_version=:prior and not stopped
-          and retry_at>clock_timestamp()
+          and dispatch_until>clock_timestamp()
         """).param("v",c.version).param("id",c.id).param("owner",ownerNoticeId).param("fence",c.fence).param("prior",c.delivered).update();
       db.sql("""
         update ouf_ingestion.runtime_issue i set status='RESOLVED',resolution_reason='DURABLE_DOWNSTREAM_ACK',resolved_at=clock_timestamp()
@@ -88,12 +91,18 @@ public class VerticalNoticeDispatcher {
           and i.issue_id in (md5('schema-notice-delivery:'||n.notice_id)::uuid,md5('schema-notice-delay:'||n.notice_id)::uuid)
         """).param("id",c.id).param("v",c.version).update();
     }catch(Exception failure){
-      Duration wait=failure instanceof RuntimePorts.GatewayFailure f?f.retryAfter().orElse(null):null;
-      long delay=LotRetry.delay(c.attempt,wait);
+      var result=failure instanceof RuntimeException error?RunCoordinator.classify(error):
+          new RunCoordinator.Failure("ING_STORED_JSON_INVALID",AdapterSpi.ErrorClass.DATA,null);
+      boolean refused=result.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
       db.sql("""
-        update ouf_ingestion.api_schema_notice set retry_at=clock_timestamp()+:d*interval '1 second'
+        update ouf_ingestion.api_schema_notice set dispatch_until=null,dispatch_fence=null,
+          stopped=:stop,refusal_code=case when :stop then :code end,
+          retry_at=clock_timestamp()+greatest(:d,case when attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
+            then 900 else 0 end)*interval '1 second'
         where notice_id=:id and dispatch_fence=:fence and delivered_version=:prior and not stopped
-        """).param("d",delay).param("id",c.id).param("fence",c.fence).param("prior",c.delivered).update();
+          and dispatch_until>clock_timestamp()
+        """).param("d",RetryPolicy.delay(c.attempt,0,result.retryAfter())).param("stop",refused)
+          .param("code",result.code()).param("id",c.id).param("fence",c.fence).param("prior",c.delivered).update();
     }
   }
 }

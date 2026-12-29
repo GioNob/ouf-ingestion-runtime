@@ -8,7 +8,7 @@ import java.time.Duration;
 import java.util.*;
 
 final class CodelistExchange {
-  static final int PROBE_SECONDS=900;
+  static final int PROBE_SECONDS=RetryPolicy.MAX_DELAY;
   private CodelistExchange(){}
   static JsonNode load(String name){
     try(var input=CodelistExchange.class.getResourceAsStream("/contracts/ouf.codelist-exchange.v1/"+name)){

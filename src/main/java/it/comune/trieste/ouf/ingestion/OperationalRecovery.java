@@ -134,7 +134,7 @@ final class OperationalRecovery {
 
   /** The pace of the probe, or null where the activation loop is off and no run restarts by itself. */
   static Long probeSeconds(boolean probing, String interval) {
-    return probing ? Duration.parse(interval).toSeconds() : null;
+    return probing ? RetryPolicy.probeSeconds(Duration.parse(interval)) : null;
   }
 
   private final Duration humanDecisionWindow;

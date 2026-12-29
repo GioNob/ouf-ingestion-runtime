@@ -15,8 +15,6 @@ public class RunExecutionRepository {
   public RunExecutionRepository(JdbcClient sql,ObjectMapper json){this.sql=sql;this.json=json;}
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
   private String mappingChecksums="";
-  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.codelist-v1-enabled:false}")
-  private boolean codelists;
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
   @org.springframework.beans.factory.annotation.Autowired
   void configurePeriodic(PeriodicProfile profile){periodicProfile=profile;}
@@ -86,7 +84,7 @@ public class RunExecutionRepository {
           and not (r.tenant_id=:periodic_tenant and jsonb_exists(cast(:periodic_sources as jsonb),r.source_id))
           and not exists(select 1 from ouf_ingestion.api_cursor c where c.retry_run=r.run_id
             and c.block_code is distinct from 'RETRY_EXHAUSTED' and c.retry_at>clock_timestamp()
-            and %s
+            and (c.codelist_v1 or c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp())
             and not exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=c.recovery_session
               and (g.deadline_at<=clock_timestamp() or g.attempts>=g.max_attempts)))
           and (p.retry_started_at is null or p.retry_started_at+interval '24 hours'<=clock_timestamp()
@@ -107,8 +105,7 @@ public class RunExecutionRepository {
                   select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id)),
                 c.crashed or (p.retry_at is not null and p.retry_code is not null) or exists(
                   select 1 from ouf_ingestion.api_cursor a where a.retry_run=p.run_id)
-      """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,codelists?"(c.codelist_v1 or c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp())":
-          "c.retry_started_at+c.retry_seconds*interval '1 second'>clock_timestamp()",CURRENT_PUBLICATION,FRESH_DISCOVERY))
+      """.formatted(ACQUISITION_LANE,ACQUISITION_RETRY_AT,CURRENT_PUBLICATION,FRESH_DISCOVERY))
     .param("reserved",reserved()).param("periodic_tenant",periodicProfile.tenant()).param("periodic_sources",periodicProfile.assignments())
     .param("pressure",pressure).param("w",worker).param("ms",lease.toMillis()).query((rs,n)->new Taken(new Claim(rs.getObject(1,UUID.class),rs.getString(2),decodeMap(rs.getString(3)),rs.getLong(4),worker,rs.getBoolean(5)),rs.getBoolean(6))).optional();
     var claimed=taken.map(Taken::claim);

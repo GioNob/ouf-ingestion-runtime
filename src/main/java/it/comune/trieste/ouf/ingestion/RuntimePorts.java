@@ -5,6 +5,7 @@ public final class RuntimePorts {private RuntimePorts(){}
   public interface ActiveBundlePort {ExecutionBundle loadAndVerify(String sourceId);default ExecutionBundle loadAndVerify(RunStateRepository.ScheduleClaim claim){return loadAndVerify(claim.sourceId());}}
   public interface HistoricalBundlePort {ExecutionBundle loadHistoricalAndVerify(String sourceId,String bundleRef);}
   public interface AdapterResolver {AdapterSpi resolve(ExecutionBundle bundle);}
+  /** A repeat with the same idempotencyKey reconciles the existing review and returns its receipt. */
   public interface OnboardingReviewPort {Receipt request(UUID issueId,String sourceId,String evidenceRef,String correlationId,String idempotencyKey);record Receipt(String reviewRef,boolean durable){} }
   public interface GatewaySourcePort {
     byte[] fetch(String governedBindingRef,Map<String,Object> request,String correlationId);
@@ -95,5 +96,6 @@ public final class RuntimePorts {private RuntimePorts(){}
     }
   }
   public interface DurableHandoffPort {Receipt deliver(UUID handoffId,Map<String,Object> payload,String idempotencyKey);record Receipt(String reference,boolean durable){}}
+  /** replayId is the durable idempotency key. A repeat must reconcile the previous result before any effect. */
   public interface ReplayExecutionPort {Receipt execute(UUID replayId,UUID quarantineId,String targetBundleRef,String correlationId);default Receipt execute(ReplayPlan plan){return execute(plan.replayId(),plan.quarantineId(),plan.targetBundleRef(),plan.correlationId());}record ReplayPlan(UUID replayId,UUID quarantineId,String mode,UUID originalRunId,String originalBundleRef,String targetBundleRef,String rawObjectRef,UUID parentAttemptId,String correlationId){}record Receipt(UUID processingAttemptId,String downstreamReceiptRef,boolean durable){}}
 }

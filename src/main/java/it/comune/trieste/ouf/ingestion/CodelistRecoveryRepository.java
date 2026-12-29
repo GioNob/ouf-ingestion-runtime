@@ -118,8 +118,14 @@ final class CodelistRecoveryRepository {
     return db.queryForObject("select coalesce(probe_operation,'MANDATE') from ouf_ingestion.codelist_work "+LIVE,
         String.class,claim.tenant,claim.source,claim.key,claim.fence);
   }
+  private record Encoded(String tenant,String source,String key,long fence,byte[] request,byte[] checkpoint,
+                         byte[] prepared,boolean spent,long attempts){
+    Claim decode(){
+      return new Claim(tenant,source,key,fence,parse(request),optional(checkpoint),optional(prepared),spent,attempts);
+    }
+  }
   Optional<Claim> claim(String kind){
-    return db.query("""
+    var claimed=db.query("""
         with candidate as (
           select tenant,source_id,work_key from ouf_ingestion.codelist_work
           where kind=? and finished_at is null and due<=clock_timestamp()
@@ -134,8 +140,20 @@ final class CodelistRecoveryRepository {
           spent=spent or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false)
         from candidate c where (w.tenant,w.source_id,w.work_key)=(c.tenant,c.source_id,c.work_key)
         returning w.tenant,w.source_id,w.work_key,w.fence,w.request,w.checkpoint,w.prepared,w.spent,w.attempts
-        """,(r,n)->new Claim(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),parse(r.getBytes(5)),
-            optional(r.getBytes(6)),optional(r.getBytes(7)),r.getBoolean(8),r.getLong(9)),kind).stream().findFirst();
+        """,(r,n)->new Encoded(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getBytes(5),
+            r.getBytes(6),r.getBytes(7),r.getBoolean(8),r.getLong(9)),kind).stream().findFirst();
+    if(claimed.isEmpty())return Optional.empty();
+    var row=claimed.get();
+    try{return Optional.of(row.decode());}
+    catch(IllegalArgumentException damaged){
+      // A broken local copy cannot prove refusal. Preserve the bytes and let other sources through.
+      if(db.update("""
+          update ouf_ingestion.codelist_work set incident_open=true,reason='ING_CODELIST_STORED_UNREADABLE',
+            lease_until=null,due=greatest(due,retry_after,clock_timestamp()+interval '900 seconds')
+          """+LIVE,row.tenant,row.source,row.key,row.fence)!=1)
+        throw new IllegalStateException("ING_CODELIST_FENCE_LOST");
+      return Optional.empty();
+    }
   }
   private static final String LIVE="""
        where tenant=? and source_id=? and work_key=? and fence=? and lease_until>clock_timestamp() and finished_at is null

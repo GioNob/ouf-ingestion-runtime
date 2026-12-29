@@ -733,7 +733,7 @@ class ManagedRepeatabilityRuntimeTest {
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void humanResumesLegacyLakeIntentFromTheSavedCursor(boolean diverged){
+  void automaticProbeReconcilesLegacyLakeIntentFromTheSavedCursor(boolean diverged){
     publish(1,"id;name\n1;Museum\n2;Station\n");
     UUID run=dispatch().orElseThrow();
     var keys=new ArrayList<String>();
@@ -745,12 +745,15 @@ class ManagedRepeatabilityRuntimeTest {
     };
     assertThat(acquire()).contains(run);
     assertThat(count("checkpoint_history")).isOne();
-    assertThat(state.run(run)).containsEntry("failure_code","ING_LAKE_RECONCILE_REQUIRED");
-    // V21 supplied only the hash, cursor and a null receipt.
+    assertThat(status()).containsEntry("lake_next_action","AUTO_RECONCILING").containsEntry("lake_cause_code","ING_LAKE_OUTCOME_UNKNOWN");
+    // Reconstruct the persisted V21 pause with only the hash, cursor and a null receipt.
+    db.sql("update ouf_ingestion.ing_partition set state='PAUSED' where run_id=:run").param("run",run).update();
+    db.sql("update ouf_ingestion.ing_run set state='PAUSED',failure_code='ING_LAKE_RECONCILE_REQUIRED' where run_id=:run").param("run",run).update();
     db.sql("update ouf_ingestion.lake_write_evidence set cause_code=null,cause_at=null,intent_at=null,human_review=false where receipt_ref is null").update();
     assertThat(status()).containsEntry("lake_next_action","HUMAN_RESUME_REQUIRED").containsEntry("lake_cause_code","ING_LAKE_LEGACY_CAUSE_UNKNOWN");
     if(diverged)db.sql("update ouf_ingestion.lake_write_evidence set content_hash='sha256:'||repeat('0',64) where receipt_ref is null").update();
-    controls().resume(run,0,human,"human-resume",new RunRecoveryBudget.Request(1,3600,"VERIFY_LAKE"));
+    hourLater();
+    assertThat(probe()).contains(run);
     assertThat(acquire()).contains(run);
     if(diverged){
       assertThat(keys).hasSize(6);
@@ -882,7 +885,7 @@ class ManagedRepeatabilityRuntimeTest {
   private Optional<UUID> probe(){return probe(controls());}
   /** Move the recorded instants, never the clock: one more hour of waiting. The audit is append-only by design. */
   private void hourLater(){
-    db.sql("update ouf_ingestion.ing_run set paused_at=paused_at-interval '61 minutes',updated_at=updated_at-interval '61 minutes'").update();
+    db.sql("update ouf_ingestion.ing_run set paused_at=paused_at-interval '61 minutes',updated_at=updated_at-interval '61 minutes',recovery_retry_at=recovery_retry_at-interval '61 minutes'").update();
     db.sql("alter table ouf_ingestion.audit_event disable trigger audit_append_only").update();
     db.sql("update ouf_ingestion.audit_event set created_at=created_at-interval '61 minutes'").update();
     db.sql("alter table ouf_ingestion.audit_event enable trigger audit_append_only").update();
@@ -914,7 +917,7 @@ class ManagedRepeatabilityRuntimeTest {
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();
     var available=lake;
     spentAcquisition(run);
-    assertThat(probe()).isEmpty(); // One hour has not passed.
+    assertThat(probe()).isEmpty(); // The probe is not due yet.
     hourLater();
     db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()-interval '6 minutes'").update();
     assertThat(probe()).isEmpty(); // The publication must have been verified again.
@@ -990,14 +993,14 @@ class ManagedRepeatabilityRuntimeTest {
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();
     spentAcquisition(run);
     db.sql("update ouf_ingestion.ing_schedule set discovery_verified_at=clock_timestamp()").update();
-    assertRestartsAlone(runPausedAt(run).plus(Duration.ofHours(1)),0);
+    assertRestartsAlone(runPausedAt(run).plus(Duration.ofMinutes(15)),0);
     assertNeedsAPerson(operations); // The activation loop is off here: nothing would restart it.
     hourLater();
     assertThat(probe()).contains(run);assertThat(acquire()).contains(run);
     var debited=db.sql("select max(created_at) from ouf_ingestion.audit_event where event_type='RUN_RECOVERY_PROBED'")
         .query(Timestamp.class).single().toInstant();
     var paused=runPausedAt(run);
-    assertRestartsAlone((paused.isAfter(debited)?paused:debited).plus(Duration.ofHours(1)),1);
+    assertRestartsAlone((paused.isAfter(debited)?paused:debited).plus(Duration.ofMinutes(15)),1);
     db.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp()+interval '3 hours' where source_id=:s").param("s",source).update();
     assertRestartsAlone(db.sql("select retry_not_before from ouf_ingestion.source_health where source_id=:s").param("s",source)
         .query(Timestamp.class).single().toInstant(),1);
@@ -1256,7 +1259,21 @@ class ManagedRepeatabilityRuntimeTest {
     assertThat(state.run(run)).containsEntry("state",decision.equals("aborted")?"ABORTED":"PAUSED");
   }
 
-  @Test void unavailableBaselineCheckWaitsAnotherHourWithoutASession(){
+  @Test void baselineRetryAfterOutlivesTheProbeInterval(){
+    publish(1,firstCsv);UUID run=dispatch().orElseThrow();
+    spentAcquisition(run);hourLater();
+    var busy=new RunLifecycleService(db,json,refs->{
+      throw RuntimePorts.GatewayFailure.http("ING_GATEWAY_",429,Duration.ofHours(2),null);
+    },transactions);
+    assertThat(probe(busy)).contains(run);
+    hourLater();
+    assertThat(probe()).isEmpty();
+    assertThat(sessions()).isEmpty();
+    hourLater();
+    assertThat(probe()).contains(run);
+  }
+
+  @Test void unavailableBaselineCheckWaitsWithoutASession(){
     publish(1,firstCsv);UUID run=dispatch().orElseThrow();
     spentAcquisition(run);hourLater();
     var unavailable=new RunLifecycleService(db,json,refs->{throw RuntimePorts.GatewayFailure.http("ING_GATEWAY_",503,null,null);},transactions);

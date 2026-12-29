@@ -34,15 +34,14 @@ class RunRecoveryProbe {
   private final Duration interval;
 
   RunRecoveryProbe(JdbcClient db,ObjectMapper json,ObjectProvider<RunLifecycleService> controls,
-      PlatformTransactionManager manager,@Value("${ouf.ingestion.recovery.probe-interval:PT1H}") Duration interval){
-    if(interval.toSeconds()<1)throw new IllegalArgumentException("ING_RECOVERY_PROBE_INTERVAL_INVALID");
-    this.db=db;this.json=json;this.controls=controls;this.transactions=new TransactionTemplate(manager);this.interval=interval;
+      PlatformTransactionManager manager,@Value("${ouf.ingestion.recovery.probe-interval:PT15M}") Duration interval){
+    this.db=db;this.json=json;this.controls=controls;this.transactions=new TransactionTemplate(manager);this.interval=Duration.ofSeconds(RetryPolicy.probeSeconds(interval));
   }
 
   @Scheduled(fixedDelayString="${ouf.ingestion.recovery.probe-poll:PT1M}",initialDelayString="${ouf.ingestion.recovery.probe-poll:PT1M}")
   void tick(){
-    // Each claim debits its own interval, so the loop ends.
-    try{while(probeOne().isPresent());}
+    // Leave capacity for other scheduled work, even if a probe lasts longer than its interval.
+    try{for(int i=0;i<8 && !Thread.currentThread().isInterrupted();i++)if(probeOne().isEmpty())break;}
     catch(RuntimeException unavailable){LOG.warn("ING_RECOVERY_PROBE_UNAVAILABLE");}
   }
 
@@ -56,8 +55,17 @@ class RunRecoveryProbe {
       service.probe(c.run(),c.version(),c.tenant(),c.correlation());
       log("INGESTION_RECOVERY_PROBE_STARTED",c,null);
     }catch(RuntimeException failure){
-      String code=RunCoordinator.classify(failure).code();
-      if(LotFailure.of(failure).definitive())transactions.executeWithoutResult(tx->audit("RUN_RECOVERY_REFUSED",c,Map.of("reasonCode",code,"version",c.version())));
+      var result=RunCoordinator.classify(failure);
+      String code=result.code();
+      transactions.executeWithoutResult(tx->{
+        if(db.sql("""
+            update ouf_ingestion.ing_run set recovery_retry_at=clock_timestamp()+:delay*interval '1 second'
+            where run_id=:run and state='PAUSED' and control_version=:version
+            """).param("run",c.run()).param("version",c.version())
+            .param("delay",Math.max(interval.toSeconds(),RetryPolicy.afterProgress(result.retryAfter()))).update()==1
+            && LotFailure.of(failure).definitive())
+          audit("RUN_RECOVERY_REFUSED",c,Map.of("reasonCode",code,"version",c.version()));
+      });
       log("INGESTION_RECOVERY_PROBE_FAILED",c,code);
     }
     return Optional.of(c.run());

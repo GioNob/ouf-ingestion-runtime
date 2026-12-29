@@ -60,11 +60,16 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
   }
   static JsonNode verify(JsonNode body,JsonNode reply){
     var request=body.required("request");
-    check(request,reply,body.required("fence").longValue());
     if(body.has("pin")){
-      same(body,reply,"dependency","operation","pin");
-      if(!reply.required("healthy").booleanValue())throw new LotRuntime.Transient(null);
+      try{
+        check(request,reply,body.required("fence").longValue());
+        same(body,reply,"dependency","operation","pin");
+        require(reply.path("healthy").isBoolean() && reply.path("healthy").booleanValue()
+            && "CURRENT".equals(reply.path("status").asText()));
+      }catch(IllegalArgumentException invalid){throw new LotRuntime.Transient(null);}
+      return reply;
     }
+    check(request,reply,body.required("fence").longValue());
     if("SNAPSHOT".equals(str(body,"action"))){
       same(body,reply,"cursor");
       var page=reply.required("page");
@@ -122,7 +127,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
         :ExecutionGatewayClient.errorBody(0));
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
-      var after=v2?retryAfter(result.headers().allValues("Retry-After")):null;
+      var after=retryAfter(result.headers().allValues("Retry-After"));
       if(v2 && result.statusCode()!=200 && !CodelistV2Exchange.terminal(result.statusCode()))
         throw new LotRuntime.Transient(after);
       status(result.statusCode(),result.headers().allValues("Retry-After"));
@@ -132,7 +137,11 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       JsonNode bodyReceived;
       try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
       catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(after);}
-      return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);
+      try{return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);}
+      catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){
+        if(name.startsWith("PROBE_"))throw new LotRuntime.Transient(after);
+        throw malformed;
+      }
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(null);

@@ -10,9 +10,23 @@ import java.util.concurrent.ThreadLocalRandom;
 /** OUF automatic retry profile v1. Durations include time spent doing I/O. */
 final class RetryPolicy {
   static final int ATTEMPTS = 128, SECONDS = 86400;
-  private static final long[] BACKOFF = {5, 15, 60, 300, 900};
+  static final int MAX_DELAY = 900;
+  private static final long[] BACKOFF = {5, 15, 60, 300, MAX_DELAY};
   static final int LONGEST = BACKOFF.length;
+  static long probeSeconds(Duration configured) {
+    if(configured.toSeconds()<1)throw new IllegalArgumentException("ING_RECOVERY_PROBE_INTERVAL_INVALID");
+    return Math.min(MAX_DELAY,configured.toSeconds());
+  }
+
   private RetryPolicy() {}
+
+  // Guard one scheduled pass. Durable work is claimed again only when due or after lease expiry.
+  static void scheduled(String code,Runnable pass){
+    try{pass.run();}
+    catch(RuntimeException unavailable){
+      org.slf4j.LoggerFactory.getLogger(RetryPolicy.class).warn("{}",code);
+    }
+  }
 
   // A service identity failure does not prove a withdrawal of the mandate.
   static boolean waitForService(int status) {
@@ -38,10 +52,12 @@ final class RetryPolicy {
 
   static Duration retryAfter(java.util.List<String> values,Instant now){
     if(values==null || values.size()!=1)return null;
+    if(values.getFirst()==null)return null;
     String header=values.getFirst().strip();
     try{
       Duration wait=header.matches("[0-9]+")?Duration.ofSeconds(Long.parseLong(header)):
-          Duration.between(now,ZonedDateTime.parse(header,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+          Duration.between(now,ZonedDateTime.parse(header,DateTimeFormatter.RFC_1123_DATE_TIME
+              .withResolverStyle(java.time.format.ResolverStyle.STRICT)).toInstant());
       // An unusable date (beyond year 9999) must never overflow the durable timestamp.
       return wait.isPositive() && wait.getSeconds()<253402300799L-now.getEpochSecond()?wait:null;
     }catch(NumberFormatException | java.time.DateTimeException invalid){return null;}

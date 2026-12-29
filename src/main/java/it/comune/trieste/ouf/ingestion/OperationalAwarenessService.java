@@ -18,13 +18,13 @@ public class OperationalAwarenessService {
   private final boolean rowDeliveryEnabled;
   private final Long probeSeconds;
   @Autowired private org.springframework.beans.factory.ObjectProvider<MappingInstallation> installations;
-  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false,false,"PT1H");}
+  public OperationalAwarenessService(JdbcClient sql){this(sql,DEFAULT_HUMAN_DECISION_WINDOW,false,false,"PT15M");}
   @Autowired
   public OperationalAwarenessService(JdbcClient sql,
       @Value("${ouf.ingestion.recovery.human-decision-window:" + DEFAULT_HUMAN_DECISION_WINDOW + "}") String humanDecisionWindow,
       @Value("${ouf.ingestion.provenance.row.enabled:false}") boolean rowDeliveryEnabled,
       @Value("${ouf.ingestion.activation.enabled:false}") boolean probing,
-      @Value("${ouf.ingestion.recovery.probe-interval:PT1H}") String probeInterval){
+      @Value("${ouf.ingestion.recovery.probe-interval:PT15M}") String probeInterval){
     this.sql=sql;
     this.recovery=new OperationalRecovery(Duration.parse(humanDecisionWindow));
     this.rowDeliveryEnabled=rowDeliveryEnabled;

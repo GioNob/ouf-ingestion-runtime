@@ -148,7 +148,7 @@ public final class CanonicalRecordPipeline {
   private Map<String,Object> contractRefs(ExecutionBundle b,Config cfg){Map<String,Object> m=linked("sourceSchemaRef",cfg.sourceSchemaRef(),"bundleRef",bundleRef(b),"semanticPublicationSetRef",cfg.semanticPublicationSetRef(),"adapterProfileRef",cfg.adapterProfileRef());if(!cfg.mappingRefs().isEmpty())m.put("mappingRefs",cfg.mappingRefs());if(!cfg.relationshipResolutionStrategyRefs().isEmpty())m.put("relationshipResolutionStrategyRefs",cfg.relationshipResolutionStrategyRefs());put(m,"authorityPolicyRef",cfg.authorityPolicyRef());return m;}
   private static boolean controlFailure(RuntimeException e){
     return e instanceof LotRuntime.Transient || e instanceof RuntimePorts.GatewayFailure || e instanceof AdapterSpi.AdapterException
-      || e instanceof org.springframework.dao.DataAccessException
+      || !LotFailure.of(e).definitive()
       || Set.of("ING_PARTITION_LEASE_LOST","ING_RECOVERY_BUDGET_EXHAUSTED","ING_RECOVERY_CLAIM_REQUIRED","ING_ACTIVE_PUBLICATION_CHANGED","ING_LAKE_EVIDENCE_CONFLICT","ING_LAKE_RECONCILE_REQUIRED").contains(String.valueOf(e.getMessage()));
   }
 
@@ -180,14 +180,22 @@ public final class CanonicalRecordPipeline {
         // Same propagation as the released runtime: a gateway failure pauses the run, any other refusal is a record failure.
         throw failure;
       }
-      if(disposition==Disposition.UNKNOWN)cause="ING_LAKE_OUTCOME_UNKNOWN";
+      if(disposition==Disposition.UNKNOWN){
+        // beginLakeWrite pinned the hash and the operation key before I/O. A retry compares both
+        // and reuses an existing receipt. A proven refusal must never turn into a replay.
+        if(LotFailure.of(failure).definitive())disposition=Disposition.ABORT;
+        else{
+          cause="ING_LAKE_OUTCOME_UNKNOWN";
+          disposition=Disposition.RETRY;
+        }
+      }
       throw reconcile(c.claim(),c.sequenceNo(),suffix,cause,disposition,error.retryAfter());
     }
     try{
       durable.finishLakeWrite(c,suffix,hash,receipt.objectRef());
     }catch(org.springframework.dao.DataAccessException unavailable){
       throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_RECEIPT_STORE_UNCONFIRMED",
-          DatabaseFailure.transientDatabase(unavailable)?Disposition.RETRY:Disposition.HUMAN,null);
+          Disposition.RETRY,null);
     }
     return receipt;
   }
@@ -218,13 +226,12 @@ public final class CanonicalRecordPipeline {
         .addKeyValue("event","INGESTION_LAKE_RECONCILE_REQUIRED").addKeyValue("runId",c.runId())
         .addKeyValue("partition",c.partitionKey()).addKeyValue("sequence",sequence).addKeyValue("effect",effect)
         .addKeyValue("errorCode","ING_LAKE_RECONCILE_REQUIRED").addKeyValue("causeCode",cause).log("Lake write requires reconciliation");
-    durable.recordLakeFailure(c,sequence,effect,cause,disposition==Disposition.ABORT,
-        disposition==Disposition.HUMAN || disposition==Disposition.UNKNOWN);
+    durable.recordLakeFailure(c,sequence,effect,cause,disposition==Disposition.ABORT,false);
     return new RuntimePorts.GatewayFailure("ING_LAKE_RECONCILE_REQUIRED",
         disposition==Disposition.RETRY?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION,retryAfter);
   }
 
-  private enum Disposition { UNSENT, RETRY, HUMAN, ABORT, UNKNOWN }
+  private enum Disposition { UNSENT, RETRY, ABORT, UNKNOWN }
 
   private static Disposition disposition(String code){
     if(code==null)return Disposition.UNKNOWN;
@@ -234,7 +241,7 @@ public final class CanonicalRecordPipeline {
     if(code.matches("ING_(EXECUTION_)?GATEWAY_[0-9]{3}")
         && RetryPolicy.waitForService(Integer.parseInt(code.substring(code.length()-3))))return Disposition.RETRY;
     if(code.matches("ING_(EXECUTION_)?GATEWAY_4[0-9]{2}"))return Disposition.ABORT;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.HUMAN;
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.RETRY;
     return switch(code){
       case "ING_GATEWAY_PACING_WAIT","ING_GATEWAY_PACING_INTERRUPTED","ING_WORKLOAD_TOKEN_INVALID","ING_WORKLOAD_TOKEN_UNREADABLE","ING_TOKEN_READ_INTERRUPTED",
            "ING_LAKE_CONTENT_INVALID","ING_LAKE_REQUEST_CONFIG_INVALID","ING_EXECUTION_CONNECT_FAILED",

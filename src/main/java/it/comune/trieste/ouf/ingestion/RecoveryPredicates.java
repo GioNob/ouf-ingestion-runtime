@@ -100,7 +100,10 @@ final class RecoveryPredicates {
    * of the run, never by comparing instants: the clock of a host can step back.
    */
   static final String RESTARTS_ALONE = """
-    r.state='PAUSED' and r.failure_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED','ING_RETRY_EXHAUSTED')
+    r.state='PAUSED' and (r.failure_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED','ING_RETRY_EXHAUSTED')
+      or r.failure_code='ING_LAKE_RECONCILE_REQUIRED' and exists(
+        select 1 from ouf_ingestion.lake_write_evidence e where e.run_id=r.run_id and e.receipt_ref is null
+          and e.content_hash ~ '^sha256:[0-9a-f]{64}$'))
     and not ouf_ingestion.periodic_reserved(r.tenant_id,r.source_id,r.bundle_checksum)
     and (r.publication_id is null or exists(select 1 from ouf_ingestion.ing_schedule s where %s))
     and not exists(select 1 from ouf_ingestion.ing_quarantine q where q.run_id=r.run_id and %s)
@@ -117,10 +120,13 @@ final class RecoveryPredicates {
     and (r.control_version=0 or not exists(select 1 from ouf_ingestion.audit_event a
       where a.event_type='RUN_PAUSED' and a.resource_type='RUN' and a.resource_id=r.run_id::text
         and %s))
-    """.formatted(CURRENT_PUBLICATION, BLOCKING_QUARANTINE, BLOCKED_LAKE_EFFECT, SINCE_LAST_RESUME);
+    """.formatted(CURRENT_PUBLICATION, BLOCKING_QUARANTINE,
+        "(abort_required or (human_review and (receipt_ref is not null or cause_code is null or cause_code not in "
+          +"('ING_LAKE_OUTCOME_UNKNOWN','ING_LAKE_RECEIPT_STORE_UNCONFIRMED'))) or "
+          +"(receipt_ref is null and content_hash !~ '^sha256:[0-9a-f]{64}$'))", SINCE_LAST_RESUME);
   /** Called with r (run). The latest wait asked by the source, by an acquisition, by a reading, by a delivery or by the admission. */
   static final String RESTART_WAIT = """
-    greatest(
+    greatest(r.recovery_retry_at,
       (select greatest(sh.retry_not_before,sh.circuit_open_until) from ouf_ingestion.source_health sh where sh.source_id=r.source_id),
       (select max(p.retry_at) from ouf_ingestion.ing_partition p where p.run_id=r.run_id and p.state='PAUSED'),
       (select max(h.next_attempt_at) from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id and h.state<>'ACKED'),

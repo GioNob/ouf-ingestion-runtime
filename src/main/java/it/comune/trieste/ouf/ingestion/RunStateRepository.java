@@ -15,8 +15,8 @@ public class RunStateRepository {
   private final JdbcClient sql;private final ObjectMapper json;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.mapping-bundle.publication-checksums:}")
   private String mappingChecksums="";
-  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT1H}")
-  private Duration probeInterval=Duration.ofHours(1);
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.recovery.probe-interval:PT15M}")
+  private Duration probeInterval=Duration.ofMinutes(15);
   private PeriodicProfile periodicProfile=PeriodicProfile.empty();
   private boolean periodicEnabled;
   private String periodicCertificate="";
@@ -220,7 +220,7 @@ public class RunStateRepository {
       }else{
         boolean exhausted=transientFailure || "ING_RECOVERY_BUDGET_EXHAUSTED".equals(failure.code());
         if(failure.retryAfter()!=null){
-          sql.sql("update ouf_ingestion.ing_schedule set next_run_at=case when :d>3155760000 then 'infinity'::timestamptz else clock_timestamp()+(:d*interval '1 second') end where schedule_id=:s")
+          sql.sql("update ouf_ingestion.ing_schedule set next_run_at=clock_timestamp()+(:d*interval '1 second') where schedule_id=:s")
             .param("d",RetryPolicy.seconds(failure.retryAfter())).param("s",c.scheduleId()).update();
         }
         stopManaged(c,run,exhausted?"ING_RECOVERY_BUDGET_EXHAUSTED":failure.code(),exhausted);
@@ -231,19 +231,19 @@ public class RunStateRepository {
     Map<String,Object> sync;try{sync=json.readValue((String)row.get("policy"),Map.class);}catch(Exception e){throw new IllegalStateException("ING_SCHEDULE_POLICY_INVALID");}
     Map<String,Object> policy=sync.get("operationalPolicy") instanceof Map<?,?> m?(Map<String,Object>)m:Map.of();
     int attempts=((Number)row.get("activation_failures")).intValue()+1;long maxAttempts=((Number)policy.getOrDefault("maxRetryAttempts",0)).longValue();long maxElapsed=((Number)policy.getOrDefault("maxRetryElapsedSeconds",0)).longValue();long delay=((Number)sync.getOrDefault("retryBackoffSeconds",0)).longValue();
-    if(failure.retryAfter()!=null)delay=Math.max(delay,Math.min(maxElapsed+1,RetryPolicy.seconds(failure.retryAfter())));
+    delay=RetryPolicy.delay(attempts,delay,failure.retryAfter());
     OffsetDateTime first=row.get("activation_first_failure_at") instanceof java.sql.Timestamp saved?saved.toInstant().atOffset(ZoneOffset.UTC):OffsetDateTime.now(ZoneOffset.UTC);
     boolean retry=failure.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
     // A spent budget slows the retries down to one probe per interval. Attempts and first failure stay readable.
-    if(retry && !(attempts<=maxAttempts&&delay>0&&Duration.between(first,OffsetDateTime.now(ZoneOffset.UTC)).getSeconds()+delay<=maxElapsed))
-      delay=Math.max(probeInterval.toSeconds(),failure.retryAfter()==null?0:RetryPolicy.seconds(failure.retryAfter()));
+    if(retry && !(attempts<=maxAttempts && attempts<RetryPolicy.ATTEMPTS && Duration.between(first,OffsetDateTime.now(ZoneOffset.UTC)).getSeconds()+delay<Math.min(maxElapsed,RetryPolicy.SECONDS)))
+      delay=Math.max(RetryPolicy.probeSeconds(probeInterval),failure.retryAfter()==null?0:RetryPolicy.seconds(failure.retryAfter()));
     if(run!=null){
       if(retry && sql.sql("select 1 from ouf_ingestion.api_time_zero where run_id=:r").param("r",run).query(Integer.class).optional().isPresent()){
         sql.sql("update ouf_ingestion.ing_run set failure_code=:code,updated_at=clock_timestamp() where run_id=:r and state='PREFLIGHT'")
           .param("r",run).param("code",safe(failure.code())).update();
       }else preflightFailed(run,failure.code());
     }
-    sql.sql("update ouf_ingestion.ing_schedule set activation_failures=:attempts,activation_first_failure_at=:first,activation_blocked=:blocked,state=:state,next_run_at=case when :delay>3155760000 then 'infinity'::timestamptz else transaction_timestamp()+(:delay*interval '1 second') end,lease_owner=null,lease_until=null,lock_version=lock_version+1 where schedule_id=:id")
+    sql.sql("update ouf_ingestion.ing_schedule set activation_failures=:attempts,activation_first_failure_at=:first,activation_blocked=:blocked,state=:state,next_run_at=transaction_timestamp()+(:delay*interval '1 second'),lease_owner=null,lease_until=null,lock_version=lock_version+1 where schedule_id=:id")
       .param("attempts",attempts).param("first",first).param("blocked",!retry).param("state",retry?"ACTIVE":"PAUSED").param("delay",Math.max(1,delay)).param("id",c.scheduleId()).update();
     sql.sql("insert into ouf_ingestion.source_health(source_id,status,last_error_code) values(:s,'DEGRADED',:code) on conflict(source_id) do update set status='DEGRADED',last_error_code=:code,updated_at=transaction_timestamp()").param("s",c.sourceId()).param("code",safe(failure.code())).update();
   }
@@ -303,19 +303,11 @@ public class RunStateRepository {
     boolean newWindow=budget.get("retry_window_started_at")==null||sql.sql("select retry_window_started_at+(retry_window_seconds*interval '1 second')<=transaction_timestamp() from ouf_ingestion.source_health where source_id=:s").param("s",source).query(Boolean.class).single();
     int attempts=newWindow?1:((Number)budget.getOrDefault("retry_attempts_in_window",0)).intValue()+1;
     if(retryAfter!=null && (retryAfter.isNegative() || retryAfter.isZero()))throw new IllegalArgumentException("ING_RETRY_AFTER_INVALID");
-    int streak=Math.min(failures,attempts);
-    long delay;
-    if(progressed){
-      delay=RetryPolicy.afterProgress(retryAfter);
-    }else{
-      long base=Math.min(900,5L<<Math.min(streak-1,7));
-      long jitter=Math.floorMod(Objects.hash(source,safe(code),streak),Math.max(1,(int)(base/5)+1));
-      delay=Math.max(base+jitter,retryAfter==null?0:RetryPolicy.seconds(retryAfter));
-    }
-    boolean open=streak>=CIRCUIT_THRESHOLD;
-    sql.sql("insert into ouf_ingestion.source_health(source_id,status,consecutive_failures,circuit_open_until,retry_not_before,last_error_code,retry_window_started_at,retry_attempts_in_window,first_failure_at,last_failure_at) values(:s,:st,:n,case when :o then transaction_timestamp()+interval '15 minutes' end,case when :d>3155760000 then 'infinity'::timestamptz else transaction_timestamp()+(:d*interval '1 second') end,:c,transaction_timestamp(),:a,transaction_timestamp(),transaction_timestamp()) on conflict(source_id) do update set status=:st,consecutive_failures=:n,circuit_open_until=case when :o then transaction_timestamp()+interval '15 minutes' end,retry_not_before=case when :d>3155760000 then 'infinity'::timestamptz else transaction_timestamp()+(:d*interval '1 second') end,recovery_probe_owner=null,recovery_probe_until=null,last_error_code=:c,retry_window_started_at=case when :nw then transaction_timestamp() else source_health.retry_window_started_at end,retry_attempts_in_window=:a,first_failure_at=case when :nw then transaction_timestamp() else source_health.first_failure_at end,last_failure_at=transaction_timestamp(),updated_at=transaction_timestamp()")
+    long delay=progressed?RetryPolicy.afterProgress(retryAfter):RetryPolicy.delay(failures,0,retryAfter);
+    boolean open=failures>=CIRCUIT_THRESHOLD;
+    sql.sql("insert into ouf_ingestion.source_health(source_id,status,consecutive_failures,circuit_open_until,retry_not_before,last_error_code,retry_window_started_at,retry_attempts_in_window,first_failure_at,last_failure_at) values(:s,:st,:n,case when :o then transaction_timestamp()+interval '15 minutes' end,transaction_timestamp()+(:d*interval '1 second'),:c,transaction_timestamp(),:a,transaction_timestamp(),transaction_timestamp()) on conflict(source_id) do update set status=:st,consecutive_failures=:n,circuit_open_until=case when :o then transaction_timestamp()+interval '15 minutes' end,retry_not_before=transaction_timestamp()+(:d*interval '1 second'),recovery_probe_owner=null,recovery_probe_until=null,last_error_code=:c,retry_window_started_at=case when :nw then transaction_timestamp() else source_health.retry_window_started_at end,retry_attempts_in_window=:a,first_failure_at=case when :nw then transaction_timestamp() else source_health.first_failure_at end,last_failure_at=transaction_timestamp(),updated_at=transaction_timestamp()")
       .param("s",source).param("st",open?"PAUSED":"DEGRADED").param("n",failures).param("o",open).param("d",delay).param("c",safe(code)).param("a",attempts).param("nw",newWindow).update();
-    return Math.max(delay,progressed?0:RetryPolicy.delay(streak,0,retryAfter));
+    return delay;
   }
 
   @Deprecated @Transactional public void recordHealth(String source,boolean success,String code){if(success)recordSuccess(source);else recordFailure(source,code,AdapterSpi.ErrorClass.CONFIGURATION,null);}
