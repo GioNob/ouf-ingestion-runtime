@@ -12,6 +12,130 @@ import static org.mockito.ArgumentMatchers.*;
 import org.mockito.ArgumentCaptor;
 
 class CodelistRecoveryRuntimeTest {
+  static ObjectNode mandateProbe(JsonNode request,long fence,String status){
+    ObjectNode reply=CodelistExchangeTest.fixture("PROBE_MANDATE").at("/response/body").deepCopy();
+    reply.put("fence",fence).put("requestHash",h(request)).put("status",status);
+    if(!"CURRENT".equals(status))reply.put("contract","ouf.codelist.probe-mandate-terminal.v1").put("healthy",false);
+    return reply;
+  }
+  static CodelistGateway mandateGateway(JsonNode request){
+    return spy(new CodelistGateway(new org.springframework.mock.env.MockEnvironment()
+        .withProperty("ouf.ingestion.activation.tenant-id",str(request,"tenant"))));
+  }
+  private static CodelistRecoveryRepository.Claim firstLot(JsonNode request,long fence,boolean spent){
+    return new CodelistRecoveryRepository.Claim(str(request,"tenant"),str(request,"sourceId"),
+        str(request,"operationId"),fence,request,null,null,spent,spent?129:2);
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"REVOKED","EXPIRED"})
+  void onlyMandateProbeCanEndFirstLotBeforeResumeOrPage(String state){
+    var request=CodelistExchangeTest.fresh();
+    for(boolean spent:List.of(false,true)){
+      var claim=firstLot(request,spent?3_000_000_000L:2,spent);
+      var reply=mandateProbe(request,claim.fence(),state);
+      for(String name:List.of("MANDATE","PROBE_READ","PROBE_RECHECK","PROBE_SNAPSHOT"))
+        assertThrows(RuntimeException.class,()->CodelistExchange.response(name,200,reply),name);
+      assertThrows(RuntimeException.class,()->CodelistExchange.response("PROBE_MANDATE",403,reply));
+      assertThrows(FrozenContractValidator.ContractViolation.class,()->CodelistExchange.validate("readyMANDATE",reply));
+      assertSame(reply,CodelistExchange.response("PROBE_MANDATE",200,reply));
+      var owner=mandateGateway(request);
+      doReturn(reply).when(owner).post("PROBE_MANDATE",CodelistGateway.command("MANDATE",request,claim.fence(),null,true));
+      var db=mock(CodelistRecoveryRepository.class);
+      when(db.operation(claim)).thenReturn("MANDATE");
+      new CodelistPrepublicationReader(db,owner).read(claim);
+      verify(db).operation(claim);
+      var refusal=ArgumentCaptor.forClass(CodelistExchange.Refusal.class);
+      verify(db).pause(eq(claim),refusal.capture());
+      assertEquals("REVOKED".equals(state)?403:410,refusal.getValue().status);
+      assertEquals("ING_CODELIST_MANDATE_"+state,refusal.getValue().getMessage());
+      verifyNoMoreInteractions(db);
+      verify(owner,never()).authorized(any());
+      verify(owner,never()).authorizedSnapshot(any(),any(),anyLong());
+      var sql=mock(org.springframework.jdbc.core.JdbcTemplate.class);
+      when(sql.update(anyString(),any(Object[].class))).thenReturn(1);
+      new CodelistRecoveryRepository(sql,null,2).pause(claim,refusal.getValue());
+      verify(sql).update(contains("reason=?,incident_open=false"),
+          eq(canonical(obj().put("refused",refusal.getValue().status))),eq("MANDATE_"+state),
+          eq(claim.tenant()),eq(claim.source()),eq(claim.key()),eq(claim.fence()));
+    }
+  }
+  @Test void unprovenMandateNeverClosesOrResumes(){
+    var request=CodelistExchangeTest.fresh();
+    var claim=firstLot(request,129,true);
+    var owner=mandateGateway(request);
+    var command=CodelistGateway.command("MANDATE",request,129,null,true);
+    var db=mock(CodelistRecoveryRepository.class);
+    when(db.operation(claim)).thenReturn("MANDATE");
+    var reader=new CodelistPrepublicationReader(db,owner);
+    var t=mandateProbe(request,129,"REVOKED");
+    var cases=List.of(t.deepCopy().put("requestHash",h(arr())),t.deepCopy().put("generation","different"),
+        t.deepCopy().put("fence",128),t.deepCopy().put("fence","129"),t.deepCopy().put("authorized",false),
+        t.deepCopy().put("operation","READ"),t.deepCopy().put("dependency","UDP"),without(t,"healthy"),
+        t.deepCopy().set("pin",obj().put("cursor","other")),without(t,"pin"),t.deepCopy().put("healthy",true),
+        t.deepCopy().put("status","DELETED"),t.deepCopy().put("status","UNKNOWN"),without(t,"contract"),
+        t.deepCopy().put("contract","ouf.codelist.probe-mandate-terminal.v2"),t.deepCopy().put("extra",1),
+        t.deepCopy().put("contract","ouf.codelist.probe-read-terminal.v1"),t.deepCopy().put("status","CURRENT"));
+    for(var bad:cases){
+      doReturn(bad).when(owner).post("PROBE_MANDATE",command);
+      reader.read(claim);
+    }
+    for(long fence:List.of(0L,9007199254740992L))
+      assertThrows(LotRuntime.Transient.class,()->CodelistGateway.verify(
+          CodelistGateway.command("MANDATE",request,fence,null,true),mandateProbe(request,fence,"EXPIRED")));
+    verify(db,times(cases.size())).operation(claim);
+    verify(db,times(cases.size())).pause(eq(claim),isA(LotRuntime.Transient.class));
+    verifyNoMoreInteractions(db);
+  }
+  @Test void mandatePermissionReturnsAfterRelayFailuresAndRestartsAutomatically(){
+    var request=CodelistExchangeTest.fresh();
+    var owner=mandateGateway(request);
+    var db=mock(CodelistRecoveryRepository.class);
+    when(db.operation(any())).thenReturn("MANDATE");
+    var reader=new CodelistPrepublicationReader(db,owner);
+    long fence=129;
+    for(int status:List.of(403,410,409,413,422,503)){
+      var claim=firstLot(request,fence++,true);
+      doThrow(CodelistExchange.failure(status,List.of("7200"),"relay")).when(owner).post(eq("PROBE_MANDATE"),any());
+      reader.read(claim);
+      verify(db).pause(eq(claim),argThat(f->f instanceof LotRuntime.Transient wait
+          && Duration.ofHours(2).equals(wait.after) && !LotFailure.of(f).definitive()));
+    }
+    var claim=firstLot(request,fence,true);
+    var current=mandateProbe(request,fence,"CURRENT");
+    doReturn(current).when(owner).post(eq("PROBE_MANDATE"),any());
+    reader.read(claim);
+    verify(db).resume(claim,h(current));
+    verify(owner,never()).authorized(any());
+    var next=firstLot(request,fence+1,false);
+    doReturn(mandateProbe(request,next.fence(),"CURRENT")).when(owner).post(eq("PROBE_MANDATE"),any());
+    doReturn(true).when(owner).authorized(request);
+    var page=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page");
+    doReturn(page).when(owner).authorizedSnapshot(request,null,next.fence());
+    reader.read(next);
+    verify(db).page(eq(next),eq(page),any(),eq(true));
+    verify(owner,times(2)).authorized(request);
+  }
+  @Test void ordinaryMandateCannotCloseWorkEvenWithATerminalBody(){
+    var request=CodelistExchangeTest.fresh();
+    var gateway=mandateGateway(request);
+    doReturn(mandateProbe(request,1,"REVOKED")).when(gateway).post(eq("MANDATE"),any());
+    assertThrows(LotRuntime.Transient.class,()->gateway.authorized(request));
+    for(int status:List.of(403,409,410,422,503)){
+      doThrow(CodelistExchange.failure(status,List.of("7200"),"relay")).when(gateway).post(eq("MANDATE"),any());
+      var wait=assertThrows(LotRuntime.Transient.class,()->gateway.authorized(request));
+      assertEquals(Duration.ofHours(2),wait.after);
+    }
+  }
+  @Test void localExpiryStillPreventsAnyRemoteAccess(){
+    var request=CodelistExchangeTest.fresh().put("expiresAt",Instant.now().minusSeconds(1).toString());
+    var claim=firstLot(request,129,true);
+    var source=mock(CodelistPrepublicationReader.Source.class);
+    var db=mock(CodelistRecoveryRepository.class);
+    new CodelistPrepublicationReader(db,source).read(claim);
+    verify(db).pause(eq(claim),argThat(f->f instanceof CodelistExchange.Refusal refused
+        && refused.status==410 && "ING_CODELIST_MANDATE_EXPIRED".equals(refused.getMessage())));
+    verifyNoInteractions(source);
+  }
   static ObjectNode terminal(String status,long fence){
     ObjectNode reply=CodelistExchangeTest.fixture("PROBE_READ").at("/response/body").deepCopy();
     return reply.put("contract","ouf.codelist.probe-read-terminal.v1").put("healthy",false)
@@ -145,7 +269,9 @@ class CodelistRecoveryRuntimeTest {
     var sql=mock(org.springframework.jdbc.core.simple.JdbcClient.class);
     var view=new OperationalAwarenessService(sql);
     var service=spy(new RuntimeIssueService(sql,JSON));
-    for(var entry:Map.of("REVOKED","Il vocabolario è stato ritirato.",
+    for(var entry:Map.of("MANDATE_REVOKED","Il mandato per il primo lotto è stato revocato.",
+        "MANDATE_EXPIRED","Il mandato per il primo lotto è scaduto.",
+        "REVOKED","Il vocabolario è stato ritirato.",
         "DELETED","Il vocabolario è stato eliminato.",
         "SUPERSEDED","Il vocabolario è stato sostituito.",
         "STALE_TARGET","La versione richiesta del vocabolario non è più attuale.").entrySet()){

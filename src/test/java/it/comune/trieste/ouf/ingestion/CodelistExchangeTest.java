@@ -507,7 +507,7 @@ class CodelistExchangeTest {
     var store=mock(CodelistRecoveryRepository.class);
     var peer=mock(CodelistPrepublicationReader.Source.class);
     when(store.operation(claim)).thenReturn("MANDATE");
-    when(peer.probe("MANDATE",current,null,7)).thenReturn("ready");
+    when(peer.probeMandate(current,7)).thenReturn(CodelistRecoveryRuntimeTest.mandateProbe(current,7,"CURRENT"));
     when(peer.authorized(current)).thenReturn(true);
     var page=fixture("SNAPSHOT").at("/response/body/page");
     when(peer.authorizedSnapshot(current,null,7)).thenReturn(page);
@@ -579,6 +579,7 @@ class CodelistExchangeTest {
       doReturn(v.at("/response/body")).when(client).post(eq(route),eq(command));
       switch(route){
         case "MANDATE" -> assertTrue(client.authorized(request));
+        case "PROBE_MANDATE" -> assertEquals(v.at("/response/body"),client.probeMandate(request,1));
         case "SNAPSHOT" -> assertEquals(v.at("/response/body/page"),client.authorizedSnapshot(request,null,1));
         case "READ" -> assertEquals(v.at("/response/body"),client.read(request,1));
         default -> assertEquals(h(v.at("/response/body")),client.probe(str(command,"operation"),request,null,1));

@@ -17,22 +17,27 @@ final class CodelistExchange {
   }
   static final JsonNode SCHEMA=manyRows(load("exchange.schema.json"));
   static final Set<String> TERMINAL_STATES=Set.of("REVOKED","DELETED","SUPERSEDED","STALE_TARGET");
-  // Local alternative only. The frozen readyREAD remains the positive proof for older peers.
-  private static final JsonNode TERMINAL_READ=terminalRead();
-  private static JsonNode terminalRead(){
-    ObjectNode closed=SCHEMA.at("/$defs/readyREAD").deepCopy();
+  // Keep the frozen positive proofs intact. Each alternative inherits its own operation, dependency and pin.
+  private static final JsonNode TERMINAL_READ=terminal("readyREAD","ouf.codelist.probe-read-terminal.v1",TERMINAL_STATES);
+  private static final JsonNode TERMINAL_MANDATE=terminal("readyMANDATE","ouf.codelist.probe-mandate-terminal.v1",
+      Set.of("REVOKED","EXPIRED"));
+  private static JsonNode terminal(String definition,String contract,Set<String> states){
+    ObjectNode closed=SCHEMA.at("/$defs/"+definition).deepCopy();
     closed.withArray("required").add("contract");
     var properties=closed.withObject("/properties");
-    properties.putObject("contract").put("const","ouf.codelist.probe-read-terminal.v1");
+    properties.putObject("contract").put("const",contract);
     properties.putObject("healthy").put("const",false);
-    properties.putObject("status").set("enum",JSON.valueToTree(TERMINAL_STATES));
+    properties.putObject("status").set("enum",JSON.valueToTree(states));
     properties.withObject("/fence").put("minimum",1);
     var definitions=shallow(SCHEMA.required("$defs"));
-    definitions.set("closedRead",closed);
+    definitions.set("terminal",closed);
     return obj().set("$defs",definitions);
   }
   static void validateTerminalRead(JsonNode reply){
-    CONTRACTS.exchange(TERMINAL_READ,"closedRead",reply);
+    CONTRACTS.exchange(TERMINAL_READ,"terminal",reply);
+  }
+  static void validateTerminalMandate(JsonNode reply){
+    CONTRACTS.exchange(TERMINAL_MANDATE,"terminal",reply);
   }
   /**
    * The frozen document describes files of 10000 rows. Larger ones differ only in the two lists of rows and in the
@@ -80,6 +85,7 @@ final class CodelistExchange {
     var r=ROUTES.required(name);
     require(status==r.required("success").intValue() && canonical(body).length<=r.required("responseBytes").intValue());
     if("PROBE_READ".equals(name) && body.has("contract"))validateTerminalRead(body);
+    else if("PROBE_MANDATE".equals(name) && body.has("contract"))validateTerminalMandate(body);
     else validate(str(r,"response"),body);
     return body;
   }

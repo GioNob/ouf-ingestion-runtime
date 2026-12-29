@@ -74,7 +74,7 @@ class CodelistExecutionTest {
     assertThrows(RuntimeException.class,()->CodelistGateway.check(request,reply.deepCopy().put("requestHash","other"),1));
   }
 
-  @Test void V03_preliminaryOnlyAndRevocation()throws Exception{
+  @Test void V03_preliminaryOnlyAndPermissionLoss()throws Exception{
     var source=mock(CodelistPrepublicationReader.Source.class);
     var db=mock(CodelistRecoveryRepository.class);
     var reader=new CodelistPrepublicationReader(db,source);
@@ -88,7 +88,7 @@ class CodelistExecutionTest {
     verify(db).page(eq(claim),eq(page),any(),eq(true));
     reader.read(claim);
     verify(source,times(1)).authorizedSnapshot(any(),any(),anyLong());
-    verify(db).pause(eq(claim),isA(CodelistExchange.Refusal.class));
+    verify(db).pause(eq(claim),argThat(f->LotFailure.of(f).reason()==LotFailure.Reason.ACCESS));
   }
 
   @Test void V04_V10_V12_equivalentDeltaAndSnapshot()throws Exception{

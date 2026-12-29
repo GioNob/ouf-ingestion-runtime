@@ -80,13 +80,21 @@ final class CodelistRecoveryRepository {
   Optional<JsonNode> result(JsonNode request){
     String key=request.has("target")?CodelistRecoveryWorker.key(request):str(request,"operationId");
     var stored=locate(key,request);
-    var found=db.query("""
-        select result from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
+    return db.query("""
+        select result,reason from ouf_ingestion.codelist_work where tenant=? and source_id=? and work_key=?
           and request=? and finished_at is not null and result is not null
-        """,(r,n)->parse(r.getBytes(1)),str(request,"tenant"),str(request,"sourceId"),stored.key,canonical(stored.request))
+        """,(r,n)->{
+          var result=parse(r.getBytes(1));
+          if(result.has("refused")){
+            int status=result.path("refused").intValue();
+            String reason=r.getString(2);
+            if("MANDATE_REVOKED".equals(reason) || "MANDATE_EXPIRED".equals(reason))
+              throw new CodelistExchange.Refusal(status,"ING_CODELIST_"+reason);
+            throw new CodelistExchange.Refusal(status);
+          }
+          return result;
+        },str(request,"tenant"),str(request,"sourceId"),stored.key,canonical(stored.request))
         .stream().findFirst();
-    if(found.isPresent() && found.get().has("refused"))throw new CodelistExchange.Refusal(found.get().path("refused").intValue());
-    return found;
   }
   // Reserve the repeatable release check before I/O. If the process disappears,
   // the normal worker resumes from the completed checkpoint after lease expiry.
@@ -169,7 +177,9 @@ final class CodelistRecoveryRepository {
   }
   void finish(Claim c,JsonNode result){
     String outcome=result.path("result").asText("");
-    String reason=CodelistExchange.TERMINAL_STATES.contains(outcome)?outcome:null;
+    finish(c,result,CodelistExchange.TERMINAL_STATES.contains(outcome)?outcome:null);
+  }
+  private void finish(Claim c,JsonNode result,String reason){
     update(c,"finished_at=clock_timestamp(),lease_until=null,result=?,reason=?,incident_open=false",canonical(result),reason);
   }
   // Rehydrate the V36 chain from immutable local pages, never by refetching a cursor.
@@ -236,7 +246,12 @@ final class CodelistRecoveryRepository {
   void pause(Claim c,RuntimeException failure){
     var reason=LotFailure.of(failure);
     if(failure instanceof CodelistExchange.Refusal refused){
-      finish(c,obj().put("refused",refused.status));
+      String outcome=switch(refused.getMessage()){
+        case "ING_CODELIST_MANDATE_REVOKED" -> "MANDATE_REVOKED";
+        case "ING_CODELIST_MANDATE_EXPIRED" -> "MANDATE_EXPIRED";
+        case null,default -> null;
+      };
+      finish(c,obj().put("refused",refused.status),outcome);
       return;
     }
     if(reason.definitive()){

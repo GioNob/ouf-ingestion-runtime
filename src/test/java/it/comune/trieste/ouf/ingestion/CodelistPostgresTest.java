@@ -25,6 +25,94 @@ class CodelistPostgresTest {
   @Autowired PeriodicScheduleRepository schedules;
   @Autowired RuntimeIssueService issues;
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"REVOKED","EXPIRED","CURRENT"})
+  @org.springframework.transaction.annotation.Transactional
+  void firstLotIncidentSurvivesRestartUntilProofOrProgress(String state){
+    var draft=CodelistExchangeTest.fresh().put("operationId",UUID.randomUUID().toString());
+    draft.withObject("/proposal").put("node","first"+UUID.randomUUID());
+    var request=CodelistExchange.upgrade(draft);
+    String key=str(request,"operationId"),tenant=str(request,"tenant");
+    var actor=new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of(),"decision");
+    var store=new CodelistRecoveryRepository(db,tx,2);
+    var gateway=CodelistRecoveryRuntimeTest.mandateGateway(request);
+    var reader=new CodelistPrepublicationReader(store,gateway);
+    assertTrue(reader.accept(request));
+    db.update("""
+        update ouf_ingestion.codelist_work set attempts=128,cumulative=128,started_at=now()-interval '25 hours',
+          due=now()-interval '2 days' where tenant=? and work_key=?
+        """,tenant,key);
+    var lost=store.claim("FIRST_LOT").orElseThrow();
+    assertTrue(lost.spent());
+    String issue="select recovery_issue from ouf_ingestion.codelist_work where tenant=? and work_key=?";
+    var id=db.queryForObject(issue,UUID.class,tenant,key);
+    assertEquals("ING_CODELIST_FIRST_LOT_WAIT",issues.get(id,actor).get("issue_code"));
+    String due="update ouf_ingestion.codelist_work set lease_until=null,due=now()-interval '2 days' where tenant=? and work_key=?";
+    db.update(due,tenant,key);
+    var restarted=new CodelistRecoveryRepository(db,tx,2);
+    var worker=new CodelistPrepublicationReader(restarted,gateway);
+    var paused=restarted.claim("FIRST_LOT").orElseThrow();
+    assertThrows(IllegalStateException.class,()->store.pause(lost,new CodelistExchange.Refusal(410)));
+    doThrow(CodelistExchange.failure(403,List.of("7200"),"relay")).when(gateway).post(eq("PROBE_MANDATE"),any());
+    worker.read(paused);
+    assertTrue(db.queryForObject("""
+        select incident_open and finished_at is null and lease_until is null and spent and attempts=130
+          and due>=now()+interval '2 hours' and retry_after>=now()+interval '2 hours'
+        from ouf_ingestion.codelist_work where tenant=? and work_key=?
+        """,Boolean.class,tenant,key));
+    assertEquals(id,db.queryForObject(issue,UUID.class,tenant,key));
+    db.update(due,tenant,key);
+    db.update("update ouf_ingestion.codelist_work set retry_after=now() where tenant=? and work_key=?",tenant,key);
+    var claim=restarted.claim("FIRST_LOT").orElseThrow();
+    doReturn(CodelistRecoveryRuntimeTest.mandateProbe(request,claim.fence(),state))
+        .when(gateway).post(eq("PROBE_MANDATE"),any());
+    worker.read(claim);
+    verify(gateway,never()).authorized(any());
+    verify(gateway,never()).authorizedSnapshot(any(),any(),anyLong());
+    if("CURRENT".equals(state)){
+      assertEquals("OPEN",issues.get(id,actor).get("status"));
+      var next=restarted.claim("FIRST_LOT").orElseThrow();
+      assertEquals(1,next.attempts());
+      assertFalse(next.spent());
+      doReturn(true).when(gateway).authorized(request);
+      var page=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page");
+      doReturn(page).when(gateway).authorizedSnapshot(request,null,next.fence());
+      worker.read(next);
+      assertTrue(restarted.result(request).isPresent());
+      assertEquals("ING_CODELIST_FIRST_LOT_ENDED",issues.get(id,actor).get("issue_code"));
+      // Releasing cached evidence needs fresh authorization. A later outage gets its own incident.
+      var release=restarted.release(request,restarted.result(request).orElseThrow()).orElseThrow();
+      db.update("update ouf_ingestion.codelist_work set started_at=now()-interval '25 hours' where work_key=?",key);
+      restarted.pause(release,new LotRuntime.Transient(null));
+      var later=db.queryForObject(issue,UUID.class,tenant,key);
+      assertNotEquals(id,later);
+      assertEquals("OPEN",issues.get(later,actor).get("status"));
+      db.update(due,tenant,key);
+      var retry=restarted.claim("FIRST_LOT").orElseThrow();
+      doReturn(CodelistRecoveryRuntimeTest.mandateProbe(request,retry.fence(),"CURRENT"))
+          .when(gateway).post(eq("PROBE_MANDATE"),any());
+      worker.read(retry);
+      worker.read(restarted.claim("FIRST_LOT").orElseThrow());
+      assertEquals("RESOLVED",issues.get(later,actor).get("status"));
+      verify(gateway,times(1)).authorizedSnapshot(any(),any(),anyLong());
+    }else{
+      var refusal=assertThrows(CodelistExchange.Refusal.class,()->store.result(request));
+      assertEquals("REVOKED".equals(state)?403:410,refusal.status);
+      assertEquals("ING_CODELIST_MANDATE_"+state,refusal.getMessage());
+      assertEquals(refusal.getMessage(),issues.get(id,actor).get("issue_code"));
+      assertEquals("MANDATE_"+state,issues.get(id,actor).get("resolution_reason"));
+      assertTrue(db.queryForObject("""
+          select finished_at is not null and lease_until is null and not incident_open and spent
+            and attempts=131 and cumulative=131 and session_no=1 and checkpoint is null
+          from ouf_ingestion.codelist_work where tenant=? and work_key=?
+          """,Boolean.class,tenant,key));
+    }
+    assertEquals(List.of("OPEN","RESOLVED"),db.queryForList("""
+        select body->>'lifecycle_state' from ouf_ingestion.incident_transition
+        where tenant_id=? and issue_id=? order by issue_version
+        """,String.class,tenant,id));
+  }
+
   @Test @org.springframework.transaction.annotation.Transactional
   void revokedProbeResolvesTheSameIncidentAndSurvivesRestart(){
     ObjectNode request=CodelistExchangeTest.fixture("RECHECK").at("/request/body").deepCopy();
@@ -311,7 +399,15 @@ class CodelistPostgresTest {
     assertThrows(IllegalArgumentException.class,()->store.page(claim,different,checkpoint,false));
     store.finish(claim,obj().put("refused",422));
     when(source.authorized(mandate)).thenReturn(false);
-    assertThrows(CodelistExchange.Refusal.class,()->restarted.result(mandate));
+    assertThrows(LotRuntime.Transient.class,()->restarted.result(mandate));
+    assertTrue(store.result(mandate).isEmpty());
+    db.update("update ouf_ingestion.codelist_work set due=now()-interval '2 days' where work_key=?",str(mandate,"operationId"));
+    var pending=store.claim("FIRST_LOT").orElseThrow();
+    when(source.probeMandate(mandate,pending.fence()))
+        .thenReturn(CodelistRecoveryRuntimeTest.mandateProbe(mandate,pending.fence(),"REVOKED"));
+    restarted.read(pending);
+    assertEquals(403,assertThrows(CodelistExchange.Refusal.class,()->store.result(mandate)).status);
+    verify(source,times(1)).authorizedSnapshot(any(),any(),anyLong());
   }
 
   @org.junit.jupiter.params.ParameterizedTest

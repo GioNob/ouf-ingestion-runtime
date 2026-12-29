@@ -254,6 +254,27 @@ class OutboundFaultTest {
     assertFalse(ExchangeScope.active());
   }
 
+  @Test void wrongMandateProofKeepsRetryAfter(@TempDir Path dir)throws Exception{
+    register(dir);
+    var headers=HttpHeaders.of(Map.of("Retry-After",List.of("7200"),"Cache-Control",List.of("no-store"),
+        "Content-Type",List.of("application/json")),(k,v)->true);
+    var request=CodelistExchangeTest.fixture("PROBE_MANDATE").at("/request/body/request");
+    for(var body:new byte[][]{null,new byte[4097],new byte[]{'{'}}){
+      reply=new Reply<>(200,headers,body);
+      var wait=assertThrows(LotRuntime.Transient.class,routes.get("PROBE_MANDATE")::run);
+      assertEquals(Duration.ofHours(2),wait.after);
+    }
+    for(String state:List.of("CURRENT","EXPIRED")){
+      var proof=CodelistRecoveryRuntimeTest.mandateProbe(request,1,state);
+      for(var wrong:List.of(proof.deepCopy().put("fence",2),proof.deepCopy().put("requestHash",h(arr())),
+          proof.deepCopy().put("contract","ouf.codelist.probe-mandate-terminal.v2"))){
+        reply=new Reply<>(200,headers,canonical(wrong));
+        var wait=assertThrows(LotRuntime.Transient.class,routes.get("PROBE_MANDATE")::run);
+        assertEquals(Duration.ofHours(2),wait.after);
+      }
+    }
+  }
+
   @Test void unusableDeadlineDoesNotHoldTheSharedLane(){
     var pacing=new GatewayPacing(k->null);
     var headers=HttpHeaders.of(Map.of("Retry-After",List.of("999999999999999999")),(k,v)->true);

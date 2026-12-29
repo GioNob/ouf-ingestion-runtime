@@ -65,8 +65,12 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
         require("PROBE".equals(str(body,"action")));
         check(request,reply,body.required("fence").longValue());
         same(body,reply,"dependency","operation","pin");
-        if(reply.has("contract")){
-          require(request.has("target"));
+        if("MANDATE".equals(str(body,"operation"))){
+          require(!request.has("target") && body.required("fence").longValue()>0);
+          if(reply.has("contract"))validateTerminalMandate(reply);
+          else validate("readyMANDATE",reply);
+        }else if(reply.has("contract")){
+          require("READ".equals(str(body,"operation")) && request.has("target"));
           validateTerminalRead(reply);
         }else require(reply.path("healthy").isBoolean() && reply.path("healthy").booleanValue()
             && "CURRENT".equals(reply.path("status").textValue()));
@@ -90,7 +94,19 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     return verify(body,post((probe?"PROBE_":"")+op,body));
   }
   public boolean authorized(JsonNode mandate){
-    return "CURRENT".equals(str(call("MANDATE",mandate,0,null,false),"status"));
+    return "CURRENT".equals(str(mandateCall(mandate,0,false),"status"));
+  }
+  public JsonNode probeMandate(JsonNode mandate,long fence){
+    return mandateCall(mandate,fence,true);
+  }
+  private JsonNode mandateCall(JsonNode mandate,long fence,boolean probe){
+    try{return call("MANDATE",mandate,fence,null,probe);}
+    catch(Refusal rejected){
+      // Neither a relay rejection nor an ordinary authorization failure proves that the mandate ended.
+      throw new LotRuntime.Transient(rejected.after,null,rejected.status);
+    }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation invalid){
+      throw new LotRuntime.Transient(null);
+    }
   }
   public JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence){
     return call("SNAPSHOT",mandate,fence,cursor,false).required("page");
@@ -137,9 +153,15 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
           .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
           .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
     }catch(IllegalArgumentException configuration){throw new LotRuntime.Transient(null);}
-    var exchange=http.<byte[]>sendAsync(req,info->info.statusCode()==200
-        ?new ExecutionGatewayClient.BoundedBody(v2?CodelistV2Exchange.MAX_BYTES:route.required("responseBytes").intValue())
-        :ExecutionGatewayClient.errorBody(0));
+    boolean mandate="PROBE_MANDATE".equals(name) || "MANDATE".equals(name);
+    // The body can exceed its limit or be interrupted after the peer has specified a retry time.
+    var retry=new java.util.concurrent.atomic.AtomicReference<Duration>();
+    var exchange=http.<byte[]>sendAsync(req,info->{
+      if(mandate)retry.set(retryAfter(info.headers().allValues("Retry-After")));
+      return info.statusCode()==200
+          ?new ExecutionGatewayClient.BoundedBody(v2?CodelistV2Exchange.MAX_BYTES:route.required("responseBytes").intValue())
+          :ExecutionGatewayClient.errorBody(0);
+    });
     try{
       var result=exchange.get(10,TimeUnit.SECONDS);
       var after=retryAfter(result.headers().allValues("Retry-After"));
@@ -152,16 +174,23 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       JsonNode bodyReceived;
       try{bodyReceived=PeriodicPreflight.parseObject(result.body());}
       catch(IllegalArgumentException malformed){throw new LotRuntime.Transient(after);}
-      try{return v2?bodyReceived:response(name,result.statusCode(),bodyReceived);}
-      catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){
-        if(name.startsWith("PROBE_") || "READ".equals(name) && bodyReceived.has("healthy"))
+      try{
+        if(v2)return bodyReceived;
+        var reply=response(name,result.statusCode(),bodyReceived);
+        // Check the binding before discarding a server-supplied retry interval.
+        if(mandate && after!=null)
+          check(body.required("request"),reply,body.required("fence").longValue());
+        return reply;
+      }catch(IllegalArgumentException | FrozenContractValidator.ContractViolation malformed){
+        if(name.startsWith("PROBE_") || "MANDATE".equals(name) || "READ".equals(name) && bodyReceived.has("healthy"))
           throw new LotRuntime.Transient(after);
         throw malformed;
       }
     }catch(InterruptedException interrupted){
       Thread.currentThread().interrupt();
-      throw new LotRuntime.Transient(null);
+      throw new LotRuntime.Transient(retry.get());
     }catch(ExecutionException | TimeoutException unavailable){
+      if(mandate)throw new LotRuntime.Transient(retry.get());
       if(unavailable.getCause() instanceof java.io.IOException io && "ING_RESPONSE_LIMIT".equals(io.getMessage()))
         throw v2?new Refusal(422,"LIMIT"):new Refusal(413);
       throw new LotRuntime.Transient(null);

@@ -14,6 +14,11 @@ public class RuntimeIssueService {
   static String codelistMessage(String code){
     return switch(code){
       case "ING_CODELIST_RECOVERY_WAIT" -> "La verifica del vocabolario riprenderà automaticamente.";
+      case "ING_CODELIST_FIRST_LOT_WAIT" -> "La lettura del primo lotto riprenderà automaticamente.";
+      case "ING_CODELIST_FIRST_LOT_ENDED" -> "La lettura del primo lotto è terminata.";
+      case "ING_CODELIST_FIRST_LOT_RESUMED" -> "La lettura del primo lotto è ripresa.";
+      case "ING_CODELIST_MANDATE_REVOKED" -> "Il mandato per il primo lotto è stato revocato.";
+      case "ING_CODELIST_MANDATE_EXPIRED" -> "Il mandato per il primo lotto è scaduto.";
       case "ING_CODELIST_REVOKED" -> "Il vocabolario è stato ritirato.";
       case "ING_CODELIST_DELETED" -> "Il vocabolario è stato eliminato.";
       case "ING_CODELIST_SUPERSEDED" -> "Il vocabolario è stato sostituito.";

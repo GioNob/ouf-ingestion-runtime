@@ -204,7 +204,7 @@ class PeriodicSlotTest {
     assertTrue(db.sql("select verification_block_code is null from ouf_ingestion.periodic_reservation where source_id=:s")
         .param("s",source).query(Boolean.class).single());
     var owner=org.mockito.Mockito.mock(CodelistPrepublicationReader.Source.class);
-    org.mockito.Mockito.when(owner.probe("MANDATE",mandate,"c1",8)).thenReturn("ok");
+    org.mockito.Mockito.when(owner.probeMandate(mandate,8)).thenReturn(CodelistRecoveryRuntimeTest.mandateProbe(mandate,8,"CURRENT"));
     org.mockito.Mockito.when(owner.authorized(mandate)).thenReturn(true);
     org.mockito.Mockito.when(owner.authorizedSnapshot(mandate,"c1",8))
         .thenReturn(finalPage);

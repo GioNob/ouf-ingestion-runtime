@@ -14,8 +14,9 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name={"ouf.ingestion.codelist-v1-enabled","ouf.ingestion.codelist-first-lot-enabled"},havingValue="true")
 final class CodelistPrepublicationReader {
   interface Source {
-    // False means explicit withdrawal. Indeterminate authorization throws.
+    // Only probeMandate can prove withdrawal. Ordinary permission can return later.
     boolean authorized(JsonNode mandate);
+    JsonNode probeMandate(JsonNode mandate,long fence);
     String probe(String operation,JsonNode mandate,String cursor,long fence);
     JsonNode authorizedSnapshot(JsonNode mandate,String cursor,long fence);
   }
@@ -38,12 +39,13 @@ final class CodelistPrepublicationReader {
     return db.enqueue("FIRST_LOT",str(mandate,"operationId"),str(mandate,"epoch"),mandate);
   }
   private static void fresh(JsonNode mandate){
-    if(!Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt"))))throw new CodelistExchange.Refusal(410);
+    if(!Instant.now().isBefore(Instant.parse(str(mandate,"expiresAt"))))
+      throw new CodelistExchange.Refusal(410,"ING_CODELIST_MANDATE_EXPIRED");
   }
   private void authorize(JsonNode mandate){
     fresh(mandate);
     if(source==null)throw new LotRuntime.Transient(null);
-    if(!source.authorized(mandate))throw new CodelistExchange.Refusal(403);
+    if(!source.authorized(mandate))throw new LotRuntime.Transient(null,null,403);
     fresh(mandate);
   }
   Optional<JsonNode> result(JsonNode mandate){
@@ -109,8 +111,22 @@ final class CodelistPrepublicationReader {
       var prior=legacy?db.restorePages(claim,mandate):claim.checkpoint();
       String cursor=prior==null?null:prior.required("next").textValue();
       if(claim.spent() || claim.attempts()>1){
-        String proof=source.probe(db.operation(claim),mandate,cursor,claim.fence());
-        require(proof!=null && !proof.isBlank());
+        String operation=db.operation(claim);
+        String proof;
+        if("MANDATE".equals(operation)){
+          var probe=source.probeMandate(mandate,claim.fence());
+          switch(probe.path("status").asText("")){
+            case "REVOKED" -> throw new CodelistExchange.Refusal(403,"ING_CODELIST_MANDATE_REVOKED");
+            case "EXPIRED" -> throw new CodelistExchange.Refusal(410,"ING_CODELIST_MANDATE_EXPIRED");
+            case "CURRENT" -> {
+              if(!probe.path("healthy").booleanValue())throw new LotRuntime.Transient(null);
+              proof=h(probe);
+            }
+            default -> throw new LotRuntime.Transient(null);
+          }
+        }else if("SNAPSHOT".equals(operation))proof=source.probe(operation,mandate,cursor,claim.fence());
+        else throw new LotRuntime.Transient(null);
+        if(proof==null || proof.isBlank())throw new LotRuntime.Transient(null);
         if(claim.spent()){db.resume(claim,proof);return;}
       }
       db.reading(claim,"MANDATE");
