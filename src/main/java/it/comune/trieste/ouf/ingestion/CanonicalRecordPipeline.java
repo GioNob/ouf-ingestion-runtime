@@ -177,7 +177,7 @@ public final class CanonicalRecordPipeline {
         // Refusal during a replay cannot undo the original possible write.
         if(intent.fresh())durable.finishLakeWrite(c,suffix,hash,null);
         else durable.recordLakeFailure(c.claim(),c.sequenceNo(),suffix,cause,false,false);
-        // Same propagation as the released runtime: a gateway failure pauses the run, any other refusal is a record failure.
+        // Keep the original classification. Absence of a lake effect alone proves no record error.
         throw failure;
       }
       if(disposition==Disposition.UNKNOWN){

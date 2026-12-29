@@ -192,7 +192,12 @@ class CsvDeliveryTest {
   @Test void legacyRowsKeepTheirPauseUntilTheFirstReceiptAndAnOldExhaustionRestarts(){
     stage(4);
     for(int i=0;i<count;i++)item(i).put("attempts",3).put("start",0).put("due",100);
-    item(3).put("stop","EXHAUSTED").put("attempts",128);
+    item(3).put("stop","EXHAUSTED").put("attempts",128).put("due",90);
+    millis=89_999;
+    assertEquals(IDLE,runtime.step(id));
+    assertTrue(sends.isEmpty());
+    assertEquals(128,item(3).path("attempts").asInt());
+    millis++;
     assertEquals(CONTINUE,runtime.step(id));
     assertEquals(List.of(3),sends);
     assertFalse(item(3).has("stop"));

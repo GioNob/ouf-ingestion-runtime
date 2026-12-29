@@ -19,6 +19,26 @@ import org.springframework.test.context.*;
   @Test void failureIsRetryableAndDoesNotReleaseQuarantine(){Fixture f=fixture();RuntimePorts.ReplayExecutionPort executor=(r,q,b,c)->{throw new RuntimeException("sensitive downstream text");};new ReplayWorker(replays,executor,metrics).executeOne("worker");assertThat(replays.view(f.replay)).containsEntry("state","RETRY_WAIT").containsEntry("last_error_code","ING_REPLAY_EXECUTION_FAILED");assertThat(quarantine.get(f.quarantine)).containsEntry("state","REPLAY_REQUESTED").containsEntry("lifecycle_state","REPROCESSING");assertThat(sql.sql("select safe_error_code from ouf_ingestion.replay_attempt where replay_id=:r and outcome='FAILED_RETRYABLE'").param("r",f.replay).query(String.class).single()).isEqualTo("ING_REPLAY_EXECUTION_FAILED");}
   @Test void competingWorkerCannotClaimActiveLease(){Fixture f=fixture();assertThat(replays.claim("one",Duration.ofMinutes(5))).isPresent();assertThat(replays.claim("two",Duration.ofMinutes(5))).isEmpty();assertThat(replays.view(f.replay)).containsEntry("state","RUNNING");}
   @Test void terminalFailureReopensQuarantineWithoutDeletingEvidence(){Fixture f=fixture();sql.sql("update ouf_ingestion.replay_execution set max_attempts=1 where replay_id=:r").param("r",f.replay).update();new ReplayWorker(replays,(r,q,b,c)->{throw new IllegalArgumentException("ING_REPLAY_CONTENT_INVALID");},metrics).executeOne("terminal-worker");assertThat(replays.view(f.replay)).containsEntry("state","FAILED").containsEntry("last_error_code","ING_REPLAY_CONTENT_INVALID");assertThat(quarantine.get(f.quarantine)).containsEntry("lifecycle_state","OPEN").containsEntry("lifecycle_version",3L).containsEntry("evidence_ref","evidence://1");}
+  @Test void firstClaimAfterUpgradeUsesTheOriginalReplayAgeEvenIfWorkerCrashes(){
+    var f=fixture();
+    sql.sql("""
+        insert into ouf_ingestion.replay_attempt(replay_attempt_id,replay_id,attempt_no,worker_id,outcome,created_at)
+        values(gen_random_uuid(),:r,1,'legacy','STARTED',clock_timestamp()-interval '25 hours')
+        """).param("r",f.replay).update();
+    sql.sql("""
+        update ouf_ingestion.replay_execution set state='RETRY_WAIT',attempts=1,first_attempt_at=null
+        where replay_id=:r
+        """).param("r",f.replay).update();
+    assertThat(replays.claim("current",Duration.ofMinutes(5)).orElseThrow().attemptNo()).isEqualTo(2);
+    assertThat(sql.sql("""
+        select first_attempt_at<clock_timestamp()-interval '24 hours'
+          and next_attempt_at>clock_timestamp()+interval '14 minutes' and attempts<max_attempts
+        from ouf_ingestion.replay_execution where replay_id=:r
+        """).param("r",f.replay).query(Boolean.class).single()).isTrue();
+    sql.sql("update ouf_ingestion.replay_execution set lease_until=clock_timestamp() where replay_id=:r")
+        .param("r",f.replay).update();
+    assertThat(replays.claim("restart",Duration.ofMinutes(5))).isEmpty();
+  }
   @Test void spentReplayRecoversAfterCrashWithOneEffectAndRejectsLateWorker(){
     var f=fixture();
     sql.sql("update ouf_ingestion.replay_execution set max_attempts=1 where replay_id=:r").param("r",f.replay).update();

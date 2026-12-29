@@ -354,9 +354,21 @@ class ManagedRepeatabilityRuntimeTest {
         .param("r",run).query(Long.class).single()).isZero();
     assertThat(status()).doesNotContainEntry("lake_next_action","ABORT_REQUIRED")
         .doesNotContainEntry("error_code","ING_LAKE_RECONCILE_REQUIRED");
-    controls().resume(run,0,human,"after-refusal");
+    if(Set.of("401","403").contains(status)){
+      // A service credential failure waits on the original partition without a HUMAN grant.
+      assertThat(status()).containsEntry("run_state","RETRY_WAIT");
+      assertThat(acquire()).isEmpty();
+      db.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r").param("r",run).update();
+      db.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp() where source_id=:s").param("s",source).update();
+    }else{
+      assertThat(state.run(run)).containsEntry("state","PAUSED").containsEntry("failure_code","ING_EXECUTION_GATEWAY_"+status);
+      controls().resume(run,0,human,"after-refusal");
+    }
     finish(run);
-    assertThat(status()).containsEntry("lake_next_action","NONE");
+    assertThat(status()).containsEntry("lake_next_action","NONE").containsEntry("job_ref",run);
+    assertThat(refused).hasValue(2);
+    assertThat(count("ing_quarantine")).isZero();
+    if(Set.of("401","403").contains(status))assertThat(sessions()).isEmpty();
   }
 
   @Test void acquisitionAndLakeRefusalsResumeWithoutNewRunOrRecordError(){

@@ -94,9 +94,12 @@ public class VerticalNoticeDispatcher {
       var result=failure instanceof RuntimeException error?RunCoordinator.classify(error):
           new RunCoordinator.Failure("ING_STORED_JSON_INVALID",AdapterSpi.ErrorClass.DATA,null);
       boolean refused=result.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+      // Older dispatchers reopen every stop with an active window. Close the window
+      // on a proved refusal just as on an owner identity conflict.
       db.sql("""
         update ouf_ingestion.api_schema_notice set dispatch_until=null,dispatch_fence=null,
           stopped=:stop,refusal_code=case when :stop then :code end,
+          started_at=case when not :stop then started_at end,
           retry_at=clock_timestamp()+greatest(:d,case when attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
             then 900 else 0 end)*interval '1 second'
         where notice_id=:id and dispatch_fence=:fence and delivered_version=:prior and not stopped

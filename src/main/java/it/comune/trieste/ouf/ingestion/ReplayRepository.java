@@ -15,7 +15,10 @@ public class ReplayRepository {
       return Optional.empty();
     var started=sql.sql("""
         with candidate as (
-          select e.replay_id from ouf_ingestion.replay_execution e
+          select e.replay_id,coalesce(e.first_attempt_at,
+            (select min(a.created_at) from ouf_ingestion.replay_attempt a where a.replay_id=e.replay_id),
+            clock_timestamp()) as started
+          from ouf_ingestion.replay_execution e
           join ouf_ingestion.replay_request r using(replay_id)
           join ouf_ingestion.ing_quarantine q using(quarantine_id)
           where q.lifecycle_state='REPROCESSING' and e.next_attempt_at<=clock_timestamp()
@@ -24,10 +27,9 @@ public class ReplayRepository {
         ), claimed as (
           update ouf_ingestion.replay_execution e set state='RUNNING',attempts=least(attempts+1,max_attempts),
             cumulative_attempts=greatest(attempts,cumulative_attempts)+1,
-            first_attempt_at=coalesce(first_attempt_at,(select min(created_at) from ouf_ingestion.replay_attempt
-              where replay_id=e.replay_id),clock_timestamp()),
+            first_attempt_at=c.started,
             next_attempt_at=clock_timestamp()+case when greatest(attempts,cumulative_attempts)+1>=max_attempts
-              or first_attempt_at<=clock_timestamp()-interval '24 hours' then interval '900 seconds' else interval '0 seconds' end,
+              or c.started<=clock_timestamp()-interval '24 hours' then interval '900 seconds' else interval '0 seconds' end,
             claimed_by=:w,lease_until=clock_timestamp()+:ms*interval '1 millisecond',updated_at=clock_timestamp()
           from candidate c where e.replay_id=c.replay_id returning e.replay_id,e.cumulative_attempts
         )

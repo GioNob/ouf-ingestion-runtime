@@ -50,8 +50,11 @@ public class RunCoordinator {
     }else if(failure instanceof RuntimePorts.GatewayFailure g){
       code=g.safeCode();
       if(verdict.definitive() && g.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)type=g.errorClass();
-      // Retain the owner's negative read and the lake's explicit reconciliation fence.
-      if(code.matches("ING_(EXECUTION_|ACTIVATION_)?GATEWAY_(400|404|409|410|413|422)")
+      // ExecutionGatewayClient marks a missing ROW route as transient. Keep negative
+      // publication reads and definitive content refusals even with a Retry-After.
+      boolean missingRoute="ING_EXECUTION_GATEWAY_404".equals(code)
+          && g.errorClass()==AdapterSpi.ErrorClass.TRANSIENT_SOURCE;
+      if(!missingRoute && code.matches("ING_(EXECUTION_|ACTIVATION_)?GATEWAY_(400|404|409|410|413|422)")
           || "ING_LAKE_RECONCILE_REQUIRED".equals(code) && g.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE)
         type=AdapterSpi.ErrorClass.CONFIGURATION;
     }else if(failure instanceof LotRuntime.Transient)code="ING_DEPENDENCY_UNAVAILABLE";

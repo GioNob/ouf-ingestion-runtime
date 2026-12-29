@@ -385,7 +385,7 @@ try {
     assert.equal(row.udpHandoffConfirmed, false);
     assert.equal(row.recoveryAction, 'AUTOMATIC_RETRY');
     assert.equal(row.optionalDecision, 'RESUME_OR_ABORT');
-    assert.equal(Date.parse(row.retryAt), pausedMs + hourMs);
+    assert.equal(Date.parse(row.retryAt), pausedMs + 15 * 60_000);
     firstRetry ??= row.retryAt;
     assert.equal(row.retryAt, firstRetry);
     assert.equal(Object.hasOwn(row, 'decisionDeadline'), false);
@@ -398,7 +398,7 @@ try {
 
   // Age only the pause. The probe must respect Retry-After, open its own session and renew the outbox.
   fixture.holdAck = false;
-  assert.equal(await sql(`update ing_run set paused_at=paused_at-interval '1 hour'
+  assert.equal(await sql(`update ing_run set paused_at=paused_at-interval '15 minutes'
     where run_id='${held.run_id}' and state='PAUSED' and failure_code='ING_HANDOFF_BLOCKED'
     returning 'due'`, false), 'due');
   await waitFor('Automatic probe renews the predecessor handoff', async () =>

@@ -103,15 +103,37 @@ import org.springframework.transaction.PlatformTransactionManager;
   }
   @Test void realGatewayRestAdapterRunsToUdpAckAndCommittedWatermark(){String source="rest-"+UUID.randomUUID();ExecutionBundle bundle=externalBundle(source,"REST_JSON");UUID run=start(bundle,"corr-rest","1700-01-01T00:00:00Z");RuntimePorts.GatewaySourcePort gateway=(r,q,c)->"{\"items\":[{\"id\":\"p1\",\"name\":\"Town Hall\"}]}".getBytes(java.nio.charset.StandardCharsets.UTF_8);runVertical(run,new GatewayJsonAdapter(gateway,json),"rest-worker");assertThat(sql.sql("select payload_json#>>'{canonicalPayload,https://example.test/name}' from ouf_ingestion.handoff_outbox where run_id=:r").param("r",run).query(String.class).single()).isEqualTo("Town Hall");ackAndComplete(run,"rest-worker");}
   @Test void realGatewayWfsAdapterRunsToUdpAckWithCanonicalMapping(){String source="wfs-"+UUID.randomUUID();ExecutionBundle bundle=externalBundle(source,"WFS");UUID run=start(bundle,"corr-wfs","1600-01-01T00:00:00Z");String xml="<wfs:FeatureCollection xmlns:wfs='http://www.opengis.net/wfs/2.0' xmlns:gml='http://www.opengis.net/gml/3.2' xmlns:x='urn:test'><wfs:member><x:place gml:id='p1'><x:id>p1</x:id><x:name>Town Hall</x:name><x:shape srsName='urn:ogc:def:crs:EPSG::4326'>1 2</x:shape></x:place></wfs:member></wfs:FeatureCollection>";runVertical(run,new GatewayWfsAdapter((r,q,c)->xml.getBytes(java.nio.charset.StandardCharsets.UTF_8)),"wfs-worker");assertThat(sql.sql("select payload_json#>>'{canonicalPayload,https://example.test/name}' from ouf_ingestion.handoff_outbox where run_id=:r").param("r",run).query(String.class).single()).isEqualTo("Town Hall");ackAndComplete(run,"wfs-worker");}
+  @Test void untypedMissingLakeRouteDoesNotQuarantineTheRecord(){
+    ExecutionBundle bundle=bundle("route-"+UUID.randomUUID());
+    UUID run=start(bundle,"corr-route","1400-01-01T00:00:00Z");
+    RuntimePorts.DataLakePort unavailable=(zone,r,o,bytes,hash,key)->{throw new IllegalStateException("ING_EXECUTION_GATEWAY_404");};
+    var failing=new RunExecutionWorker(execution,b->new OneRecordAdapter(),
+        new CanonicalRecordPipeline(json,validator,durable,quarantine,unavailable),schemas,state);
+    assertThat(failing.executeOne("route-worker")).contains(run);
+    assertThat(sql.sql("""
+        select retry_code, retry_at>retry_started_at scheduled from ouf_ingestion.ing_partition where run_id=:r
+        """).param("r",run).query().singleRow()).containsEntry("retry_code","ING_EXECUTION_GATEWAY_404")
+        .containsEntry("scheduled",true);
+    for(String table:List.of("processing_attempt","ing_quarantine","lake_write_evidence","handoff_outbox"))
+      assertThat(sql.sql("select count(*) from ouf_ingestion."+table+" where run_id=:r")
+          .param("r",run).query(Long.class).single()).as(table).isZero();
+    sql.sql("update ouf_ingestion.ing_partition set retry_at=clock_timestamp() where run_id=:r").param("r",run).update();
+    sql.sql("update ouf_ingestion.source_health set retry_not_before=clock_timestamp() where source_id=:s")
+        .param("s",bundle.sourceId()).update();
+    runVertical(run,new OneRecordAdapter(),"route-worker");
+    ackAndComplete(run,"route-worker");
+  }
   @Test void governedRetryPreservesFailedAttemptAndResolvesOnlyAfterDurableAck(){
     ExecutionBundle bundle=bundle("retry-"+UUID.randomUUID());UUID run=start(bundle,"corr-retry","1400-01-01T00:00:00Z");
     var actor=new TrustedAuthorizationContext.Context("human:operator","HUMAN","tenant-1",Set.of("ouf.ingestion.quarantine.retry","ingestion.run.resume"),"decision://retry");
     RunLifecycleService controls=new RunLifecycleService(sql,json,refs->{},transactions);
-    RuntimePorts.DataLakePort unavailable=(zone,r,o,bytes,hash,key)->{throw new IllegalStateException("ING_EXECUTION_GATEWAY_404");};
-    RunExecutionWorker failing=new RunExecutionWorker(execution,b->new OneRecordAdapter(),new CanonicalRecordPipeline(json,validator,durable,quarantine,unavailable),schemas,state);
+    // R4A requires a rejected record. A missing service route does not prove invalid content.
+    var rejected=new OneRecordAdapter(Map.of("name","Town Hall"),Map.of("managedObjectRef","managed:object","schemaVersion","unknown"));
+    RunExecutionWorker failing=new RunExecutionWorker(execution,b->rejected,new CanonicalRecordPipeline(json,validator,durable,quarantine,new RecordingLake()),schemas,state);
     assertThat(failing.executeOne("retry-worker")).contains(run);
     UUID failed=sql.sql("select attempt_id from ouf_ingestion.processing_attempt where run_id=:r").param("r",run).query(UUID.class).single();
     UUID q=sql.sql("select quarantine_id from ouf_ingestion.ing_quarantine where run_id=:r").param("r",run).query(UUID.class).single();
+    assertThat(quarantine.get(q)).containsEntry("reason_code","ING_SCHEMA_UNKNOWN_VERSION").containsEntry("attempt_id",failed);
     assertThatThrownBy(()->controls.resume(run,0,actor,"corr-unauthorized-retry")).hasMessage("ING_QUARANTINE_RETRY_REQUIRED");
     assertThat(controls.view(run,actor)).containsEntry("state","PAUSED").containsEntry("control_version",0L);
     quarantine.markRetryReady(q,0,actor,"corr-ready");controls.resume(run,0,actor,"corr-resume");

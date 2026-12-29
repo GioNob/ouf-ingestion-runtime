@@ -1761,6 +1761,24 @@ class VerticalCursorRuntimeTest {
       .param("source",source).query(String.class).single();
   }
 
+  @Test void refusedNoticeCannotReopenOnReturnToThePreviousDispatcher(){
+    enableSchemaChange();observed="changed";poll();
+    var notice=state().get("notice_id");
+    var gateway=mock(ExecutionGatewayClient.class);
+    when(gateway.schemaNoticeV4(eq(source),anyMap()))
+        .thenThrow(RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",422,null,null));
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    // ccb4953 does not know refusal_code. Use its exact reopening predicate.
+    assertThat(db.sql("""
+        select stopped,refusal_code,stopped and started_at is not null as legacy_reopens,attempts
+        from ouf_ingestion.api_schema_notice where notice_id=:id
+        """).param("id",notice).query().singleRow()).containsEntry("stopped",true)
+        .containsEntry("refusal_code","ING_EXECUTION_GATEWAY_422").containsEntry("legacy_reopens",false)
+        .containsEntry("attempts",1);
+    new VerticalNoticeDispatcher(db,gateway,json).dispatch();
+    verify(gateway,times(1)).schemaNoticeV4(eq(source),anyMap());
+  }
+
   @Test void v4StopsWhenTheOwnerChangesNoticeIdentity(){
     enableSchemaChange();observed="changed";poll();
     var gateway=mock(ExecutionGatewayClient.class);

@@ -29,7 +29,12 @@ class DisabledExchangeTest {
   @Test void spentJournalWithoutProbesKeepsQuarterHour(){
     var job=obj().put("codelistV1",true).put("attempts",128).put("start",1);
     LotRetry.claim(job,"worker",2,90,false);
-    assertFalse(job.has("probeAfter"));
+    // The local deadline survives a crash even without an external PROBE route.
+    var restarted=parse(canonical(job)).<com.fasterxml.jackson.databind.node.ObjectNode>deepCopy();
+    assertEquals(LotRetry.State.RUNNING,LotRetry.state(restarted,91));
+    assertEquals(LotRetry.State.WAITING,LotRetry.state(restarted,92));
+    assertEquals(902,LotRetry.wake(restarted,92));
+    assertEquals(LotRetry.State.READY,LotRetry.state(restarted,902));
     LotRetry.pause(job,LotFailure.of(null),3);
     assertEquals(903,job.path("due").asLong());
   }

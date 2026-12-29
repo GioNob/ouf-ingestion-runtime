@@ -10,6 +10,28 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.web.client.RestClientResponseException;
 
 class AutomaticRetryTest {
+  @Test void missingRowRouteRetriesTheSameHandoffButANegativeReadStillStops(){
+    var db=mock(DurablePipelineRepository.class);
+    var handoff=new DurablePipelineRepository.ClaimedHandoff(UUID.randomUUID(),Map.of(),"row-key",1);
+    when(db.claim(anyString(),any(),eq(true))).thenReturn(Optional.of(handoff));
+    var wait=Duration.ofMinutes(5);
+    for(int status:List.of(404,405)){
+      var missing=RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",status,wait,null);
+      var dispatcher=new OutboxDispatcher(db,(id,payload,key)->{
+        assertEquals(handoff.handoffId(),id);
+        assertEquals(handoff.idempotencyKey(),key);
+        throw missing;
+      },mock(IngestionMetrics.class),true);
+      assertTrue(dispatcher.dispatchOne("worker"));
+      verify(db).retry(eq(handoff.handoffId()),anyString(),eq(missing.safeCode()),eq(wait),eq(false));
+    }
+    verify(db,never()).acknowledge(any(),anyString(),anyString());
+    var negative=RuntimePorts.GatewayFailure.http("ING_EXECUTION_GATEWAY_",404,null,null);
+    assertEquals(AdapterSpi.ErrorClass.CONFIGURATION,RunCoordinator.classify(negative).errorClass());
+    var withdrawn=RuntimePorts.GatewayFailure.http("ING_ACTIVATION_GATEWAY_",404,wait,null);
+    assertEquals(AdapterSpi.ErrorClass.CONFIGURATION,RunCoordinator.classify(withdrawn).errorClass());
+  }
+
   @Test void noPermanentStopWithoutEvidence(){
     for(var failure:List.of(new IllegalStateException("ING_ACK_NOT_DURABLE"),
         new RuntimeException(),new SecurityException("STALE_POLICY_BUNDLE"),
@@ -101,6 +123,28 @@ class AutomaticRetryTest {
   @Test void unreadableProbeCannotCloseTheEntireMandate(){
     var body=CodelistGateway.command("SNAPSHOT",LotJson.obj().put("generation","v1"),1,"c1",true);
     assertThrows(LotRuntime.Transient.class,()->CodelistGateway.verify(body,LotJson.obj()));
+  }
+
+  @Test void serviceRefusalDropsOnlyAFreshIntentAndKeepsTheOriginalFailure(){
+    for(var failure:List.of(new IllegalStateException("ING_EXECUTION_GATEWAY_404"),
+        new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_401",AdapterSpi.ErrorClass.AUTH_ROUTE),
+        new RuntimePorts.GatewayFailure("ING_EXECUTION_GATEWAY_403",AdapterSpi.ErrorClass.AUTH_ROUTE))){
+      var durable=mock(DurablePipelineRepository.class);
+      var claim=mock(RunExecutionRepository.Claim.class);
+      var command=new CanonicalRecordPipeline.Command(UUID.randomUUID(),"part",7,1,"adapter",mock(ExecutionBundle.class),
+          new AdapterSpi.SourceRecord("id",7,Map.of(),Map.of()),"corr",Map.of(),Map.of(),claim);
+      when(durable.beginLakeWrite(eq(command),eq("rejected-raw"),anyString())).thenAnswer(call->
+          new DurablePipelineRepository.LakeIntent(true,call.getArgument(2),null,false)).thenAnswer(call->
+          new DurablePipelineRepository.LakeIntent(false,call.getArgument(2),null,false));
+      var pipeline=new CanonicalRecordPipeline(LotJson.JSON,null,durable,null,(zone,r,o,bytes,hash,key)->{throw failure;});
+      for(int attempt=0;attempt<2;attempt++){
+        var result=assertThrows(RuntimeException.class,()->pipeline.reject(command,"ING_INVALID_ROW"));
+        assertSame(failure,result);
+        assertEquals(AdapterSpi.ErrorClass.TRANSIENT_SOURCE,RunCoordinator.classify(result).errorClass());
+      }
+      verify(durable).finishLakeWrite(eq(command),eq("rejected-raw"),anyString(),isNull());
+      verify(durable).recordLakeFailure(claim,7,"rejected-raw",failure.getMessage(),false,false);
+    }
   }
 
   @Test void unknownLakeResultReconcilesFromThePinnedIntent(){

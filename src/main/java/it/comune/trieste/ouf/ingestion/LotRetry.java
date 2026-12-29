@@ -88,8 +88,7 @@ final class LotRetry {
     int attempts=job.path("attempts").asInt();
     long start=job.path("start").asLong(now);
     boolean spent=spent(job,now);
-    if(spent(job))job.put("probeAfter",now+MAX_WAIT);
-    if(spent && (oneWindow(job) || job.path("codelistV1").asBoolean())){
+    if(spent && oneWindow(job)){
       // No new window. A crash during this probe also leaves the slow cadence in force.
       boolean first=!job.has("alert");
       job.put("alert",EXHAUSTED).put("token",token).put("attempts",attempts+1)
@@ -100,18 +99,25 @@ final class LotRetry {
       // Keep one attempt: the next one is still a replay and asks the owner before repeating an effect.
       int closed=Math.max(0,attempts-1);
       job.put("cumulative",job.path("cumulative").asLong()+closed).put("alert",EXHAUSTED);
-      job.put("probeAfter",now+MAX_WAIT);
       job.remove(List.of("maxAttempts","seconds"));
       attempts-=closed;
       start=now;
     }
+    if(slow(job,now))job.put("probeAfter",now+MAX_WAIT);
     job.put("token",token).put("start",start).put("attempts",attempts+1).put("due",now+lease);
     return spent;
   }
 
   // A spent CSV or periodic operation keeps its history until progress.
   private static boolean oneWindow(ObjectNode job){
-    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean() || job.path("csv").asBoolean();
+    return job.path("periodic").asBoolean() || job.path("csvVersion").asBoolean() || job.path("csv").asBoolean()
+        || job.path("codelistV1").asBoolean();
+  }
+
+  // A new periodic page inherits the reading's alert, not its attempts. Only operations
+  // rolling their counters into a second window need the alert to remember exhaustion.
+  private static boolean slow(ObjectNode job,long now){
+    return spent(job,now) || !oneWindow(job) && spent(job);
   }
 
   private static boolean spent(ObjectNode job,long now){
@@ -179,7 +185,7 @@ final class LotRetry {
     job.remove("token");
     if(!job.has("since"))job.put("since",now);
     delay=Math.min(delay,MAX_WAIT);
-    if(spent(job) || spent(job,now)){
+    if(slow(job,now)){
       job.put("alert",EXHAUSTED);
       delay=MAX_WAIT;
     }
