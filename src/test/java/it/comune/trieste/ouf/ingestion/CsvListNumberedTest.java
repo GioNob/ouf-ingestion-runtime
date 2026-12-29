@@ -317,6 +317,7 @@ class CsvListNumberedTest {
     Arrays.sort(with);
     Arrays.sort(without);
     System.out.printf("CsvKeys 100000 median ns: numbered=%d keyed=%d%n",without[1],with[1]);
-    assertTrue(without[1]<=with[1]);
+    // A shared runner is noisy: this only catches a cost that grows with the rows already read.
+    assertTrue(without[1]<=3*with[1],()->without[1]+" ns contro "+with[1]);
   }
 }
