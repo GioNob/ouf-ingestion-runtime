@@ -42,7 +42,9 @@
         <includes><include>*.java</include></includes>
       </resource>
     </resources>
-    <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin>
+    <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
+      <configuration><mainClass>it.comune.trieste.ouf.ingestion.IngestionRuntimeApplication</mainClass></configuration>
+    </plugin>
       <plugin><groupId>org.cyclonedx</groupId><artifactId>cyclonedx-maven-plugin</artifactId><version>2.9.3</version><executions><execution><phase>package</phase><goals><goal>makeAggregateBom</goal></goals></execution></executions><configuration><outputFormat>json</outputFormat><outputName>bom</outputName><includeBomSerialNumber>true</includeBomSerialNumber></configuration></plugin>
     </plugins>
   </build>

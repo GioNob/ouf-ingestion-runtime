@@ -106,6 +106,23 @@ final class LotLog {
     return new LotJournal.Change<>(before,c.hash,result);
   }
 
+  // A reader must never import a legacy file, create a lock or repair an interrupted write.
+  ObjectNode snapshot(Path target,String id,Supplier<ObjectNode> legacy,long until)throws IOException{
+    if(stamp(target).size()>512)return legacy.get();
+    byte[] raw=Files.readAllBytes(target);
+    var head=parse(raw);
+    if(!head.has("lotLog"))return legacy.get();
+    if(Arrays.equals(raw,canonical(new Cursor(id).head())))return obj();
+    Path log=target.resolveSibling(target.getFileName()+".log");
+    var cursor=release(target);
+    var current=stamp(log);
+    if(cursor==null || !current.equals(cursor.stamp))cursor=new Cursor(id);
+    cursor.stamp=current;
+    var c=replay(log,id,head.required("end").asLong(),cursor,target,until);
+    require(Arrays.equals(raw,canonical(c.head())));
+    return c.state;
+  }
+
   static boolean withdrawn(ObjectNode state){
     return state.path("revoked").asBoolean() && ("WITHDRAWN".equals(state.at("/copy/state").textValue())
         || "WITHDRAWN".equals(state.at("/reading/state").textValue()));
@@ -156,10 +173,17 @@ final class LotLog {
   }
 
   private Cursor replay(Path log,String id,long end)throws IOException{
-    var c=new Cursor(id);
+    return replay(log,id,end,new Cursor(id),null,0);
+  }
+  private Cursor replay(Path log,String id,long end,Cursor c,Path reading,long until)throws IOException{
     try(var file=FileChannel.open(log,READ,LinkOption.NOFOLLOW_LINKS)){
+      file.position(c.end);
       require(end>0 && end<=file.size());
       while(c.end<end){
+        if(reading!=null && System.nanoTime()>=until){
+          keep(reading,c);
+          throw new LotRuntime.Transient(null);
+        }
         require(end-c.end>=4);
         int size=read(file,4).getInt();
         require(size>0 && size<=end-c.end-4 && size<=maxFrame());

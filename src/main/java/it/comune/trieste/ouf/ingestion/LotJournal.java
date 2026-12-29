@@ -104,6 +104,22 @@ final class LotJournal {
     require(lot.equals(old.required("lot")));
     return old;
   }
+  String csvPartition(String tenant,String source)throws IOException{
+    var key=arr().add("csv-version-source").add(tenant).add(source);
+    var id=h(key).substring(7);
+    Path file=directory.resolve(id+".control");
+    if(Files.notExists(file))return null;
+    LotLog.stamp(file);
+    String partition=str(readFile(file,id),"partition");
+    require(partition.matches("[0-9a-f]{64}"));
+    return partition;
+  }
+  ObjectNode snapshot(Path file,long until)throws IOException{
+    String name=file.getFileName().toString(),id=name.substring(0,64);
+    ObjectNode state=name.endsWith(".lot")?log.snapshot(file,id,()->readFile(file,id),until):readFile(file,id);
+    if(name.endsWith(".history"))require(file.equals(history(state.required("lot"))));
+    return state;
+  }
   private ObjectNode readFile(Path file,String id){
     try{
       if(Files.notExists(file))return obj();

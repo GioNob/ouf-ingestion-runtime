@@ -32,6 +32,17 @@ class GatewayReadReceiptVerifierTest {
     var c=verifier().verify(sign(receipt()),"POST",PATH,BODY,"corr","11111111-1111-4111-8111-111111111111","idem");
     assertEquals("human-a",c.subjectId());assertEquals("HUMAN",c.actorType().name());assertEquals("tenant-a",c.tenantId());assertEquals("workload",c.servicePrincipalId());assertEquals(Set.of("ouf:reader","ouf:viewer"),c.claims().externalRoleRefs());
   }
+  @Test void acquisitionReceiptRequiresEveryDistinctReadScopeAndCannotReuseOperationalAuthority()throws Exception{
+    String path=GatewayReadReceiptVerifier.PREFIX+"acquisition";
+    var r=receipt();r.put("path",path);r.put("capability","ouf.ingestion.acquisition.read");
+    assertThrows(SecurityException.class,()->verifier().verify(sign(r),"POST",path,BODY,"corr","11111111-1111-4111-8111-111111111111","idem"));
+    r.put("scope",String.join(" ",new TreeSet<>(AcquisitionEvidenceService.CAPABILITIES)));
+    assertEquals(AcquisitionEvidenceService.CAPABILITIES,verifier().verify(sign(r),"POST",path,BODY,"corr","11111111-1111-4111-8111-111111111111","idem").scopes());
+    for(String missing:AcquisitionEvidenceService.CAPABILITIES){
+      var caps=new TreeSet<>(AcquisitionEvidenceService.CAPABILITIES);caps.remove(missing);r.put("scope",String.join(" ",caps));
+      assertThrows(SecurityException.class,()->verifier().verify(sign(r),"POST",path,BODY,"corr","11111111-1111-4111-8111-111111111111","idem"));
+    }
+  }
   @Test void realLuaVectorsCrossTheJavaOwnerVerifier()throws Exception{
     String path=System.getenv("OUF_INGESTION_READ_LUA_VECTORS");Assumptions.assumeTrue(path!=null,"cross-repository gate supplies actual Lua vectors");
     var values=JSON.readTree(Files.readAllBytes(Path.of(path)));assertEquals(2,values.get("vectors").size());
@@ -124,9 +135,10 @@ class GatewayReadReceiptVerifierTest {
     var service=explainReceipt();service.put("actor","SERVICE");assertThrows(SecurityException.class,()->verifyAt(GatewayReadReceiptVerifier.EXPLAIN_PATH,sign(service),EXPLAIN_BODY));
     assertThrows(SecurityException.class,()->verifyAt(GatewayReadReceiptVerifier.EXPLAIN_PATH,signRaw(JSON.writeValueAsBytes(explainReceipt()),KEY,"ouf-managed-file-owner-v1."),EXPLAIN_BODY));
   }
-  @Test @DisplayName("ING-60n-05 closed table: only status, history, delta and incidents/explain verify")
-  void onlyTheFourExactOwnerPathsVerify()throws Exception{
+  @Test @DisplayName("ING-60n-05 closed table of owner reads")
+  void onlyExactOwnerPathsVerify()throws Exception{
     assertEquals(Set.of(PATH, GatewayReadReceiptVerifier.PREFIX + "history",
+        GatewayReadReceiptVerifier.ACQUISITION_PATH,
         "/api/internal/v1/ingestion/operations/delta", GatewayReadReceiptVerifier.EXPLAIN_PATH),
         Set.of(GatewayReadReceiptVerifier.paths()));
     assertEquals("/api/internal/v1/ingestion/operations/incidents/explain",GatewayReadReceiptVerifier.EXPLAIN_PATH);
