@@ -352,6 +352,29 @@ class PeriodicAssentTest {
         && f.db().path("commits").asInt()==1 && f.run.equals(PeriodicAssent.id(f.journal().required("lot"),"ingestionRunId")));
   }
 
+  @Test void workerTimeCannotExpireAnotherReplicasDatabaseLease(@TempDir Path dir)throws Exception{
+    var f=new PeriodicWorkerFixture(dir);
+    f.poll(true);
+    check(f.journal().at("/jobs/verify").has("receipt"));
+    var cursors=f.new Cursors();
+    cursors.previousLeaseLive=true;
+    var successor=f.worker(true,f.new Runs(),cursors);
+    for(int pass=0;pass<90;pass++){
+      successor.poll();
+      f.elapsed+=60;
+    }
+    var read=f.journal().at("/jobs/read");
+    check("PENDING".equals(str(read,"reason")) && read.has("due") && !read.has("stop") && !read.has("token"));
+    check(f.reads==0 && !f.journal().has("finished") && !f.db().has("checkpoint"));
+    cursors.previousLeaseLive=false;
+    f.retryJob("read");
+    successor.poll();
+    // The first step persists the page. Classification is a separate step.
+    check(f.reads==1 && f.journal().has("incoming"));
+    f.throughCheckpoint();
+    check(f.db().path("commits").asInt()==1);
+  }
+
   private static PeriodicWorkerFixture lateCheckpoint(Path dir,boolean lost,long seconds)throws Exception{
     var f=new PeriodicWorkerFixture(dir);
     f.checkpointLatency=seconds;

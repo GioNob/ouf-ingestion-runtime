@@ -332,6 +332,11 @@ final class PeriodicPeers {
       decision.put("grantHash",h(grant)).put("allowed",!(auth && deny)).put("expiresAt",str(grant,"expiresAt"));
       if(renewed!=null)decision.put("effectiveAt",renewed.toString()).put("expiresAt",renewed.plusSeconds(3600).toString())
           .putNull("consentExpiresAt");
+      if(auth && delayNextAuthorization.compareAndSet(true,false)){
+        positive.countDown();
+        try {assertTrue(release.await(15,TimeUnit.SECONDS));}
+        catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
+      }
       if(renewed!=null && !written.isEmpty()){
         // Only what identifies the other source and its time is replaced.
         String owner=auth?"AUTHORIZATION":"ONBOARDING";
@@ -345,11 +350,6 @@ final class PeriodicPeers {
         message.set("version",event.required("version"));
         if(auth && consentEnded)message.put("consentExpiresAt",at.minusSeconds(1).toString());
         return message.put("allowed",!(auth && deny));
-      }
-      if(auth && delayNextAuthorization.compareAndSet(true,false)){
-        positive.countDown();
-        try {assertTrue(release.await(15,TimeUnit.SECONDS));}
-        catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
       }
       return decision;
     }

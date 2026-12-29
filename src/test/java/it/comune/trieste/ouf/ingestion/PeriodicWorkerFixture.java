@@ -146,9 +146,11 @@ final class PeriodicWorkerFixture {
     }
   }
   final class Cursors extends VerticalCursorRepository {
+    boolean previousLeaseLive;
     Cursors(){super(null,null,null,JSON,null);}
     @Override public Lease claimLot(JsonNode l,JsonNode g,ExecutionBundle b,String w,Lease prior){
       check(lot.equals(l) && grant.equals(g) && !db().has("checkpoint"));
+      if(prior==null && previousLeaseLive)throw new LotRuntime.Transient(null);
       return new Lease(id(g,"scopeId"),tenant,1,new RunExecutionRepository.Claim(run,"default",Map.of(),1,w));
     }
     @Override boolean liveLot(Lease l){return true;}

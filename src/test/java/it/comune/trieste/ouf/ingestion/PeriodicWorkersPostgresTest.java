@@ -386,15 +386,39 @@ class PeriodicWorkersPostgresTest {
       var a=restart();
       var b=restart();
       if(!refused)assertEquals(peers.grant,a.installation.authority.pinned(request).orElseThrow().required("grant"));
-      try(var pool=Executors.newFixedThreadPool(2)){
-        var left=pool.submit(a.worker::poll);
+      // B owns periodic-start. A must not activate from the archived grant while
+      // the fresh Authorization reply is still in flight.
+      peers.delayNextAuthorization.set(true);
+      try(var pool=Executors.newSingleThreadExecutor()){
         var right=pool.submit(b.worker::poll);
-        left.get();
+        try{
+          assertTrue(peers.positive.await(10,TimeUnit.SECONDS));
+          var start=attempt(request,"periodic-start");
+          assertTrue(start.has("token"));
+          a.worker.poll();
+          assertEquals(start,attempt(request,"periodic-start"));
+          assertFalse(journal(lot).has("lot"));
+          assertTrue(peers.pages.isEmpty() && peers.raw.isEmpty() && peers.sent.isEmpty());
+          assertEquals(0,checkpoints());
+        }finally{peers.release.countDown();}
         right.get();
       }
       int asked=peers.questions(),announced=peers.announced.get();
-      advance(a,90);
       assertTrue(peers.asked.get()>=before+2);
+      if(!refused){
+        // B's single tick verified the lot and acquired both PostgreSQL leases.
+        // Advancing the worker clock alone cannot expire clock_timestamp() leases.
+        assertTrue(journal(lot).at("/jobs/verify").has("receipt"));
+        assertNotNull(b.lease);
+        advance(a,1);
+        assertNull(a.lease);
+        var read=journal(lot).at("/jobs/read");
+        assertEquals("PENDING",str(read,"reason"));
+        assertFalse(read.has("stop"));
+        assertTrue(peers.pages.isEmpty() && peers.raw.isEmpty() && peers.sent.isEmpty());
+        expire(b.lease);
+        advance(a,89);
+      }else advance(a,90);
       assertEquals(2,peers.calls.get(h(request)).intValue());
       assertEquals(1,peers.grants.size());
       if(refused){
