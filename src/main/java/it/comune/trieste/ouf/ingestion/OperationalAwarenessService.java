@@ -610,7 +610,7 @@ public class OperationalAwarenessService {
       after=rows.getLast();
       batch=512;
     }
-    boolean redacted=actor.limited() || !visible(capability,Map.of(),actor);
+    boolean redacted=limited(capability,source,actor);
     boolean truncated=total>items.size();
     return Map.of("items",items,"returned",items.size(),"total",total,"openIncidents",open,
         "partial",redacted || truncated,"truncated",truncated,"authorization",redacted?"REDACTED":"AUTHORIZED");
@@ -674,7 +674,13 @@ public class OperationalAwarenessService {
     }
     out.put("status",partial?"UNKNOWN":degraded?"DEGRADED":unknownState?"UNKNOWN":"HEALTHY");out.put("openIncidents",open);return out;
   }
-  Map<String,Object> listPage(List<Map<String,Object>> rows,int limit,TrustedAuthorizationContext.Context actor){
+  // Completeness is measured on what was asked. The caller chose the source, so
+  // the answer never tells whether something else exists.
+  private static boolean limited(String capability,String source,TrustedAuthorizationContext.Context actor){
+    return actor.limited() || !visible(capability,source==null?Map.of():Map.of("source_ref",source),actor);
+  }
+
+  Map<String,Object> listPage(String source,List<Map<String,Object>> rows,int limit,TrustedAuthorizationContext.Context actor){
     String capability="ingestion.operations.read";
     var items=new ArrayList<Map<String,Object>>();
     boolean truncated=false;
@@ -683,19 +689,19 @@ public class OperationalAwarenessService {
       if(items.size()==limit){truncated=true;break;}
       items.add(project(capability,row,actor));
     }
-    boolean limited=actor.limited() || !visible(capability,Map.of(),actor);
+    boolean limited=limited(capability,source,actor);
     return Map.of("items",items,"returned",items.size(),"truncated",truncated,
         "partial",limited || truncated,"authorization",limited?"REDACTED":"AUTHORIZED");
   }
 
-  public Map<String,Object> envelope(String capability,List<Map<String,Object>> rows,TrustedAuthorizationContext.Context actor){
+  public Map<String,Object> envelope(String capability,String source,List<Map<String,Object>> rows,TrustedAuthorizationContext.Context actor){
     var visible=new ArrayList<Map<String,Object>>();boolean partial=false;
     for(var row:rows){
       if(!visible(capability,row,actor)){partial=true;continue;}
       visible.add(project(capability,row,actor));
     }
     // An empty result must still be authorized for the requested operational collection.
-    if(rows.isEmpty()&&!visible(capability,Map.of(),actor))partial=true;
+    if(rows.isEmpty() && limited(capability,source,actor))partial=true;
     return Map.of("items",visible,"partial",partial,"authorization",partial?"REDACTED":"AUTHORIZED");
   }
   private static Map<String,Object> project(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){

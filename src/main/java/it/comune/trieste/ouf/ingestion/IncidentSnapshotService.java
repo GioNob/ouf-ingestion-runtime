@@ -136,7 +136,7 @@ public class IncidentSnapshotService {
     var rows=new ArrayList<Map<String,Object>>();
     try{for(var row:stored){@SuppressWarnings("unchecked") var item=json.readValue((String)row.get("body"),LinkedHashMap.class);rows.add(item);}}
     catch(Exception invalid){throw failure(HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_EVIDENCE_INVALID");}
-    var result=new LinkedHashMap<String,Object>(rows.isEmpty()?Map.of("items",List.of(),"partial",false,"authorization","AUTHORIZED"):projection.envelope(CAPABILITY,rows,actor));
+    var result=new LinkedHashMap<String,Object>(rows.isEmpty()?Map.of("items",List.of(),"partial",false,"authorization","AUTHORIZED"):projection.envelope(CAPABILITY,null,rows,actor));
     boolean hidden=stored.size()!=Math.max(0,Math.min(limit,total-position));
     boolean lag=Boolean.TRUE.equals(session.get("publication_lag")),gap=Boolean.TRUE.equals(session.get("history_gap"));
     result.put("partial",Boolean.TRUE.equals(result.get("partial"))||hidden||lag||gap);

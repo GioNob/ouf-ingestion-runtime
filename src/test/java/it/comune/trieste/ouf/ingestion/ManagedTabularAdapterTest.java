@@ -141,7 +141,8 @@ class ManagedTabularAdapterTest {
       assertEquals("1",cursor.next().orElseThrow().payload().get("id"));
       var record=cursor.next().orElseThrow();
       assertEquals(Map.of("cellType","OVERSIZED_TEXT"),record.payload().get("value"));
-      assertTrue(LotJson.parse(MappingInput.selected(List.of("value"),record.payload())).required("value").isNull());
+      // The marker enters the row fingerprint. LotCells then reads it as a missing value.
+      assertEquals("OVERSIZED_TEXT",LotJson.parse(MappingInput.selected(List.of("value"),record.payload())).at("/value/cellType").asText());
       assertEquals("c",cursor.next().orElseThrow().payload().get("value"));
       assertTrue(ManagedTabularAdapter.unreadable(cursor.next().orElseThrow()));
       assertEquals(5,cursor.next().orElseThrow().ordinal());

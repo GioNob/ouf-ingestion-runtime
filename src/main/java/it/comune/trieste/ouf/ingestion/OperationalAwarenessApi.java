@@ -100,9 +100,9 @@ public class OperationalAwarenessApi {
     return authorization.read(request,"ingestion.operations.read",actor->{
       if(q!=null && q.publicationId()!=null){
         if(q.sourceId()==null||q.state()!=null||q.since()!=null||q.limit()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
-        return service.listPage(service.timeZero(q.sourceId(),q.publicationId(),actor),limit(q),actor);
+        return service.listPage(q.sourceId(),service.timeZero(q.sourceId(),q.publicationId(),actor),limit(q),actor);
       }
-      return service.listPage(service.status(q==null?null:q.sourceId(),limit(q)+1,actor),limit(q),actor);
+      return service.listPage(q==null?null:q.sourceId(),service.status(q==null?null:q.sourceId(),limit(q)+1,actor),limit(q),actor);
     });
   }
 
@@ -113,14 +113,14 @@ public class OperationalAwarenessApi {
         || q.publicationId()!=null || q.state()!=null || q.since()!=null || q.limit()!=null)
       throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
     var actor=authorization.owner(request,"ingestion.operations.read");
-    return service.envelope("ingestion.operations.read",service.delta(q.sourceId(),actor),actor);
+    return service.envelope("ingestion.operations.read",q.sourceId(),service.delta(q.sourceId(),actor),actor);
   }
 
   @PostMapping("/history")
   Map<String,Object> history(@RequestBody(required=false)Query q,HttpServletRequest request){
     nonPaged(q);
     if(q!=null&&q.publicationId()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
-    return authorization.read(request,"ingestion.operations.read",actor->service.listPage(
+    return authorization.read(request,"ingestion.operations.read",actor->service.listPage(q==null?null:q.sourceId(),
         service.history(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q)+1,actor),limit(q),actor));
   }
 

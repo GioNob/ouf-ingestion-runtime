@@ -105,4 +105,30 @@ class LiveIncidentTest {
     assertEquals(0L,hidden.get("openIncidents"));
     assertEquals(false,hidden.get("truncated"));
   }
+
+  @Test void readerOfOneSourceGetsACompleteAnswerForIt(){
+    when(actor.tenantId()).thenReturn("tenant");
+    when(actor.decisionRef()).thenReturn("decision");
+    when(actor.owner().decide(anyString(),any()).permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
+    var decision=actor.owner().decide(anyString(),any());
+    when(actor.owner().decide(anyString(),any())).thenAnswer(call->{
+      var resource=call.<it.comune.trieste.ouf.authorization.ResourceContext>getArgument(1);
+      when(decision.allowed()).thenReturn(resource!=null && "one".equals(resource.attributes().get("sourceRef")));
+      return decision;
+    });
+    var service=new OperationalAwarenessService(sql);
+    var mine=List.of(Map.<String,Object>of("source_ref","one"));
+    for(var rows:List.of(mine,List.<Map<String,Object>>of())){
+      assertEquals("AUTHORIZED",service.listPage("one",rows,10,actor).get("authorization"));
+      assertEquals(false,service.listPage("one",rows,10,actor).get("partial"));
+      assertEquals("AUTHORIZED",service.envelope("ingestion.operations.read","one",rows,actor).get("authorization"));
+    }
+    // Without a source, or on a forbidden one, the answer is limited whether or not rows exist.
+    assertEquals("REDACTED",service.listPage(null,mine,10,actor).get("authorization"));
+    for(var rows:List.of(List.of(Map.<String,Object>of("source_ref","two")),List.<Map<String,Object>>of())){
+      var hidden=service.listPage("two",rows,10,actor);
+      assertEquals("REDACTED",hidden.get("authorization"));
+      assertEquals(List.of(),hidden.get("items"));
+    }
+  }
 }

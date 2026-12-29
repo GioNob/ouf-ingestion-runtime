@@ -331,7 +331,7 @@ class CodelistRecoveryRuntimeTest {
       String code="ING_CODELIST_"+entry.getKey();
       var row=Map.<String,Object>of("incident_id",id,"error_code",code,"lifecycle_state","RESOLVED",
           "impact_summary","generic","evidence_ref","private");
-      var items=JSON.valueToTree(view.envelope("operations.incident.read",List.of(row),actor)).required("items");
+      var items=JSON.valueToTree(view.envelope("operations.incident.read",null,List.of(row),actor)).required("items");
       assertEquals(entry.getValue(),items.at("/0/impact_summary").textValue());
       assertFalse(items.get(0).has("evidence_ref"));
       doReturn(Map.of("issue_id",id,"issue_code",code,"status","RESOLVED","resolution_reason","private"))
