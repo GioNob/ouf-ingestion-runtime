@@ -77,3 +77,10 @@ BEGIN
  VALUES(NEW.tenant_id,NEW.issue_id,NEW.operational_version,'CHANGE',NEW.source_id,ouf_ingestion.incident_safe_snapshot(NEW),NEW.last_updated_at);
  RETURN NEW;
 END$$;
+
+-- Reading the acquisition evidence, page by page.
+CREATE INDEX acquisition_lineage_page ON ouf_ingestion.ing_lineage(run_id,lineage_id);
+CREATE INDEX acquisition_handoff ON ouf_ingestion.handoff_outbox(run_id,lineage_id);
+CREATE INDEX acquisition_copy ON ouf_ingestion.api_copy(started_run,started_at DESC,copy_id);
+CREATE INDEX acquisition_unresolved ON ouf_ingestion.ing_quarantine(run_id)
+  WHERE lifecycle_state NOT IN ('RESOLVED','DISMISSED','SUPERSEDED');
