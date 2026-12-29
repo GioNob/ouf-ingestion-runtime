@@ -308,7 +308,8 @@ class CodelistIndexReuseTest {
     String tenant=ente();
     var f=owned(index,tenant,"first");
     var semantic=new Semantic(f);
-    var held=new CountDownLatch(1);
+    // Four pages travel together: the picture is still only when all four have been asked.
+    var held=new CountDownLatch(4);
     var release=new CountDownLatch(1);
     semantic.before=n->{
       Thread.sleep(50);

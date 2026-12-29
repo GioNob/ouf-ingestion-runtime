@@ -71,7 +71,8 @@ final class LotCells {
         require(!apiItem && numbers.isEmpty());
         for(String f:plan.fields.keySet()){
           var cell=input.path(f);
-          require(cell.isMissingNode() || cell.isTextual() || cell.isNull());
+          require(cell.isMissingNode() || cell.isTextual() || cell.isNull()
+              || cell.isObject() && cell.size()==1 && "OVERSIZED_TEXT".equals(cell.path("cellType").textValue()));
           if(!cell.isMissingNode())selected.set(f,cell);
         }
         input=selected;
@@ -108,6 +109,13 @@ final class LotCells {
       }
       row.set("original",input);
       row.put("rawHash",plan.csv?h(input):digest(raw));
+      // Preserve the typed marker for the approval, journal replay and recordHash.
+      // No reader or key may consume it as data.
+      if(plan.csv && input.valueStream().anyMatch(JsonNode::isObject)){
+        var values=shallow(input);
+        input.properties().forEach(e->{if(e.getValue().isObject())values.putNull(e.getKey());});
+        input=values;
+      }
       CsvKeys.Attribution attribution=null;
       if(plan.csv && !"!NOT_A_RECORD".equals(code)){
         attribution=CsvKeys.attribute(plan.bundle.path("groups"),input,plan.fields.keySet(),MappingAuthority.unreadable(code));

@@ -62,6 +62,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
   }
 
   private static ExecutionBundle bundle(){Map<String,Object> c=Map.of("sourceSchemaRef","schema:places:1","sourceSchemaVersion","1","semanticPublicationSetRef","sem:1","adapterProfileRef","adapter:test:1","mappingRefs",List.of("mapping:1"));return new ExecutionBundle("bundle","1","sha256:bundle","source-"+UUID.randomUUID(),"INTERNAL_MANAGED_CSV","managed:1",c);}
-  private static TrustedAuthorizationContext.Context actor(String tenant){return new TrustedAuthorizationContext.Context("human:operator","HUMAN_USER",tenant,Set.of(),"decision:42");}
+  private static TrustedAuthorizationContext.Context actor(String tenant){return LiveIncidentTest.searchReader(tenant);}
   private static String required(String n){String v=System.getenv(n);if(v==null)throw new IllegalStateException(n+" required");return v;}
 }

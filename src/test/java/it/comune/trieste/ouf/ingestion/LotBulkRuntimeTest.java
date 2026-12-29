@@ -108,12 +108,17 @@ class LotBulkRuntimeTest {
       var row=obj().put("id_sede",i==shape.unnamed?"":id).put("titolo","Modulo "+(shape.unique>1?value:value%1000));
       for(int n=1;n<=NODES;n++)row.put("nome"+n,"Luogo "+(shape.unique>n+1?value:value%(100*n)));
       if("!KEY_MISSING".equals(label) && i!=shape.unnamed)row.put("id_sede","x".repeat(1_000_001));
+      if("oversized".equals(label)){
+        label=null;
+        row.put("titolo","x".repeat(1_000_001));
+      }
       if("!COLUMN_COUNT".equals(label) || "!HEADER_REPEATED".equals(label)){
         input.append("!COLUMN_COUNT".equals(label)?"short\n":header);
         for(String field:row.properties().stream().map(Map.Entry::getKey).toList())row.putNull(field);
       }else input.append(String.join(";",row.valueStream().map(JsonNode::textValue).toList())).append('\n');
-      // An empty cell is no value.
-      if(i==shape.unnamed || "!KEY_MISSING".equals(label))row.putNull("id_sede");
+      if(i==shape.unnamed)row.putNull("id_sede");
+      for(var entry:row.properties())if(entry.getValue().isTextual() && entry.getValue().textValue().length()>1_000_000)
+        row.putObject(entry.getKey()).put("cellType","OVERSIZED_TEXT");
       hashes.add(i==shape.misread?h(obj()):h(row));
       groups.add(label==null?"all":label);
     }
@@ -158,7 +163,9 @@ class LotBulkRuntimeTest {
     /** Runs once the effect is recorded. True loses the answer. */
     Predicate<String> after=call->false;
     Function<JsonNode,Reply> refuse=group->null;
-    int reject=-1;
+    int reject=-1,rejectFirst;
+    boolean delayPromotion;
+    final Set<String> quarantined=new HashSet<>();
     CompletableFuture<Void> pendingRevocation;
     record Reply(int status,String code,Map<String,List<String>> headers){
       Reply(int status,String code){this(status,code,Map.of());}
@@ -262,6 +269,16 @@ class LotBulkRuntimeTest {
       var refusal=refuse.apply(g);
       if(refusal!=null)throw new Refusal(refusal.status,refusal.code);
       String hash=str(g,"itemsHash");
+      var ack=obj().put("receiptRef",UUID.nameUUIDFromBytes(hash.getBytes()).toString()).put("itemsHash",hash);
+      var rejected=ack.putArray("rejected");
+      var ids=new HashSet<String>();
+      for(var e:g.required("elements"))if(rejected.size()<rejectFirst || e.required("row").intValue()==reject && rejected.isEmpty()){
+        String handoff=str(e.required("item"),"handoffId");
+        ids.add(handoff);
+        rejected.addObject().put("handoffId",handoff).put("row",e.required("row").intValue()).put("code","UDP_ELEMENT_INVALID");
+      }
+      ack.put("received",g.required("elements").size()-rejected.size());
+      if(!rejected.isEmpty())ack.put("rejectionPolicy","ouf.lot-quarantine.v1");
       if(!received.contains(hash)){
         if(promoted!=null)throw new Refusal(409,"UDP_LOT_CLOSED");
         if(manifest==null)throw new Refusal(409,"UDP_LOT_MANIFEST_REQUIRED");
@@ -270,7 +287,7 @@ class LotBulkRuntimeTest {
         var items=new TreeMap<String,JsonNode>();
         for(var e:g.required("elements")){
           items.put(str(e.required("item"),"handoffId"),e.required("item"));
-          if(!keep)continue;
+          if(!keep || ids.contains(str(e.required("item"),"handoffId")))continue;
           // As UDP does: the announcement, the element and the original give the payload of the single delivery.
           var payload=obj();
           payload.setAll((ObjectNode)manifest.required("common"));
@@ -282,17 +299,13 @@ class LotBulkRuntimeTest {
         assertEquals(declared.required("elements").intValue(),items.size());
         assertEquals(hash,h(JSON.valueToTree(items.values())));
         received.add(hash);
-        count+=items.size();
-        if(count==outcome.path("handoffCount").intValue()){
+        quarantined.addAll(ids);
+        count+=items.size()-ids.size();
+        if(!delayPromotion && count+quarantined.size()==outcome.path("handoffCount").intValue()){
           promoted=PeriodicAssent.result(outcome.required("lot"),str(outcome,"outcomeHash"));
           promotions++;
         }
       }
-      var ack=obj().put("receiptRef",UUID.nameUUIDFromBytes(hash.getBytes()).toString()).put("itemsHash",hash)
-          .put("received",g.required("elements").size());
-      var rejected=ack.putArray("rejected");
-      for(var e:g.required("elements"))if(e.required("row").intValue()==reject && rejected.isEmpty())
-        rejected.addObject().put("handoffId",str(e.required("item"),"handoffId")).put("row",reject).put("code","UDP_ELEMENT_INVALID");
       return ack;
     }
     @SuppressWarnings("unchecked")
@@ -385,6 +398,13 @@ class LotBulkRuntimeTest {
     assertEquals(8,out.required("handoffCount").intValue());
     assertEquals(6,out.required("excluded").size());
     assertEquals(total-2,out.required("excluded").valueStream().mapToInt(e->e.required("count").intValue()).sum());
+    var lot=csv.lifecycle.state().required("lot");
+    var scope=lot.required("scope");
+    var q=new AcquisitionEvidenceApi.Query(str(scope,"sourceId"),UUID.fromString(str(lot,"ingestionRunId")),50,null);
+    var evidence=new AcquisitionLotEvidence(dir,csv.journalBytes).read(q,str(scope,"tenant"),null);
+    assertEquals(6L,evidence.counts().get("held_rows"));
+    assertFalse(AcquisitionLotEvidenceTest.csvCounts(q,evidence,"OPEN").containsKey("held_rows"));
+    assertEquals(6L,AcquisitionLotEvidenceTest.csvCounts(q,evidence,"OPEN","RESTRICTED").get("held_rows"));
   }
 
   @Test void forecastCountsExcludedTracesWithoutInventingElements()throws Exception{
@@ -689,8 +709,7 @@ class LotBulkRuntimeTest {
     assertNull(udp.promoted);
   }
 
-  /** UDP has everything and has already shown the lot, but no answer arrived. Its head says that the lot is this one. */
-  @Test void aLotAlreadyPromotedIsConcluded()throws Exception{
+  @Test void promotionAloneCannotReplaceTheReceipts()throws Exception{
     var csv=file(dir,120,settings(200));
     var udp=new Services(csv);
     var time=new Time(csv.now);
@@ -704,6 +723,8 @@ class LotBulkRuntimeTest {
     for(int i=0;i<3 && !finished(csv);i++){
       time.now=time.now.plusSeconds(900);
       worker.pollWithTimer(()->0L);
+      if(i==0)assertFalse(finished(csv));
+      udp.before=c->null;
     }
     complete(csv,udp,120);
   }
@@ -790,12 +811,20 @@ class LotBulkRuntimeTest {
     assertFalse(finished(csv));
     if("group".equals(change))assertEquals("CSV_APPROVAL_MISMATCH",csv.lifecycle.state().at("/jobs/groups/reason").asText());
   }
-  @Test void oversizedKeyKeepsBothNeighbours()throws Exception{
-    var csv=file(dir,3,settings(60),Shape.PLAIN,i->i==1?"!KEY_MISSING":null);
-    var udp=new Services(csv);
-    run(csv,()->worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16),8);
-    complete(csv,udp,2);
-    assertEquals(Set.of(0L,2L),udp.elements.keySet());
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void oversizedKeyKeepsBothNeighbours(boolean bulk)throws Exception{
+    var csv=file(dir,3,bulk?settings(60):LotBulkSettings.OFF,Shape.PLAIN,i->i==1?"!KEY_MISSING":i==0?"oversized":null);
+    var udp=bulk?new Services(csv):null;
+    if(!bulk){
+      csv.lifecycle=csv.new Lifecycle();
+      csv.lifecycle.block=LotBlock.STANDARD.effects();
+      csv.lifecycle.rereads=true;
+    }
+    run(csv,()->worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),1),60);
+    var state=csv.lifecycle.state();
+    assertTrue(finished(csv),()->state.path("jobs").toString());
+    assertEquals(2,state.at("/outcome/represented").asInt());
+    if(bulk)assertEquals(Set.of(0L,2L),udp.elements.keySet());
     assertEquals("!KEY_MISSING",csv.lifecycle.state().at("/outcome/excluded/0/reason").asText());
   }
 
@@ -851,18 +880,50 @@ class LotBulkRuntimeTest {
     assertTrue(csv.lifecycle.state().has(end) && Files.notExists(source(csv)));
   }
 
-  /** As in the single delivery, an element that UDP refuses keeps the lot open and is named by its line. */
   @Test void aRejectedElementIsNamed()throws Exception{
-    var csv=file(dir,120,settings(60));
+    var csv=file(dir,250,settings(1000));
     var udp=new Services(csv);
     udp.reject=77;
-    var worker=worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),16);
-    run(csv,()->worker,5);
+    var time=new Time(csv.now);
+    udp.after="group"::equals;
+    run(csv,()->worker(csv,time,16),4);
+    assertFalse(finished(csv));
+    udp.after=c->false;
+    time.now=time.now.plusSeconds(901);
+    run(csv,()->worker(csv,time,1),12);
     var state=csv.lifecycle.state();
-    assertFalse(state.has("finished"));
-    assertEquals("ING_LOT_ELEMENTS_REJECTED",state.at("/jobs/groups/errorCode").textValue());
-    assertEquals(77,state.at("/rejected/0/row").intValue());
-    assertEquals(8,udp.times("group"));
+    assertTrue(finished(csv),()->state.path("jobs").toString());
+    assertEquals(1,udp.promotions);
+    assertEquals(999,state.at("/groups/0/received").asInt());
+    assertEquals(1,state.at("/groups/0/quarantine").size());
+    var rejected=state.at("/groups/0/quarantine/0");
+    assertEquals(77,rejected.required("row").intValue());
+    assertEquals("UDP_ELEMENT_INVALID",str(rejected,"code"));
+    assertEquals(999,udp.count);
+    assertEquals(Set.of(str(rejected,"handoffId")),udp.quarantined);
+    assertEquals(2,udp.times("group"));
+  }
+
+  @Test void allRefusalsSurviveUntilIndependentPromotion()throws Exception{
+    var csv=file(dir,60,settings(120));
+    var udp=new Services(csv);
+    udp.rejectFirst=101;
+    udp.delayPromotion=true;
+    var time=new Time(csv.now);
+    run(csv,()->worker(csv,time,16),4);
+    var waiting=csv.lifecycle.state();
+    assertFalse(finished(csv) || waiting.has("hold"));
+    assertTrue(waiting.at("/jobs/close").has("due"));
+    assertEquals(38,udp.count);
+    assertEquals(202,udp.quarantined.size());
+    var saved=waiting.required("groups");
+    for(var group:saved)assertEquals(101,group.required("quarantine").size());
+    udp.promoted=PeriodicAssent.result(udp.outcome.required("lot"),str(udp.outcome,"outcomeHash"));
+    time.now=time.now.plusSeconds(901);
+    run(csv,()->worker(csv,time,1),6);
+    assertTrue(finished(csv));
+    assertEquals(saved,csv.lifecycle.state().required("groups"));
+    assertEquals(2,udp.times("group"));
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})

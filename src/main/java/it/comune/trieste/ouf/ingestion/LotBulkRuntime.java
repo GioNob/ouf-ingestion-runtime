@@ -379,10 +379,18 @@ final class LotBulkRuntime {
         case GROUPS -> groups(id,c,grant);
         case CLOSE -> {
           // UDP may still show the previous lot: promotion is its own work. Any other head is refused here.
-          if(!owner.promoted(s) && s.has("csvVersion"))throw new Transient(null);
-          long received=0;
-          for(var group:s.required("groups"))received+=group.has("receipt")?group.required("elements").longValue():0;
-          require(received==s.at("/outcome/handoffCount").longValue());
+          boolean quarantined=s.required("groups").valueStream().anyMatch(g->g.has("rejected"));
+          if(!owner.promoted(s) && (s.has("csvVersion") || quarantined))throw new Transient(null);
+          long accounted=0;
+          for(var group:s.required("groups")){
+            require(group.has("receipt"));
+            int refused=group.path("quarantine").size();
+            require(group.path("rejected").asInt()==refused);
+            long count=group.required("elements").longValue();
+            require(group.path("received").asLong(count)+refused==count);
+            accounted+=count;
+          }
+          require(accounted==s.at("/outcome/handoffCount").longValue());
           owner.authorize(lot,LotRuntime.WRITE);
           yield Step.then((state,job)->job.put("receipt",str(state.required("outcome"),"outcomeHash")));
         }
@@ -405,6 +413,7 @@ final class LotBulkRuntime {
       if(plan.controlled)state.put("journalVersion",2);
       if(plan.v2)state.put("codelistV2",true);
       state.set("bundle",plan.bundle);
+      state.set("csvLabels",MappingInput.position(lot,plan,plan.execution,at).required("labels"));
       state.put("run",str(lot,"ingestionRunId")).put("vertical",false).put("acquiredAt",at);
       state.set("fileProof",grant.required("fileProof"));
       job.put("receipt",str(plan.bundle,"bundleHash"));
@@ -541,7 +550,7 @@ final class LotBulkRuntime {
       String hash=str(declared,"itemsHash");
       if(work.ahead==null)work.ahead=compose(work.rows,declared);
       // Same key, same bytes, also when another process sent it before.
-      var request=LotBulkContract.group(lot,hash,work.ahead.body(str(lot,"lotId"),hash));
+      var request=LotBulkContract.group(lot,hash,work.ahead);
       var reply=owner.send(lot,request,fence(c));
       work.ahead=null;
       return reply;
@@ -552,12 +561,12 @@ final class LotBulkRuntime {
         var receipt=results.get(n).value();
         if(receipt==null)continue;
         var group=(ObjectNode)saved.required(missing.get(n));
-        group.put("receipt",str(receipt,"receiptRef"));
+        group.put("receipt",str(receipt,"receiptRef")).set("received",receipt.required("received"));
+        group.set("duplicate",receipt.required("duplicate"));
         var rejected=receipt.required("rejected");
         if(!rejected.isEmpty()){
-          group.put("rejected",rejected.size());
-          var known=state.withArray("rejected");
-          for(var one:rejected)if(known.size()<100)known.addObject().put("row",one.required("row").longValue()).put("code",str(one,"code"));
+          group.put("rejected",rejected.size()).set("quarantine",rejected);
+          group.set("rejectionPolicy",receipt.required("rejectionPolicy"));
         }
       }
       state.remove("returns");
@@ -614,18 +623,10 @@ final class LotBulkRuntime {
     same(found.properties().stream().allMatch(e->e.getValue().equals(declared.get(e.getKey()))));
     return group;
   }
-  /** Every group has its receipt. An element that UDP refused keeps the lot open, as in the single delivery. */
+  /** Quarantine and receipt are one fenced journal transition. UDP alone can confirm publication. */
   private void conclude(ObjectNode state,ObjectNode job){
-    int rejected=0;
-    for(var group:state.required("groups")){
-      if(!group.has("receipt"))return;
-      rejected+=group.path("rejected").asInt();
-    }
-    if(rejected==0)job.put("receipt","RECEIVED");
-    else{
-      LotRetry.close(job,LotFailure.Reason.INVALID,now());
-      job.put("errorCode","ING_LOT_ELEMENTS_REJECTED").put("errorCount",rejected);
-    }
+    for(var group:state.required("groups"))if(!group.has("receipt"))return;
+    job.put("receipt","RECEIVED");
   }
 
   /** What to do when the answer is not simply to wait. Null: it is. */
@@ -651,15 +652,9 @@ final class LotBulkRuntime {
         };
       }
       case READ_STATE -> {
-        // UDP closes a lot when it has everything. Its head says whether it was this one.
-        if(!owner.promoted(s))yield null;
-        yield (state,job)->{
-          for(var group:state.required("groups"))if(!group.has("receipt"))((ObjectNode)group).put("receipt","PROMOTED");
-          var jobs=state.withObject("/jobs");
-          for(var phase:List.of(Phase.MANIFEST,Phase.GROUPS)){
-            jobs.putObject(phase.job).put("receipt","PROMOTED");
-          }
-        };
+        // A promoted lot can include quarantines. Obtain every missing receipt by key.
+        if(!owner.promoted(s) || index>=0)yield null;
+        yield (state,job)->job.put("receipt","PROMOTED");
       }
       default -> null;
     };

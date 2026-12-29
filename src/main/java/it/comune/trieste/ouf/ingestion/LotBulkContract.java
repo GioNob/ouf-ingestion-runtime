@@ -46,7 +46,8 @@ final class LotBulkContract {
   enum Action { STOP, PERMISSION, WAIT_RELEASE, SEND_OUTCOME, SEND_ORIGINAL, SEND_MANIFEST, READ_STATE, AS_SINGLE, SPLIT, RETRY_SAME }
 
   /** A repetition is this same object: same key, same bytes. */
-  record Request(Route route,String path,byte[] body,Map<String,String> headers){
+  record Request(Route route,String path,byte[] body,Map<String,String> headers,int elementCount){
+    Request(Route route,String path,byte[] body,Map<String,String> headers){this(route,path,body,headers,-1);}
     String key(){return headers.get("Idempotency-Key");}
     String hash(){return headers.get("X-OUF-Content-Hash");}
   }
@@ -94,6 +95,10 @@ final class LotBulkContract {
     return request(Route.ORIGINAL,Route.ORIGINAL.path.replace("{runId}",run).replace("{n}","1"),lot,csv,"original:"+run+":1",
         Map.of("Content-Type","application/octet-stream","X-OUF-Media-Type","text/csv"));
   }
+  static Request group(JsonNode lot,String itemsHash,LotBulkGroup group){
+    var sent=group(lot,itemsHash,group.body(str(lot,"lotId"),itemsHash));
+    return new Request(sent.route,sent.path,sent.body,sent.headers,group.elements());
+  }
   static Request group(JsonNode lot,String itemsHash,byte[] body){
     return request(Route.GROUP,Route.GROUP.path,lot,body,"group:"+itemsHash,Map.of("Content-Type","application/json"));
   }
@@ -134,18 +139,55 @@ final class LotBulkContract {
     }catch(IllegalArgumentException incomplete){
       throw new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
     }
+    if(sent.route==Route.GROUP)return groupReceipt(sent,answer);
     try{
       if(!sent.route.outcome())CONTRACTS.document(RESPONSES,sent.route.response,answer);
       ours=switch(sent.route){
         case ORIGINAL -> answer.path("part").intValue()==1 && answer.path("bytes").longValue()==sent.body.length
             && sent.hash().equals(str(answer,"contentHash"));
         case MANIFEST -> sent.hash().equals(str(answer,"manifestHash"));
-        case GROUP -> sent.key().equals("group:"+str(answer,"itemsHash"));
+        case GROUP -> throw new AssertionError();
         case UDP,ONBOARDING -> outcomeReceipt(answer,sent.key());
       };
     }catch(FrozenContractValidator.ContractViolation | IllegalArgumentException malformed){ours=false;}
     if(!ours)throw invalidReply(answer);
     return answer;
+  }
+
+  // A partial receipt extends the frozen group shape with exactly one owner guarantee.
+  // Never infer quarantine from a legacy rejection, a count, or the published head.
+  private static JsonNode groupReceipt(Request sent,JsonNode answer){
+    if(!answer.isObject() || !sent.key().equals("group:"+answer.path("itemsHash").textValue()))
+      throw invalidReply(answer);
+    try{
+      var rejected=answer.required("rejected");
+      var base=shallow(answer);
+      if(!rejected.isEmpty()){
+        require("ouf.lot-quarantine.v1".equals(str(base,"rejectionPolicy")));
+        base.remove("rejectionPolicy");
+      }
+      CONTRACTS.document(RESPONSES,"group",base);
+      // The normal case already has the count from composition. Re-read
+      // the request only to bind refusals to the precise handoff and row.
+      var elements=sent.elementCount<0 || !rejected.isEmpty()?JSON.readTree(sent.body).required("elements"):null;
+      int count=elements==null?sent.elementCount:elements.size();
+      require(answer.required("received").isIntegralNumber()
+          && answer.path("received").intValue()+rejected.size()==count);
+      if(!rejected.isEmpty()){
+        var ordinals=new HashMap<String,Long>();
+        for(var element:elements)
+          require(ordinals.put(str(element.required("item"),"handoffId"),element.required("row").longValue())==null);
+        for(var one:rejected){
+          var row=one.required("row");
+          require(str(one,"code").matches("[A-Z][A-Z0-9_]{1,80}") && row.isIntegralNumber()
+              && Objects.equals(ordinals.remove(str(one,"handoffId")),row.longValue()));
+        }
+      }
+      return answer;
+    }catch(IOException | FrozenContractValidator.ContractViolation | IllegalArgumentException inconsistent){
+      // An unconfirmed effect is reconciled by replaying the identical group.
+      throw new Refused(Action.RETRY_SAME,200,"ING_LOT_REPLY_INVALID",null);
+    }
   }
 
   static RuntimeException invalidReply(JsonNode answer){

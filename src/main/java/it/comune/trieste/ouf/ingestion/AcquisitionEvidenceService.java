@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -32,7 +33,12 @@ public class AcquisitionEvidenceService {
   }
 
   record Evidence(Map<String,Object> run,Map<String,Object> counts,List<Map<String,Object>> rows,
-                  List<Map<String,Object>> partitions,boolean truncated){}
+                  List<Map<String,Object>> partitions,boolean truncated,JsonNode csvLabels){
+    Evidence(Map<String,Object> run,Map<String,Object> counts,List<Map<String,Object>> rows,
+        List<Map<String,Object>> partitions,boolean truncated){
+      this(run,counts,rows,partitions,truncated,null);
+    }
+  }
 
   public Map<String,Object> read(AcquisitionEvidenceApi.Query q,TrustedAuthorizationContext.Context actor){
     require(q,actor,"OPEN");
@@ -195,7 +201,13 @@ public class AcquisitionEvidenceService {
     run.remove("_type");
     run.remove("_partition");
     out.put("run",run);
-    out.put("counts",evidence.counts);
+    var counts=new LinkedHashMap<>(evidence.counts);
+    // Aggregates cover the entire approved file, including rows outside this page.
+    // The label set is fixed before delivery, regardless of which occurrences are held.
+    if(evidence.csvLabels==null)counts.remove("held_relations");
+    else if(evidence.csvLabels.isMissingNode() || labelRedactionReason(q,actor,evidence.csvLabels)!=null)
+      counts.keySet().removeAll(Set.of("held_relations","held_rows","elements_rejected"));
+    out.put("counts",counts);
     out.put("items",visible);
     out.put("partitions",partitions);
     out.put("partitionTruncated",evidence.truncated);

@@ -32,13 +32,13 @@ final class MappingInput {
     position.set("labels",plan.localKey?plan.access.labels():JSON.valueToTree(config.get("dataAccessLabels")));
     return position;
   }
-  /** The approved fields of a row of a file. An empty cell has no value. */
+  /** The approval hashes the projected JSON, including the typed sentinel. Only an empty cell is null. */
   static byte[] selected(Collection<String> fields,Map<String,Object> payload){
     var selected=obj();
     for(String field:fields){
       require(payload.containsKey(field));
       var value=payload.get(field);
-      if("".equals(value) || Map.of("cellType","OVERSIZED_TEXT").equals(value))selected.putNull(field);
+      if("".equals(value))selected.putNull(field);
       else if(value instanceof String text)selected.put(field,text);
       else selected.set(field,JSON.valueToTree(value));
     }

@@ -96,12 +96,14 @@ public class OperationalAwarenessApi {
 
   @PostMapping("/status")
   Map<String,Object> status(@RequestBody(required=false)Query q,HttpServletRequest request){
-    nonPaged(q);var actor=authorization.owner(request,"ingestion.operations.read");
-    if(q!=null && q.publicationId()!=null){
-      if(q.sourceId()==null||q.state()!=null||q.since()!=null||q.limit()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
-      return service.envelope("ingestion.operations.read",service.timeZero(q.sourceId(),q.publicationId(),actor),actor);
-    }
-    return service.envelope("ingestion.operations.read",service.status(q==null?null:q.sourceId(),limit(q),actor),actor);
+    nonPaged(q);
+    return authorization.read(request,"ingestion.operations.read",actor->{
+      if(q!=null && q.publicationId()!=null){
+        if(q.sourceId()==null||q.state()!=null||q.since()!=null||q.limit()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
+        return service.listPage(service.timeZero(q.sourceId(),q.publicationId(),actor),limit(q),actor);
+      }
+      return service.listPage(service.status(q==null?null:q.sourceId(),limit(q)+1,actor),limit(q),actor);
+    });
   }
 
   @PostMapping("/delta")
@@ -115,15 +117,31 @@ public class OperationalAwarenessApi {
   }
 
   @PostMapping("/history")
-  Map<String,Object> history(@RequestBody(required=false)Query q,HttpServletRequest request){nonPaged(q);if(q!=null&&q.publicationId()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");var actor=authorization.owner(request,"ingestion.operations.read");return service.envelope("ingestion.operations.read",service.history(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor),actor);}
+  Map<String,Object> history(@RequestBody(required=false)Query q,HttpServletRequest request){
+    nonPaged(q);
+    if(q!=null&&q.publicationId()!=null)throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
+    return authorization.read(request,"ingestion.operations.read",actor->service.listPage(
+        service.history(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q)+1,actor),limit(q),actor));
+  }
 
   @PostMapping("/incidents")
-  Map<String,Object> incidents(@RequestBody(required=false)Query q,HttpServletRequest request){var actor=authorization.owner(request,"operations.incident.read");if(q!=null&&(Boolean.TRUE.equals(q.coverage())||q.resumeFrom()!=null)){
-    if(bookmarks==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_BOOKMARK_UNAVAILABLE");
-    if(q.resumeFrom()!=null)return bookmarks.resume(q.resumeFrom(),q.limit(),actor);
-    if(q.cursor()!=null)return bookmarks.page(q.cursor(),actor);
-    return bookmarks.start(q.sourceId(),q.state(),q.limit(),actor);
-  }if(q!=null&&(Boolean.TRUE.equals(q.snapshot())||q.cursor()!=null)){if(snapshots==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_UNAVAILABLE");return snapshots.page(q.sourceId(),q.state(),q.since(),q.limit(),q.cursor(),actor);}return service.liveIncidents("operations.incident.read",q==null?null:q.state(),q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor);}
+  Map<String,Object> incidents(@RequestBody(required=false)Query q,HttpServletRequest request){
+    String capability="operations.incident.read";
+    if(q!=null&&(Boolean.TRUE.equals(q.coverage())||q.resumeFrom()!=null)){
+      var actor=authorization.owner(request,capability);
+      if(bookmarks==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_BOOKMARK_UNAVAILABLE");
+      if(q.resumeFrom()!=null)return bookmarks.resume(q.resumeFrom(),q.limit(),actor);
+      if(q.cursor()!=null)return bookmarks.page(q.cursor(),actor);
+      return bookmarks.start(q.sourceId(),q.state(),q.limit(),actor);
+    }
+    if(q!=null&&(Boolean.TRUE.equals(q.snapshot())||q.cursor()!=null)){
+      var actor=authorization.owner(request,capability);
+      if(snapshots==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_UNAVAILABLE");
+      return snapshots.page(q.sourceId(),q.state(),q.since(),q.limit(),q.cursor(),actor);
+    }
+    return authorization.read(request,capability,actor->service.liveIncidents(capability,q==null?null:q.state(),
+        q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor));
+  }
 
   @PostMapping("/incidents/explain")
   Map<String,Object> explain(@RequestBody ExplainQuery q,HttpServletRequest request){
@@ -145,5 +163,9 @@ public class OperationalAwarenessApi {
   }
 
   @PostMapping("/summary")
-  Map<String,Object> summary(@RequestBody(required=false)Query q,HttpServletRequest request){nonPaged(q);var actor=authorization.owner(request,"operations.status.read");return service.summary(q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor);}
+  Map<String,Object> summary(@RequestBody(required=false)Query q,HttpServletRequest request){
+    nonPaged(q);
+    return authorization.read(request,"operations.status.read",actor->service.summary(
+        q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor));
+  }
 }

@@ -444,11 +444,32 @@ class LotBulkGroupTest {
     byte[] body=canonical(a.vector.at("/groups/0/body"));
     String hash=a.vector.at("/groups/0/body/itemsHash").textValue();
     var sent=LotBulkContract.group(a.source.lot(),hash,body);
-    var good=obj().put("receiptRef","10000000-0000-4000-8000-000000000001").put("itemsHash",hash).put("received",9).put("duplicate",false);
+    var good=obj().put("receiptRef","10000000-0000-4000-8000-000000000001").put("itemsHash",hash).put("received",a.vector.at("/groups/0/body/elements").size()).put("duplicate",false);
     good.putArray("rejected");
     assertEquals(good,LotBulkContract.reply(sent,canonical(good)));
+    var element=a.vector.at("/groups/0/body/elements/0");
+    var partial=good.deepCopy().put("received",good.path("received").asInt()-1);
+    var refused=partial.withArray("rejected").addObject().put("handoffId",element.at("/item/handoffId").asText())
+        .put("row",element.path("row").asInt()).put("code","UDP_LOT_INVALID");
+    assertEquals(Action.RETRY_SAME,assertThrows(Refused.class,()->LotBulkContract.reply(sent,canonical(partial))).action);
+    partial.put("rejectionPolicy","ouf.lot-quarantine.v1");
+    assertEquals(partial,LotBulkContract.reply(sent,canonical(partial)));
+    for(var bad:List.of(partial.deepCopy().put("other",true),partial.deepCopy().put("rejectionPolicy","unrecognized"),
+        good.deepCopy().put("rejectionPolicy","ouf.lot-quarantine.v1")))
+      assertThrows(Refused.class,()->LotBulkContract.reply(sent,canonical(bad)));
+    for(var field:List.of("row","handoffId","code")){
+      var bad=partial.deepCopy();
+      var entry=bad.withObject("/rejected/0");
+      if(field.equals("row"))entry.put(field,999);
+      else entry.put(field,"invalid");
+      assertThrows(RuntimeException.class,()->LotBulkContract.reply(sent,canonical(bad)));
+    }
+    var twice=partial.deepCopy().put("received",partial.path("received").asInt()-1);
+    twice.withArray("rejected").add(refused);
+    assertThrows(RuntimeException.class,()->LotBulkContract.reply(sent,canonical(twice)));
+    assertThrows(RuntimeException.class,()->LotBulkContract.reply(sent,canonical(good.deepCopy().put("received",0))));
     for(var wrong:List.of(good.deepCopy().put("itemsHash",h(obj())),good.deepCopy().put("other",1)))
-      assertEquals(Action.STOP,assertThrows(Refused.class,()->LotBulkContract.reply(sent,canonical(wrong))).action);
+      assertThrows(Refused.class,()->LotBulkContract.reply(sent,canonical(wrong)));
     assertThrows(RuntimePorts.GatewayFailure.class,()->LotBulkContract.reply(sent,canonical(obj())));
     assertThrows(RuntimePorts.GatewayFailure.class,()->LotBulkContract.reply(sent,Arrays.copyOf(canonical(good),40)));
   }

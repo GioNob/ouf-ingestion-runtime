@@ -31,6 +31,7 @@ public class OperationalAwarenessService {
     this.probeSeconds=OperationalRecovery.probeSeconds(probing,probeInterval);
   }
 
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public List<Map<String,Object>> status(String source,int limit,TrustedAuthorizationContext.Context actor){
     if(source!=null){
       var view=periodic(source,null,false,false,actor);
@@ -38,7 +39,10 @@ public class OperationalAwarenessService {
       var waits=periodicWaits(source,null,false,1,actor);
       if(!waits.isEmpty())return waits;
     }
-    var rows=sql.sql("""
+    int size=bound(limit,101);
+    var rows=new ArrayList<Map<String,Object>>();
+    if(source==null)fill(rows,size,actor,(offset,n)->periodicWaits(null,null,false,n,actor,offset));
+    fill(rows,size,actor,(offset,n)->sql.sql("""
       with page as materialized (
         select tenant_id,source_ref,publication_id,schedule_state,health_state,consecutive_failures,error_code,
                next_retry_at,circuit_open_until,job_ref,control_version,ouf_ingestion.logical_run_state(run_state) run_state,last_seen_at,correlation_id,
@@ -47,11 +51,11 @@ public class OperationalAwarenessService {
         where tenant_id=:t and (cast(:s as text) is null or source_ref=:s)
           and not exists(select 1 from ouf_ingestion.ing_schedule sched where sched.tenant_id=current_status.tenant_id
             and sched.source_id=current_status.source_ref and sched.periodic_owned)
-        order by last_seen_at desc nulls last,source_ref limit :n
+        order by last_seen_at desc nulls last,source_ref limit :n offset :offset
       )
       """+OperationalRecovery.SELECT+" order by page.last_seen_at desc nulls last,page.source_ref")
-      .param("t",actor.tenantId()).param("s",source).param("n",bound(limit,100)).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
-      .stream().map(recovery::project).toList();
+      .param("t",actor.tenantId()).param("s",source).param("n",n).param("offset",offset).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
+      .stream().map(recovery::project).toList());
     if(source!=null && rows.size()==1){
       var row=rows.getFirst();
       if(row.get("publication_id") instanceof UUID publication){
@@ -67,12 +71,26 @@ public class OperationalAwarenessService {
         }
       }
     }
-    if(source==null){
-      var all=new ArrayList<>(periodicWaits(null,null,false,bound(limit,100),actor));
-      all.addAll(rows);
-      return all.subList(0,Math.min(all.size(),bound(limit,100)));
-    }
     return rows;
+  }
+
+  private interface Batch {List<Map<String,Object>> read(long offset,int size);}
+
+  // Keep the precedence of the two status producers. Only visible rows
+  // consume the shared budget, including the extra row used for lookahead.
+  private static void fill(List<Map<String,Object>> target,int size,TrustedAuthorizationContext.Context actor,Batch batch){
+    long offset=0;
+    while(target.size()<size){
+      int n=offset==0?size-target.size():512;
+      var rows=batch.read(offset,n);
+      for(var row:rows){
+        if(actor.owner()!=null && !visible("ingestion.operations.read",row,actor))continue;
+        target.add(row);
+        if(target.size()==size)return;
+      }
+      if(rows.size()<n)return;
+      offset+=rows.size();
+    }
   }
 
   // A reserved publication never falls back to a position from the legacy status view.
@@ -159,6 +177,10 @@ public class OperationalAwarenessService {
    */
   private List<Map<String,Object>> periodicWaits(String source,UUID publication,boolean delta,int limit,
       TrustedAuthorizationContext.Context actor){
+    return periodicWaits(source,publication,delta,limit,actor,0);
+  }
+  private List<Map<String,Object>> periodicWaits(String source,UUID publication,boolean delta,int limit,
+      TrustedAuthorizationContext.Context actor,long offset){
     return sql.sql("""
         with latest as (
           select distinct on (tenant_id,source_id) * from ouf_ingestion.periodic_reservation
@@ -193,9 +215,9 @@ public class OperationalAwarenessService {
             and e.event_type='PERIODIC_RETRY_WAIT' and e.detail_json->>'operation'=wait.operation
             order by e.occurred_at desc,e.event_id desc limit 1) error_code
         from wait where wait.stop_code is not null or wait.operation is not null
-        order by retry_at nulls last,wait.source_ref limit :n
+        order by retry_at nulls last,wait.source_ref limit :n offset :offset
         """.formatted(PeriodicScheduleRepository.WAIT_KEY)).param("tenant",actor.tenantId()).param("source",source)
-        .param("publication",publication,java.sql.Types.OTHER).param("n",limit)
+        .param("publication",publication,java.sql.Types.OTHER).param("n",limit).param("offset",offset)
         .param("reopened","("+PeriodicReservationRepository.RETRYABLE_BLOCK+")|^ING_PERIODIC_(VERIFICATION|SLOT)_EXHAUSTED$")
         .query().listOfRows().stream().map(row->periodicWait(row,delta)).toList();
   }
@@ -499,8 +521,10 @@ public class OperationalAwarenessService {
     if("POLL".equals(action))row.put("pollAfterSeconds",5);
   }
 
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public List<Map<String,Object>> history(String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
-    return sql.sql("""
+    var rows=new ArrayList<Map<String,Object>>();
+    fill(rows,bound(limit,200),actor,(offset,n)->sql.sql("""
       with page as materialized (
         select history.*, is_current_publication project_schedule from (
           select r.tenant_id,r.run_id job_ref,r.source_id source_ref,r.publication_id,ouf_ingestion.logical_run_state(r.state) run_state,r.failure_code error_code,
@@ -514,11 +538,12 @@ public class OperationalAwarenessService {
           from ouf_ingestion.current_source_status where tenant_id=:t and job_ref is null
             and publication_id is not null and (cast(:s as text) is null or source_ref=:s)
         ) history where (cast(:since as timestamptz) is null or last_seen_at>=:since)
-        order by is_current_publication desc,last_seen_at desc,source_ref,job_ref desc limit :n
+        order by is_current_publication desc,last_seen_at desc,source_ref,job_ref desc limit :n offset :offset
       )
       """+OperationalRecovery.SELECT+" order by page.is_current_publication desc,page.last_seen_at desc,page.source_ref,page.job_ref desc")
-      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",bound(limit,200)).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
-      .stream().map(recovery::project).toList();
+      .param("t",actor.tenantId()).param("s",source).param("since",since).param("n",n).param("offset",offset).param("rowEnabled",rowDeliveryEnabled).param("probeSeconds",probeSeconds,java.sql.Types.BIGINT).query().listOfRows()
+      .stream().map(recovery::project).toList());
+    return rows;
   }
 
   public List<Map<String,Object>> incidents(String state,String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
@@ -572,21 +597,20 @@ public class OperationalAwarenessService {
     int batch=size+1;
     var items=new ArrayList<Map<String,Object>>();
     long total=0,open=0;
-    boolean redacted=false;
     Map<String,Object> after=null;
     while(true){
       var rows=incidentBatch(state,source,since,batch,actor,after);
       for(var row:rows){
-        if(!visible(capability,row,actor)){redacted=true;continue;}
+        if(!visible(capability,row,actor))continue;
         total++;
         if("OPEN".equals(row.get("lifecycle_state")))open++;
         if(items.size()<size)items.add(project(capability,row,actor));
       }
-      if(rows.isEmpty() && after==null)redacted=!visible(capability,Map.of(),actor);
       if(rows.size()<batch)break;
       after=rows.getLast();
       batch=512;
     }
+    boolean redacted=actor.limited() || !visible(capability,Map.of(),actor);
     boolean truncated=total>items.size();
     return Map.of("items",items,"returned",items.size(),"total",total,"openIncidents",open,
         "partial",redacted || truncated,"truncated",truncated,"authorization",redacted?"REDACTED":"AUTHORIZED");
@@ -650,6 +674,20 @@ public class OperationalAwarenessService {
     }
     out.put("status",partial?"UNKNOWN":degraded?"DEGRADED":unknownState?"UNKNOWN":"HEALTHY");out.put("openIncidents",open);return out;
   }
+  Map<String,Object> listPage(List<Map<String,Object>> rows,int limit,TrustedAuthorizationContext.Context actor){
+    String capability="ingestion.operations.read";
+    var items=new ArrayList<Map<String,Object>>();
+    boolean truncated=false;
+    for(var row:rows){
+      if(!visible(capability,row,actor))continue;
+      if(items.size()==limit){truncated=true;break;}
+      items.add(project(capability,row,actor));
+    }
+    boolean limited=actor.limited() || !visible(capability,Map.of(),actor);
+    return Map.of("items",items,"returned",items.size(),"truncated",truncated,
+        "partial",limited || truncated,"authorization",limited?"REDACTED":"AUTHORIZED");
+  }
+
   public Map<String,Object> envelope(String capability,List<Map<String,Object>> rows,TrustedAuthorizationContext.Context actor){
     var visible=new ArrayList<Map<String,Object>>();boolean partial=false;
     for(var row:rows){
@@ -677,14 +715,16 @@ public class OperationalAwarenessService {
     return safe;
   }
   public void requireVisible(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){if(!visible(capability,row,actor))throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN,"ING_OPERATIONAL_NOT_AUTHORIZED");}
-  private boolean visible(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){
+  static boolean visible(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){
     if(actor.owner()==null)return false;
-    var attributes=new HashMap<String,String>();attributes.put("module","INGESTION");attributes.put("detailLevel","TENANT_OPERATIONAL");
+    var attributes=new HashMap<String,String>();attributes.put("module","INGESTION");
+    boolean ordinary=RuntimeIssueService.SEARCH.equals(capability);
+    if(!ordinary)attributes.put("detailLevel","TENANT_OPERATIONAL");
     Object source=row.getOrDefault("source_ref",row.get("source_id")),job=row.getOrDefault("job_ref",row.get("run_id"));
     if(source!=null)attributes.put("sourceRef",source.toString());if(job!=null)attributes.put("jobRef",job.toString());
-    Object id=row.getOrDefault("incident_id",row.getOrDefault("issue_id",job));
+    Object id=row.getOrDefault("incident_id",row.getOrDefault("issue_id",row.getOrDefault("observation_id",job)));
     var decision=actor.owner().decide(capability,new it.comune.trieste.ouf.authorization.ResourceContext("operational",id==null?null:id.toString(),actor.tenantId(),null,attributes));
-    return decision.allowed()&&"TENANT_OPERATIONAL".equals(decision.permittedDetailLevel());
+    return decision.allowed() && (ordinary || "TENANT_OPERATIONAL".equals(decision.permittedDetailLevel()));
   }
 
   private static int bound(int value,int max){return Math.max(1,Math.min(value,max));}

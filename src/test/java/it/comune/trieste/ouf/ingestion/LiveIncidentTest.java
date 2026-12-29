@@ -13,6 +13,14 @@ class LiveIncidentTest {
   private final TrustedAuthorizationContext.Context actor=mock(TrustedAuthorizationContext.Context.class,RETURNS_DEEP_STUBS);
   private final RuntimeIssueService issues=new RuntimeIssueService(sql,JSON);
 
+  static TrustedAuthorizationContext.Context searchReader(String tenant){
+    var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class);
+    when(owner.decide(eq(RuntimeIssueService.SEARCH),argThat(r->tenant.equals(r.tenantId()))))
+        .thenReturn(new it.comune.trieste.ouf.authorization.AuthorizationPolicy.AuthorizationDecision(
+            true,"ALLOW","decision","test",1));
+    return new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of(RuntimeIssueService.SEARCH),"decision",owner);
+  }
+
   @Test void bothOwnerWaitsExcludedFromManualTransition(){
     var write=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
     when(sql.sql(anyString())).thenReturn(write);
@@ -35,11 +43,11 @@ class LiveIncidentTest {
         "source_ref","src","lifecycle_state","OPEN","evidence_ref","private")).toList();
   }
   @Test void ordinarySearchReportsAuthorizedTotal(){
-    var auth=mock(TrustedAuthorizationContext.class);
-    when(auth.require(any(),anyString(),eq(false))).thenReturn(actor);
-    var records=open(51).stream().map(row->Map.<String,Object>of("issue_id",row.get("incident_id"),"total_count",51L)).toList();
+    when(actor.tenantId()).thenReturn("tenant");
+    when(actor.owner().decide(anyString(),any()).allowed()).thenReturn(true);
+    var records=open(51).stream().map(row->Map.<String,Object>of("issue_id",row.get("incident_id"))).toList();
     rows("runtime_issue",records);
-    var page=new RuntimeIssueTrustedHumanApi(issues,auth).search("OPEN",null,null,null,50,null);
+    var page=issues.searchPage("OPEN",null,null,null,50,actor).response();
     assertEquals(true,page.get("partial"));
     assertEquals(51L,page.get("total"));
     assertEquals(50,page.get("returned"));

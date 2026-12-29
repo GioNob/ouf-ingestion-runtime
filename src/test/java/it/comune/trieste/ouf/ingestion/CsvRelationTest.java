@@ -110,6 +110,10 @@ class CsvRelationTest {
   }
 
   private CsvDispatchTest file(boolean bulk,boolean ambiguous,PeriodicReservationRepository repository)throws Exception{
+    return file(bulk,repository,ambiguous?List.of("A;private-Z","B;private-Z","private-Z;A","private-Z;B"):List.of("A;B","B;private-Z"));
+  }
+
+  private CsvDispatchTest file(boolean bulk,PeriodicReservationRepository repository,List<String> lines)throws Exception{
     var c=candidate();
     var model=c.withObject("/evidence/model");
     var pub=c.withObject("/publication");
@@ -117,11 +121,11 @@ class CsvRelationTest {
     var asset=c.withObject("/asset");
     var hashes=asset.putArray("rowHashes");
     var labels=asset.putArray("rowGroups");
-    for(String line:ambiguous?List.of("A;private-Z","B;private-Z","private-Z;A","private-Z;B"):List.of("A;B","B;private-Z")){
+    for(String line:lines){
       input.append(line).append('\n');
       var parts=line.split(";");
-      hashes.add(h(obj().put("id_sede",parts[0]).put("titolo",parts[1])));
-      labels.add(parts[0].equals("private-Z")?"!KEY_REPEATED":"all");
+      hashes.add(h(obj().put("id_sede",parts[0].isEmpty()?null:parts[0]).put("titolo",parts[1])));
+      labels.add(parts[0].isEmpty()?"!KEY_MISSING":parts[0].equals("private-Z")?"!KEY_REPEATED":"all");
     }
     var bytes=input.toString().getBytes(StandardCharsets.UTF_8);
     String hash=digest(bytes);
@@ -137,6 +141,26 @@ class CsvRelationTest {
     csv.bulk=bulk?settings(2):LotBulkSettings.OFF;
     csv.setupCandidate(c,bytes);
     return csv;
+  }
+
+  @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void identityMatchesNfcWithoutChangingTheSource(boolean bulk)throws Exception{
+    var csv=file(bulk,null,List.of("A;e\u0301","\u00e9;A",";A"));
+    var udp=bulk?new Services(csv):null;
+    if(!bulk){
+      csv.lifecycle=csv.new Lifecycle();
+      csv.lifecycle.block=LotBlock.STANDARD.effects();
+      csv.lifecycle.rereads=true;
+    }
+    run(csv,()->worker(csv,Clock.fixed(csv.now,ZoneOffset.UTC),1),40);
+    var state=csv.lifecycle.state();
+    assertTrue(finished(csv),()->state.path("jobs").toString());
+    assertEquals(0,state.at("/csvRelations/held").longValue());
+    assertEquals("",state.at("/csvRelations/paths/0/ordinals").textValue());
+    assertEquals("!KEY_MISSING",state.at("/outcome/excluded/0/reason").textValue());
+    var payloads=bulk?udp.elements.values().stream().flatMap(List::stream):
+        state.path("handoffs").valueStream().map(h->h.required("payload"));
+    assertTrue(payloads.anyMatch(p->"e\u0301".equals(p.path("canonicalPayload").path(PROPERTY).textValue())));
   }
 
   @ParameterizedTest @CsvSource({"false,false","true,false","false,true","true,true"})
@@ -191,6 +215,8 @@ class CsvRelationTest {
     var evidence=new AcquisitionLotEvidence(dir,csv.journalBytes).read(query,str(scope,"tenant"),null);
     assertEquals(ambiguous?2L:1L,evidence.counts().get("held_relations"));
     assertFalse(evidence.counts().toString().contains("private-Z"));
+    assertFalse(AcquisitionLotEvidenceTest.csvCounts(query,evidence,"OPEN").containsKey("held_relations"));
+    assertEquals(ambiguous?2L:1L,AcquisitionLotEvidenceTest.csvCounts(query,evidence,"OPEN","RESTRICTED").get("held_relations"));
     assertFalse(evidence.counts().toString().contains("ordinals"));
     if(repository!=null)assertFalse(repository.waitingCsv(str(scope,"tenant"),"",1000).contains(scope));
   }

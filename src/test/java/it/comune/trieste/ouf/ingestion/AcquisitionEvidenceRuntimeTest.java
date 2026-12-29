@@ -26,13 +26,16 @@ class AcquisitionEvidenceRuntimeTest {
     return actor(caps,Map.of("module","INGESTION"));
   }
   static TrustedAuthorizationContext.Context actor(Set<String> caps,Map<String,String> attrs){
+    return actor(caps,attrs,Set.of("OPEN"));
+  }
+  static TrustedAuthorizationContext.Context actor(Set<String> caps,Map<String,String> attrs,Set<String> labels){
     var request=new MockHttpServletRequest();TestAuthorization.bind(request,"reader","HUMAN",caps);
     var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
     var old=engine.currentSnapshot().bundle();
     var grants=old.grants().stream().map(g->new it.comune.trieste.ouf.authorization.AuthorizationPolicy.Grant(
       g.grantId(),g.capabilityId(),g.tenantId(),g.subjectId(),g.servicePrincipalId(),g.organizationId(),g.validFrom(),g.validUntil(),
       new it.comune.trieste.ouf.authorization.AuthorizationPolicy.GrantConstraints("ALLOW",null,"operational",null,
-        attrs,Set.of("OPEN"),Set.of("TENANT_OPERATIONAL"),null,Set.of(),null))).toList();
+        attrs,labels,Set.of("TENANT_OPERATIONAL"),null,Set.of(),null))).toList();
     try{TestAuthorization.install(engine,new it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle(old.bundleId(),2,old.publishedAt(),old.capabilities(),grants));}
     catch(Exception failure){throw new IllegalStateException(failure);}
     return new TrustedAuthorizationContext().owner(request,"ingestion.lineage.read");

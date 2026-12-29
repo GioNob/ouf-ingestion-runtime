@@ -103,6 +103,14 @@ final class AcquisitionLotEvidence {
     for(String name:List.of("rows","represented","duplicateRows","handoffCount"))
       if(outcome.has(name))counts.put(name,outcome.path(name).asLong());
     if(state.has("csvRelations"))counts.put("held_relations",LotFeed.position(state.at("/csvRelations/held")));
+    boolean csv=bulk || state.has("csvRelations") || "CSV".equals(state.at("/bundle/source/mode").textValue());
+    var labels=state.at(bulk?"/csvLabels":"/pages/0/position/labels");
+    if(csv && outcome.has("excluded")){
+      long held=0;
+      for(var category:outcome.required("excluded"))
+        if(CsvKeys.held(str(category,"reason")))held+=LotFeed.position(category.required("count"));
+      counts.put("held_rows",held);
+    }
     if(v3 && outcome.has("measures"))for(String name:List.of("positive","negative","doubt","missing")){
       long total=outcome.path("measures").valueStream().mapToLong(m->m.at("/summary/rows/"+name).asLong()).sum();
       counts.put("codelist_"+name,total);
@@ -129,15 +137,21 @@ final class AcquisitionLotEvidence {
     boolean truncated=db!=null && db.truncated();
     if(bulk){
       long received=0,rejected=0;
-      var labels=arr();
-      for(var leaf:state.at("/bundle/include"))labels.addObject().set("labelId",leaf.path("dataAccessLabel"));
+      // Old journals have only the included columns. Keep their partition
+      // projection, but do not use that weaker evidence for file-wide counts.
+      var partitionLabels=labels;
+      if(labels.isMissingNode()){
+        var columns=arr();
+        for(var leaf:state.at("/bundle/include"))columns.addObject().set("labelId",leaf.path("dataAccessLabel"));
+        partitionLabels=columns;
+      }
       for(var group:state.path("groups")){
         boolean promoted="PROMOTED".equals(group.path("receipt").textValue());
         if(group.has("receipt")&&!promoted)received++;
         rejected+=group.path("rejected").asLong();
         if(parts.size()==100){truncated=true;continue;}
         var part=new LinkedHashMap<String,Object>();
-        part.put("_labels",labels);
+        part.put("_labels",partitionLabels);
         part.put("elements",group.path("elements").asLong());
         part.put("rejected",group.path("rejected").asLong());
         part.put("promotion_observed",promoted);
@@ -170,7 +184,7 @@ final class AcquisitionLotEvidence {
     }
     var items=new ArrayList<Map<String,Object>>();
     for(int i:page.values())items.add(item(state,i));
-    return new Evidence(run,counts,items,parts,truncated);
+    return new Evidence(run,counts,items,parts,truncated,csv?labels:null);
   }
 
   private static void hash(Map<String,Object> result,String field,JsonNode value){

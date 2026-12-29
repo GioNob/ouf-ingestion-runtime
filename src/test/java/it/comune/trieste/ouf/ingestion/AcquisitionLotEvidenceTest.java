@@ -23,6 +23,12 @@ class AcquisitionLotEvidenceTest {
   final JdbcClient db=mock(JdbcClient.class);
   final AcquisitionEvidenceService service=new AcquisitionEvidenceService(db,tx,"",1000000);
   final TrustedAuthorizationContext.Context reader=actor(CAPABILITIES);
+
+  static Map<String,Object> csvCounts(AcquisitionEvidenceApi.Query q,AcquisitionEvidenceService.Evidence evidence,String... labels){
+    var service=new AcquisitionEvidenceService(mock(JdbcClient.class),mock(PlatformTransactionManager.class),"",1000000);
+    var reader=actor(CAPABILITIES,Map.of("module","INGESTION"),Set.of(labels));
+    return map(service.project(q,reader,evidence).get("counts"));
+  }
   final UUID first=UUID.fromString("11111111-1111-4111-8111-111111111111");
   final UUID second=UUID.fromString("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
 

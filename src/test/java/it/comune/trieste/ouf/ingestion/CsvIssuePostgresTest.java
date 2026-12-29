@@ -23,7 +23,7 @@ class CsvIssuePostgresTest {
   @TempDir Path dir;
 
   private static TrustedAuthorizationContext.Context actor(String tenant){
-    return new TrustedAuthorizationContext.Context("human:operator","HUMAN_USER",tenant,Set.of(),"decision:1");
+    return LiveIncidentTest.searchReader(tenant);
   }
   private void deliver(LotJournal journal,Instant now){
     for(var scope:LotNotice.waitingIssues(journal)){

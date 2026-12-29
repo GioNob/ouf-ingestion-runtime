@@ -238,7 +238,7 @@ class CodelistPostgresTest {
     String tenant="tenant-"+UUID.randomUUID();
     request.put("tenant",tenant);
     String source=str(request,"sourceId"),key=CodelistRecoveryWorker.key(request);
-    var actor=new TrustedAuthorizationContext.Context("operator","HUMAN",tenant,Set.of(),"decision");
+    var actor=LiveIncidentTest.searchReader(tenant);
     var store=new CodelistRecoveryRepository(db,tx,2);
     assertTrue(store.enqueue("RECOVERY",key,"UDP",request));
     db.update("""
