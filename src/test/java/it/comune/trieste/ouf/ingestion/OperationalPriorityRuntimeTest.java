@@ -25,6 +25,33 @@ class OperationalPriorityRuntimeTest {
   @Autowired OperationalAwarenessService service;
   @Autowired PlatformTransactionManager transactions;
 
+  @Test @org.springframework.transaction.annotation.Transactional
+  void countsAcrossIssuePagesStayWithinTenantAndIncludeTheStorageIncident(){
+    String tenant="listed-"+UUID.randomUUID(),source="src-"+UUID.randomUUID();
+    UUID run=run(tenant,source);
+    var at=OffsetDateTime.now();
+    for(int i=0;i<51;i++)issue(run,source,"ERROR",at);
+    issue(run("other-"+tenant,source),source,"ERROR",at);
+    var viewer=org.mockito.Mockito.mock(TrustedAuthorizationContext.Context.class,org.mockito.Mockito.RETURNS_DEEP_STUBS);
+    org.mockito.Mockito.when(viewer.tenantId()).thenReturn(tenant);
+    org.mockito.Mockito.when(viewer.decisionRef()).thenReturn("decision");
+    var decision=viewer.owner().decide(org.mockito.Mockito.anyString(),org.mockito.Mockito.any());
+    org.mockito.Mockito.when(decision.allowed()).thenReturn(true);
+    org.mockito.Mockito.when(decision.permittedDetailLevel()).thenReturn("TENANT_OPERATIONAL");
+    var ordinary=new RuntimeIssueService(sql,LotJson.JSON).searchPage("OPEN",null,source,null,50,viewer);
+    assertThat(ordinary.total()).isEqualTo(51);
+    assertThat(ordinary.items()).hasSize(50);
+    assertThat(service.summary(source,null,50,viewer)).containsEntry("total",51L)
+        .containsEntry("openIncidents",51L).containsEntry("returned",50).containsEntry("partial",true);
+    sql.sql("""
+        insert into ouf_ingestion.codelist_practice(tenant,source_id,waiting_since,waiting_bytes,waiting_limit)
+        values(:tenant,:source,now(),123,100)
+        """).param("tenant",tenant).param("source",source).update();
+    var page=service.liveIncidents("operations.incident.read","OPEN",source,null,1,viewer);
+    assertThat(page).containsEntry("truncated",true).containsEntry("total",52L).containsEntry("returned",1);
+    assertThat(LotJson.JSON.valueToTree(page).at("/items/0/error_code").asText()).isEqualTo("ING_CODELIST_STORAGE_FULL");
+  }
+
   @Test void oldestActiveErrorSurvivesLimitDespiteRecentWarningsAndResolvedErrors() {
     String tenant="priority-"+UUID.randomUUID(),source="source-"+UUID.randomUUID();
     UUID run=run(tenant,source);

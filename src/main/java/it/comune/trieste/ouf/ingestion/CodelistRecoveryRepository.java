@@ -70,9 +70,9 @@ final class CodelistRecoveryRepository {
           select exists(select 1 from ouf_ingestion.codelist_work where tenant=? and source_id=? and operation_id=?)
           """,Boolean.class,tenant,source,id)))throw new CodelistExchange.Refusal(409);
       db.update("""
-          insert into ouf_ingestion.codelist_work(tenant,source_id,work_key,kind,operation_id,dependency,request)
-          values(?,?,?,?,?,?,?)
-          """,tenant,source,key,kind,id,dependency,canonical(request));
+          insert into ouf_ingestion.codelist_work(tenant,source_id,work_key,kind,operation_id,dependency,request,mandate_expires_at)
+          values(?,?,?,?,?,?,?,?::timestamptz)
+          """,tenant,source,key,kind,id,dependency,canonical(request),"FIRST_LOT".equals(kind)?request.path("expiresAt").textValue():null);
       return true;
     }));
   }
@@ -121,7 +121,61 @@ final class CodelistRecoveryRepository {
         """,Boolean.class,limit,tenant,source,kind);
   }
   long epoch(){return db.queryForObject("select nextval('ouf_ingestion.codelist_ready_epoch')",Long.class);}
-  void reading(Claim claim,String operation){update(claim,"probe_operation=?",operation);}
+  void reading(Claim claim,String operation){
+    update(claim,"""
+        probe_operation=?,mandate_expires_at=coalesce(mandate_expires_at,?::timestamptz),
+        mandate_due=case when ?='SNAPSHOT' then clock_timestamp()+interval '900 seconds' end
+        """,operation,str(claim.request,"expiresAt"),operation);
+  }
+
+  // Local time never advances a remote deadline, consumes an attempt or acquires a remote lease.
+  void checkDeadlines(){
+    db.update("""
+        with pending as (
+          select tenant,source_id,work_key,coalesce(mandate_expires_at<=statement_timestamp(),false) as expired
+          from ouf_ingestion.codelist_work
+          where kind='FIRST_LOT' and finished_at is null
+            and (lease_until is null or lease_until<=statement_timestamp())
+            and (mandate_expires_at<=statement_timestamp()
+                 or (not spent and started_at<=statement_timestamp()-interval '24 hours'))
+          order by least(mandate_expires_at,started_at+interval '24 hours'),tenant,source_id,work_key
+          limit 100 for update skip locked
+        )
+        update ouf_ingestion.codelist_work w set
+          incident_open=not p.expired,spent=w.spent or not p.expired,
+          finished_at=case when p.expired then statement_timestamp() end,
+          reason=case when p.expired then 'MANDATE_EXPIRED' else w.reason end,
+          result=case when p.expired then convert_to('{"refused":410}','UTF8') else w.result end,
+          lease_until=null
+        from pending p where (w.tenant,w.source_id,w.work_key)=(p.tenant,p.source_id,p.work_key)
+        """);
+  }
+
+  // During a long SOURCE delay only Onboarding is eligible. Share the work fence
+  // but leave the source's due time, budget, checkpoint and incident untouched.
+  Optional<Claim> claimMandate(){
+    return decode(db.query("""
+        with candidate as (
+          select tenant,source_id,work_key from ouf_ingestion.codelist_work
+          where kind='FIRST_LOT' and finished_at is null and probe_operation='SNAPSHOT'
+            and mandate_due<=statement_timestamp() and due>statement_timestamp()
+            and mandate_expires_at>statement_timestamp()
+            and (lease_until is null or lease_until<=statement_timestamp())
+          order by mandate_due,tenant,source_id,work_key limit 1 for update skip locked
+        )
+        update ouf_ingestion.codelist_work w set fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
+          mandate_due=clock_timestamp()+interval '900 seconds'
+        from candidate c where (w.tenant,w.source_id,w.work_key)=(c.tenant,c.source_id,c.work_key)
+        returning w.tenant,w.source_id,w.work_key,w.fence,w.request,null::bytea,null::bytea,w.spent,w.attempts
+        """,CodelistRecoveryRepository::encoded).stream().findFirst());
+  }
+  void checkedMandate(Claim claim,Duration after){
+    if(after==null)update(claim,"lease_until=null");
+    else update(claim,"""
+        lease_until=null,mandate_due=greatest(mandate_due,statement_timestamp()+?*interval '1 second'),
+        due=greatest(due,statement_timestamp()+?*interval '1 second')
+        """,RetryPolicy.seconds(after),RetryPolicy.seconds(after));
+  }
   String operation(Claim claim){
     return db.queryForObject("select coalesce(probe_operation,'MANDATE') from ouf_ingestion.codelist_work "+LIVE,
         String.class,claim.tenant,claim.source,claim.key,claim.fence);
@@ -132,6 +186,10 @@ final class CodelistRecoveryRepository {
       return new Claim(tenant,source,key,fence,parse(request),optional(checkpoint),optional(prepared),spent,attempts);
     }
   }
+  private static Encoded encoded(java.sql.ResultSet r,int row)throws java.sql.SQLException{
+    return new Encoded(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getBytes(5),
+        r.getBytes(6),r.getBytes(7),r.getBoolean(8),r.getLong(9));
+  }
   Optional<Claim> claim(String kind){
     var claimed=db.query("""
         with candidate as (
@@ -141,6 +199,7 @@ final class CodelistRecoveryRepository {
           order by due,tenant,source_id,work_key limit 1 for update skip locked
         )
         update ouf_ingestion.codelist_work w set fence=fence+1,lease_until=clock_timestamp()+interval '90 seconds',
+          mandate_due=null,
           due=case when spent or attempts>=128 or started_at<=clock_timestamp()-interval '24 hours'
             then clock_timestamp()+interval '900 seconds' else due end,
           incident_open=incident_open or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false),
@@ -148,8 +207,10 @@ final class CodelistRecoveryRepository {
           spent=spent or attempts>=128 or coalesce(started_at<=clock_timestamp()-interval '24 hours',false)
         from candidate c where (w.tenant,w.source_id,w.work_key)=(c.tenant,c.source_id,c.work_key)
         returning w.tenant,w.source_id,w.work_key,w.fence,w.request,w.checkpoint,w.prepared,w.spent,w.attempts
-        """,(r,n)->new Encoded(r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getBytes(5),
-            r.getBytes(6),r.getBytes(7),r.getBoolean(8),r.getLong(9)),kind).stream().findFirst();
+        """,CodelistRecoveryRepository::encoded,kind).stream().findFirst();
+    return decode(claimed);
+  }
+  private Optional<Claim> decode(Optional<Encoded> claimed){
     if(claimed.isEmpty())return Optional.empty();
     var row=claimed.get();
     try{return Optional.of(row.decode());}
@@ -231,7 +292,7 @@ final class CodelistRecoveryRepository {
             """+LIVE,"page:"+checkpoint.required("pages").longValue(),c.tenant,c.source,c.key,c.fence);
       }
       update(c,"""
-          checkpoint=?,result=?,probe_operation=null,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,
+          checkpoint=?,result=?,probe_operation=null,mandate_due=null,lease_until=null,due=clock_timestamp(),reason=null,incident_open=false,
           session_no=session_no+case when attempts>1 or spent then 1 else 0 end,
           attempts=0,started_at=null,spent=false,retry_after=null,finished_at=case when ? then clock_timestamp() end
           """,
@@ -277,7 +338,7 @@ final class CodelistRecoveryRepository {
           from ouf_ingestion.codelist_work
           """+LIVE+" and spent on conflict do nothing",change,c.tenant,c.source,c.key,c.fence);
       if(inserted==0)return false;
-      update(c,"session_no=session_no+1,attempts=0,started_at=null,spent=false,lease_until=null,due=greatest(clock_timestamp(),retry_after)");
+      update(c,"session_no=session_no+1,mandate_due=null,attempts=0,started_at=null,spent=false,lease_until=null,due=greatest(clock_timestamp(),retry_after)");
       return true;
     }));
   }

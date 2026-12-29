@@ -522,15 +522,74 @@ public class OperationalAwarenessService {
   }
 
   public List<Map<String,Object>> incidents(String state,String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
+    int size=bound(limit,100);
+    return incidentBatch(state,source,since,size,actor,null).stream().limit(size).toList();
+  }
+
+  // The tenant can have one storage incident. Include it once, ahead of the ordered issues.
+  List<Map<String,Object>> incidentBatch(String state,String source,OffsetDateTime since,int size,
+      TrustedAuthorizationContext.Context actor,Map<String,Object> after){
     if(state!=null&&!Set.of("OPEN","RECOVERING","RESOLVED").contains(state))throw new IllegalArgumentException("ING_OPERATIONAL_STATE_INVALID");
-    var storage="RESOLVED".equals(state)?List.<Map<String,Object>>of():storage(null,source,since,actor);
-    var issues=sql.sql("select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,coalesce(r.correlation_id,i.correlation_id) as correlation_id,i.status='OPEN' and probe.next_at is null as action_required,i.evidence_ref,concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id left join lateral ("+RecoveryPredicates.NEXT_PROBE+") probe on i.issue_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED') where coalesce(r.tenant_id,i.tenant_id)=:t and (cast(:s as text) is null or i.source_id=:s) and (cast(:since as timestamptz) is null or i.last_updated_at>=:since) and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st) order by case when i.status='OPEN' then 0 else 1 end,case when i.severity='ERROR' then 2 else 1 end desc,i.last_updated_at desc,i.issue_id asc limit :n")
-      .param("probeSeconds",probeSeconds,java.sql.Types.BIGINT)
-      .param("t",actor.tenantId()).param("s",source).param("since",since).param("st",state).param("n",bound(limit,100)).query().listOfRows();
-    if(storage.isEmpty())return issues;
-    var all=new ArrayList<>(storage);
-    all.addAll(issues);
-    return all.subList(0,Math.min(all.size(),bound(limit,100)));
+    var rows=new ArrayList<Map<String,Object>>();
+    if(after==null && (state==null || "OPEN".equals(state)))rows.addAll(storage(null,source,since,actor));
+    var issues=sql.sql("""
+        select i.issue_id as incident_id,'INGESTION' as module,i.issue_code as event_type,
+          case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end as lifecycle_state,
+          case when i.severity='ERROR' then 'ERROR' else 'WARNING' end as severity,
+          i.created_at as first_seen_at,i.last_updated_at as last_seen_at,i.resolved_at,
+          i.run_id as job_ref,i.source_id as source_ref,i.issue_code as error_code,
+          coalesce(r.correlation_id,i.correlation_id) as correlation_id,
+          i.status='OPEN' and probe.next_at is null as action_required,i.evidence_ref,
+          concat('Ingestion ',lower(i.status),' issue ',i.issue_code) as impact_summary,
+          concat(i.source_id,':',i.issue_code) as dedup_key,'TENANT_OPERATIONAL' as visibility_class
+        from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id
+        left join lateral (%s) probe on i.issue_code in ('ING_RECOVERY_BUDGET_EXHAUSTED','ING_HANDOFF_BLOCKED')
+        where coalesce(r.tenant_id,i.tenant_id)=:t and (cast(:s as text) is null or i.source_id=:s)
+          and (cast(:since as timestamptz) is null or i.last_updated_at>=:since)
+          and (cast(:st as text) is null or (case when i.status='OPEN' then 'OPEN' else 'RESOLVED' end)=:st)
+          and (cast(:id as uuid) is null or
+            (i.status<>'OPEN',i.severity<>'ERROR',-extract(epoch from i.last_updated_at),i.issue_id)
+              > (:closed,:warning,-extract(epoch from cast(:at as timestamptz)),cast(:id as uuid)))
+        order by (i.status<>'OPEN'),(i.severity<>'ERROR'),i.last_updated_at desc,i.issue_id
+        limit :n
+        """.formatted(RecoveryPredicates.NEXT_PROBE))
+        .param("probeSeconds",probeSeconds,java.sql.Types.BIGINT)
+        .param("t",actor.tenantId()).param("s",source).param("since",since).param("st",state)
+        .param("id",after==null?null:after.get("incident_id")).param("at",after==null?null:after.get("last_seen_at"))
+        .param("closed",after!=null && !"OPEN".equals(after.get("lifecycle_state")))
+        .param("warning",after!=null && !"ERROR".equals(after.get("severity")))
+        .param("n",size).query().listOfRows();
+    rows.addAll(issues);
+    return rows;
+  }
+
+  // Authorization is per resource. A tenant-wide SQL count would leak hidden incidents.
+  // Read one stable snapshot in bounded batches and retain only the requested visible rows.
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  public Map<String,Object> liveIncidents(String capability,String state,String source,OffsetDateTime since,int limit,
+      TrustedAuthorizationContext.Context actor){
+    int size=bound(limit,100);
+    int batch=size+1;
+    var items=new ArrayList<Map<String,Object>>();
+    long total=0,open=0;
+    boolean redacted=false;
+    Map<String,Object> after=null;
+    while(true){
+      var rows=incidentBatch(state,source,since,batch,actor,after);
+      for(var row:rows){
+        if(!visible(capability,row,actor)){redacted=true;continue;}
+        total++;
+        if("OPEN".equals(row.get("lifecycle_state")))open++;
+        if(items.size()<size)items.add(project(capability,row,actor));
+      }
+      if(rows.isEmpty() && after==null)redacted=!visible(capability,Map.of(),actor);
+      if(rows.size()<batch)break;
+      after=rows.getLast();
+      batch=512;
+    }
+    boolean truncated=total>items.size();
+    return Map.of("items",items,"returned",items.size(),"total",total,"openIncidents",open,
+        "partial",redacted || truncated,"truncated",truncated,"authorization",redacted?"REDACTED":"AUTHORIZED");
   }
 
   /** The indexes in force fill the space of the Ente. It belongs to no run and is open only while somebody waits. */
@@ -553,10 +612,12 @@ public class OperationalAwarenessService {
     return storage(id,null,null,actor).stream().findFirst();
   }
 
+  @org.springframework.transaction.annotation.Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   public Map<String,Object> summary(String source,OffsetDateTime since,int limit,TrustedAuthorizationContext.Context actor){
-    var result=envelope("operations.status.read",incidents(null,source,since,limit,actor),actor);
-    @SuppressWarnings("unchecked") var items=(List<Map<String,Object>>)result.get("items");long open=items.stream().filter(x->"OPEN".equals(x.get("lifecycle_state"))).count();
-    var out=new LinkedHashMap<>(result);out.put("module","INGESTION");boolean partial=Boolean.TRUE.equals(out.get("partial"));boolean degraded=open>0;
+    var result=liveIncidents("operations.status.read",null,source,since,limit,actor);
+    long open=(long)result.get("openIncidents");
+    var out=new LinkedHashMap<>(result);out.put("module","INGESTION");
+    boolean partial="REDACTED".equals(out.get("authorization")),degraded=open>0;
     boolean unknownState=false;
     if(!partial && !degraded){
       var unhealthy=sql.sql("""
@@ -593,24 +654,27 @@ public class OperationalAwarenessService {
     var visible=new ArrayList<Map<String,Object>>();boolean partial=false;
     for(var row:rows){
       if(!visible(capability,row,actor)){partial=true;continue;}
-      var safe=new LinkedHashMap<>(row);
-      safe.remove("evidence_ref");
-      safe.put("visibility_class","TENANT_OPERATIONAL");
-      safe.put("authorization_decision_ref",actor.decisionRef()+":"+capability);
-      // The live list and immutable cursor pages both pass here, before the page digest.
-      if(row.get("incident_id")!=null && row.get("error_code") instanceof String code){
-        String message=RuntimeIssueService.codelistMessage(code);
-        if(message!=null){
-          safe.put("impact_summary",message);
-          safe.put("action_required",false);
-          safe.put("dedup_key","codelist:"+row.get("incident_id"));
-        }
-      }
-      visible.add(safe);
+      visible.add(project(capability,row,actor));
     }
     // An empty result must still be authorized for the requested operational collection.
     if(rows.isEmpty()&&!visible(capability,Map.of(),actor))partial=true;
     return Map.of("items",visible,"partial",partial,"authorization",partial?"REDACTED":"AUTHORIZED");
+  }
+  private static Map<String,Object> project(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){
+    var safe=new LinkedHashMap<>(row);
+    safe.remove("evidence_ref");
+    safe.put("visibility_class","TENANT_OPERATIONAL");
+    safe.put("authorization_decision_ref",actor.decisionRef()+":"+capability);
+    // The live list and immutable cursor pages both pass here, before the page digest.
+    if(row.get("incident_id")!=null && row.get("error_code") instanceof String code){
+      String message=RuntimeIssueService.codelistMessage(code);
+      if(message!=null){
+        safe.put("impact_summary",message);
+        safe.put("action_required",false);
+        safe.put("dedup_key","codelist:"+row.get("incident_id"));
+      }
+    }
+    return safe;
   }
   public void requireVisible(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){if(!visible(capability,row,actor))throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN,"ING_OPERATIONAL_NOT_AUTHORIZED");}
   private boolean visible(String capability,Map<String,Object> row,TrustedAuthorizationContext.Context actor){

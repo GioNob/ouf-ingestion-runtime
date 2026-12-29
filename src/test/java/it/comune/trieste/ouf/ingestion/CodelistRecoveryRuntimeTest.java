@@ -126,6 +126,59 @@ class CodelistRecoveryRuntimeTest {
       assertEquals(Duration.ofHours(2),wait.after);
     }
   }
+  @Test void revokedWhileSnapshotDownStopsBeforeSourceEvenWhenSpent(){
+    var request=CodelistExchangeTest.fresh();
+    var claim=firstLot(request,129,true);
+    var owner=mandateGateway(request);
+    var db=mock(CodelistRecoveryRepository.class);
+    when(db.operation(claim)).thenReturn("SNAPSHOT");
+    doReturn(mandateProbe(request,129,"REVOKED")).when(owner).post(eq("PROBE_MANDATE"),any());
+    doThrow(new LotRuntime.Transient(null)).when(owner).post(eq("PROBE_SNAPSHOT"),any());
+    new CodelistPrepublicationReader(db,owner).read(claim);
+    verify(db).pause(eq(claim),argThat(f->"ING_CODELIST_MANDATE_REVOKED".equals(f.getMessage())));
+    verify(owner,never()).probe(any(),any(),any(),anyLong());
+    verify(owner,never()).authorizedSnapshot(any(),any(),anyLong());
+    verify(db,never()).resume(any(),any());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"pagina:2"," ","long","unicode"})
+  void checkpointSurvivesInterruptedPageAndRestart(String input){
+    String cursor=switch(input){
+      case "long" -> "A".repeat(4096);
+      case "unicode" -> "🚀".repeat(4096);
+      default -> input;
+    };
+    var request=CodelistExchangeTest.fresh();
+    ObjectNode last=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body/page").deepCopy();
+    var first=last.deepCopy().put("next",cursor).put("hasMore",true).put("snapshotComplete",false);
+    first.putArray("items");
+    var saved=CodelistPrepublicationReader.checkpoint(request,first,null);
+    var db=mock(CodelistRecoveryRepository.class);
+    var owner=mandateGateway(request);
+    doReturn(true).when(owner).authorized(request);
+    doThrow(CodelistExchange.failure(404,List.of("7200"),"relay")).when(owner).post(eq("SNAPSHOT"),any());
+    var interrupted=new CodelistRecoveryRepository.Claim("t1","src1",str(request,"operationId"),2,request,saved,null,false,1);
+    new CodelistPrepublicationReader(db,owner).read(interrupted);
+    verify(db).pause(eq(interrupted),argThat(f->f instanceof LotRuntime.Transient wait && Duration.ofHours(2).equals(wait.after)));
+    var retry=new CodelistRecoveryRepository.Claim("t1","src1",str(request,"operationId"),3,request,parse(canonical(saved)),null,false,2);
+    when(db.operation(retry)).thenReturn("SNAPSHOT");
+    doReturn(mandateProbe(request,3,"CURRENT")).when(owner).post(eq("PROBE_MANDATE"),any());
+    ObjectNode proof=CodelistExchangeTest.fixture("PROBE_SNAPSHOT").at("/response/body").deepCopy();
+    proof.put("fence",3).put("requestHash",h(request)).withObject("/pin").put("cursor",cursor);
+    var command=CodelistGateway.command("SNAPSHOT",request,3,cursor,true);
+    CodelistExchange.request("PROBE_SNAPSHOT",command,List.of());
+    doReturn(CodelistExchange.response("PROBE_SNAPSHOT",200,proof)).when(owner).post("PROBE_SNAPSHOT",command);
+    ObjectNode reply=CodelistExchangeTest.fixture("SNAPSHOT").at("/response/body").deepCopy();
+    reply.put("fence",3).put("requestHash",h(request)).put("cursor",cursor);
+    doReturn(CodelistExchange.response("SNAPSHOT",200,reply)).when(owner)
+        .post("SNAPSHOT",CodelistGateway.command("SNAPSHOT",request,3,cursor,false));
+    new CodelistPrepublicationReader(db,owner).read(retry);
+    verify(db).page(eq(retry),eq(last),any(),eq(true));
+    verify(owner,never()).authorizedSnapshot(any(),isNull(),anyLong());
+    assertFalse(ExecutionGatewayClient.validCursor("pagina:2"));
+  }
+
   @Test void localExpiryStillPreventsAnyRemoteAccess(){
     var request=CodelistExchangeTest.fresh().put("expiresAt",Instant.now().minusSeconds(1).toString());
     var claim=firstLot(request,129,true);

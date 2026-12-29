@@ -525,11 +525,28 @@ class CodelistExchangeTest {
     var claim=new CodelistRecoveryRepository.Claim("t1","src1",str(mandate,"operationId"),129,mandate,
         obj().put("next","c1"),null,true,129);
     when(db.operation(claim)).thenReturn("SNAPSHOT");
+    when(source.probeMandate(mandate,129)).thenReturn(CodelistRecoveryRuntimeTest.mandateProbe(mandate,129,"CURRENT"));
     when(source.probe("SNAPSHOT",mandate,"c1",129)).thenReturn("proof");
     reader.read(claim);
     verify(db).resume(claim,"proof");
     verify(source,never()).authorized(any());
     verify(source,never()).authorizedSnapshot(any(),any(),anyLong());
+  }
+  @Test void opaqueCursorStillRequiresContinuityAndARealSuccessor(){
+    var request=fresh();
+    ObjectNode page=fixture("SNAPSHOT").at("/response/body/page").deepCopy();
+    var complete=CodelistPrepublicationReader.checkpoint(request,page,null);
+    page.put("hasMore",true).put("snapshotComplete",false);
+    for(String invalid:List.of("","a".repeat(4097))){
+      page.put("next",invalid);
+      assertThrows(IllegalArgumentException.class,()->CodelistPrepublicationReader.checkpoint(request,page,null));
+    }
+    page.put("next","pagina:2");
+    var first=CodelistPrepublicationReader.checkpoint(request,page,null);
+    for(var prior:List.of(first,complete))
+      assertThrows(IllegalArgumentException.class,()->CodelistPrepublicationReader.checkpoint(request,page,prior));
+    page.put("snapshotComplete",true);
+    assertThrows(IllegalArgumentException.class,()->CodelistPrepublicationReader.checkpoint(request,page,null));
   }
   @Test void snapshotDriftBlocksEvenOnLastPage(){
     var mandate=fresh();

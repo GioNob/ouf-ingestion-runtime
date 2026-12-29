@@ -111,7 +111,17 @@ ALTER TABLE ouf_ingestion.api_schema_notice
 -- Mirror the existing work incident in the same tenant registry used by lists,
 -- explanations and immutable cursor transitions. A probe or a restart keeps its id.
 ALTER TABLE ouf_ingestion.codelist_work
-  ADD COLUMN recovery_issue uuid REFERENCES ouf_ingestion.runtime_issue(issue_id);
+  ADD COLUMN recovery_issue uuid REFERENCES ouf_ingestion.runtime_issue(issue_id),
+  ADD COLUMN mandate_expires_at timestamptz,
+  ADD COLUMN mandate_due timestamptz;
+
+-- Additive, nullable for previous writers. No conversion of arbitrary stored request bytes.
+CREATE INDEX codelist_first_expiry ON ouf_ingestion.codelist_work(mandate_expires_at)
+  WHERE kind='FIRST_LOT' AND finished_at IS NULL;
+CREATE INDEX codelist_first_budget ON ouf_ingestion.codelist_work(started_at)
+  WHERE kind='FIRST_LOT' AND finished_at IS NULL AND NOT spent;
+CREATE INDEX codelist_first_mandate ON ouf_ingestion.codelist_work(mandate_due)
+  WHERE kind='FIRST_LOT' AND finished_at IS NULL AND mandate_due IS NOT NULL;
 
 CREATE FUNCTION ouf_ingestion.codelist_recovery_incident() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE waiting text := CASE WHEN NEW.kind='FIRST_LOT' THEN 'ING_CODELIST_FIRST_LOT_WAIT'

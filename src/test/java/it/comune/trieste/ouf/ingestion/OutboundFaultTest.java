@@ -43,6 +43,7 @@ class OutboundFaultTest {
     return subscriber.getBody().toCompletableFuture()
         .thenApply(bytes->new Reply<>(reply.statusCode(),reply.headers(),bytes));
   }
+  private CodelistGateway gateway;
   private final Map<String,Runnable> routes=new LinkedHashMap<>();
   private void register(Path dir)throws Exception{register(dir,false);}
   @SuppressWarnings("unchecked")
@@ -64,6 +65,8 @@ class OutboundFaultTest {
     var adapter=new VerticalSourceAdapter(fallback,JSON,null);
     routes.put("sourceFallback",()->adapter.parse(fallback.fetchPage("gateway://sources/src",Map.of(),"c",Duration.ofSeconds(1)).body()));
     var owner=new CodelistGateway(env);
+    gateway=owner;
+    env.withProperty("ouf.ingestion.activation.tenant-id","t1");
     ReflectionTestUtils.setField(owner,"http",http);
     for(var entry:CodelistExchange.ROUTES.properties()){
       if(!"I".equals(str(entry.getValue(),"from")))continue;
@@ -252,6 +255,45 @@ class OutboundFaultTest {
     reply=new Reply<>(409,headers,canonical(obj().put("code","UDP_RAW_REFERENCE_CHANGED")));
     assertThrows(LotRuntime.Transient.class,()->ExchangeScope.run(true,()->{routes.get("lotRaw").run();return null;}));
     assertFalse(ExchangeScope.active());
+  }
+
+  @Test void snapshotRelayWaitsAndKeepsServerDelay(@TempDir Path dir)throws Exception{
+    register(dir);
+    var headers=HttpHeaders.of(Map.of("Retry-After",List.of("7200"),"Cache-Control",List.of("no-store"),
+        "Content-Type",List.of("application/json")),(k,v)->true);
+    for(String name:List.of("SNAPSHOT","PROBE_SNAPSHOT")){
+      for(int code:List.of(404,403,503,409,413,200)){
+        reply=new Reply<>(code,headers,code==200?null:new byte[0]);
+        var request=CodelistExchangeTest.fixture(name).at("/request/body/request");
+        var failure=assertThrows(LotRuntime.Transient.class,()->{
+          if("SNAPSHOT".equals(name))gateway.authorizedSnapshot(request,null,1);
+          else gateway.probe("SNAPSHOT",request,null,1);
+        },name);
+        assertEquals(Duration.ofHours(2),failure.after);
+      }
+    }
+  }
+
+  @Test void snapshotProbeFitsEscapesAndMaximumFence(@TempDir Path dir)throws Exception{
+    register(dir);
+    var headers=HttpHeaders.of(Map.of("Cache-Control",List.of("no-store"),
+        "Content-Type",List.of("application/json")),(k,v)->true);
+    com.fasterxml.jackson.databind.node.ObjectNode proof=CodelistExchangeTest.fixture("PROBE_SNAPSHOT").at("/response/body").deepCopy();
+    proof.put("generation","a:"+"\001".repeat(254)).put("fence",9007199254740991L);
+    proof.withObject("/pin").put("cursor","\001".repeat(4096));
+    assertEquals(26349,canonical(proof).length);
+    CodelistExchange.validate("readySNAPSHOT",proof);
+    assertSame(proof,CodelistExchange.response("PROBE_SNAPSHOT",200,proof));
+    // Exercise the HTTP subscriber with a proof bound to the fixture request.
+    var request=CodelistExchangeTest.fixture("PROBE_SNAPSHOT").at("/request/body/request");
+    proof.put("generation",str(request,"generation")).put("requestHash",h(request));
+    var encoded=canonical(proof);
+    var padded=Arrays.copyOf(encoded,65537);
+    Arrays.fill(padded,encoded.length,padded.length,(byte)' ');
+    reply=new Reply<>(200,headers,Arrays.copyOf(padded,65536));
+    assertEquals(h(proof),gateway.probe("SNAPSHOT",request,"\001".repeat(4096),9007199254740991L));
+    reply=new Reply<>(200,headers,padded);
+    assertThrows(LotRuntime.Transient.class,()->gateway.probe("SNAPSHOT",request,"\001".repeat(4096),9007199254740991L));
   }
 
   @Test void wrongMandateProofKeepsRetryAfter(@TempDir Path dir)throws Exception{

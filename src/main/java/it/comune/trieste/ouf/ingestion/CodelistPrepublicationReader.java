@@ -78,8 +78,9 @@ final class CodelistPrepublicationReader {
     var pin=obj();
     for(String k:List.of("epoch","schemaVersion","fieldsSha256","collection","snapshotId","snapshotAt","inputHash"))
       pin.set(k,page.required(k));
-    String next=MappingInput.nextSnapshot(page);
-    if(prior!=null)require(prior.required("pin").equals(pin) && !str(prior,"next").equals(next));
+    String next=CodelistExchange.nextSnapshot(page);
+    if(prior!=null)require(prior.required("pin").equals(pin) && prior.path("next").isTextual()
+        && !prior.path("next").textValue().isEmpty() && !prior.path("next").textValue().equals(next));
     var checkpoint=obj().put("pages",prior==null?1:prior.required("pages").longValue()+1).put("next",next);
     checkpoint.set("pin",pin);
     var result=checkpoint.putObject("result").put("requestHash",h(mandate));
@@ -96,9 +97,27 @@ final class CodelistPrepublicationReader {
   }
   @Scheduled(fixedDelayString="${ouf.ingestion.codelist-poll-ms:1000}")
   void tick(){
+    RetryPolicy.scheduled("ING_CODELIST_FIRST_LOT_DEFERRED",db::checkDeadlines);
+    RetryPolicy.scheduled("ING_CODELIST_FIRST_LOT_DEFERRED",()->db.claimMandate().ifPresent(c->read(c,true)));
     RetryPolicy.scheduled("ING_CODELIST_FIRST_LOT_DEFERRED",()->db.claim("FIRST_LOT").ifPresent(this::read));
   }
-  void read(CodelistRecoveryRepository.Claim claim){
+  private String mandateProof(JsonNode mandate,long fence){
+    fresh(mandate);
+    if(source==null)throw new LotRuntime.Transient(null);
+    var probe=source.probeMandate(mandate,fence);
+    return switch(probe.path("status").asText("")){
+      case "REVOKED" -> throw new CodelistExchange.Refusal(403,"ING_CODELIST_MANDATE_REVOKED");
+      case "EXPIRED" -> throw new CodelistExchange.Refusal(410,"ING_CODELIST_MANDATE_EXPIRED");
+      case "CURRENT" -> {
+        if(!probe.path("healthy").booleanValue())throw new LotRuntime.Transient(null);
+        fresh(mandate);
+        yield h(probe);
+      }
+      default -> throw new LotRuntime.Transient(null);
+    };
+  }
+  void read(CodelistRecoveryRepository.Claim claim){read(claim,false);}
+  private void read(CodelistRecoveryRepository.Claim claim,boolean mandateOnly){
     try{
       var saved=claim.request();
       boolean legacy=!str(saved,"operationId").startsWith("sha256:");
@@ -108,24 +127,22 @@ final class CodelistPrepublicationReader {
       require(claim.key().equals(legacy?CodelistExchange.legacyKey(saved):str(mandate,"operationId")) && claim.tenant().equals(str(mandate,"tenant"))
           && claim.source().equals(str(mandate,"sourceId")));
       fresh(mandate);
+      if(mandateOnly){
+        mandateProof(mandate,claim.fence());
+        db.checkedMandate(claim,null);
+        return;
+      }
       var prior=legacy?db.restorePages(claim,mandate):claim.checkpoint();
       String cursor=prior==null?null:prior.required("next").textValue();
       if(claim.spent() || claim.attempts()>1){
         String operation=db.operation(claim);
-        String proof;
-        if("MANDATE".equals(operation)){
-          var probe=source.probeMandate(mandate,claim.fence());
-          switch(probe.path("status").asText("")){
-            case "REVOKED" -> throw new CodelistExchange.Refusal(403,"ING_CODELIST_MANDATE_REVOKED");
-            case "EXPIRED" -> throw new CodelistExchange.Refusal(410,"ING_CODELIST_MANDATE_EXPIRED");
-            case "CURRENT" -> {
-              if(!probe.path("healthy").booleanValue())throw new LotRuntime.Transient(null);
-              proof=h(probe);
-            }
-            default -> throw new LotRuntime.Transient(null);
-          }
-        }else if("SNAPSHOT".equals(operation))proof=source.probe(operation,mandate,cursor,claim.fence());
-        else throw new LotRuntime.Transient(null);
+        String proof=mandateProof(mandate,claim.fence());
+        if("SNAPSHOT".equals(operation)){
+          // A healthy mandate never replenishes an exhausted source budget.
+          db.reading(claim,"SNAPSHOT");
+          proof=source.probe(operation,mandate,cursor,claim.fence());
+          fresh(mandate);
+        }else if(!"MANDATE".equals(operation))throw new LotRuntime.Transient(null);
         if(proof==null || proof.isBlank())throw new LotRuntime.Transient(null);
         if(claim.spent()){db.resume(claim,proof);return;}
       }
@@ -143,6 +160,10 @@ final class CodelistPrepublicationReader {
       var checkpoint=checkpoint(mandate,page,prior);
       fresh(mandate);
       db.page(claim,page,checkpoint,checkpoint.path("next").isNull());
-    }catch(RuntimeException failure){db.pause(claim,failure);}
+    }catch(RuntimeException failure){
+      if(mandateOnly && !(failure instanceof CodelistExchange.Refusal))
+        db.checkedMandate(claim,LotFailure.of(failure).after());
+      else db.pause(claim,failure);
+    }
   }
 }

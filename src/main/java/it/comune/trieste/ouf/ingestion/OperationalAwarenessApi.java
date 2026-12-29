@@ -123,7 +123,7 @@ public class OperationalAwarenessApi {
     if(q.resumeFrom()!=null)return bookmarks.resume(q.resumeFrom(),q.limit(),actor);
     if(q.cursor()!=null)return bookmarks.page(q.cursor(),actor);
     return bookmarks.start(q.sourceId(),q.state(),q.limit(),actor);
-  }if(q!=null&&(Boolean.TRUE.equals(q.snapshot())||q.cursor()!=null)){if(snapshots==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_UNAVAILABLE");return snapshots.page(q.sourceId(),q.state(),q.since(),q.limit(),q.cursor(),actor);}return service.envelope("operations.incident.read",service.incidents(q==null?null:q.state(),q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor),actor);}
+  }if(q!=null&&(Boolean.TRUE.equals(q.snapshot())||q.cursor()!=null)){if(snapshots==null)throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_UNAVAILABLE");return snapshots.page(q.sourceId(),q.state(),q.since(),q.limit(),q.cursor(),actor);}return service.liveIncidents("operations.incident.read",q==null?null:q.state(),q==null?null:q.sourceId(),q==null?null:q.since(),limit(q),actor);}
 
   @PostMapping("/incidents/explain")
   Map<String,Object> explain(@RequestBody ExplainQuery q,HttpServletRequest request){

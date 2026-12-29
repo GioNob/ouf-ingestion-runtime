@@ -54,7 +54,7 @@ class OperationalOwnerAuthorizationTest {
     .andExpect(jsonPath("$.items[1].is_current_publication").value(false));
  }
  @Test void denialCannotBecomeHealthySummary()throws Exception{
-  var service=spy(new OperationalAwarenessService(mock(JdbcClient.class)));doReturn(List.of(Map.of("source_ref","source-b","lifecycle_state","OPEN"))).when(service).incidents(any(),any(),any(),anyInt(),any());
+  var service=spy(new OperationalAwarenessService(mock(JdbcClient.class)));doReturn(List.of(Map.of("source_ref","source-b","lifecycle_state","OPEN"))).when(service).incidentBatch(any(),any(),any(),anyInt(),any(),isNull());
   var http=MockMvcBuilders.standaloneSetup(new OperationalAwarenessApi(service,mock(RuntimeIssueService.class),new TrustedAuthorizationContext())).build();
   http.perform(post("/api/internal/v1/ingestion/operations/summary").with(actor(true))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UNKNOWN")).andExpect(jsonPath("$.partial").value(true));
  }
