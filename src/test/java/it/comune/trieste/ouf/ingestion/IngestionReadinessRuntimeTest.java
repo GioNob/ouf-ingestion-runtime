@@ -81,10 +81,10 @@ import org.springframework.test.context.*;
       sql.update("UPDATE " + history + " SET success = false WHERE version = ?", future);
       assertIncompatible(probe);
       sql.update("UPDATE " + history + " SET success = true WHERE version = ?", future);
-      for (int i = 2; i <= 17; i++) sql.update(insertFuture, release + "." + i);
+      for (int i = 2; i <= 65; i++) sql.update(insertFuture, release + "." + i);
       assertIncompatible(probe);
-      sql.update("DELETE FROM " + history + " WHERE version = ?", release + ".17");
-      assertThat(probe.health().getDetails()).containsEntry("futureMigrations", 16);
+      sql.update("DELETE FROM " + history + " WHERE version = ?", release + ".65");
+      assertThat(probe.health().getDetails()).containsEntry("futureMigrations", 64);
 
       sql.update("UPDATE " + history + " SET checksum = checksum + 1 WHERE version = ?", release);
       assertIncompatible(probe);

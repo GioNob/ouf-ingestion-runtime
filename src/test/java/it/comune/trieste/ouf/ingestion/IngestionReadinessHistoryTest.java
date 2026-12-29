@@ -65,10 +65,10 @@ class IngestionReadinessHistoryTest {
     assertReady("EXACT", 0);
   }
 
-  @Test void acceptsSixteenFutureVersionsAndRejectsOverflow() {
-    for (int i = 1; i <= 16; i++) append(EXPECTED.getLast().version() + "." + i, "SQL", true);
-    assertReady("FUTURE_MIGRATIONS_PRESENT", 16);
-    append(EXPECTED.getLast().version() + ".17", "SQL", true);
+  @Test void acceptsBoundedFutureVersionsAndRejectsOverflow() {
+    for (int i = 1; i <= 64; i++) append(EXPECTED.getLast().version() + "." + i, "SQL", true);
+    assertReady("FUTURE_MIGRATIONS_PRESENT", 64);
+    append(EXPECTED.getLast().version() + ".65", "SQL", true);
     assertIncompatible();
   }
 

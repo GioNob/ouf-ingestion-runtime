@@ -15,7 +15,7 @@ Sul PostgreSQL 17 del modulo, la readiness legge la cronologia in ordine di inst
 | Cronologia dopo il prefisso atteso | Readiness | Dettagli dell’indicatore |
 |---|---|---|
 | Nessuna riga | `UP` | `schemaCompatibility=EXACT`, `futureMigrations=0` |
-| Da 1 a 16 migrazioni SQL riuscite, ciascuna con versione Flyway superiore all’ultima attesa | `UP` | `schemaCompatibility=FUTURE_MIGRATIONS_PRESENT`, `futureMigrations` indica il conteggio |
+| Da 1 a 64 migrazioni SQL riuscite, ciascuna con versione Flyway superiore all’ultima attesa | `UP` | `schemaCompatibility=FUTURE_MIGRATIONS_PRESENT`, `futureMigrations` indica il conteggio |
 | Prefisso incompleto o alterato, coda non conforme o più di 16 righe future | `DOWN` | `reason=ING_SCHEMA_COMPATIBILITY_FAILED` |
 
 L’endpoint `/actuator/health/readiness` espone questi dettagli in `components.ingestionReadiness.details`. Il campo `schemaVersion` identifica l’ultima versione attesa dal binario. Il campo `sqlMigrations` conta tutte le righe SQL accettate, comprese quelle future.
