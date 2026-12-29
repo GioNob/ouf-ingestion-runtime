@@ -409,7 +409,7 @@ class CodelistPostgresTest {
     assertThrows(LotRuntime.Transient.class,()->client.stageV2(mapping));
     String profile=CodelistV2.PROFILE;
     db.update("update ouf_ingestion.codelist_read set due=now()-interval '1 minute' where retry_tenant=?",tenant);
-    // V42 classifies a legacy row without making a call under the disabled profile.
+    // V41 classifies a legacy row without making a call under the disabled profile.
     assertTrue(db.update("update ouf_ingestion.codelist_read set retry_profile=null where retry_tenant=? and retry_profile=?",
         tenant,profile)>0);
     client.resumeV2(false,true,pin->fail("v2 disabled"));

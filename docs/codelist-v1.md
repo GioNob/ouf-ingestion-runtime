@@ -69,7 +69,7 @@ O e UDP ripetono lo stesso POST fino a 200. Un 202 ha corpo vuoto e Retry-After.
 
 Una scadenza del lease richiede la sonda dell'operazione interrotta. Dopo 128 tentativi o 24 ore il lavoro resta aperto e riprova dopo 900 secondi, salvo un Retry-After maggiore. Una prova positiva apre atomicamente la sessione successiva. Le letture Semantic avvengono alla ripresentazione autorizzata di CHECK, con prenotazione e attesa persistenti sullo stesso digest e ordinale. Nessuna credenziale viene conservata nella coda.
 
-V42 aggiunge `retry_profile` alle letture sospese. La selezione SQL usa i metadati. Il worker decodifica una sola riga e rinvia di 900 secondi quella danneggiata, controllando la generazione. Le righe precedenti vengono classificate alla prima lettura senza azzerare il budget.
+V41 aggiunge `retry_profile` alle letture sospese. La selezione SQL usa i metadati. Il worker decodifica una sola riga e rinvia di 900 secondi quella danneggiata, controllando la generazione. Le righe precedenti vengono classificate alla prima lettura senza azzerare il budget.
 
 **Errori transitori.** Ogni 5xx, compreso il 500 del contratto, e ogni esito di rete ignoto sono un'attesa sulle letture ripetibili. Una risposta con contenuto invalido resta un rifiuto.
 

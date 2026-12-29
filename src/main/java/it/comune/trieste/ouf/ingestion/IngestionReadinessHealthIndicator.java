@@ -24,7 +24,7 @@ public final class IngestionReadinessHealthIndicator implements HealthIndicator 
       return version == null && "SCHEMA".equals(type) && "\"ouf_ingestion\"".equals(script) && checksum == null && success;
     }
   }
-  private static final int MAX_FUTURE_MIGRATIONS = 16;
+  private static final int MAX_FUTURE_MIGRATIONS = 64;
   // Separators cannot be digits, so completed components never need backtracking.
   private static final Pattern NUMERIC_VERSION = Pattern.compile("[0-9]+(?:[._][0-9]+)*+");
   static boolean numericVersion(String version) {
