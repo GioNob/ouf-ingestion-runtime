@@ -258,8 +258,8 @@ jobs:
       - name: Verify runtime SDK packaging
         run: |
           jar tf target/ingestion-runtime-*.jar > target/sdk-packaging.txt
-          grep -q 'BOOT-INF/lib/authorization-sdk-1.2.0.jar' target/sdk-packaging.txt
-          if grep -q 'authorization-sdk-1.2.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
+          grep -q 'BOOT-INF/lib/authorization-sdk-1.3.0.jar' target/sdk-packaging.txt
+          if grep -q 'authorization-sdk-1.3.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
   disaster-recovery-drill:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
