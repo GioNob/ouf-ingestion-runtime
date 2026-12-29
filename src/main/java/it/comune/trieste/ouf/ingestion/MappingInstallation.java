@@ -593,7 +593,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
       return ()->answer;
     }
     boolean exchange=ExchangeScope.active();
-    var pending=CompletableFuture.supplyAsync(()->ExchangeScope.run(exchange,read),Thread::startVirtualThread);
+    var pending=CompletableFuture.supplyAsync(ExchangeDeadline.capture(()->ExchangeScope.run(exchange,read)),Thread::startVirtualThread);
     return ()->{
       try{return pending.join();}
       catch(CompletionException failed){

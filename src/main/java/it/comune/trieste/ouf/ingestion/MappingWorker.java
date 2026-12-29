@@ -618,7 +618,8 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
       return true;
     });
     if(!acquired)return;
-    try(var generation=request.has("dueAt")?new PeriodicAttempt():null){
+    try(var deadline=ExchangeDeadline.enter(ExchangeDeadline.reservation(now+90,clock));
+        var generation=request.has("dueAt")?new PeriodicAttempt():null){
       // Grant requests have no extensions field. Select the policy from the
       // frozen slot, never from the (possibly missing) response.
       var slot=opening?readSlot(request):null;

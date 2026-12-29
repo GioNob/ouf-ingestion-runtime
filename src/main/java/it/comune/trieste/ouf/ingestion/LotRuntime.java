@@ -399,7 +399,8 @@ final class LotRuntime {
     var c=transition.value();
     if(c==null)return Tick.IDLE;
     c.warnings.write();
-    try(var attempt=c.snapshot.path("periodic").asBoolean()?new PeriodicAttempt():null;
+    try(var deadline=ExchangeDeadline.enter(ExchangeDeadline.reservation(c.tokenExpiry,clock));
+        var attempt=c.snapshot.path("periodic").asBoolean()?new PeriodicAttempt():null;
         var round=owner.begin(transition.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.name).path("codelistV1").asBoolean();
       return ExchangeScope.run(exchange,()->execute(id,c,transition.after(),verify,round));
@@ -689,7 +690,8 @@ final class LotRuntime {
   private void checkClaim(Claim claim,String name,JsonNode lot,ObjectNode live){
     long at=now();
     if(!lot.equals(live.path("lot")) || !current(live,claim,name) || live.has("reconciliationRequired")
-        || live.has("finished") || at>=claim.tokenExpiry || at>=live.path("jobs").path(name).path("due").asLong())
+        || live.has("finished") || at+ExchangeDeadline.CSV.toSeconds()>=Math.min(claim.tokenExpiry,
+            live.path("jobs").path(name).path("due").asLong()))
       throw new Transient(null);
   }
   // An invalid input or a failed authorization call alone does not prove withdrawal. The owner

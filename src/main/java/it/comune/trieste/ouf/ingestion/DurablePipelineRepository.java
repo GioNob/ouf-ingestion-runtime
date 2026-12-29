@@ -198,6 +198,16 @@ public class DurablePipelineRepository {
   /** Short transaction before I/O. Only a confirmed matching receipt can skip a write. */
   @Transactional public LakeIntent beginLakeWrite(CanonicalRecordPipeline.Command c,String effect,String hash){
     lockPartition(c.claim());
+    // RAW, NORMALIZED and CURATED can consume three whole exchanges in one batch.
+    // Renew only this live worker's reservation, never a recovery session or publication.
+    var claim=c.claim();
+    if(sql.sql("""
+        update ouf_ingestion.ing_partition
+           set lease_until=greatest(lease_until,clock_timestamp()+interval '60 seconds')
+         where run_id=:run and partition_key=:part and lease_owner=:worker and lease_generation=:generation
+           and lease_until>clock_timestamp() and state='RUNNING'
+        """).param("run",claim.runId()).param("part",claim.partitionKey()).param("worker",claim.worker())
+        .param("generation",claim.generation()).update()!=1)throw new IllegalStateException("ING_PARTITION_LEASE_LOST");
     int inserted=sql.sql("""
       insert into ouf_ingestion.lake_write_evidence(run_id,partition_key,sequence_no,effect,content_hash)
       values(:r,:p,:seq,:effect,:hash) on conflict do nothing

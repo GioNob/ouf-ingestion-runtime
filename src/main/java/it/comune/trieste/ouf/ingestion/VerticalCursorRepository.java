@@ -575,7 +575,15 @@ public class VerticalCursorRepository {
       """).param("r",a.lease.claim.runId()).query(Integer.class).optional().isPresent();
     if(!current)throw new IllegalStateException("ING_ACTIVE_PUBLICATION_CHANGED");
     fence(a.lease);
-    return durable.beginLakeWrite(command,effect,hash);
+    var intent=durable.beginLakeWrite(command,effect,hash);
+    // Keep the cursor and partition under the same live writer throughout the lake exchange.
+    if(db.sql("""
+        update ouf_ingestion.api_cursor set lease_until=(select lease_until from ouf_ingestion.ing_partition
+          where run_id=:run and partition_key=:part)
+        where scope_id=:scope and generation=:generation and writer_run=:run and lease_until>clock_timestamp()
+        """).param("run",a.lease.claim.runId()).param("part",a.lease.claim.partitionKey())
+        .param("scope",a.lease.scope).param("generation",a.lease.generation).update()!=1)throw lost();
+    return intent;
   }
   @Transactional public void admit(Admission a,DurablePipelineRepository.StageCommand c,UUID attempt,UUID lineage,UUID outbox){
     fence(a.lease);

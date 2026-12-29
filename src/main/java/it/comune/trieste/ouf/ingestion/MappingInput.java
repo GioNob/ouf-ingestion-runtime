@@ -87,7 +87,10 @@ final class MappingInput {
     require(generation>0 && generation<=PeriodicSlot.MAX && (grant.has("dueAt") || generation==1));
     if(grant.has("dueAt"))require(grant.required("lot").equals(lot));
     var parameters=snapshotParameters(profile.collection(),profile.pageSize(),fields,cursor);
-    var result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
+    RuntimePorts.SourcePage result;
+    try(var scope=ExchangeDeadline.enter(ExchangeDeadline.after(profile.timeout()))){
+      result=gateway.lotSnapshot(bundle.bindingRef(),parameters,credentials,sourceScope);
+    }
     position.put("explicitDeletes",profile.explicit()).put("sourceHash",digest(result.body()));
     try{
       var snapshotPage=LotSource.snapshot(result.body());

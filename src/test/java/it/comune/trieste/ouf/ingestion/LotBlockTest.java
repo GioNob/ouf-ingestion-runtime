@@ -276,6 +276,26 @@ class LotBlockTest {
     assertEquals(verified+1,count("evidence"));
   }
 
+  @Test void aRawWriteNeedsRoomForTheWholeExchangeAfterTheOwnerChecks(){
+    stage(1,6000,"6000",LotBlock.STANDARD);
+    loading();
+    peer.before=(kind,ordinal)->{if(kind.equals("raw"))millis+=51_000;};
+    runtime.step(id);
+    assertEquals(0,count("raw"));
+    peer.before=(kind,ordinal)->{};
+    peer.reply=(kind,ordinal)->{
+      if(kind.equals("raw")){
+        assertTrue(prepare().path("due").asLong()*1000-millis>40_000);
+        throw new LotRuntime.Transient(null);
+      }
+    };
+    until(()->count("raw")==1);
+    peer.reply=(kind,ordinal)->{};
+    finish();
+    assertEquals(2,count("raw"));
+    assertEquals(1,peer.raw.size());
+  }
+
   @Test void oneFaultyObjectKeepsTheOthersAndIsRetriedAlone(){
     stage(30,6000,"6000",LotBlock.STANDARD);
     loading();

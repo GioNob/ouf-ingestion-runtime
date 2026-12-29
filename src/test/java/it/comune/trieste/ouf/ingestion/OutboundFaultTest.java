@@ -26,8 +26,10 @@ class OutboundFaultTest {
   }
   private Reply<byte[]> reply;
   private int calls;
+  private Duration requested;
   private CompletableFuture<HttpResponse<byte[]>> send(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler){
     calls++;
+    requested=request.timeout().orElseThrow();
     if(reply.statusCode()==0)return CompletableFuture.failedFuture(new ConnectException());
     if(reply.statusCode()==-1)throw new SecurityException("NO_POLICY_BUNDLE");
     var subscriber=handler.apply(reply);
@@ -52,14 +54,6 @@ class OutboundFaultTest {
     var env=new org.springframework.mock.env.MockEnvironment();
     var http=mock(HttpClient.class,withSettings().stubOnly());
     doAnswer(i->send(i.getArgument(0),i.getArgument(1))).when(http).sendAsync(any(),any());
-    doAnswer(i->{
-      calls++;
-      if(reply.statusCode()==0)throw new ConnectException();
-      if(reply.statusCode()==-1)throw new SecurityException("NO_POLICY_BUNDLE");
-      return new Reply<>(reply.statusCode(),reply.headers(),reply.body()==null?new java.io.InputStream(){
-        public int read()throws java.io.IOException{throw new java.io.IOException();}
-      }:new java.io.ByteArrayInputStream(reply.body()));
-    }).when(http).send(any(),any());
     var fallback=new HttpGatewaySourceClient(http,URI.create("https://gateway"),JSON,
         Duration.ofSeconds(1),100,new GatewayPacing(k->null));
     var adapter=new VerticalSourceAdapter(fallback,JSON,null);
@@ -143,7 +137,7 @@ class OutboundFaultTest {
         LotBulkContract.manifest(group,obj(),obj().put("ref","lake://"+run).put("contentHash","sha256:"+hash).put("bytes",1),arr(),"sha256:"+hash),
         LotBulkContract.outcome(LotBulkContract.Route.UDP,new byte[]{'{'},"sha256:"+hash),
         LotBulkContract.outcome(LotBulkContract.Route.ONBOARDING,new byte[]{'{'},"sha256:"+hash)))
-      routes.put(BULK+request.route(),()->e.startBulk(request,credentials,Duration.ofSeconds(1)).get());
+      routes.put(BULK+request.route(),()->e.startBulk(request,credentials,Duration.ofSeconds(installation.bulk.requestSeconds())).get());
     routes.put("lotOutcomes",()->e.lotOutcomes(lot,"0",credentials));
     routes.put("lotConclusions",()->e.lotConclusions(id,credentials));
     routes.put("lotRaw",()->e.lotRaw(lot,"type","obj",canonical(q),"raw:"+hash,credentials,"datalake.write"));
@@ -233,6 +227,38 @@ class OutboundFaultTest {
         CodelistExchange.ROUTES.properties().stream().filter(r->"I".equals(str(r.getValue(),"from")))
             .map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
     assertEquals(names.stream().sorted().toList(),routes.keySet().stream().sorted().toList());
+  }
+
+  @Test void everyDeclaredExchangeUsesItsRouteAndTheRemainingParentTime(@TempDir Path dir)throws Exception{
+    register(dir);
+    reply=new Reply<>(0,GatewayPacing.NO_HEADERS,null);
+    for(var entry:routes.entrySet()){
+      String route=entry.getKey();
+      int seconds=switch(route){
+        case "schemaNotice","schemaNoticeV4" -> 13;
+        case "resolveBatch","resolveOne","discover","active","loadHistoricalAndVerify",
+             "compatibility","status","reportConflict" -> 15;
+        case "frozenConfiguration","attestCompatibility" -> 65;
+        case "fetchPage","sourceFallback" -> 1; // caller and installation in this fixture
+        case "lotSnapshot" -> 30;
+        case "candidate","lotHead","csvLists","grant","receipt","mapping-evidence","mapping-bundles",
+             "src/active","resolve?bundleRef=ref","onboarding","authorization","verifySlot",
+             LotRuntime.HANDOFF,LotRuntime.UDP,LotRuntime.ONBOARDING,"lotOutcomes","lotConclusions","lotRaw","lotCsv" -> 40;
+        default -> {
+          assertTrue(route.startsWith(BULK) || CodelistExchange.ROUTES.has(route),route);
+          yield 40;
+        }
+      };
+      requested=null;
+      assertThrows(RuntimeException.class,entry.getValue()::run,route);
+      assertEquals(Duration.ofSeconds(seconds),requested,route);
+      try(var scope=ExchangeDeadline.enter(ExchangeDeadline.after(Duration.ofMillis(750)))){
+        requested=null;
+        assertThrows(RuntimeException.class,entry.getValue()::run,route);
+        assertNotNull(requested,route);
+        assertTrue(requested.compareTo(Duration.ofMillis(750))<0,route);
+      }
+    }
   }
 
   @Test void unconfirmedSuccessAndQualifiedAlternatives(@TempDir Path dir)throws Exception{

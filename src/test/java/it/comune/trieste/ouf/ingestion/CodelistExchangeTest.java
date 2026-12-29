@@ -40,7 +40,7 @@ class CodelistExchangeTest {
     });
     client.mappingDocument("/evidence",credentials,MappingAuthority.EVIDENCE);
     client.mappingDocument("/other",credentials,LotRuntime.READ);
-    assertEquals(Map.of("/evidence",15L,"/other",4L),allowed);
+    assertEquals(Map.of("/evidence",40L,"/other",40L),allowed);
   }
 
   @org.junit.jupiter.params.ParameterizedTest

@@ -193,7 +193,8 @@ final class LotBulkRuntime {
     var c=taken.value();
     if(c==null)return Tick.IDLE;
     c.warnings.write();
-    try(var round=owner.begin(taken.before())){
+    try(var deadline=ExchangeDeadline.enter(ExchangeDeadline.reservation(c.expiry,clock));
+        var round=owner.begin(taken.before())){
       boolean exchange=owner.exchangesEnabled() && c.snapshot.path("jobs").path(c.phase.job).path("codelistV1").asBoolean();
       Step step;
       try{step=ExchangeScope.run(exchange,()->perform(id,c));}
@@ -317,7 +318,7 @@ final class LotBulkRuntime {
     String id=LotJournal.partition(lot);
     return submit->store.update(id,live->{
       long at=now();
-      if(!lot.equals(live.path("lot")) || LotRest.closed(live) || at>=c.expiry
+      if(!lot.equals(live.path("lot")) || LotRest.closed(live) || at+settings.requestSeconds()>=c.expiry
           || !c.token.equals(live.path("jobs").path(c.phase.job).path("token").textValue()))throw new Transient(null);
       submit.run();
       return null;

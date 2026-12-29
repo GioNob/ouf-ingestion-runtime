@@ -17,7 +17,7 @@ import org.springframework.security.web.SecurityFilterChain;
 /** Separate owner READ entrypoint. Never scans or initializes execution workers. */
 @SpringBootConfiguration
 @EnableAutoConfiguration
-@Import({AcquisitionEvidenceApi.class,AcquisitionEvidenceService.class,TrustedAuthorizationContext.class,OwnerAuthorizationErrors.class,IngestionGatewayReadSecurityConfiguration.class})
+@Import({OwnerReadFilter.class,AcquisitionEvidenceApi.class,AcquisitionEvidenceService.class,TrustedAuthorizationContext.class,OwnerAuthorizationErrors.class,IngestionGatewayReadSecurityConfiguration.class})
 public class IngestionAcquisitionReadApplication {
   public static SpringApplication application(){
     var app=new SpringApplication(IngestionAcquisitionReadApplication.class);app.setWebApplicationType(WebApplicationType.SERVLET);

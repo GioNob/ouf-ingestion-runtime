@@ -19,6 +19,26 @@ import org.springframework.transaction.PlatformTransactionManager;
 
   @BeforeEach void cleanRuns(){sql.sql("truncate table ouf_ingestion.ing_run cascade").update();}
 
+  @Test void everyLakeEffectHasTimeEvenAfterSlowEarlierWrites(){
+    UUID run=start(bundle("lease-"+UUID.randomUUID()),"corr-lake-lease","1300-01-01T00:00:00Z");
+    var zones=new ArrayList<RuntimePorts.DataLakePort.Zone>();
+    RuntimePorts.DataLakePort lake=(zone,id,object,content,hash,key)->{
+      assertThat(sql.sql("""
+          select lease_until>clock_timestamp()+interval '40 seconds' from ouf_ingestion.ing_partition
+          where run_id=:run and lease_owner='lake-worker'
+          """).param("run",run).query(Boolean.class).single()).isTrue();
+      zones.add(zone);
+      // Advance the lease to its last ten seconds without sleeping or changing the grant.
+      sql.sql("update ouf_ingestion.ing_partition set lease_until=clock_timestamp()+interval '10 seconds' where run_id=:run")
+          .param("run",run).update();
+      return new RuntimePorts.DataLakePort.Receipt("lake:"+zone+":"+key,true);
+    };
+    var pipeline=new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,Clock.systemUTC());
+    new RunExecutionWorker(execution,b->new OneRecordAdapter(),pipeline,schemas,state).executeOne("lake-worker");
+    assertThat(zones).containsExactly(RuntimePorts.DataLakePort.Zone.RAW,RuntimePorts.DataLakePort.Zone.NORMALIZED,
+        RuntimePorts.DataLakePort.Zone.CURATED);
+  }
+
   @Test void pinnedSnapshotRunsThroughAdapterPipelineDrainingAndAckCompletion(){
     String source="source-"+UUID.randomUUID();ExecutionBundle bundle=bundle(source);var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),"tenant-1",source,300,"scheduler");UUID run=state.createPreflightRun(claim,bundle,"corr-worker");state.preflightSucceeded(run);sql.sql("update ouf_ingestion.ing_run set created_at='2000-01-01T00:00:00Z' where run_id=:r").param("r",run).update();
     RecordingLake lake=new RecordingLake();CanonicalRecordPipeline pipeline=new CanonicalRecordPipeline(json,validator,durable,quarantine,lake,Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"),ZoneOffset.UTC));AdapterSpi adapter=new OneRecordAdapter();RunExecutionWorker worker=new RunExecutionWorker(execution,b->adapter,pipeline,schemas,state);

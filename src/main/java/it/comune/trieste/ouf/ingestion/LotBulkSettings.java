@@ -31,6 +31,8 @@ record LotBulkSettings(
         || workers<0 || workers>64 || maxOpen<1 || maxOpen>16 || maxOutcomeBytes<SINGLE_BYTES || maxOutcomeBytes>268_435_456
         || maxCheckBytes<SINGLE_BYTES || maxCheckBytes>268_435_456 || requestSeconds<1 || requestSeconds>60)
       throw new IllegalArgumentException("ING_LOT_BULK_LIMIT_INVALID");
+    // Legacy values remain readable. All installations use the same inter-module contract.
+    requestSeconds=(int)ExchangeDeadline.CSV.toSeconds();
     if(workers==0)workers=Math.clamp(Runtime.getRuntime().availableProcessors()-1,1,8);
   }
   int rows(){return enabled?Math.max(maxRows,SINGLE_ROWS):SINGLE_ROWS;}

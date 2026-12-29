@@ -155,7 +155,7 @@ final class MappingDecisions {
     boolean exchange=ExchangeScope.active();
     boolean v2=exchange && CodelistV2Exchange.selected(grant);
     var authorization=CompletableFuture.supplyAsync(
-        ()->ExchangeScope.run(exchange,()->Reply.fetch(selected,"AUTHORIZATION",scope)),Thread::startVirtualThread);
+        ExchangeDeadline.capture(()->ExchangeScope.run(exchange,()->Reply.fetch(selected,"AUTHORIZATION",scope))),Thread::startVirtualThread);
     var onboarding=Reply.fetch(selected,"ONBOARDING",scope);
     var replies=Map.of("ONBOARDING",onboarding,"AUTHORIZATION",authorization.join());
     var answers=new LinkedHashMap<String,JsonNode>();

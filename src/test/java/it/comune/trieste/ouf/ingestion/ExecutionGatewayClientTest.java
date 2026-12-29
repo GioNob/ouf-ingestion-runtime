@@ -22,6 +22,34 @@ import org.junit.jupiter.params.provider.ValueSource;
 class ExecutionGatewayClientTest {
   @TempDir Path directory;
 
+  @Test void singleOriginalAndLotOutcomesWaitBeyondTheGateway()throws Exception{
+    var token=Files.writeString(directory.resolve("token"),"test-token");
+    var client=new ExecutionGatewayClient(new ObjectMapper(),null,"https://gateway.invalid",token.toString());
+    var http=mock(java.net.http.HttpClient.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(client,"http",http);
+    var calls=new ArrayList<java.net.http.HttpRequest>();
+    when(http.<byte[]>sendAsync(any(),any())).thenAnswer(invocation->{
+      calls.add(invocation.getArgument(0));
+      return java.util.concurrent.CompletableFuture.failedFuture(new java.net.http.HttpTimeoutException("lost"));
+    });
+    var lot=LotJson.obj().put("ingestionRunId",UUID.randomUUID().toString());
+    lot.putObject("scope").put("sourceId","s");
+    String key="raw:"+"a".repeat(64);
+    assertThatThrownBy(()->client.lotRaw(lot,"type","object",new byte[]{1},key,null,"datalake.write"))
+        .isInstanceOf(RuntimePorts.GatewayFailure.class).hasMessage("ING_LAKE_RESPONSE_TIMEOUT");
+    assertThat(calls.getFirst().headers().firstValue("Idempotency-Key")).contains(key);
+    assertThatThrownBy(()->client.lotOutcomes(lot,"0",null)).isInstanceOf(RuntimePorts.GatewayFailure.class);
+    for(String route:List.of(LotRuntime.UDP,LotRuntime.ONBOARDING))
+      assertThatThrownBy(()->client.startLot(route,lot,key,null,null).get()).isInstanceOf(RuntimePorts.GatewayFailure.class);
+    assertThat(calls).hasSize(4).allSatisfy(call->assertThat(call.timeout()).contains(Duration.ofSeconds(40)));
+  }
+
+  @Test void reservationsAndFileSilenceCoverTheExchange(){
+    assertThat(CodelistIndexReading.LEASE_SECONDS).isGreaterThan(40);
+    assertThat(FileReadSettings.DEFAULT.call()).isEqualTo(Duration.ofSeconds(40));
+    assertThat(FileReadSettings.DEFAULT.idle()).isGreaterThanOrEqualTo(Duration.ofSeconds(40));
+  }
+
   @Test void rereadsTheTokenFileAcrossRotation()throws Exception{
     Path token=directory.resolve("token");
     Files.writeString(token,"");

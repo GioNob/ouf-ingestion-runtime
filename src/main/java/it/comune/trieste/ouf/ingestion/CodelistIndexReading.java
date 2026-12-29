@@ -22,8 +22,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * What has arrived is in codelist_artifact, whatever the end: the next reader asks only what is missing.
  */
 final class CodelistIndexReading implements AutoCloseable {
-  // Longer than one exchange (10 s) with its installation. Every arrival renews it.
-  static final int LEASE_SECONDS=30;
+  // Every artifact and page renews this reservation before the next 40 s exchange.
+  static final int LEASE_SECONDS=60;
   // Before the first page there is nothing to measure.
   private static final int UNKNOWN_SECONDS=2;
   private final JdbcTemplate db;
@@ -38,7 +38,10 @@ final class CodelistIndexReading implements AutoCloseable {
 
   /** Before any request to Semantic for this index. True only when this call reserved it. */
   boolean open(){
-    if(fence!=null)return false;
+    if(fence!=null){
+      save(false);
+      return false;
+    }
     fence=db.query("""
         insert into ouf_ingestion.codelist_read as r(read_key,fence,started_at,due)
         values(?,1,clock_timestamp(),clock_timestamp()+?*interval '1 second')

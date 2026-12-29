@@ -9,9 +9,45 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 class AcquisitionEvidenceApiTest {
+  @Test void onlyTheAcquisitionPolicyDenialHasAPublicCode()throws Exception{
+    var service=mock(AcquisitionEvidenceService.class);
+    String code="ING_ACQUISITION_NOT_AUTHORIZED";
+    when(service.read(any(),any()))
+        .thenThrow(new org.springframework.web.server.ResponseStatusException(403,code,null))
+        .thenThrow(new org.springframework.web.server.ResponseStatusException(403,"private",null))
+        .thenThrow(new org.springframework.web.server.ResponseStatusException(404,code,null));
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
+    var request=post(GatewayReadReceiptVerifier.ACQUISITION_PATH).contentType("application/json")
+        .content("{\"sourceId\":\"s\",\"runId\":\""+UUID.randomUUID()+"\"}")
+        .with(r->{TestAuthorization.bind(r,"reader","HUMAN",AcquisitionEvidenceService.CAPABILITIES);return r;});
+    http.perform(request).andExpect(status().isForbidden()).andExpect(content().string("{\"code\":\""+code+"\"}"))
+        .andExpect(header().string("Cache-Control","no-store"));
+    http.perform(request).andExpect(status().isForbidden()).andExpect(content().string(""));
+    http.perform(request).andExpect(status().isNotFound()).andExpect(content().string(""));
+  }
+
+  @Test void aStalledReadReturnsWaitBeforeTwentySecondsAndDiscardsLateEvidence()throws Exception{
+    var service=mock(AcquisitionEvidenceService.class);
+    when(service.read(any(),any())).thenAnswer(call->{
+      Thread.sleep(20_100);
+      return Map.of("items",List.of("private"));
+    });
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
+    var request=post(GatewayReadReceiptVerifier.ACQUISITION_PATH).contentType("application/json")
+        .content("{\"sourceId\":\"s\",\"runId\":\""+UUID.randomUUID()+"\"}")
+        .with(r->{TestAuthorization.bind(r,"reader","HUMAN",AcquisitionEvidenceService.CAPABILITIES);return r;});
+    long start=System.nanoTime();
+    http.perform(request).andExpect(status().isServiceUnavailable()).andExpect(header().string("Retry-After","5"))
+        .andExpect(jsonPath("$.state").value("WAITING")).andExpect(jsonPath("$.items").doesNotExist());
+    org.junit.jupiter.api.Assertions.assertTrue(System.nanoTime()-start<20_000_000_000L);
+  }
+
   @Test void missingPolicyWaitsBeforeDatabaseAccess()throws Exception{
     var service=mock(AcquisitionEvidenceService.class);
-    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext())).build();
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
     String body="{\"sourceId\":\"s\",\"runId\":\""+UUID.randomUUID()+"\"}";
     http.perform(post(GatewayReadReceiptVerifier.ACQUISITION_PATH).contentType("application/json").content(body)
         .with(r->{
@@ -23,7 +59,8 @@ class AcquisitionEvidenceApiTest {
 
   @Test void policyReplacedDuringReadCannotReleaseTheOldResult()throws Exception{
     var service=mock(AcquisitionEvidenceService.class);
-    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext())).build();
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
     final var runtime=TestAuthorization.runtime("reader","HUMAN",AcquisitionEvidenceService.CAPABILITIES);
     when(service.read(any(),any())).thenAnswer(call->{
       var b=runtime.currentSnapshot().bundle();
@@ -44,7 +81,8 @@ class AcquisitionEvidenceApiTest {
     var service=mock(AcquisitionEvidenceService.class);
     when(service.read(any(),any())).thenThrow(new org.springframework.transaction.CannotCreateTransactionException("private"))
         .thenReturn(Map.of("schema","ouf.ingestion.acquisition-evidence.v1","items",List.of(),"partial",false));
-    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext())).build();
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
     String body="{\"sourceId\":\"source\",\"runId\":\""+UUID.randomUUID()+"\",\"limit\":100,\"afterLineageId\":\""+UUID.randomUUID()+"\"}";
     var request=post(GatewayReadReceiptVerifier.ACQUISITION_PATH).contentType("application/json").content(body)
         .with(r->{TestAuthorization.bind(r,"reader","HUMAN",AcquisitionEvidenceService.CAPABILITIES);return r;});
@@ -54,7 +92,8 @@ class AcquisitionEvidenceApiTest {
   }
   @Test void closedDecoderRejectsDuplicateUnknownNullCoercedAndOversizedRequestsBeforeServiceIo()throws Exception{
     var service=mock(AcquisitionEvidenceService.class);
-    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext())).build();
+    var http=MockMvcBuilders.standaloneSetup(new AcquisitionEvidenceApi(service,new TrustedAuthorizationContext()))
+        .addFilters(new OwnerReadFilter()).build();
     String id=UUID.randomUUID().toString(),valid="{\"sourceId\":\"s\",\"runId\":\""+id+"\"}";
     for(String body:List.of("{}",valid+"{}",valid.replace("\"s\"","null"),valid.replace("\"s\"","4"),
         valid.replace("\"sourceId\"","\"sourceId\":\"other\",\"sourceId\""),valid.replace("}",",\"unknown\":true}"),

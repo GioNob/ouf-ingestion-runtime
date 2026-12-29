@@ -5,7 +5,7 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.util.ReflectionTestUtils.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.io.*;
+import java.util.concurrent.CompletableFuture;
 import java.net.http.*;
 import java.time.Duration;
 import java.util.Map;
@@ -81,13 +81,13 @@ class GatewayHttpTest {
 
     var active=mock(HttpClient.class);
     setField(source,"http",active);
-    HttpResponse<InputStream> response=mock();
+    HttpResponse<byte[]> response=mock();
     when(response.statusCode()).thenReturn(200);
-    when(response.body()).thenReturn(new ByteArrayInputStream(new byte[]{42}));
-    when(active.send(any(),org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<InputStream>>any())).thenAnswer(call->{
+    when(response.body()).thenReturn(new byte[]{42});
+    when(active.<byte[]>sendAsync(any(),any())).thenAnswer(call->{
       bundles.updateBundle("ingresso",next);
       assertSame(next.createSslContext(),client(source).sslContext());
-      return response;
+      return CompletableFuture.completedFuture(response);
     });
     assertArrayEquals(new byte[]{42},source.fetch("gateway://binding",Map.of(),"test"));
     verify(active,never()).close();

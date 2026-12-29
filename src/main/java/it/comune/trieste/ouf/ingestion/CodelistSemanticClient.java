@@ -106,7 +106,7 @@ final class CodelistSemanticClient {
     var failures=new ConcurrentLinkedQueue<RuntimeException>();
     var readers=new ArrayList<Future<?>>();
     try(var pool=Executors.newFixedThreadPool(Math.min(together,pages.size()))){
-      for(int i=0;i<Math.min(together,pages.size());i++)readers.add(pool.submit(()->{
+      for(int i=0;i<Math.min(together,pages.size());i++)readers.add(pool.submit(ExchangeDeadline.capture(()->{
         while(failures.isEmpty()){
           var page=queue.poll();
           if(page==null)return;
@@ -118,7 +118,7 @@ final class CodelistSemanticClient {
             failures.add(new LotRuntime.Transient(null));
           }catch(RuntimeException failure){failures.add(failure);}
         }
-      }));
+      })));
     }
     for(var reader:readers){
       try{reader.get();}
@@ -232,14 +232,14 @@ final class CodelistSemanticClient {
     return db.query("""
         insert into ouf_ingestion.codelist_read as r
           (read_key,fence,started_at,attempts,cumulative,due,retry_tenant,retry_v2,retry_profile)
-        values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds',?,?,?)
+        values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '60 seconds',?,?,?)
         on conflict(read_key) do update set fence=r.fence+1,retry_tenant=excluded.retry_tenant,retry_v2=excluded.retry_v2,
           retry_profile=excluded.retry_profile,
           refused=null,started_at=case when r.refused is null then coalesce(r.started_at,clock_timestamp()) else clock_timestamp() end,
           attempts=case when r.refused is null then r.attempts+1 else 1 end,cumulative=r.cumulative+1,
           incident_open=r.refused is null and (r.incident_open or r.attempts>=127 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false)),
           due=clock_timestamp()+case when r.refused is null and (r.incident_open or r.attempts>=127 or r.started_at<=clock_timestamp()-interval '24 hours')
-            then interval '900 seconds' else interval '30 seconds' end
+            then interval '900 seconds' else interval '60 seconds' end
         where (r.refused is null and r.due<=clock_timestamp() and
           (cast(? as bigint) is null or (r.fence=? and r.retry_v2=excluded.retry_v2)))
           or (r.refused is not null and cast(? as bigint) is null)
@@ -261,12 +261,12 @@ final class CodelistSemanticClient {
     String key=h(arr().add(tenant).add(source).add(name).add(request));
     var ticket=v2?claimV2(key,pin,fence):db.query("""
         insert into ouf_ingestion.codelist_read as r(read_key,fence,started_at,attempts,cumulative,due)
-        values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '30 seconds')
+        values(?,1,clock_timestamp(),1,1,clock_timestamp()+interval '60 seconds')
         on conflict(read_key) do update set fence=r.fence+1,refused=null,
           started_at=coalesce(r.started_at,clock_timestamp()),attempts=r.attempts+1,cumulative=r.cumulative+1,
           incident_open=r.incident_open or r.attempts>=128 or coalesce(r.started_at<=clock_timestamp()-interval '24 hours',false),
           due=clock_timestamp()+case when r.incident_open or r.attempts>=128 or r.started_at<=clock_timestamp()-interval '24 hours'
-            then interval '900 seconds' else interval '30 seconds' end
+            then interval '900 seconds' else interval '60 seconds' end
         where (r.refused is null or r.refused=403) and r.due<=clock_timestamp()
         returning fence,attempts
         """,(r,n)->new Lease(r.getLong(1),r.getInt(2)),key).stream().findFirst();

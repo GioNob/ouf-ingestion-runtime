@@ -16,6 +16,25 @@ class PublicationGatewayClientTest {
  private static final int TWO_MIB=2*1024*1024, THREE_MIB=3*1024*1024;
  private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications";
 
+ @Test void ownerRoutesHaveTheirOwnWholeExchangeLimit(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
+   var calls=new ArrayList<Long>();
+   var client=inMemoryClient(dir.resolve("token"),request->{
+     calls.add(request.timeout().orElseThrow().toSeconds());
+     return new Reply(request.uri().getPath().endsWith("ingestion-runtime") && request.method().equals("POST")?201:200,
+         List.of(utf8("{\"items\":[],\"nextAfter\":\"\"}")));
+   });
+   var version=UUID.randomUUID();
+   client.discover("");
+   client.frozenConfiguration("source",version,"hash");
+   client.compatibility("source",version,"hash");
+   client.attestCompatibility("source",version,"hash",1);
+   client.resolveBatch(utf8("{}"));
+   client.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef=x",null,MappingAuthority.EVIDENCE);
+   client.mappingDocument(PUBLICATIONS+"/s/active",null,LotRuntime.READ);
+   client.csvLists(LotJson.obj(),null);
+   assertThat(calls).containsExactly(15L,65L,15L,65L,15L,40L,40L,40L);
+ }
+
  @Test void frozenConfigurationAcceptsThreeMebibytesAndCompatibilityRemainsAtTwo() throws Exception {
   var size=new AtomicInteger(THREE_MIB);
   var token=Files.createTempFile("frozen-response-test-",".token");

@@ -83,9 +83,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     void now(){at=System.nanoTime();}
   }
   private <T> T await(CompletableFuture<T> pending,Heard heard)throws InterruptedException,ExecutionException,TimeoutException{
-    long end=System.nanoTime()+files.call().toNanos();
     while(true){
-      long now=System.nanoTime(),left=Math.min(end-now,heard.at+files.idle().toNanos()-now);
+      long left=heard.at+files.idle().toNanos()-System.nanoTime();
       if(pending.isDone() || left<=0)return pending.get(0,TimeUnit.NANOSECONDS);
       try{return pending.get(left,TimeUnit.NANOSECONDS);}
       catch(TimeoutException quiet){} // Perhaps something arrived in the meantime.
@@ -252,7 +251,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     };
     LotJson.require(key!=null && !key.isBlank() && (outcome(route) || LotJson.canonical(document).length<=2097152));
     var response=start(route,document,65536,LotRuntime.HANDOFF.equals(route)?201:200,
-        Duration.ofSeconds(10),false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
+        ExchangeDeadline.CSV,false,key,credentials,scope,lotHeaders(route,document,key,fileHash));
     return ()->{
       var answer=response.get();
       if(answer.statusCode()==409 && LotRuntime.ONBOARDING.equals(route))
@@ -268,7 +267,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     var lane=sent.route()==LotBulkContract.Route.GROUP?pacing.lotGroups:null;
     HttpRequest request;
     try{
-      var builder=HttpRequest.newBuilder(gateway.resolve(sent.path())).timeout(timeout)
+      var builder=HttpRequest.newBuilder(gateway.resolve(sent.path())).timeout(ExchangeDeadline.limit(timeout))
           .header("X-Correlation-ID",UUID.randomUUID().toString())
           .method(sent.route().method,HttpRequest.BodyPublishers.ofByteArray(sent.body()));
       sent.headers().forEach(builder::header);
@@ -276,16 +275,17 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       request=builder.header("Authorization","Bearer "+credentials.read(gateway,sent.route().scope)).build();
     }catch(RuntimePorts.GatewayFailure classified){throw classified;}
     catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
-    var pending=LotCredentials.send(credentials,request,sent.route().scope,()->http.sendAsync(request,
-        info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536,info)));
+    var pending=LotCredentials.send(credentials,request,sent.route().scope,()->
+        ExchangeDeadline.after(request.timeout().orElseThrow()).bound(http.sendAsync(request,
+        info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536,info))));
     return ()->{
       HttpResponse<byte[]> response;
-      try{response=pending.get(timeout.toMillis()+2000,TimeUnit.MILLISECONDS);}
+      try{response=pending.get();}
       catch(InterruptedException interrupted){
         pending.cancel(true);
         Thread.currentThread().interrupt();
         throw new LotRuntime.Transient(null);
-      }catch(TimeoutException|ExecutionException lost){
+      }catch(ExecutionException|CancellationException lost){
         // The effect may have happened: only the same request, with its key, can tell.
         pending.cancel(true);
         if(lost.getCause() instanceof LotRuntime.Transient wait)throw wait;
@@ -315,7 +315,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
   JsonNode lotOutcomes(JsonNode lot,String after,LotCredentials credentials){
     String path=feedPath(lot,after);
-    return reply(exchangeResponse(path,null,2097152,200,Duration.ofSeconds(10),false,null,
+    return reply(exchangeResponse(path,null,2097152,200,ExchangeDeadline.CSV,false,null,
         credentials,LotRuntime.WRITE).body());
   }
   static String feedPath(JsonNode lot,String after){
@@ -326,7 +326,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   JsonNode lotConclusions(String id,LotCredentials credentials){
     LotJson.require(exchangeGateway!=null && credentials!=null
         && (id.matches("api:[0-9a-f]{64}") || UUID.fromString(id).toString().equals(id)));
-    return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,Duration.ofSeconds(10),
+    return reply(exchangeResponse(LEGACY_HANDOFF_PATH+"/"+id,null,65536,200,ExchangeDeadline.CSV,
         false,null,credentials,LotRuntime.WRITE).body());
   }
   byte[] lotCsv(ExecutionBundle bundle,LotCredentials credentials,String scope){
@@ -362,7 +362,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   RuntimePorts.SourcePage lotSnapshot(String binding,Map<String,Object> parameters,LotCredentials credentials,String scope){
     LotJson.require(binding.matches("gateway://sources/[a-z0-9][a-z0-9-]{0,62}"));
     var response=exchangeResponse("/internal/sources/v1/fetch",sourceRequest(binding,parameters,UUID.randomUUID().toString()),
-        50_000_000,200,Duration.ofSeconds(10),true,null,credentials,scope);
+        50_000_000,200,ExchangeDeadline.SOURCE,true,null,credentials,scope);
     return new RuntimePorts.SourcePage(response.body(),response.headers().firstValue("X-Ouf-Source-Schema-Version").orElse(null),
         response.headers().firstValue("X-Ouf-Source-Epoch").orElse(null));
   }
@@ -376,7 +376,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         "contentHash",digest,"idempotencyKey",key);
     LotJson.require("datalake.write".equals(scope));
     var headers=lotHeaders(LAKE_PATH,LotJson.JSON.valueToTree(body),key,null);
-    var response=start(LAKE_PATH,body,65536,201,Duration.ofSeconds(10),false,key,credentials,scope,headers);
+    var response=start(LAKE_PATH,body,65536,201,ExchangeDeadline.CSV,false,key,credentials,scope,headers);
     return ()->{
       var receipt=reply(response.get().body());
       try{LotSource.verifiedRaw(receipt,type,digest);}
@@ -392,7 +392,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return exchange(path,body,limit,expected,null);
   }
   private byte[] exchange(String path,Object body,int limit,int expected,String idempotencyKey){
-    return exchangeResponse(path,body,limit,expected,Duration.ofSeconds(10),false,idempotencyKey).body();
+    Duration timeout=LAKE_PATH.equals(path)?ExchangeDeadline.CSV:
+        path.equals("/internal/sources/v1/fetch")?ExchangeDeadline.SOURCE:ExchangeDeadline.R2B;
+    return exchangeResponse(path,body,limit,expected,timeout,false,idempotencyKey).body();
   }
   void schemaNotice(String source,Map<String,Object> body){
     var report=new LinkedHashMap<String,Object>();
@@ -404,7 +406,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     report.put("classification",body.getOrDefault("classification","UNKNOWN"));
     report.put("detail",body);
     var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
-      report,65536,201,Duration.ofSeconds(10),false);
+      report,65536,201,ExchangeDeadline.NOTICE,false);
     try{
       var receipt=noticeReceipt(response.body());
       if(response.statusCode()==200 && ownerNoticeId(receipt)!=null)return;
@@ -423,7 +425,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }
     if(!"RESOLVED".equals(signal.get("state")))signal.remove("reason");
     var response=exchangeResponse("/api/onboarding/v1/sources/"+escape(source)+"/schema-surveillance",
-      signal,65536,200,Duration.ofSeconds(10),false);
+      signal,65536,200,ExchangeDeadline.NOTICE,false);
     try{
       String id=ownerNoticeId(noticeReceipt(response.body()));
       if(id==null)throw new IOException();
@@ -479,7 +481,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     HttpRequest request;
     try {
       URI origin=outcomeRead && credentials!=null?exchangeGateway:gateway;
-      var builder=HttpRequest.newBuilder(origin.resolve(path)).timeout(timeout)
+      var builder=HttpRequest.newBuilder(origin.resolve(path)).timeout(ExchangeDeadline.limit(timeout))
           .header("X-Correlation-ID",UUID.randomUUID().toString());
       if(body==null)builder.GET();
       else {
@@ -509,9 +511,11 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
      catch(RuntimeException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     boolean exchange=ExchangeScope.active();
+    var deadline=ExchangeDeadline.after(request.timeout().orElseThrow());
     CompletableFuture<HttpResponse<byte[]>> pending;
     try{
-      pending=LotCredentials.send(credentials,request,scope,()->(source?sourceHttp:http).sendAsync(request,info->{
+      pending=LotCredentials.send(credentials,request,scope,()->
+          deadline.bound((source?sourceHttp:http).sendAsync(request,info->{
         int status=info.statusCode();
         if(heard!=null){
           heard.now();
@@ -527,12 +531,12 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         }
         return lake && status>=500 || source || rawRoute && status==409 || outcomeRead && status==404
           ?errorBody(65536):HttpResponse.BodySubscribers.replacing(new byte[0]);
-      }));
+      })));
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
-    return ()->receive(path,body,expected,timeout,source,idempotencyKey,credentials,pending,lane,quota,heard);
+    return ()->receive(path,body,expected,source,credentials,deadline,pending,lane,quota,heard);
   }
-  private HttpResponse<byte[]> receive(String path,Object body,int expected,Duration timeout,boolean source,String idempotencyKey,
-      LotCredentials credentials,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota,Heard heard){
+  private HttpResponse<byte[]> receive(String path,Object body,int expected,boolean source,
+      LotCredentials credentials,ExchangeDeadline deadline,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota,Heard heard){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
     boolean csvHandoff=quota!=null && lane==null;
@@ -541,19 +545,19 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
     boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
     HttpResponse<byte[]> response;
-    try{response=heard!=null?await(pending,heard):pending.get(timeout.toMillis()+(source?0:2000),TimeUnit.MILLISECONDS);}
+    try{response=heard!=null?await(pending,heard):pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
     catch(InterruptedException interrupted){
       pending.cancel(true);Thread.currentThread().interrupt();
       if(row)throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
-      throw failure("ING_EXECUTION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);
-    }catch(TimeoutException|ExecutionException e){
+      throw failure("ING_EXECUTION_INTERRUPTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+    }catch(TimeoutException|ExecutionException|CancellationException e){
       pending.cancel(true);
       if(e.getCause() instanceof LotRuntime.Transient wait)throw wait;
       boolean transportFailure=false;
       for(Throwable cause=e;cause!=null;cause=cause.getCause()){
         if(cause instanceof HttpConnectTimeoutException || cause instanceof ConnectException || cause instanceof UnknownHostException)
           throw new RuntimePorts.GatewayFailure("ING_EXECUTION_CONNECT_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
-        if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException)
+        if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException || cause instanceof CancellationException)
           throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_RESPONSE_TIMEOUT":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
         if(cause instanceof IOException && "ING_RESPONSE_LIMIT".equals(cause.getMessage()))
           throw failure(row?"ING_ROW_ACK_UNCONFIRMED":"ING_RESPONSE_LIMIT",(lake||row)?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION);
@@ -561,12 +565,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
           throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         transportFailure|=cause instanceof IOException;
       }
-      if(credentials!=null && e instanceof TimeoutException && (body==null || source || idempotencyKey!=null))
-        throw new RuntimePorts.GatewayFailure("ING_LOT_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,
-            pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
       if(credentials!=null && !transportFailure)throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       if(lake && !(e.getCause() instanceof IOException))
-        throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
+        throw failure("ING_LAKE_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       if(row && !transportFailure)
         throw failure("ING_HANDOFF_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_TRANSPORT_UNCONFIRMED":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));

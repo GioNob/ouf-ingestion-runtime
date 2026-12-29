@@ -13,20 +13,22 @@ import org.springframework.stereotype.Component;
 @Component
 record FileReadSettings(
     @Value("${ouf.ingestion.file-read.connect-timeout:PT3S}") Duration connect,
-    @Value("${ouf.ingestion.file-read.idle-timeout:PT10S}") Duration idle,
-    @Value("${ouf.ingestion.file-read.call-timeout:PT1M}") Duration call,
+    @Value("${ouf.ingestion.file-read.idle-timeout:PT40S}") Duration idle,
+    @Value("${ouf.ingestion.file-read.call-timeout:PT40S}") Duration call,
     @Value("${ouf.ingestion.file-read.max-bytes:"+FileReadSettings.CEILING+"}") int maxBytes) {
   static final int CEILING=104_857_600;
   static final String TOO_LARGE="ING_FILE_TOO_LARGE";
   // After the lease of a job (90 seconds) another worker would begin the same download.
   private static final Duration LONGEST=Duration.ofSeconds(80);
-  static final FileReadSettings DEFAULT=new FileReadSettings(Duration.ofSeconds(3),Duration.ofSeconds(10),
-      Duration.ofMinutes(1),CEILING);
+  static final FileReadSettings DEFAULT=new FileReadSettings(Duration.ofSeconds(3),ExchangeDeadline.CSV,
+      ExchangeDeadline.CSV,CEILING);
 
   FileReadSettings{
     for(var limit:List.of(connect,idle,call))
       if(limit.toMillis()<1 || limit.compareTo(LONGEST)>0)throw new IllegalArgumentException("ING_FILE_READ_LIMIT_INVALID");
     if(maxBytes<1 || maxBytes>CEILING)throw new IllegalArgumentException("ING_FILE_READ_LIMIT_INVALID");
+    // Validate legacy settings for compatibility, but use one CSV budget even before the first byte.
+    idle=call=ExchangeDeadline.CSV;
   }
 
   /** A limit of the installation: approved work waits for a larger one, a new file is refused with this code. */

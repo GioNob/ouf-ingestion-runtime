@@ -302,11 +302,13 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
   else if(lane!=null)lane.acquireForRead();
   var reads=periodicReads.get();
   if(reads!=null)reads.renew.run();
-  // Onboarding answers after both peers have checked the mapping again. After a restart they first read whole national lists.
-  int patience=MappingAuthority.EVIDENCE.equals(scope)?15:4;
+  // The row-model exchange shares publication paths with R2B, but uses its own credentials and route.
+  Duration maximum=path.equals(COMPATIBILITY) || path.startsWith("/api/internal/v1/onboarding/ingestion-configuration?")
+      ?ExchangeDeadline.CONFIGURATION
+      :scope!=null || lists?ExchangeDeadline.CSV:ExchangeDeadline.R2B;
   try{String token=credentials==null?WorkloadTokenFile.read(tokenFile):credentials.read(gateway,scope);
    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
-   var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(Duration.ofSeconds(patience)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
+   var builder=HttpRequest.newBuilder(gateway.resolve(path)).timeout(ExchangeDeadline.limit(maximum)).header("Authorization","Bearer "+token).header("Accept","application/json").header("X-Correlation-ID",UUID.randomUUID().toString());
    var recovery=recovery(path,body,scope);
    boolean periodic=recovery==Recovery.SAME_KEY || HEAD_SCOPE.equals(scope) || reads!=null
        || scope!=null && scope.endsWith(".ingestion-decision.read");
@@ -317,20 +319,26 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    boolean exchange=ExchangeScope.active();
    boolean csv=credentials!=null && credentials.tenant()!=null;
    boolean csvHead=HEAD_SCOPE.equals(scope) && csv;
+   var deadline=ExchangeDeadline.after(request.timeout().orElseThrow());
    var pending=LotCredentials.send(credentials,request,scope,()->transport.send(request,info->info.statusCode()==expected
        ?new BoundedBody(maxResponseBytes):lists || csv && info.statusCode()>=400?ExecutionGatewayClient.errorBody(4096,info)
        :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
    HttpResponse<byte[]> response;
-   try{response=pending.get(patience+1,TimeUnit.SECONDS);}catch(TimeoutException timeout){pending.cancel(true);throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(ExecutionException failed){pending.cancel(true);
+   try{response=pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
+   catch(TimeoutException | CancellationException lost){
+     pending.cancel(true);
+     throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
+   }catch(ExecutionException failed){pending.cancel(true);
      if(failed.getCause() instanceof LotRuntime.Transient wait)throw wait;
      if(failed.getCause() instanceof IOException io && RESPONSE_TOO_LARGE.equals(io.getMessage()))
        throw credentials==null?new PublicationResponseTooLarge()
            :new RuntimePorts.GatewayFailure(RESPONSE_TOO_LARGE,AdapterSpi.ErrorClass.CONFIGURATION);
      // No transport failure says what the peer did. The read is repeated, the grant is replayed with the same H(body).
      String code=tls(failed.getCause())?"ING_ACTIVATION_TLS_FAILED":csvGrant?"ING_CSV_GRANT_UNCONFIRMED"
-         :failed.getCause() instanceof HttpTimeoutException?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
+         :failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof TimeoutException
+             ?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
      throw new RuntimePorts.GatewayFailure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(InterruptedException cancelled){pending.cancel(true);throw cancelled;}
    if(credentials!=null)credentials.verify(response);
    if(reads!=null)reads.renew.run();
@@ -387,7 +395,7 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
     throw new IllegalArgumentException("ING_PUBLICATION_RESPONSE_INVALID");
    }
    return decoded;
-  }catch(InterruptedException e){Thread.currentThread().interrupt();throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_INTERRUPTED",AdapterSpi.ErrorClass.CONFIGURATION);}catch(IOException e){throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_IO_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
+  }catch(InterruptedException e){Thread.currentThread().interrupt();throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_INTERRUPTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);}catch(IOException e){throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_IO_FAILED",AdapterSpi.ErrorClass.CONFIGURATION);}
  }
  private static boolean tls(Throwable failure){
    for(Throwable cause=failure;cause!=null;cause=cause.getCause())

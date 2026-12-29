@@ -138,7 +138,7 @@ final class GatewayPacing {
     void acquireForRead() { acquire(Duration.ofMinutes(1)); }
     void acquire() { acquire(PATIENCE); }
     private void acquire(Duration maxWait) {
-      long deadline = nanos.getAsLong() + maxWait.toNanos();
+      long deadline = nanos.getAsLong() + ExchangeDeadline.limit(maxWait).toNanos();
       while (true) {
         long wait;
         synchronized (this) {

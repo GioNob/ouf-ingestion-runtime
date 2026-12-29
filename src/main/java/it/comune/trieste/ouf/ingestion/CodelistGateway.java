@@ -149,7 +149,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       var uri=URI.create(address);
       require("https".equals(uri.getScheme()) && uri.getHost()!=null && uri.getUserInfo()==null
           && uri.getQuery()==null && uri.getFragment()==null && str(route,"path").equals(uri.getRawPath()));
-      req=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
+      req=HttpRequest.newBuilder(uri).timeout(ExchangeDeadline.limit(ExchangeDeadline.CSV))
           .header("Content-Type","application/json")
           .header("Authorization","Bearer "+WorkloadTokenFile.read(Path.of(token)))
           .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
@@ -158,14 +158,15 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     boolean firstLot=mandate || "SNAPSHOT".equals(name) || "PROBE_SNAPSHOT".equals(name);
     // The body can exceed its limit or be interrupted after the peer has specified a retry time.
     var retry=new java.util.concurrent.atomic.AtomicReference<Duration>();
+    var deadline=ExchangeDeadline.after(req.timeout().orElseThrow());
     var exchange=http.<byte[]>sendAsync(req,info->{
-      if(firstLot)retry.set(retryAfter(info.headers().allValues("Retry-After")));
+      retry.set(retryAfter(info.headers().allValues("Retry-After")));
       return info.statusCode()==200
           ?new ExecutionGatewayClient.BoundedBody(v2?CodelistV2Exchange.MAX_BYTES:route.required("responseBytes").intValue())
           :ExecutionGatewayClient.errorBody(0);
     });
     try{
-      var result=exchange.get(10,TimeUnit.SECONDS);
+      var result=exchange.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);
       var after=retryAfter(result.headers().allValues("Retry-After"));
       if(firstLot && result.statusCode()==200 && after!=null)throw new LotRuntime.Transient(after);
       if(v2 && result.statusCode()!=200 && !CodelistV2Exchange.terminal(result.statusCode()))
@@ -189,7 +190,7 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
       Thread.currentThread().interrupt();
       throw new LotRuntime.Transient(retry.get());
     }catch(ExecutionException | TimeoutException unavailable){
-      if(firstLot)throw new LotRuntime.Transient(retry.get());
+      if(firstLot || retry.get()!=null)throw new LotRuntime.Transient(retry.get());
       if(unavailable.getCause() instanceof java.io.IOException io && "ING_RESPONSE_LIMIT".equals(io.getMessage()))
         throw v2?new Refusal(422,"LIMIT"):new Refusal(413);
       throw new LotRuntime.Transient(null);

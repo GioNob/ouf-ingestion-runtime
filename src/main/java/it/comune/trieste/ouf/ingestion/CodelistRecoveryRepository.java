@@ -123,6 +123,7 @@ final class CodelistRecoveryRepository {
   long epoch(){return db.queryForObject("select nextval('ouf_ingestion.codelist_ready_epoch')",Long.class);}
   void reading(Claim claim,String operation){
     update(claim,"""
+        lease_until=clock_timestamp()+interval '90 seconds',
         probe_operation=?,mandate_expires_at=coalesce(mandate_expires_at,?::timestamptz),
         mandate_due=case when ?='SNAPSHOT' then clock_timestamp()+interval '900 seconds' end
         """,operation,str(claim.request,"expiresAt"),operation);

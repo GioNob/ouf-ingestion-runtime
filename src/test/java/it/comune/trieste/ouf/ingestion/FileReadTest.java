@@ -45,6 +45,15 @@ class FileReadTest {
   private static FileReadSettings settings(long idle,long call,int bytes){
     return new FileReadSettings(Duration.ofSeconds(3),Duration.ofMillis(idle),Duration.ofMillis(call),bytes);
   }
+  // Exercise the two transport clocks independently at a shorter timescale.
+  private static FileReadSettings transportClocks(long idle,long call){
+    var limits=org.mockito.Mockito.mock(FileReadSettings.class);
+    org.mockito.Mockito.when(limits.connect()).thenReturn(Duration.ofSeconds(3));
+    org.mockito.Mockito.when(limits.idle()).thenReturn(Duration.ofMillis(idle));
+    org.mockito.Mockito.when(limits.call()).thenReturn(Duration.ofMillis(call));
+    org.mockito.Mockito.when(limits.maxBytes()).thenReturn(1000);
+    return limits;
+  }
   /** One byte at a time. */
   private static Answer drip(int bytes,long every){
     return exchange->{
@@ -74,7 +83,7 @@ class FileReadTest {
     assertArrayEquals(ones(15),client.read(REF,15,digest(ones(15))));
   }
   @Test void aPeerThatFallsSilentFreesItsWorker()throws Exception{
-    waits(client(settings(500,60_000,1000),exchange->{
+    waits(client(transportClocks(500,60_000),exchange->{
       exchange.sendResponseHeaders(200,2);
       exchange.getResponseBody().write(1);
       exchange.getResponseBody().flush();
@@ -82,10 +91,10 @@ class FileReadTest {
     }),2);
   }
   @Test void aPeerThatNeverAnswersFreesItsWorker()throws Exception{
-    waits(client(settings(500,60_000,1000),exchange->Thread.sleep(30_000)),2);
+    waits(client(transportClocks(500,60_000),exchange->Thread.sleep(30_000)),2);
   }
   @Test void aDownloadThatNeverEndsHasATotal()throws Exception{
-    waits(client(settings(1000,1500,1000),drip(300,100)),300);
+    waits(client(transportClocks(1000,1500),drip(300,100)),300);
   }
 
   @Test void aFileThatOnboardingAdmitsIsNotTooLargeHere()throws Exception{
@@ -134,9 +143,18 @@ class FileReadTest {
     context.run(c->assertEquals(FileReadSettings.DEFAULT,c.getBean(FileReadSettings.class)));
     context.withPropertyValues("ouf.ingestion.file-read.connect-timeout=PT1S","ouf.ingestion.file-read.idle-timeout=PT2S",
             "ouf.ingestion.file-read.call-timeout=PT30S","ouf.ingestion.file-read.max-bytes=20")
-        .run(c->assertEquals(new FileReadSettings(Duration.ofSeconds(1),Duration.ofSeconds(2),Duration.ofSeconds(30),20),
+        .run(c->assertEquals(new FileReadSettings(Duration.ofSeconds(1),Duration.ofSeconds(40),Duration.ofSeconds(40),20),
             c.getBean(FileReadSettings.class)));
     context.withPropertyValues("ouf.ingestion.file-read.idle-timeout=PT0S").run(c->assertNotNull(c.getStartupFailure()));
+  }
+  @Test void legacyTimeoutOverridesCannotChangeTheCsvExchange(){
+    for(int seconds:new int[]{10,60}){
+      var files=settings(seconds*1000,seconds*1000,1000);
+      var bulk=new LotBulkSettings(true,100_000,1000,1000,2_097_152,4,0,2,2_097_152,16_777_216,seconds);
+      assertAll(()->assertEquals(Duration.ofSeconds(40),files.call()),
+          ()->assertEquals(Duration.ofSeconds(40),files.idle()),
+          ()->assertEquals(40,bulk.requestSeconds()));
+    }
   }
   @Test void theLimitsAreCheckedAtTheStart(){
     for(long wrong:new long[]{0,-1,80_001}){
