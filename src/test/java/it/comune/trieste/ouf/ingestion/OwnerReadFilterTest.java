@@ -40,6 +40,7 @@ class OwnerReadFilterTest {
     String path="/api/internal/v1/ingestion/mapping-compatibility";
     assertEquals(Duration.ofSeconds(19),OwnerReadFilter.budget(GatewayReadReceiptVerifier.ACQUISITION_PATH,"POST"));
     assertEquals(Duration.ofSeconds(29),OwnerReadFilter.budget(path,"POST"));
+    assertEquals(Duration.ofSeconds(9),OwnerReadFilter.budget("/api/internal/v1/ingestion/operations/quarantines","POST"));
     var response=new MockHttpServletResponse();
     new OwnerReadFilter().doFilter(new MockHttpServletRequest("POST",path),response,(in,out)->{
       var first=ExchangeDeadline.limit(ExchangeDeadline.CSV);

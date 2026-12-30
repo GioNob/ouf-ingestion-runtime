@@ -23,6 +23,7 @@ public final class OwnerReadFilter extends OncePerRequestFilter {
 
   static Duration budget(String path,String method){
     if(path.equals(GatewayReadReceiptVerifier.ACQUISITION_PATH))return ACQUISITION;
+    if(path.equals(GatewayReadReceiptVerifier.PREFIX+"quarantines"))return Duration.ofSeconds(9);
     if(path.startsWith(GatewayReadReceiptVerifier.PREFIX))
       return path.endsWith("/delta")?Duration.ofMillis(2750):Duration.ofSeconds(2);
     if(path.equals(INTERNAL+"mapping-compatibility") || path.equals(INTERNAL+"lot-distinct/resolve")
