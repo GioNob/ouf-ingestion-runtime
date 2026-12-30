@@ -1,3 +1,13 @@
+# ouf-ingestion-runtime
+
+Questo repository fa parte di **ouf**, piattaforma aperta per dare significato, qualità e provenienza ai dati della pubblica amministrazione. Contiene la parte che acquisisce i dati dalle fonti autorizzate, conserva gli originali e li consegna a ouf.
+
+- **Autore:** Giovanni Enrico Nobili
+- **Licenza:** [Apache 2.0](LICENSE)
+- **Da dove cominciare:** [installare ouf](https://github.com/GioNob/ouf-deploy/blob/main/docs/INSTALLARE_OUF.md)
+
+---
+
 **Bookmark di pubblicazione:** [contratto PostgreSQL](docs/INCIDENT_PUBLICATION_BOOKMARKS.md), distinto da pagine temporanee e conferma operatore; core e HTTP opt-in qualificati e integrati (PR38–39: 50 prove PostgreSQL mirate, 166 test completi), nessun rollout target.
 
 > **Policy di piattaforma vigente:** [Resilienza, quarantena, incidenti e alert — v3](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_POLICY.md). Obbligatoria per sviluppo e revisione; [adozione e prove](https://github.com/GioNob/ouf-deploy/blob/main/docs/OUF_RESILIENCE_ADOPTION.md).
