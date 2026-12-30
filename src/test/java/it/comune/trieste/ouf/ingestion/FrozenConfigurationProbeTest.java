@@ -11,6 +11,49 @@ class FrozenConfigurationProbeTest {
   private final byte[] csv="\ufeffid;name\r\n1;Town Hall\r\n2;Library\r\n".getBytes(StandardCharsets.UTF_8);
   private int reads,semanticChecks;
 
+  @Test void csv130IriAndEmptyBitemporalPropertiesReachTheManagedProbe(){
+    var v=CsvLocalKeyTest.vector("V3");
+    var published=v.withObject("/revision2/configuration");
+    var frozen=LotJson.obj();
+    frozen.set("bundle",published.deepCopy());
+    for(String section:List.of("extractionProfile","semanticMapping","sourceObjectIdentityPolicy",
+        "changeRepresentationProfile","dataAccessPolicies","semanticReferenceBindings"))
+      frozen.set(section,published.required(section).deepCopy());
+    // The pre-publication probe has its own managed identity envelope.
+    frozen.withObject("/sourceObjectIdentityPolicy").put("strategy","MANAGED_DETERMINISTIC")
+        .put("normalizationRuleRef","normalization://managed-file/asset-row-ordinal-v1");
+    frozen.withObject("/extractionProfile/runtime").put("rowIdentityBasis","ASSET_AND_ROW_ORDINAL");
+    var material=frozen.at("/extractionProfile/runtime/udp/materialization");
+    assertThat(material.required("bitemporalProperties")).isEqualTo(LotJson.arr());
+    assertThat(material.at("/properties/0/datatype").asText()).isEqualTo("http://www.w3.org/2001/XMLSchema#string");
+    Map<String,Object> input=new LinkedHashMap<>();
+    input.put("sourceId",v.required("sourceId").asText());
+    input.put("onboardingVersionId",published.required("createdFromOnboardingVersion").asText());
+    input.put("state","APPROVED");
+    input.put("configuration",json.convertValue(frozen,Map.class));
+    rehash(input);
+    byte[] data=v.required("csv").asText().getBytes(StandardCharsets.UTF_8);
+    var probe=new FrozenConfigurationProbe(json,(ref,size,hash)->data,new RuntimePorts.SemanticPort(){
+      public void preflight(Collection<String> refs){assertThat(refs).hasSize(published.required("semanticRefs").size());}
+    });
+    assertThat(probe.probe(input)).containsEntry("validatedRows",2L);
+  }
+
+  @Test void frozenHashUsesUtf8ForActualCsvColumnNames(){
+    byte[] data="id;name😀\r\n1;Town Hall\r\n".getBytes(StandardCharsets.UTF_8);
+    var c=candidate();
+    var cfg=configuration(c);
+    cfg.put("extractionProfile",Map.of("runtime",runtime(c),"projection",Map.of("PLACE",List.of("id","name😀"))));
+    PublishedActivation.map(cfg,"semanticMapping").put("propertyMappings",List.of(
+        Map.of("sourceField","name😀","targetPropertyIri","https://example.test/name","transform","IDENTITY")));
+    execution(c).put("expectedSize",data.length);
+    runtime(c).put("contentHash",ExecutionGatewayClient.hash(data));
+    String hash=LotJson.h(json.valueToTree(cfg));
+    c.put("configurationHash",hash);
+    var result=new FrozenConfigurationProbe(json,(ref,size,digest)->data,semantics()).probe(c);
+    assertThat(result).containsEntry("configurationHash",hash).containsEntry("validatedRows",1L);
+  }
+
   @Test void realCsvMapperAndFrozenOutputContractsValidateAllRowsWithoutPersistence(){
     var proof=probe().probe(candidate());
     assertThat(proof).containsEntry("status","PASS").containsEntry("validatedRows",2L).containsEntry("attestationSubmitted",false);

@@ -61,9 +61,13 @@ jobs:
         run: |
           docker pull apache/apisix:3.18.0-debian
           bash scripts/ci/predecessor-return.sh "$PREDECESSOR"
-  java21-postgresql17:
+  surefire:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17-alpine
@@ -82,8 +86,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-source-onboarding
-          ref: 0bf7a926e7a348a02f348e2444a020f135769a80
+          ref: a55c7f25362091add900f9fd13f73c662d6b33fe
           path: .pairwise/authorization
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
       - name: Read the current Onboarding value transform contract
         uses: actions/checkout@v4
         with:
@@ -99,6 +105,105 @@ jobs:
       - uses: ./.github/actions/maven-cache
         with:
           scope: module-verify
+      - name: Check test partition
+        id: tests
+        run: |
+          python3 -B -m unittest discover -s tests -p test_surefire_shards.py
+          python3 -B scripts/ci/surefire_shards.py ${{ matrix.part }} --outputs >> "$GITHUB_OUTPUT"
+      - name: Run Surefire shard including the OpenAPI release gate in its assigned part
+        env:
+          CLASSES: ${{ steps.tests.outputs.standard }}
+        run: |
+          bash scripts/install-authorization-sdk.sh
+          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean test "-Dtest=${CLASSES:?}" -Dsurefire.failIfNoSpecifiedTests=true
+      - name: Require executed CSV succession cases in their Surefire shards
+        env:
+          CLASSES: ${{ steps.tests.outputs.standard }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import xml.etree.ElementTree as xml
+          from pathlib import Path
+          required = {
+              "CsvLotVersionTest": {"combinedInstallationLimits", "zeroRecognitionsRequireSeparateConfirmation",
+                                    "invalidVersionEvidenceIsRejected",
+                                    "successionAfterInterruption", "disabledCsvVersionPrecedesLegacyListValidation",
+                                    "staleBeforeGrantIsReportedWithoutAnyDelivery"},
+              "CsvAgreementV3Test": {"versionedVocabularyLinksAndVisibility"},
+              "CsvVersionVolumeTest": {"tenThousandRowsResumeFromTheSavedGroup"},
+          }
+          for name in os.environ["CLASSES"].split(","):
+              cases = required.get(name.rsplit(".", 1)[-1])
+              if cases:
+                  suite = xml.parse(Path("target/surefire-reports") / f"TEST-{name}.xml")
+                  ran = {case.get("name").split("(")[0] for case in suite.iter("testcase")
+                         if case.find("skipped") is None}
+                  if cases - ran:
+                      raise SystemExit(f"{name} missing or skipped: {sorted(cases - ran)}")
+          PY
+      - name: Verify the codelist exchange against PostgreSQL
+        if: steps.tests.outputs.codelist != ''
+        env:
+          CLASSES: ${{ steps.tests.outputs.codelist }}
+          OUF_LOT_RETURN_FIXTURE: synthetic
+        run: timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp "-Dtest=${CLASSES:?}" -Dsurefire.failIfNoSpecifiedTests=true test
+      - name: Verify the periodic slots on an empty PostgreSQL database of their own
+        if: steps.tests.outputs.slot != ''
+        env:
+          CLASSES: ${{ steps.tests.outputs.slot }}
+          OUF_ING_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_periodic_slot
+          OUF_PERIODIC_SLOT_FIXTURE: synthetic
+        run: |
+          set -euo pipefail
+          docker exec '${{ job.services.postgres.id }}' createdb -U ouf_ingestion ouf_periodic_slot
+          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp "-Dtest=${CLASSES:?}" -Dsurefire.failIfNoSpecifiedTests=true test
+          # A test that is not run must not look like a test that passes.
+          python3 - <<'PYSLOT'
+          import xml.etree.ElementTree as xml
+          suite=xml.parse('target/surefire-reports/TEST-it.comune.trieste.ouf.ingestion.PeriodicSlotTest.xml').getroot()
+          names=[case.get('name') for case in suite.iter('testcase') if case.find('skipped') is None]
+          if not any(name.startswith('populatedV31TwoWorkersExpiredLeaseAtomicRollbackAndRestart') for name in names):
+              raise SystemExit('PeriodicSlotTest did not run on PostgreSQL')
+          PYSLOT
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ingestion-evidence-${{ matrix.part }}-${{ github.run_id }}
+          if-no-files-found: error
+          path: |
+            target/surefire-reports/
+            docs/AUTHORIZATION_INGESTION_PAIRWISE_TRACEABILITY.md
+            src/main/java/it/comune/trieste/ouf/ingestion/TrustedAuthorizationContext.java
+            src/test/java/it/comune/trieste/ouf/ingestion/AuthorizationIngestionPairwiseTest.java
+          retention-days: 30
+  java21-postgresql17:
+    needs: surefire
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Require all Surefire shards to pass
+        run: test '${{ needs.surefire.result }}' = success
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: Verify the owner transport and its vectors
+        working-directory: contracts/ouf.codelist-exchange.v1
+        run: |
+          echo '1f8b1d0ca0c9384190e4e715f1d2481539ac3b1e533a80b1351d2665722cd5db  manifest.json' | sha256sum -c -
+          node verify.mjs
+          test "$(sha256sum ../ouf.codelist.v1/manifest.json | cut -d ' ' -f1)" = "$(node -p "require('./routes.json').profileManifest.slice(7)")"
+      - name: Verify the bulk lot transport and its vectors
+        working-directory: contracts/ouf.lot-bulk.v1
+        run: |
+          echo '7049fa144927dcf643d063e0495cb421a3268920960e6259ea397828e21d84a6  manifest.json' | sha256sum -c -
+          node verify.mjs
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: ./.github/actions/maven-cache
+        with:
+          scope: module-verify
       - name: Verify Maven 3.9.11 honors Retry-After up to 300 seconds
         run: |
           maven_image="$(awk '$3 == "AS" && $4 == "build" {print $2}' Dockerfile)"
@@ -107,11 +212,7 @@ jobs:
       - name: Verify and package
         run: |
           bash scripts/install-authorization-sdk.sh
-          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
-      - name: Validate OpenAPI release contract
-        run: |
-          bash scripts/install-authorization-sdk.sh
-          mvn -B -ntp -Dtest=OpenApiReleaseGateTest test
+          timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify -DskipTests
       - name: Build non-root container
         run: |
           set -euo pipefail
@@ -182,19 +283,8 @@ jobs:
       - name: Verify runtime SDK packaging
         run: |
           jar tf target/ingestion-runtime-*.jar > target/sdk-packaging.txt
-          grep -q 'BOOT-INF/lib/authorization-sdk-1.2.0.jar' target/sdk-packaging.txt
-          if grep -q 'authorization-sdk-1.2.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
-      - name: Upload evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ingestion-evidence-${{ github.run_id }}
-          path: |
-            target/surefire-reports/
-            docs/AUTHORIZATION_INGESTION_PAIRWISE_TRACEABILITY.md
-            src/main/java/it/comune/trieste/ouf/ingestion/TrustedAuthorizationContext.java
-            src/test/java/it/comune/trieste/ouf/ingestion/AuthorizationIngestionPairwiseTest.java
-          retention-days: 30
+          grep -q 'BOOT-INF/lib/authorization-sdk-1.3.0.jar' target/sdk-packaging.txt
+          if grep -q 'authorization-sdk-1.3.0-tests.jar' target/sdk-packaging.txt; then exit 1; fi
   disaster-recovery-drill:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -216,6 +306,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with: {name: 'ingestion-dr-evidence-${{ github.run_id }}', path: 'target/dr-evidence/', retention-days: 30}
   supply-chain-deployment:
+    needs: surefire
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

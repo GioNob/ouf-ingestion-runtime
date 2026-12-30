@@ -34,7 +34,7 @@ class IngestionGatewayReadHttpBoundaryTest {
   @Configuration(proxyBeanMethods=false)
   @EnableAutoConfiguration(exclude={org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration.class,
     org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration.class,AuthorizationAutoConfiguration.class})
-  @Import({IngestionGatewayReadSecurityConfiguration.class,IngestionIamDisabledConfiguration.class,Probe.class})
+  @Import({OwnerReadFilter.class,IngestionGatewayReadSecurityConfiguration.class,IngestionIamDisabledConfiguration.class,Probe.class})
   static class App {
     @Bean @Primary GatewayReadReceiptVerifier clockedReceiptVerifier(){return GatewayReadReceiptVerifierTest.verifier();}
     @Bean org.springframework.boot.health.contributor.HealthIndicator ingestionReadiness(){return ()->org.springframework.boot.health.contributor.Health.up().build();}

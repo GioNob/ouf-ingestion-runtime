@@ -138,7 +138,7 @@ class VerticalSourceClientTest {
         f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
     answer(403,"",Map.of());
     assertThatThrownBy(()->client.read("t","src",run,HANDOFF)).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,
-        f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.AUTH_ROUTE));
+        f->assertThat(f.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE));
   }
   @Test void rejectedOccurrenceHasItsOwnIdempotentRequestAndExactDurableReceipt()throws Exception{
     String reference="api-page:"+UUID.randomUUID()+"/2/0",digest="b".repeat(64);
@@ -204,7 +204,7 @@ class VerticalSourceClientTest {
     "410,SOURCE_CURSOR_EXPIRED,CONFIGURATION", "429,SOURCE_RATE_LIMITED,TRANSIENT_SOURCE",
     "503,SOURCE_UNAVAILABLE,TRANSIENT_SOURCE", "502,SOURCE_CREDENTIAL_REJECTED,CONFIGURATION",
     "502,SOURCE_RESPONSE_TOO_LARGE,CONFIGURATION", "403,SOURCE_BINDING_NOT_ALLOWED,AUTH_ROUTE",
-    "502,SOURCE_RESPONSE_INVALID,CONFIGURATION", "422,SOURCE_REQUEST_REJECTED,CONFIGURATION",
+    "502,SOURCE_RESPONSE_INVALID,TRANSIENT_SOURCE", "422,SOURCE_REQUEST_REJECTED,CONFIGURATION",
     "403,SOURCE_ADMISSION_DENIED,AUTH_ROUTE", "400,SOURCE_REQUEST_INVALID,CONFIGURATION"})
   void typedSourceErrorsKeepOwnerEvidence(int status,RuntimePorts.SourceCode code,AdapterSpi.ErrorClass classification)throws Exception{
     var body=Map.of("code",code.name(),"reason","owner-reason");
@@ -216,6 +216,18 @@ class VerticalSourceClientTest {
           assertThat(f.errorClass()).isEqualTo(classification);assertThat(f.reason).isEqualTo("owner-reason");
           assertThat(f.schemaVersion).isEqualTo("v3");assertThat(f.epoch).isEqualTo("epoch-1");
           assertThat(f.body).isEqualTo(expected);
+        });
+  }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"401,TRANSIENT_SOURCE","403,TRANSIENT_SOURCE","408,TRANSIENT_SOURCE",
+    "500,TRANSIENT_SOURCE","400,CONFIGURATION","404,CONFIGURATION","410,CONFIGURATION"})
+  void anAnswerWithoutASourceCodeIsOfTheGateway(int status,AdapterSpi.ErrorClass classification)throws Exception{
+    answer(status,"<html>gateway</html>",Map.of());
+    assertThatThrownBy(()->client.fetchPage("gateway://sources/fixture",Map.of(),"corr",Duration.ofSeconds(5)))
+        .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,f->{
+          assertThat(f).isNotInstanceOf(RuntimePorts.SourceFailure.class);
+          assertThat(f.safeCode()).isEqualTo("ING_EXECUTION_GATEWAY_"+status);
+          assertThat(RunCoordinator.classify(f).errorClass()).isEqualTo(classification);
         });
   }
   @Test void unrecognizedSourceCodeUsesGatewayStatus()throws Exception{
@@ -245,7 +257,7 @@ class VerticalSourceClientTest {
     answer(429,Map.of("code","SOURCE_RATE_LIMITED","retryAfter","100000000000000000000"),Map.of());
     assertThatThrownBy(()->client.fetchPage("gateway://sources/fixture",Map.of(),"corr",Duration.ofSeconds(5)))
         .isInstanceOfSatisfying(RuntimePorts.SourceFailure.class,
-          f->assertThat(f.retryAfter().orElseThrow()).isGreaterThan(Duration.ofDays(1)));
+          f->assertThat(f.retryAfter()).isEmpty());
   }
 
   /** Vectors produced by canonical.go of ouf-vertical-mock (contentSha256 of the arrival ledger). */

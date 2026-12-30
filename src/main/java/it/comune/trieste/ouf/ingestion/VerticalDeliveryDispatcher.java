@@ -24,7 +24,8 @@ public class VerticalDeliveryDispatcher {
   record Delivery(String wire,UUID local,UUID run,String tenant,String source,String envelope,int attempt,UUID fence){}
   @Scheduled(fixedDelayString="${ouf.ingestion.execution.poll-delay-ms:1000}")
   public void dispatch(){
-    dispatchOne();
+    try{dispatchOne();}
+    catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("ING_VERTICAL_DISPATCH_UNAVAILABLE");}
   }
   private void pauseStopped(){
     db.sql("""
@@ -106,15 +107,14 @@ public class VerticalDeliveryDispatcher {
         new RunCoordinator.Failure("ING_STORED_JSON_INVALID",AdapterSpi.ErrorClass.CONFIGURATION,null);
       long delay=RetryPolicy.delay(d.attempt,0,cause.retryAfter());
       db.sql("""
-        update ouf_ingestion.api_delivery set lease_id=null,retry_at=case when :d>3155760000 then 'infinity'::timestamptz
-          else clock_timestamp()+:d*interval '1 second' end,
+        update ouf_ingestion.api_delivery set lease_id=null,retry_at=clock_timestamp()+:d*interval '1 second',
           stop_code=case when :terminal then :code when :d>=extract(epoch from coalesce(
             (select g.deadline_at from ouf_ingestion.run_recovery_session g where g.session_id=delivery_session_id),
             started_at+interval '24 hours')-clock_timestamp())
             or (delivery_session_id is null and attempts>=128) or exists(select 1 from ouf_ingestion.run_recovery_session g
-              where g.session_id=delivery_session_id and g.attempts>=g.max_attempts) then 'ING_HANDOFF_BUDGET_EXHAUSTED' end
-        where handoff_id=:h and lease_id=:f
-        """).param("h",d.wire).param("f",lease).param("d",delay).param("code",cause.code())
+              where g.session_id=delivery_session_id and (g.attempts>=g.max_attempts or %s)) then 'ING_HANDOFF_BUDGET_EXHAUSTED' end
+        where handoff_id=:h and lease_id=:f and retry_at>clock_timestamp()
+        """.formatted(RunRecoveryBudget.UNPROVEN_PROBE)).param("h",d.wire).param("f",lease).param("d",delay).param("code",cause.code())
         .param("terminal",cause.errorClass()!=AdapterSpi.ErrorClass.TRANSIENT_SOURCE).update();
       pauseStopped();
     }

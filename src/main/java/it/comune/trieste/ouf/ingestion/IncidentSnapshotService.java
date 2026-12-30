@@ -76,7 +76,7 @@ public class IncidentSnapshotService {
     if(available<0)throw failure(HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_CAPACITY_UNAVAILABLE");
     long watermark=sql.sql("select coalesce((select revision from ouf_ingestion.incident_publication_clock where tenant_id=:t),0)").param("t",actor.tenantId()).query(Long.class).single();
     if(afterRevision!=null&&afterRevision>watermark)throw failure(HttpStatus.CONFLICT,"ING_BOOKMARK_PUBLICATION_UNPROVEN");
-    boolean lag=sql.sql("select exists(select 1 from ouf_ingestion.incident_transition t join ouf_ingestion.runtime_issue i on i.issue_id=t.issue_id join ouf_ingestion.ing_run r on r.run_id=i.run_id where t.tenant_id=:tenant and r.tenant_id=:tenant and t.publication_revision is null and (cast(:source as text) is null or t.source_id=:source))").param("tenant",actor.tenantId()).param("source",source).query(Boolean.class).single();
+    boolean lag=sql.sql("select exists(select 1 from ouf_ingestion.incident_transition t join ouf_ingestion.runtime_issue i on i.issue_id=t.issue_id left join ouf_ingestion.ing_run r on r.run_id=i.run_id where t.tenant_id=:tenant and coalesce(r.tenant_id,i.tenant_id)=:tenant and t.publication_revision is null and (cast(:source as text) is null or t.source_id=:source))").param("tenant",actor.tenantId()).param("source",source).query(Boolean.class).single();
     boolean gap=since!=null&&sql.sql("select :since<baseline_at from ouf_ingestion.incident_history_coverage where singleton").param("since",since).query(Boolean.class).single();
     UUID session=UUID.randomUUID();
     sql.sql("insert into ouf_ingestion.incident_read_session(session_id,principal_id,tenant_id,actor_type,service_principal_id,policy_ref,principal_fingerprint,source_id,state,since_at,page_limit,high_watermark,publication_lag,history_gap) values(:id,:principal,:tenant,:actor,:service,:policy,:fingerprint,:source,:state,:since,:limit,:watermark,:lag,:gap)")
@@ -96,7 +96,7 @@ public class IncidentSnapshotService {
         where (cast(:source as text) is null or l.source_id=:source)
           and (cast(:state as text) is null or l.body->>'lifecycle_state'=:state)
           and (cast(:since as timestamptz) is null or l.observed_at>=:since)
-          and exists(select 1 from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id where i.issue_id=l.issue_id and r.tenant_id=:tenant)
+          and exists(select 1 from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id where i.issue_id=l.issue_id and coalesce(r.tenant_id,i.tenant_id)=:tenant)
         order by position limit :scan
       ), tally as (select count(*)::integer as n from ranked),
       inserted as (
@@ -129,14 +129,14 @@ public class IncidentSnapshotService {
     var stored=sql.sql("""
       select p.body::text as body from ouf_ingestion.incident_read_item p
       where p.session_id=:id and p.position>=:start and p.position<:end
-        and exists(select 1 from ouf_ingestion.runtime_issue i join ouf_ingestion.ing_run r on r.run_id=i.run_id
-          where i.issue_id=cast(p.body->>'incident_id' as uuid) and r.tenant_id=:tenant)
+        and exists(select 1 from ouf_ingestion.runtime_issue i left join ouf_ingestion.ing_run r on r.run_id=i.run_id
+          where i.issue_id=cast(p.body->>'incident_id' as uuid) and coalesce(r.tenant_id,i.tenant_id)=:tenant)
       order by p.position limit :limit
       """).param("id",id).param("start",position).param("end",position+limit).param("tenant",actor.tenantId()).param("limit",limit).query().listOfRows();
     var rows=new ArrayList<Map<String,Object>>();
     try{for(var row:stored){@SuppressWarnings("unchecked") var item=json.readValue((String)row.get("body"),LinkedHashMap.class);rows.add(item);}}
     catch(Exception invalid){throw failure(HttpStatus.SERVICE_UNAVAILABLE,"ING_CURSOR_EVIDENCE_INVALID");}
-    var result=new LinkedHashMap<String,Object>(rows.isEmpty()?Map.of("items",List.of(),"partial",false,"authorization","AUTHORIZED"):projection.envelope(CAPABILITY,rows,actor));
+    var result=new LinkedHashMap<String,Object>(rows.isEmpty()?Map.of("items",List.of(),"partial",false,"authorization","AUTHORIZED"):projection.envelope(CAPABILITY,null,rows,actor));
     boolean hidden=stored.size()!=Math.max(0,Math.min(limit,total-position));
     boolean lag=Boolean.TRUE.equals(session.get("publication_lag")),gap=Boolean.TRUE.equals(session.get("history_gap"));
     result.put("partial",Boolean.TRUE.equals(result.get("partial"))||hidden||lag||gap);

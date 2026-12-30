@@ -14,6 +14,15 @@ public final class CanonicalRecordPipeline {
   private static final Logger LOG=LoggerFactory.getLogger(CanonicalRecordPipeline.class);
   private static final String ENVELOPE="/contracts/rc3/canonical-data-envelope-v1.json",LINEAGE="/contracts/rc3/lineage-record-v1.json",HANDOFF="/contracts/rc3/handoff-payload-v1.json";
   private final ObjectMapper json;private final FrozenContractValidator contracts;private final DurablePipelineRepository durable;private final QuarantineService quarantine;private final RuntimePorts.DataLakePort lake;private final Clock clock;
+  @org.springframework.beans.factory.annotation.Autowired(required=false) private CodelistIndexCache codelists;
+  private static Map<String,Object> proofs(Command c,Config cfg,RecordMetadata metadata,String observed,Map<String,Object> mapped){
+    if(!cfg.mapping().controlled() || metadata.operation()!=Operation.UPSERT)return null;
+    var result=cfg.mapping().resolve(c.record().payload(),observed,mapped,cfg.changeProfile().mode()!=ChangeMode.FULL_SNAPSHOT);
+    return result.isEmpty()?null:result;
+  }
+  private byte[] deliveryBytes(Map<String,Object> values,Map<String,Object> proofs){
+    return proofs==null?bytes(values):LotJson.canonical(CodelistValue.content(json.valueToTree(values),json.valueToTree(proofs)));
+  }
   public CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake){this(json,contracts,durable,quarantine,lake,Clock.systemUTC());}
   CanonicalRecordPipeline(ObjectMapper json,FrozenContractValidator contracts,DurablePipelineRepository durable,QuarantineService quarantine,RuntimePorts.DataLakePort lake,Clock clock){this.json=json;this.contracts=contracts;this.durable=durable;this.quarantine=quarantine;this.lake=lake;this.clock=clock;}
 
@@ -23,17 +32,20 @@ public final class CanonicalRecordPipeline {
     String observed=observedAt(c.record(),cfg,acquired),rawRef=sourceRef(c.record());
     RecordMetadata metadata=metadata(c.record());
     Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
+    var resolutions=proofs(c,cfg,metadata,observed,mapped);
     Map<String,Object> propertyProvenance=propertyProvenance(c,cfg,metadata);
     Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
     if(!propertyProvenance.isEmpty())envelope.put(RowProvenance.FIELD,propertyProvenance);
     contracts.validate(ENVELOPE,envelope);
     String rawHash=hash(bytes(c.record().payload())),normalizedHash=hash(bytes(envelope));
     Map<String,Object> curated=metadata.operation()==Operation.UPSERT?mapped:tombstoneEvidence(c,metadata);
-    String outputHash=hash(bytes(curated));
+    String outputHash=hash(deliveryBytes(curated,resolutions));
     UUID attempt=UUID.randomUUID(),lineage=UUID.randomUUID(),handoff=UUID.randomUUID();
     Map<String,Object> refs=contractRefs(c.bundle(),cfg);
     contracts.validate(LINEAGE,lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs));
-    contracts.validate(HANDOFF,handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,mapped,propertyProvenance));
+    var payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,mapped,propertyProvenance);
+    if(resolutions!=null)payload.put("codeResolutions",resolutions);
+    CodelistValue.validate(contracts,HANDOFF,payload);
   }
 
   public Result process(Command c){
@@ -51,16 +63,21 @@ public final class CanonicalRecordPipeline {
           ?VerticalCanonicalJson.bytes(admission.item()):bytes(admission==null?c.record().payload():admission.item());String rawHash=hash(raw);
       RuntimePorts.DataLakePort.Receipt rawReceipt=persist(RuntimePorts.DataLakePort.Zone.RAW,c,raw,rawHash,"raw",admission);rawRef=rawReceipt.objectRef();
       Map<String,Object> mapped=metadata.operation()==Operation.UPSERT?cfg.mapping().apply(c.record().payload(),c.record().ordinal()):Map.of();
+      var resolutions=proofs(c,cfg,metadata,observed,mapped);
       Map<String,Object> envelope=envelope(c,cfg,metadata,mapped,observed,acquired,rawRef);
       if(!propertyProvenance.isEmpty())envelope.put(RowProvenance.FIELD,propertyProvenance);
       contracts.validate(ENVELOPE,envelope);byte[] normalized=c.claim()==null?bytes(envelope):stableBytes(envelope);String normalizedHash=hash(normalized);
       persist(RuntimePorts.DataLakePort.Zone.NORMALIZED,c,normalized,normalizedHash,"normalized",admission);
       Map<String,Object> candidate=Collections.unmodifiableMap(new LinkedHashMap<>(mapped));Map<String,Object> curatedValue=metadata.operation()==Operation.UPSERT?candidate:tombstoneEvidence(c,metadata);
-      byte[] curated=bytes(curatedValue);String outputHash=hash(curated);
-      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,outputHash,"curated",admission);
+      byte[] delivery=deliveryBytes(curatedValue,resolutions);
+      String outputHash=hash(delivery);
+      // The protected outbox binds the full proof. The curated zone gets only publishable properties.
+      byte[] curated=CodelistValue.curated(curatedValue,resolutions,delivery);
+      persist(RuntimePorts.DataLakePort.Zone.CURATED,c,curated,curated==delivery?outputHash:hash(curated),"curated",admission);
       Map<String,Object> refs=contractRefs(c.bundle(),cfg);
       Map<String,Object> evidence=lineage(c,cfg,metadata,attempt,lineage,handoff,rawRef,rawHash,normalizedHash,outputHash,observed,acquired,refs);
       Map<String,Object> payload=handoff(c,cfg,metadata,lineage,handoff,rawRef,outputHash,observed,acquired,refs,candidate,propertyProvenance);
+      if(resolutions!=null)payload.put("codeResolutions",resolutions);
       if(admission!=null && admission.repository().schemaChangeEnabled())payload.put("publicationRef",refs.get("bundleRef"));
       String key=idempotency(c,"handoff");
       if(admission!=null){
@@ -69,7 +86,7 @@ public final class CanonicalRecordPipeline {
         payload.put("handoffId",key);
         payload.put("apiObservation",c.record().provenance().get("apiObservation"));
       }
-      contracts.validate(LINEAGE,evidence);contracts.validate(HANDOFF,payload);
+      contracts.validate(LINEAGE,evidence);CodelistValue.validate(contracts,HANDOFF,payload);
       var stage=new DurablePipelineRepository.StageCommand(c.runId(),c.partitionKey(),c.sequenceNo(),c.record().sourceObjectId(),c.attemptNo(),c.adapterId(),c.bundle().bundleVersion(),bundleRef(c.bundle()),key,payload,evidence,c.restartCheckpoint(),c.candidateWatermark(),c.claim());
       if(admission==null)durable.stage(stage,attempt,lineage,handoff);
       else admission.repository().admit(admission,stage,attempt,lineage,handoff);
@@ -120,7 +137,7 @@ public final class CanonicalRecordPipeline {
           || !Set.of("INTERNAL_MANAGED_CSV", "INTERNAL_MANAGED_XLSX").contains(bundle.acquisitionMode()))
         throw failure("ING_PROVENANCE_MAPPING_INVALID");
     }
-    var compiled = new Compiled(bundle,new ConfiguredValueMapping(config,pins,provenance.fields().values()),provenance);
+    var compiled = new Compiled(bundle,new ConfiguredValueMapping(config,pins,provenance.fields().values(),codelists,bundle.sourceId()),provenance);
     lastConfiguration = compiled;
     return compiled;
   }
@@ -130,8 +147,8 @@ public final class CanonicalRecordPipeline {
   private Map<String,Object> handoff(Command c,Config cfg,RecordMetadata metadata,UUID lineage,UUID handoff,String rawRef,String outputHash,String observed,Instant acquired,Map<String,Object> refs,Map<String,Object> candidate,Map<String,Object> provenance){Map<String,Object> identity=linked("sourceId",c.bundle().sourceId(),"typeCode",cfg.typeCode(),"sourceObjectId",c.record().sourceObjectId(),"observedAt",observed);put(identity,"sourceRevision",metadata.sourceRevision());put(identity,"validFrom",metadata.validFrom());put(identity,"validTo",metadata.validTo());Map<String,Object> payload=linked("handoffId",handoff.toString(),"ingestionRunId",c.runId().toString(),"ingestionId",idempotency(c,"ingestion"),"sourceIdentity",identity,"operation",metadata.operation().name(),"rawObjectRef",rawRef,"contractRefs",refs,"lineageId",lineage.toString(),"contentHash",outputHash,"occurredAt",observed,"acquiredAt",acquired.toString(),"changeRepresentation",changeRepresentation(cfg.changeProfile(),metadata,metadata.operation()==Operation.UPSERT?outputHash:null),"correlationId",c.correlationId());if(metadata.operation()==Operation.UPSERT)payload.put("canonicalPayload",candidate);if(!provenance.isEmpty()){payload.put(RowProvenance.FIELD,provenance);payload.put("publicationRef",bundleRef(c.bundle()));}if(!cfg.dataAccessLabels().isEmpty())payload.put("dataAccessLabels",cfg.dataAccessLabels());return payload;}
   private Map<String,Object> contractRefs(ExecutionBundle b,Config cfg){Map<String,Object> m=linked("sourceSchemaRef",cfg.sourceSchemaRef(),"bundleRef",bundleRef(b),"semanticPublicationSetRef",cfg.semanticPublicationSetRef(),"adapterProfileRef",cfg.adapterProfileRef());if(!cfg.mappingRefs().isEmpty())m.put("mappingRefs",cfg.mappingRefs());if(!cfg.relationshipResolutionStrategyRefs().isEmpty())m.put("relationshipResolutionStrategyRefs",cfg.relationshipResolutionStrategyRefs());put(m,"authorityPolicyRef",cfg.authorityPolicyRef());return m;}
   private static boolean controlFailure(RuntimeException e){
-    return e instanceof RuntimePorts.GatewayFailure || e instanceof AdapterSpi.AdapterException
-      || e instanceof org.springframework.dao.DataAccessException
+    return e instanceof LotRuntime.Transient || e instanceof RuntimePorts.GatewayFailure || e instanceof AdapterSpi.AdapterException
+      || !LotFailure.of(e).definitive()
       || Set.of("ING_PARTITION_LEASE_LOST","ING_RECOVERY_BUDGET_EXHAUSTED","ING_RECOVERY_CLAIM_REQUIRED","ING_ACTIVE_PUBLICATION_CHANGED","ING_LAKE_EVIDENCE_CONFLICT","ING_LAKE_RECONCILE_REQUIRED").contains(String.valueOf(e.getMessage()));
   }
 
@@ -156,22 +173,29 @@ public final class CanonicalRecordPipeline {
       var error=RunCoordinator.classify(failure);
       String cause=error.code();
       var disposition=disposition(cause);
-      // UDP may expose an unusable catalog entry as a bare 500 on the matching replay.
-      if(!intent.fresh() && "ING_EXECUTION_GATEWAY_500".equals(cause))disposition=Disposition.ABORT;
       if(disposition==Disposition.UNSENT){
         // Refusal during a replay cannot undo the original possible write.
         if(intent.fresh())durable.finishLakeWrite(c,suffix,hash,null);
         else durable.recordLakeFailure(c.claim(),c.sequenceNo(),suffix,cause,false,false);
-        // Same propagation as the released runtime: a gateway failure pauses the run, any other refusal is a record failure.
+        // Keep the original classification. Absence of a lake effect alone proves no record error.
         throw failure;
       }
-      if(disposition==Disposition.UNKNOWN)cause="ING_LAKE_OUTCOME_UNKNOWN";
+      if(disposition==Disposition.UNKNOWN){
+        // beginLakeWrite pinned the hash and the operation key before I/O. A retry compares both
+        // and reuses an existing receipt. A proven refusal must never turn into a replay.
+        if(LotFailure.of(failure).definitive())disposition=Disposition.ABORT;
+        else{
+          cause="ING_LAKE_OUTCOME_UNKNOWN";
+          disposition=Disposition.RETRY;
+        }
+      }
       throw reconcile(c.claim(),c.sequenceNo(),suffix,cause,disposition,error.retryAfter());
     }
     try{
       durable.finishLakeWrite(c,suffix,hash,receipt.objectRef());
     }catch(org.springframework.dao.DataAccessException unavailable){
-      throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_RECEIPT_STORE_UNCONFIRMED",Disposition.HUMAN,null);
+      throw reconcile(c.claim(),c.sequenceNo(),suffix,"ING_LAKE_RECEIPT_STORE_UNCONFIRMED",
+          Disposition.RETRY,null);
     }
     return receipt;
   }
@@ -202,29 +226,30 @@ public final class CanonicalRecordPipeline {
         .addKeyValue("event","INGESTION_LAKE_RECONCILE_REQUIRED").addKeyValue("runId",c.runId())
         .addKeyValue("partition",c.partitionKey()).addKeyValue("sequence",sequence).addKeyValue("effect",effect)
         .addKeyValue("errorCode","ING_LAKE_RECONCILE_REQUIRED").addKeyValue("causeCode",cause).log("Lake write requires reconciliation");
-    durable.recordLakeFailure(c,sequence,effect,cause,disposition==Disposition.ABORT,
-        disposition==Disposition.HUMAN || disposition==Disposition.UNKNOWN);
+    durable.recordLakeFailure(c,sequence,effect,cause,disposition==Disposition.ABORT,false);
     return new RuntimePorts.GatewayFailure("ING_LAKE_RECONCILE_REQUIRED",
         disposition==Disposition.RETRY?AdapterSpi.ErrorClass.TRANSIENT_SOURCE:AdapterSpi.ErrorClass.CONFIGURATION,retryAfter);
   }
 
-  private enum Disposition { UNSENT, RETRY, HUMAN, ABORT, UNKNOWN }
+  private enum Disposition { UNSENT, RETRY, ABORT, UNKNOWN }
 
   private static Disposition disposition(String code){
     if(code==null)return Disposition.UNKNOWN;
     // Gateway or UDP refused the request before any lake effect (auth, route, size, input or hash check).
     if(code.matches("ING_(EXECUTION_)?GATEWAY_(400|401|403|404|413|422|429)"))return Disposition.UNSENT;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_(408|502|503|504)"))return Disposition.RETRY;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_(4[0-9]{2}|501|505)"))return Disposition.ABORT;
-    if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.HUMAN;
+    // An ambiguous service failure is reconciled with the original key.
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_[0-9]{3}")
+        && RetryPolicy.waitForService(Integer.parseInt(code.substring(code.length()-3))))return Disposition.RETRY;
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_4[0-9]{2}"))return Disposition.ABORT;
+    if(code.matches("ING_(EXECUTION_)?GATEWAY_[1-5][0-9]{2}"))return Disposition.RETRY;
     return switch(code){
       case "ING_GATEWAY_PACING_WAIT","ING_GATEWAY_PACING_INTERRUPTED","ING_WORKLOAD_TOKEN_INVALID","ING_WORKLOAD_TOKEN_UNREADABLE","ING_TOKEN_READ_INTERRUPTED",
            "ING_LAKE_CONTENT_INVALID","ING_LAKE_REQUEST_CONFIG_INVALID","ING_EXECUTION_CONNECT_FAILED",
            "ING_EXECUTION_REQUEST_INVALID","ING_EXECUTION_REQUEST_TOO_LARGE","ING_EXECUTION_SERIALIZATION_FAILED" -> Disposition.UNSENT;
       case "ING_LAKE_CONTENT_DIVERGED","ING_LAKE_OBJECT_UNUSABLE" -> Disposition.ABORT;
       case "ING_DATALAKE_NOT_DURABLE","ING_LAKE_RESPONSE_TIMEOUT","ING_LAKE_TRANSPORT_UNCONFIRMED",
-           "ING_EXECUTION_RECEIPT_INVALID","ING_RESPONSE_LIMIT" -> Disposition.RETRY;
-      case "ING_EXECUTION_TLS_FAILED","ING_EXECUTION_INTERRUPTED" -> Disposition.HUMAN;
+           "ING_EXECUTION_RECEIPT_INVALID","ING_RESPONSE_LIMIT",
+           "ING_EXECUTION_TLS_FAILED","ING_EXECUTION_INTERRUPTED","ING_DEPENDENCY_UNAVAILABLE" -> Disposition.RETRY;
       default -> Disposition.UNKNOWN;
     };
   }

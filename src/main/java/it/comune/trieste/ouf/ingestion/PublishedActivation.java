@@ -1,7 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.*;
-import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -29,11 +29,16 @@ public record PublishedActivation(UUID publicationId,long sequence,String source
     if(!(collection instanceof String name)||!name.matches("[a-z][a-z0-9_-]{0,62}"))throw invalid();
     return name;
   }
+  static String canonicalHash(ObjectMapper json,Object value) throws com.fasterxml.jackson.core.JsonProcessingException {
+    // Jackson's byte generator escapes surrogate pairs. The publisher hashes the UTF-8 text.
+    String text=json.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(value);
+    return ExecutionGatewayClient.hash(text.getBytes(StandardCharsets.UTF_8));
+  }
   public static PublishedActivation decode(Map<String,Object> envelope,String tenant,ObjectMapper json){
     try{
       Map<String,Object> b=map(envelope,"bundle");String source=text(envelope,"sourceId");Map<String,Object> sourceConfig=map(b,"source");
       if(!tenant.equals(text(envelope,"tenantId"))||!source.equals(text(sourceConfig,"sourceId"))||!"ACTIVE".equals(text(b,"status"))||!text(envelope,"onboardingVersionId").equals(text(b,"createdFromOnboardingVersion")))throw invalid();
-      String checksum=text(b,"checksum");var unsigned=new TreeMap<>(b);unsigned.remove("checksum");String actual="sha256:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.copy().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS,true).writeValueAsBytes(unsigned)));
+      String checksum=text(b,"checksum");var unsigned=new TreeMap<>(b);unsigned.remove("checksum");String actual=canonicalHash(json,unsigned);
       if(!checksum.equals(actual)||!checksum.equals(text(envelope,"checksum")))throw new IllegalArgumentException("ING_PUBLICATION_HASH_MISMATCH");
       String status=text(envelope,"sourceStatus");if(!Set.of("REGISTERED","ENABLED","DISABLED").contains(status))throw invalid();
       String acquisition=text(sourceConfig,"acquisitionMode");boolean once="MANAGED".equals(acquisition);if(!once&&!"PULL".equals(acquisition))throw invalid();

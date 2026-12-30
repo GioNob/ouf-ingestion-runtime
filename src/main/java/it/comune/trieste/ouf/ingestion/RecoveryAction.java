@@ -15,6 +15,24 @@ enum RecoveryAction {
   NEW_PUBLICATION_REQUIRED,
   TERMINAL;
 
+  /** For the person who reads: the owner has answered 403 for this source. The answer does not say why. */
+  static final String NOT_AUTHORIZED = "In questo momento la fonte non è autorizzata. Ingestion riprova da sola e riparte se "
+    + "l’autorizzazione torna. Se non torna, rivolgiti a chi gestisce la fonte in Onboarding: può averla disattivata o "
+    + "ritirata, oppure manca un permesso.";
+  private static final String NOT_CONFIRMED = "In questo momento la fonte non risulta autorizzata: Onboarding non ne conferma "
+    + "la pubblicazione. ";
+  private static final String ASK = " Se non torna, rivolgiti a chi gestisce la fonte in Onboarding: può averla disattivata o ritirata.";
+
+  static String notConfirmed(boolean restartsAlone) {
+    return NOT_CONFIRMED + (restartsAlone ? "Se la conferma torna, il lavoro riparte da solo."
+      : "Se la conferma torna, serve una decisione sul caricamento fermo.") + ASK;
+  }
+
+  static boolean refused(Object code) {
+    return "ING_PUBLICATION_OMITTED".equals(code) || "ING_ACTIVATION_GATEWAY_403".equals(code)
+      || "ING_EXECUTION_GATEWAY_403".equals(code);
+  }
+
   boolean requiresHuman() {
     return name().startsWith("HUMAN_");
   }

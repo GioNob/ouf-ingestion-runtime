@@ -1,0 +1,38 @@
+{
+  "cases": [
+    {
+      "csv": "a;b\n1\n2;x;;\"\"\n3;y; \u00a0\n4;z;extra\na;b\n a ;\"b\";\nA;b\n",
+      "delimiter": ";",
+      "rows": [
+        {"cells": [null, null], "code": "!COLUMN_COUNT"},
+        {"cells": ["2", "x"]},
+        {"cells": ["3", "y"]},
+        {"cells": [null, null], "code": "!COLUMN_COUNT"},
+        {"cells": [null, null], "code": "!HEADER_REPEATED"},
+        {"cells": [null, null], "code": "!HEADER_REPEATED"},
+        {"cells": ["A", "b"]}
+      ]
+    },
+    {
+      "csv": "\ufeffa,b\r\n\r\n,,\n\"\"\n \t,\"\u0085\"\n\"a,b\",\"x\"\"y\"\n\" 5 \",\"x\r\ny\"\r\n,6\n7,\n",
+      "delimiter": ",",
+      "rows": [
+        {"cells": ["a,b", "x\"y"]},
+        {"cells": [" 5 ", "x\r\ny"]},
+        {"cells": [null, "6"]},
+        {"cells": ["7", null]}
+      ]
+    },
+    {
+      "csv": "a\n\na\n\"\"\n \n\n8;\n9;x\n",
+      "delimiter": ";",
+      "rows": [
+        {"cells": ["a"]},
+        {"cells": [null]},
+        {"cells": [" "]},
+        {"cells": ["8"]},
+        {"cells": [null], "code": "!COLUMN_COUNT"}
+      ]
+    }
+  ]
+}

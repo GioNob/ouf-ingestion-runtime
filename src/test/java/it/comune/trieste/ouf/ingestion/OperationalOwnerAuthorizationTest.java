@@ -11,8 +11,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import java.util.*;
 
 class OperationalOwnerAuthorizationTest {
- private RequestPostProcessor actor(boolean detail){return request->{
-  TestAuthorization.bind(request,"reader","HUMAN",Set.of("operations.status.read","ingestion.operations.read"));
+ static RequestPostProcessor actor(boolean detail){return request->{
+  TestAuthorization.bind(request,"reader","HUMAN",Set.of("operations.status.read","ingestion.operations.read",OperationalAwarenessService.QUARANTINES));
   var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);var old=engine.currentSnapshot().bundle();
   var grants=old.grants().stream().map(g->new Grant(g.grantId(),g.capabilityId(),g.tenantId(),g.subjectId(),g.servicePrincipalId(),g.organizationId(),g.validFrom(),g.validUntil(),new GrantConstraints("ALLOW",null,"operational",null,Map.of("sourceRef","source-a"),Set.of(),detail?Set.of("TENANT_OPERATIONAL"):Set.of(),null,Set.of(),null))).toList();
   try{TestAuthorization.install(engine,new PolicyBundle(old.bundleId(),2,old.publishedAt(),old.capabilities(),grants));}catch(Exception failure){throw new IllegalStateException(failure);}return request;
@@ -54,8 +54,33 @@ class OperationalOwnerAuthorizationTest {
     .andExpect(jsonPath("$.items[1].is_current_publication").value(false));
  }
  @Test void denialCannotBecomeHealthySummary()throws Exception{
-  var service=spy(new OperationalAwarenessService(mock(JdbcClient.class)));doReturn(List.of(Map.of("source_ref","source-b","lifecycle_state","OPEN"))).when(service).incidents(any(),any(),any(),anyInt(),any());
+  var service=spy(new OperationalAwarenessService(mock(JdbcClient.class)));doReturn(List.of(Map.of("source_ref","source-b","lifecycle_state","OPEN"))).when(service).incidentBatch(any(),any(),any(),anyInt(),any(),isNull());
   var http=MockMvcBuilders.standaloneSetup(new OperationalAwarenessApi(service,mock(RuntimeIssueService.class),new TrustedAuthorizationContext())).build();
   http.perform(post("/api/internal/v1/ingestion/operations/summary").with(actor(true))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("UNKNOWN")).andExpect(jsonPath("$.partial").value(true));
  }
+
+ @Test void quarantineSummaryIsSourceScopedAndMinimized()throws Exception{
+  var sql=mock(JdbcClient.class,RETURNS_DEEP_STUBS);
+  var service=new OperationalAwarenessService(sql);
+  var http=MockMvcBuilders.standaloneSetup(new OperationalAwarenessApi(service,mock(RuntimeIssueService.class),new TrustedAuthorizationContext())).build();
+  String path="/api/internal/v1/ingestion/operations/quarantines";
+  for(boolean detail:List.of(true,false)){
+   http.perform(post(path).with(actor(detail)).contentType("application/json")
+     .content("{\"sourceId\":\""+(detail?"source-b":"source-a")+"\"}")).andExpect(status().isForbidden());
+  }
+  verifyNoInteractions(sql);
+  var rows=sql.sql(anyString()).param(eq("tenant"),anyString()).param("source","source-a").query();
+  when(rows.listOfRows()).thenReturn(List.of(
+    Map.of("run_id","private-a","source_id","source-a","reason_code","BAD_ROW","oldest_at",new java.sql.Timestamp(2000),"total",3L),
+    Map.of("run_id","private-b","source_id","source-a","reason_code","BAD_ROW","oldest_at",new java.sql.Timestamp(1000),"total",2L),
+    Map.of("run_id","private-c","source_id","source-b","reason_code","HIDDEN","oldest_at",new java.sql.Timestamp(0),"total",9L)));
+  http.perform(post(path).with(actor(true)).contentType("application/json").content("{\"sourceId\":\"source-a\"}"))
+    .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
+    .andExpect(jsonPath("$.items[0].reasonCode").value("BAD_ROW"))
+    .andExpect(jsonPath("$.items[0].count").value(5))
+    .andExpect(jsonPath("$.items[0].oldestAt").value("1970-01-01T00:00:01Z"))
+    .andExpect(jsonPath("$.partial").value(true))
+    .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private"))));
+ }
+
 }

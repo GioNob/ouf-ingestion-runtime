@@ -1,7 +1,6 @@
 package it.comune.trieste.ouf.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import java.util.*;
 
 /** Read-only consumer proof for an unpublished, frozen managed-source configuration. */
@@ -82,7 +81,7 @@ public final class FrozenConfigurationProbe {
   }
 
   static String configurationHash(ObjectMapper json,Object configuration){
-    try{return ExecutionGatewayClient.hash(json.copy().configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS,true).writeValueAsBytes(configuration));}
+    try{return PublishedActivation.canonicalHash(json,configuration);}
     catch(Exception e){throw invalid("ING_COMPAT_CONFIGURATION_INVALID");}
   }
   private static void requireRunning(){if(Thread.currentThread().isInterrupted())throw new RuntimePorts.GatewayFailure("ING_COMPAT_CANCELLED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);}

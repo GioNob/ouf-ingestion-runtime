@@ -21,16 +21,38 @@ public class VerticalCursorRepository {
   private final ObjectMapper json;
   @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.schema-change-enabled:false}")
   private boolean schemaChangeEnabled;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.enabled:false}")
+  private boolean copyEnabled;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.max-bytes:2147483648}")
+  private long copyMaxBytes=2147483648L;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.reserve-bytes:67108864}")
+  private long copyReserveBytes=67108864;
+  @org.springframework.beans.factory.annotation.Value("${ouf.ingestion.vertical.copy.retention:P7D}")
+  private Duration copyRetention=Duration.ofDays(7);
+  private final VerticalCopy copies;
   public VerticalCursorRepository(JdbcClient db,DurablePipelineRepository durable,QuarantineService quarantine,ObjectMapper json,RunExecutionRepository runs){
     this.runs=runs;this.db=db;this.durable=durable;this.quarantine=quarantine;this.json=json;
+    copies=new VerticalCopy(db,json);
   }
-  record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){}
+  record Lease(UUID scope,String tenant,long generation,RunExecutionRepository.Claim claim){
+    boolean current(long cursorGeneration,long partitionGeneration,String worker,boolean cursorLive,boolean partitionLive){
+      return cursorLive && partitionLive && generation==cursorGeneration
+          && claim.generation()==partitionGeneration && claim.worker().equals(worker);
+    }
+  }
   record State(long confirmed,long last,String cursor,String tail,String epoch,String binding,String block,UUID notice,boolean resumeOverride){}
   record SchemaSuspension(String mode,String cursor,int limit,java.time.Instant changedSince){}
   private record ReplayPosition(String next,String expiresAt,boolean coversSuspension){}
   private record SuspendedPosition(String mode,String cursor){}
   private record OriginalPage(String next,byte[] body,String expiresAt){}
-  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema,String mode){}
+  record Page(long number,UUID run,String publication,int index,int size,boolean more,byte[] body,String version,String fields,VerticalSourceAdapter.Schema schema,String mode,
+      VerticalSourceAdapter.Copied copied){
+    /** The records can be read again here, exactly as this publication approves them. */
+    boolean usable(ExecutionBundle b,VerticalSourceAdapter.Profile p){
+      return body!=null && p.version().equals(version) && p.fields().equals(fields)
+          && (copied==null || Objects.equals(copied.fields(),VerticalSourceAdapter.approvedFields(b)));
+    }
+  }
   record Snapshot(long generation,String epoch,String publication,String state,long applied,String id,String at,
                   String cursor,String resume,boolean recovery){}
   record Pending(String wire,UUID run,long sequence,String receipt,boolean supersededPublication,int attempts,
@@ -44,6 +66,7 @@ public class VerticalCursorRepository {
   @Transactional public Optional<Lease> acquire(RunExecutionRepository.Claim claim,ExecutionBundle b,VerticalSourceAdapter.Profile p){
     RunRecoveryBudget.requireCurrent(db,claim);
     db.sql("select set_config('ouf_ingestion.delta_rev4_worker','on',true)").query(String.class).single();
+    db.sql("select set_config('ouf_ingestion.copy_worker','on',true)").query(String.class).single();
     // The governed source deadline can exceed the ordinary two-minute worker slice.
     db.sql("""
       update ouf_ingestion.ing_partition set lease_until=greatest(lease_until,clock_timestamp()+:d*interval '1 second')
@@ -114,12 +137,16 @@ public class VerticalCursorRepository {
   }
   public Optional<Page> tail(Lease l,long page){
     return db.sql("""
-      select page_no,run_id,publication_ref,next_index,item_count,has_more,page_body,rendered_schema,fields_sha256,
-        schema_fields::text,schema_geometry::text,position_mode
-      from ouf_ingestion.api_page where scope_id=:s and page_no=:n
+      select p.page_no,p.run_id,p.publication_ref,p.next_index,p.item_count,p.has_more,
+        case when p.copy_id is null then p.page_body else k.body end,p.rendered_schema,p.fields_sha256,
+        p.schema_fields::text,p.schema_geometry::text,p.position_mode,p.copy_id,p.copy_page,x.approved_fields::text,k.proofs::text,x.page_limit
+      from ouf_ingestion.api_page p left join ouf_ingestion.api_copy x on x.copy_id=p.copy_id
+      left join ouf_ingestion.api_copy_page k on k.copy_id=p.copy_id and k.copy_page=p.copy_page
+      where p.scope_id=:s and p.page_no=:n
       """).param("s",l.scope).param("n",page).query((rs,n)->new Page(rs.getLong(1),rs.getObject(2,UUID.class),
         rs.getString(3),rs.getInt(4),rs.getInt(5),rs.getBoolean(6),rs.getBytes(7),rs.getString(8),rs.getString(9),
-        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12))).optional();
+        new VerticalSourceAdapter.Schema(decodeSchema(rs.getString(10)),decodeSchema(rs.getString(11))),rs.getString(12),
+        rs.getObject(13)==null?null:VerticalCopy.copied(rs.getObject(13,UUID.class),rs.getInt(14),rs.getString(15),rs.getString(16),rs.getInt(17)))).optional();
   }
   private JsonNode decodeSchema(String raw){
     try{return raw==null?null:json.readTree(raw);}
@@ -172,6 +199,57 @@ public class VerticalCursorRepository {
         and d.receipt_ref is not null and d.stop_code is null and e.outcome is null and e.rev4_outcome is null and e.terminal_decision_ref is null and e.udp_failure_code is null
       """).param("s",l.scope).param("h",handoff).param("r",l.claim.runId()).update();
   }
+  /** One durable issue per periodic run. A delayed replica cannot reopen a newer resolution. */
+  public void periodicIssue(JsonNode scope,JsonNode event){
+    String key=LotJson.str(event,"key");
+    UUID run=UUID.fromString(key.substring("periodic:".length()));
+    LotJson.require(key.equals("periodic:"+run));
+    UUID id=UUID.nameUUIDFromBytes(LotJson.canonical(LotJson.arr().add("lot-retry").add(scope).add(key)));
+    int written=db.sql("""
+        insert into ouf_ingestion.runtime_issue as issue
+          (issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id,status,
+           created_at,resolved_at,lock_version)
+        select :id,r.run_id,r.source_id,:type,'ERROR','ING_PERIODIC_RETRY_EXHAUSTED',:ref,r.correlation_id,:state,
+          to_timestamp(:opened),case when :state='RESOLVED' then to_timestamp(:ended) end,:version
+        from ouf_ingestion.ing_run r join ouf_ingestion.periodic_slot p on p.run_id=r.run_id
+        where r.run_id=:run and r.source_id=:source and r.tenant_id=:tenant and p.lot_id=:lot
+        on conflict(issue_id) do update set status=excluded.status,resolved_at=excluded.resolved_at,
+          lock_version=excluded.lock_version
+        where issue.lock_version<excluded.lock_version and issue.status<>'DISMISSED'
+        """).param("id",id).param("run",run).param("lot",PeriodicAssent.id(event,"lotId"))
+        .param("source",LotJson.str(scope,"sourceId")).param("tenant",LotJson.str(scope,"tenant"))
+        .param("type",LotJson.str(scope,"typeCode")).param("ref",key).param("state",LotJson.str(event,"state"))
+        .param("opened",event.required("opened").longValue()).param("ended",event.path("ended").asLong())
+        .param("version",event.required("version").longValue()).update();
+    if(written==0)LotJson.require(db.sql("""
+        select exists(select 1 from ouf_ingestion.runtime_issue where issue_id=:id and run_id=:run
+          and (lock_version>=:version or status='DISMISSED'))
+        """).param("id",id).param("run",run).param("version",event.required("version").longValue()).query(Boolean.class).single());
+  }
+  /** One durable issue for each outage of a CSV publication. It has no run: the lot is in the journal. */
+  public void csvIssue(JsonNode scope,JsonNode event){
+    String key=LotJson.str(event,"key");
+    long opened=event.required("opened").longValue(),version=event.required("version").longValue();
+    LotJson.require(key.equals("csv:"+LotJson.h(scope).substring(7)));
+    UUID id=UUID.nameUUIDFromBytes(LotJson.canonical(LotJson.arr().add("csv-retry").add(scope).add(opened)));
+    int written=db.sql("""
+        insert into ouf_ingestion.runtime_issue as issue
+          (issue_id,tenant_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id,status,
+           created_at,resolved_at,lock_version)
+        values(:id,:tenant,:source,:type,'ERROR','ING_CSV_RETRY_EXHAUSTED',:ref,:key,:state,
+          to_timestamp(:opened),case when :state='RESOLVED' then to_timestamp(:ended) end,:version)
+        on conflict(issue_id) do update set status=excluded.status,resolved_at=excluded.resolved_at,
+          lock_version=excluded.lock_version
+        where issue.lock_version<excluded.lock_version and issue.status<>'DISMISSED'
+        """).param("id",id).param("tenant",LotJson.str(scope,"tenant")).param("source",LotJson.str(scope,"sourceId"))
+        .param("type",LotJson.str(scope,"typeCode")).param("ref",key+":"+opened).param("key",key)
+        .param("state",LotJson.str(event,"state")).param("opened",opened).param("ended",event.path("ended").asLong())
+        .param("version",version).update();
+    if(written==0)LotJson.require(db.sql("""
+        select exists(select 1 from ouf_ingestion.runtime_issue where issue_id=:id
+          and (lock_version>=:version or status='DISMISSED'))
+        """).param("id",id).param("version",version).query(Boolean.class).single());
+  }
   private void issue(Lease l,String code){
     db.sql("""
       insert into ouf_ingestion.runtime_issue(issue_id,run_id,source_id,type_code,severity,issue_code,evidence_ref,correlation_id)
@@ -185,8 +263,19 @@ public class VerticalCursorRepository {
     issue(l,"API_RETRY_EXHAUSTED");
     runs.pause(l.claim,"ING_RETRY_EXHAUSTED");
   }
-  @Transactional public boolean beginRead(Lease l){
+  @Transactional public boolean beginRead(Lease l){return beginRead(l,false);}
+  @Transactional public boolean beginRead(Lease l,boolean controlled){
     fence(l);
+    if(controlled){
+      return db.sql("""
+        update ouf_ingestion.api_cursor set codelist_v1=true,retry_attempts=retry_attempts+1,
+          retry_at=case when retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+            then clock_timestamp()+interval '900 seconds' end,
+          retry_started_at=coalesce(retry_started_at,clock_timestamp())
+        where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp())
+        """)
+          .param("s",l.scope).update()==1;
+    }
     int changed=db.sql("""
       update ouf_ingestion.api_cursor set retry_attempts=retry_attempts+1,retry_started_at=coalesce(retry_started_at,clock_timestamp())
       where scope_id=:s and (retry_at is null or retry_at<=clock_timestamp()) and retry_attempts<retry_limit
@@ -201,14 +290,27 @@ public class VerticalCursorRepository {
   @Transactional public boolean transientFailure(Lease l,String code,Duration wait){
     fence(l);
     int attempts=db.sql("select retry_attempts from ouf_ingestion.api_cursor where scope_id=:s").param("s",l.scope).query(Integer.class).single();
+    if(db.sql("select codelist_v1 from ouf_ingestion.api_cursor where scope_id=:s").param("s",l.scope).query(Boolean.class).single()){
+      boolean spent=db.sql("""
+        select retry_attempts>=retry_limit or retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+        from ouf_ingestion.api_cursor where scope_id=:s
+        """).param("s",l.scope).query(Boolean.class).single();
+      long backoff=Math.max(spent?CodelistExchange.PROBE_SECONDS:LotRetry.delay(attempts,null),wait==null?0:RetryPolicy.seconds(wait));
+      db.sql("""
+        update ouf_ingestion.api_cursor set retry_run=:r,retry_at=clock_timestamp()+:d*interval '1 second',
+          incident_id=coalesce(incident_id,:i) where scope_id=:s
+        """).param("r",l.claim.runId()).param("d",backoff).param("i",UUID.randomUUID()).param("s",l.scope).update();
+      issue(l,spent?"API_RETRY_EXHAUSTED":code.replaceFirst("^ING_",""));
+      return true;
+    }
     long delay=RetryPolicy.delay(attempts,0,wait);
     db.sql("""
-      update ouf_ingestion.api_cursor set retry_run=:r,retry_at=case when :d>3155760000 then 'infinity'::timestamptz
-      else clock_timestamp()+:d*interval '1 second' end,incident_id=coalesce(incident_id,:i),
+      update ouf_ingestion.api_cursor set retry_run=:r,retry_at=clock_timestamp()+:d*interval '1 second',incident_id=coalesce(incident_id,:i),
       block_code=case when retry_attempts>=retry_limit or :d>=extract(epoch from retry_started_at+retry_seconds*interval '1 second'-clock_timestamp())
+        or exists(select 1 from ouf_ingestion.run_recovery_session g where g.session_id=recovery_session and %s)
       then 'RETRY_EXHAUSTED' else block_code end
       where scope_id=:s
-      """).param("d",delay).param("r",l.claim.runId()).param("i",UUID.randomUUID()).param("s",l.scope).update();
+      """.formatted(RunRecoveryBudget.UNPROVEN_PROBE)).param("d",delay).param("r",l.claim.runId()).param("i",UUID.randomUUID()).param("s",l.scope).update();
     if("RETRY_EXHAUSTED".equals(state(l).block())){
       db.sql("update ouf_ingestion.api_cursor set exhausted_run=:r where scope_id=:s").param("s",l.scope).param("r",l.claim.runId()).update();
       pauseRead(l);
@@ -224,7 +326,7 @@ public class VerticalCursorRepository {
   private boolean expireRead(Lease l){
     int changed=db.sql("""
       update ouf_ingestion.api_cursor set block_code='RETRY_EXHAUSTED',exhausted_run=:r,incident_id=coalesce(incident_id,:i)
-      where scope_id=:s and retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
+      where scope_id=:s and not codelist_v1 and retry_started_at+retry_seconds*interval '1 second'<=clock_timestamp()
       """).param("s",l.scope).param("r",l.claim.runId()).param("i",UUID.randomUUID()).update();
     if(changed==1)pauseRead(l);
     return changed==1;
@@ -237,7 +339,7 @@ public class VerticalCursorRepository {
       where c.scope_id=:s and i.issue_id=c.incident_id and i.issue_id is distinct from c.notice_id and i.status='OPEN'
       """).param("s",l.scope).update();
     int changed=db.sql("""
-      update ouf_ingestion.api_cursor set retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null,incident_id=null,
+      update ouf_ingestion.api_cursor set codelist_v1=false,retry_attempts=0,retry_started_at=null,retry_at=null,retry_run=null,incident_id=null,
         exhausted_run=null,recovery_session=null,retry_limit=128,retry_seconds=86400
       where scope_id=:s and retry_started_at is not null
       """).param("s",l.scope).update();
@@ -285,7 +387,7 @@ public class VerticalCursorRepository {
   @Transactional public boolean savePage(Lease l,String from,VerticalSourceAdapter.Page page,String publication,int limit,String mode){
     fence(l);
     var body=page.body();
-    String next=pageCursor(body,mode,from,limit);
+    String next=pageCursor(body,mode,from,page.copied()==null?limit:page.copied().limit());
     if(body.hasNonNull("positionExpiresAt")){
       try{java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(body,"positionExpiresAt"));}
       catch(java.time.DateTimeException invalid){throw VerticalSourceAdapter.badPage();}
@@ -301,6 +403,7 @@ public class VerticalCursorRepository {
     if(!"CURSOR".equals(mode))requireRev4(l);
     var position=replay.get();
     insertPage(l,s.last+1,from,position.next,page,publication,mode,null,position.expiresAt);
+    if(page.copied()!=null && !body.path("hasMore").booleanValue())copies.applied(l.scope);
     if(position.coversSuspension)db.sql("""
       update ouf_ingestion.api_schema_notice n set target_page=:page
       from ouf_ingestion.api_cursor c where c.scope_id=:s and n.notice_id=c.notice_id and n.target_page is null
@@ -324,14 +427,15 @@ public class VerticalCursorRepository {
     if(!mode.equals(suspension.mode))return Optional.empty();
     if(Objects.equals(from,suspended))return Optional.of(new ReplayPosition(next,expires,true));
     var previous=db.sql("""
-      select nullif(p.next_cursor,'') as next,p.page_body,p.position_expires_at::text expiry
+      select nullif(p.next_cursor,'') as next,case when p.copy_id is null then p.page_body else k.body end,p.position_expires_at::text expiry
       from ouf_ingestion.api_cursor c join ouf_ingestion.api_schema_notice n using(notice_id)
       join ouf_ingestion.api_page p on p.scope_id=c.scope_id and p.cancelled and p.page_no>n.frozen_page and p.page_no<n.resume_page
+      left join ouf_ingestion.api_copy_page k on k.copy_id=p.copy_id and k.copy_page=p.copy_page
       where c.scope_id=:s and p.position_mode=:mode and p.from_cursor is not distinct from cast(:cursor as text)
       order by p.page_no limit 1
       """).param("s",l.scope).param("mode",mode).param("cursor",from)
       .query((rs,n)->new OriginalPage(rs.getString(1),rs.getBytes(2),rs.getString(3))).optional();
-    if(previous.isEmpty())return Optional.empty();
+    if(previous.isEmpty() || previous.get().body==null)return Optional.empty();
     var original=previous.get();
     String originalNext=original.next;
     if(Objects.equals(next,originalNext) && next!=null)return Optional.of(new ReplayPosition(next,expires,false));
@@ -369,16 +473,18 @@ public class VerticalCursorRepository {
     var body=page.body();
     db.sql("""
       insert into ouf_ingestion.api_page(scope_id,page_no,run_id,publication_ref,from_cursor,next_cursor,has_more,item_count,page_body,
-        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry,position_mode,snapshot_generation)
+        position_expires_at,rendered_schema,fields_sha256,schema_fields,schema_geometry,position_mode,snapshot_generation,copy_id,copy_page)
       values(:s,:n,:r,:pub,:f,:next,:m,:i,:body,cast(:expires as timestamptz),:version,:fields,cast(:schema as jsonb),
-        cast(:geometry as jsonb),:mode,:g)
-      """).param("s",l.scope).param("n",number).param("r",l.claim.runId()).param("pub",publication).param("f",from)
+        cast(:geometry as jsonb),:mode,:g,:copy,:copyPage)
+      """).param("copy",page.copied()==null?null:page.copied().copy()).param("copyPage",page.copied()==null?null:page.copied().number())
+      .param("s",l.scope).param("n",number).param("r",l.claim.runId()).param("pub",publication).param("f",from)
         .param("mode",mode).param("g",generation)
         .param("version",page.version()).param("fields",page.fields())
         .param("next",next==null?"":next).param("m",body.get("hasMore").booleanValue()).param("i",body.get("items").size())
         .param("schema",encode(page.schema()==null?null:page.schema().fields()))
         .param("geometry",encode(page.schema()==null?null:page.schema().geometry()))
-        .param("body",bytes(body)).param("expires",expiresAt).update();
+        // The copy keeps the only body.
+        .param("body",page.copied()==null?bytes(body):new byte[0]).param("expires",expiresAt).update();
     db.sql("update ouf_ingestion.api_cursor set last_page=last_page+1 where scope_id=:s").param("s",l.scope).update();
   }
   // R2 and R4 span publications when the rendering is the same.
@@ -386,8 +492,8 @@ public class VerticalCursorRepository {
     fence(a.lease);
     var e=a.event;
     var existing=db.sql("""
-      select e.handoff_id,case when e.delta_rev4 then e.first_envelope #>> '{apiObservation,itemSha256}'
-        else e.item_sha256 end,e.delta_rev4,p.page_body,o.item_index
+      select e.handoff_id,case when e.delta_rev4 or p.copy_id is not null then e.first_envelope #>> '{apiObservation,itemSha256}'
+        else e.item_sha256 end,e.delta_rev4,case when p.copy_id is null then p.page_body end,o.item_index
       from ouf_ingestion.api_event e
       join ouf_ingestion.api_delivery d using(handoff_id)
       left join ouf_ingestion.api_occurrence o on o.original_handoff=e.handoff_id
@@ -469,7 +575,15 @@ public class VerticalCursorRepository {
       """).param("r",a.lease.claim.runId()).query(Integer.class).optional().isPresent();
     if(!current)throw new IllegalStateException("ING_ACTIVE_PUBLICATION_CHANGED");
     fence(a.lease);
-    return durable.beginLakeWrite(command,effect,hash);
+    var intent=durable.beginLakeWrite(command,effect,hash);
+    // Keep the cursor and partition under the same live writer throughout the lake exchange.
+    if(db.sql("""
+        update ouf_ingestion.api_cursor set lease_until=(select lease_until from ouf_ingestion.ing_partition
+          where run_id=:run and partition_key=:part)
+        where scope_id=:scope and generation=:generation and writer_run=:run and lease_until>clock_timestamp()
+        """).param("run",a.lease.claim.runId()).param("part",a.lease.claim.partitionKey())
+        .param("scope",a.lease.scope).param("generation",a.lease.generation).update()!=1)throw lost();
+    return intent;
   }
   @Transactional public void admit(Admission a,DurablePipelineRepository.StageCommand c,UUID attempt,UUID lineage,UUID outbox){
     fence(a.lease);
@@ -825,6 +939,13 @@ public class VerticalCursorRepository {
     fence(l);
     // A slice interrupted before its first confirmation must reread the inclusive first request.
     // Keep the abandoned pages and their admissions as evidence and deduplication records.
+    // From a complete copy the first request is read again here, without asking the source.
+    db.sql("""
+      select p.copy_id from ouf_ingestion.api_cursor c join ouf_ingestion.api_page p on p.scope_id=c.scope_id
+      where c.scope_id=:s and (c.watermark_worker is distinct from :worker or c.watermark_slice_generation is not null)
+        and c.block_code is null and p.page_no>c.confirmed_page and not p.cancelled and p.position_mode='WATERMARK'
+        and p.from_cursor is null and p.copy_id is not null
+      """).param("s",l.scope).param("worker",worker).query(UUID.class).optional().ifPresent(copies::rewind);
     db.sql("""
       with restart as (
         select c.scope_id,c.confirmed_page from ouf_ingestion.api_cursor c
@@ -1027,7 +1148,417 @@ public class VerticalCursorRepository {
         profile.reconcileEvery()==null?-1:RetryPolicy.seconds(profile.reconcileEvery()))
       .query(Boolean.class).single();
   }
+  boolean recordedLot(JsonNode lot){
+    return db.sql("""
+        select exists(select 1 from ouf_ingestion.checkpoint_history
+          where run_id=:r and partition_key=:pk and sequence_no=:seq)
+        """).param("r",UUID.fromString(LotJson.str(lot,"ingestionRunId"))).param("pk",LotJson.str(lot,"partitionKey"))
+        .param("seq",LotFeed.position(lot.required("sequenceNo"))).query(Boolean.class).single();
+  }
+  boolean liveLot(Lease l){
+    return db.sql("""
+        select c.generation,p.lease_generation,p.lease_owner,c.lease_until>clock_timestamp(),p.lease_until>clock_timestamp()
+        from ouf_ingestion.api_cursor c join ouf_ingestion.ing_partition p on p.run_id=c.writer_run
+        where c.scope_id=:s and c.tenant_id=:t and p.run_id=:r and p.partition_key=:pk and p.state='RUNNING'
+        """).param("s",l.scope).param("t",l.tenant).param("r",l.claim.runId()).param("pk",l.claim.partitionKey())
+        .query((rs,n)->l.current(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getBoolean(4),rs.getBoolean(5)))
+        .optional().orElse(false);
+  }
+  void requireNewSnapshot(Lease l,String id){
+    LotJson.require(db.sql("""
+        select not exists(select 1 from ouf_ingestion.api_snapshot where scope_id=:s and snapshot_id=:id)
+        """).param("s",l.scope).param("id",id).query(Boolean.class).single());
+  }
+  @Transactional public Lease claimLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,String worker,Lease prior){
+    UUID run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
+    var profile=VerticalSourceAdapter.profile(bundle);
+    boolean periodic=grant.has("dueAt");
+    if(periodic)LotJson.require("RUNNING".equals(PeriodicRunRepository.fence(db,grant,true).state()));
+    Lease lease;
+    if(prior!=null){
+      runs.renewLot(prior.claim);
+      fence(prior);
+      int renewed=db.sql("""
+          update ouf_ingestion.api_cursor set lease_until=(select lease_until from ouf_ingestion.ing_partition
+            where run_id=:r and partition_key=:pk)
+          where scope_id=:s and generation=:g and writer_run=:r and lease_until>clock_timestamp()
+          """).param("s",prior.scope).param("r",run).param("g",prior.generation)
+          .param("pk",prior.claim.partitionKey()).update();
+      if(renewed!=1 || !worker.equals(prior.claim.worker()))throw lost();
+      lease=prior;
+    }else{
+      // A restarted worker must wait for the previous pair to expire, never adopt its generations.
+      if(db.sql("""
+          select exists(select 1 from ouf_ingestion.ing_partition
+            where run_id=:run and partition_key=:pk and lease_until>clock_timestamp())
+            or exists(select 1 from ouf_ingestion.api_cursor where scope_id=:scope
+            and writer_run is not null and lease_until>clock_timestamp())
+          """).param("run",run).param("pk",LotJson.str(lot,"partitionKey"))
+          .param("scope",UUID.fromString(LotJson.str(grant,"scopeId"))).query(Boolean.class).single())
+        throw new LotRuntime.Transient(null);
+      var claim=runs.claimLot(run,LotJson.str(lot,"partitionKey"),worker,bundle,periodic);
+      db.sql("""
+          insert into ouf_ingestion.api_cursor(scope_id,tenant_id,source_id,collection,epoch,binding_ref)
+          values(:id,:t,:s,:c,:e,:b) on conflict(tenant_id,source_id,collection) do nothing
+          """).param("id",UUID.fromString(LotJson.str(grant,"scopeId")))
+          .param("t",LotJson.str(lot.required("scope"),"tenant")).param("s",bundle.sourceId())
+          .param("c",profile.collection()).param("e",profile.epoch()).param("b",bundle.bindingRef()).update();
+      lease=acquire(claim,bundle,profile).orElseThrow(VerticalCursorRepository::lost);
+    }
+    checkLot(lot,grant,bundle,lease);
+    return lease;
+  }
+  // Time alone never closes a lot: this transaction writes nothing and the lot waits for a live proof of its owners.
+  private static void unexpired(JsonNode grant){
+    var until=grant instanceof MappingAuthority.Reissued renewed?renewed.until:java.time.Instant.parse(LotJson.str(grant,"expiresAt"));
+    if(!java.time.Instant.now().isBefore(until))throw new LotRuntime.Transient(null);
+  }
+  @Transactional public void checkLot(JsonNode lot,JsonNode grant,ExecutionBundle bundle,Lease l){
+    var scope=lot.required("scope");
+    var profile=VerticalSourceAdapter.profile(bundle);
+    long generation=LotFeed.position(grant.required("snapshotGeneration"));
+    long sequence=LotFeed.position(lot.required("sequenceNo"));
+    boolean initial=sequence==1;
+    LotJson.require(initial?generation==1 && lot.required("baseVisibleHash").isNull()
+        :sequence>1 && generation>1 && grant.has("dueAt"));
+    LotJson.require(l.scope.toString().equals(LotJson.str(grant,"scopeId"))
+        && l.tenant.equals(LotJson.str(scope,"tenant")) && lot.equals(grant.required("lot"))
+        && l.claim.runId().toString().equals(LotJson.str(lot,"ingestionRunId"))
+        && l.claim.partitionKey().equals(LotJson.str(lot,"partitionKey")));
+    fence(l);
+    if(initial && grant.has("dueAt"))
+      PeriodicGeneration.successor(grant,new PeriodicSlot.Checkpoint(l.scope,0,0,null,null,null));
+    boolean eligible=db.sql("""
+        select exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_run r on r.run_id=c.writer_run
+          where c.scope_id=:id and c.tenant_id=:t and r.tenant_id=:t and c.source_id=:src and r.source_id=:src
+          and c.collection=:collection and c.epoch=:epoch and c.binding_ref=:binding
+          and r.publication_id=:pub and r.bundle_checksum=:checksum and r.bundle_version=:version and r.bundle_id=:bundle
+          and c.confirmed_page=c.last_page and c.snapshot_generation=:generation - 1
+          and (not :initial or (c.confirmed_page=0 and c.confirmed_cursor is null
+            and c.watermark_at is null and c.watermark_floor is null and c.snapshot_completed_at is null
+            and not exists(select 1 from ouf_ingestion.api_snapshot x where x.scope_id=c.scope_id)
+            and not exists(select 1 from ouf_ingestion.api_event e where e.scope_id=c.scope_id)))
+          and not exists(select 1 from ouf_ingestion.api_page p where p.scope_id=c.scope_id and p.page_no>c.confirmed_page)
+          and c.retry_run is null and c.retry_at is null and c.recovery_session is null
+          and c.block_code is null and c.notice_id is null and c.retry_started_at is null and c.exhausted_run is null
+          and c.incident_id is null and not c.recovery_snapshot and not c.bootstrap_pending)
+        """).param("id",l.scope).param("t",l.tenant).param("src",LotJson.str(scope,"sourceId"))
+        .param("generation",generation).param("initial",initial)
+        .param("collection",profile.collection()).param("epoch",profile.epoch()).param("binding",bundle.bindingRef())
+        .param("pub",UUID.fromString(PublishedActivation.text(bundle.configuration(),"publicationId")))
+        .param("checksum",bundle.checksum()).param("version",bundle.bundleVersion()).param("bundle",bundle.bundleId())
+        .query(Boolean.class).single();
+    if(!initial){
+      var base=grant.required("base");
+      var checkpoint=db.sql("""
+            select c.snapshot_generation,prior.sequence_no,prior.lot_id,prior.run_id,prior.outcome_hash
+              from ouf_ingestion.api_cursor c
+              join ouf_ingestion.api_snapshot x on x.scope_id=c.scope_id and x.generation=c.snapshot_generation
+              join ouf_ingestion.periodic_slot prior on prior.scope_id=c.scope_id and prior.snapshot_generation=x.generation
+              join ouf_ingestion.checkpoint_history h on h.run_id=prior.run_id
+                and h.partition_key=prior.partition_key and h.sequence_no=prior.sequence_no
+              join ouf_ingestion.api_page p on p.scope_id=x.scope_id and p.page_no=x.applied_page
+              where c.scope_id=:scope and c.snapshot_completed_at is not null and c.retry_run is null
+                and x.state='COMPLETE' and x.applied_page=c.confirmed_page and x.publication_ref=:ref
+                and x.epoch=c.epoch and x.delta_mode=:mode and x.base_page<x.applied_page
+                and c.confirmed_cursor is not distinct from x.resume_cursor
+                and c.watermark_floor is not distinct from x.resume_watermark
+                and c.watermark_at is null and c.watermark_id is null and c.resume_override
+                and p.snapshot_generation=x.generation and p.position_mode='SNAPSHOT' and p.publication_ref=x.publication_ref
+                and p.next_index=p.item_count and p.quarantine_id is null and p.rendered_schema=:schema and p.fields_sha256=:fields
+                and p.run_id=prior.run_id and p.confirmed_at is not null and not p.has_more and not p.cancelled
+                and prior.reconciled_at is not null and prior.tenant_id=c.tenant_id and prior.source_id=c.source_id
+                and prior.type_code=:type and prior.partition_key=:pk
+                and h.checkpoint_json->'head'=cast(:head as jsonb)
+                and h.checkpoint_json->>'page'=c.confirmed_page::text
+                and h.checkpoint_json->>'scopeId'=c.scope_id::text
+            """).param("scope",l.scope).param("ref",LotJson.str(scope,"bundleRef")).param("mode",profile.mode())
+            .param("schema",profile.version()).param("fields",profile.fields()).param("type",LotJson.str(scope,"typeCode"))
+            .param("pk",l.claim.partitionKey()).param("head",encode(base))
+            .query((rs,n)->new PeriodicSlot.Checkpoint(l.scope,rs.getLong(1),rs.getLong(2),
+                rs.getObject(3,UUID.class),rs.getObject(4,UUID.class),rs.getString(5)))
+            .optional().orElseThrow(LotJson::invalid);
+      PeriodicGeneration.successor(grant,checkpoint);
+    }
+    LotJson.require(eligible && snapshot(l).isEmpty() && profile.snapshot() && profile.snapshotBootstrap()
+        && CanonicalRecordPipeline.bundleRef(bundle).equals(LotJson.str(scope,"bundleRef")));
+    unexpired(grant);
+  }
+
+  /** The history receipt and native snapshot move in one transaction. Reconcile a lost return by exact proof. */
+  @Transactional public void commitLot(JsonNode state,JsonNode grant,ExecutionBundle bundle,String proof,Lease lease){
+    var lot=state.required("lot");
+    var run=UUID.fromString(LotJson.str(lot,"ingestionRunId"));
+    String partition=LotJson.str(lot,"partitionKey");
+    long sequence=LotFeed.position(lot.required("sequenceNo"));
+    var pages=state.required("pages");
+    LotJson.require(proof.equals(LotRuntime.checkpointProof(state)) && lot.equals(grant.required("lot"))
+        && state.path("closed").asBoolean() && state.path("prefix").asInt()==state.required("rows").size()
+        && state.at("/checkpoint/page").asInt()==pages.size() && !pages.isEmpty()
+        && "COMPLETE".equals(state.at("/outcome/status").textValue())
+        && state.at("/jobs/udp").has("receipt") && state.at("/jobs/onboarding").has("receipt"));
+    long base=grant.has("dueAt")?LotFeed.position(state.required("basePage")):0;
+    long last=PeriodicGeneration.page(base,pages.size()-1);
+    JsonNode receipt;
+    boolean periodic=grant.has("dueAt");
+    LotJson.require(periodic==state.path("periodic").booleanValue());
+    var slot=periodic?PeriodicRunRepository.fence(db,grant,true):null;
+    String outcome=LotJson.str(state.required("outcome"),"outcomeHash");
+    long generation=LotFeed.position(grant.required("snapshotGeneration"));
+    if(periodic){
+      var assigned=PeriodicGeneration.saved(state);
+      LotJson.require(assigned.generation()==generation && assigned.scopeId().equals(PeriodicAssent.id(grant,"scopeId"))
+          && LotJson.h(grant).equals(LotJson.str(state,"grantHash")));
+      receipt=assigned.receipt(state,proof);
+    }else{
+      receipt=LotJson.obj().put("schema","ouf.delta-position.v1").put("proof",proof)
+          .put("scopeId",LotJson.str(grant,"scopeId")).put("page",last).put("lotHash",LotJson.h(lot));
+    }
+    var prior=db.sql("""
+        select checkpoint_json=cast(:receipt as jsonb) from ouf_ingestion.checkpoint_history
+        where run_id=:run and partition_key=:pk and sequence_no=:seq
+        """).param("receipt",encode(receipt)).param("run",run).param("pk",partition).param("seq",sequence)
+        .query(Boolean.class).optional();
+    if(prior.isPresent()){
+      LotJson.require(prior.get() && (!periodic || slot.complete() && outcome.equals(slot.outcome())));
+      return;
+    }
+    LotJson.require(!periodic || "RUNNING".equals(slot.state()));
+    var l=Objects.requireNonNull(lease);
+    checkLot(lot,grant,bundle,l);
+    var profile=VerticalSourceAdapter.profile(bundle);
+    LotJson.require(state(l).confirmed==base);
+    if(periodic)requireNewSnapshot(l,LotJson.str(pages.at("/0/position/snapshot"),"snapshotId"));
+    startSnapshot(l,profile,LotJson.str(lot.required("scope"),"bundleRef"),periodic);
+    var started=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
+    LotJson.require(started.generation==generation && started.applied==base);
+    int offset=0,pageNumber=0;
+    for(var saved:pages){
+      int first=offset;
+      pageNumber++;
+      LotJson.require(saved.path("closed").booleanValue()==(pageNumber==pages.size())
+          && saved.required("next").isNull()==(pageNumber==pages.size()));
+      var pos=saved.required("position");
+      var header=pos.required("snapshot");
+      if(periodic)LotJson.require(header.equals(pages.at("/0/position/snapshot"))
+          && header.path("revisionFromTime").isBoolean() && header.path("revisionFromTime").booleanValue()==profile.revisionFromTime());
+      LotJson.require(l.scope.toString().equals(LotJson.str(header,"scopeId")) && LotFeed.position(header.required("generation"))==generation
+          && profile.collection().equals(LotJson.str(header,"collection")) && profile.epoch().equals(LotJson.str(header,"epoch"))
+          && profile.version().equals(LotJson.str(header,"schemaVersion")) && profile.fields().equals(LotJson.str(header,"fieldsSha256")));
+      var body=LotJson.without(header,"scopeId");
+      body.remove(List.of("generation","revisionFromTime"));
+      body.put("mode","SNAPSHOT").put("snapshotComplete",saved.path("closed").asBoolean())
+          .put("hasMore",!saved.path("closed").asBoolean()).set("next",saved.required("next"));
+      if(pos.has("resume"))body.set("resume",pos.required("resume"));
+      var items=body.putArray("items");
+      var seen=new ArrayList<String>();
+      var reasons=new ArrayList<String>();
+      var positions=new ArrayList<String>();
+      long absolute=PeriodicGeneration.page(base,pageNumber-1);
+      long end=LotFeed.position(saved.required("end"));
+      LotJson.require(end>=offset && end<=state.required("rows").size());
+      var pageRows=LotRowBlocks.page(state,saved);
+      for(;offset<end;offset++){
+        var row=pageRows.required(offset-first);
+        String result=LotRows.result(state,row);
+        if("QUARANTINED".equals(result) || "CONFLICT".equals(result)){
+          reasons.add(row.path("quarantine").asText(rowReason(state,row)));
+          positions.add("api-page:"+l.scope+"/"+absolute+"/"+(offset-first));
+        }
+        var raw=Base64.getDecoder().decode(row.required("raw").textValue());
+        LotJson.require(LotJson.digest(raw).equals(LotJson.str(row,"rawHash")));
+        JsonNode item;
+        try{item=LotSource.tree(raw);}
+        catch(IllegalArgumentException malformed){
+          LotJson.require(row.has("quarantine"));
+          item=null;
+        }
+        if(item!=null && LotSource.usableId(item)){
+          seen.add(LotJson.str(item,"id"));
+        }else LotJson.require(row.has("quarantine"));
+        items.add(item);
+      }
+      var page=new VerticalSourceAdapter.Page(body,profile.version(),profile.fields(),profile.epoch(),null);
+      LotJson.require(stageSnapshot(l,snapshot(l).orElseThrow(VerticalCursorRepository::lost),page,profile,seen,true));
+      // Same transaction as the page and checkpoint. No fictitious handoff or per-row incident.
+      if(!reasons.isEmpty())LotJson.require(db.sql("""
+          insert into ouf_ingestion.ing_quarantine
+            (quarantine_id,run_id,reason_code,evidence_ref,correlation_id,blocking)
+          select gen_random_uuid(),:run,x.reason,x.ref,:correlation,false
+          from unnest(cast(:reasons as text[]),cast(:positions as text[])) x(reason,ref)
+          """).param("run",run).param("correlation",run.toString()).param("reasons",reasons.toArray(String[]::new))
+          .param("positions",positions.toArray(String[]::new)).update()==reasons.size());
+      LotJson.require(state(l).last==absolute);
+      finishPage(l,state,bundle,profile,pageNumber-1,first,offset,proof,absolute,generation);
+    }
+    LotJson.require(offset==state.path("rows").size() && state(l).last==last);
+    unexpired(grant);
+    advanceSnapshot(l);
+    LotJson.require(state(l).confirmed==last);
+    db.sql("""
+        insert into ouf_ingestion.checkpoint_history(checkpoint_id,run_id,partition_key,sequence_no,checkpoint_json)
+        values(:id,:run,:pk,:seq,cast(:receipt as jsonb))
+        """).param("id",UUID.randomUUID()).param("run",run).param("pk",partition).param("seq",sequence)
+        .param("receipt",encode(receipt)).update();
+    fence(l);
+    unexpired(grant);
+    if(state.at("/jobs/checkpoint").has("due"))requireCheckpointLease(state);
+    if(periodic){
+      PeriodicRunRepository.checkpoint(db,grant,outcome,last);
+      fence(l);
+      runs.completePeriodic(l.claim);
+      if(db.sql("""
+          update ouf_ingestion.api_cursor set writer_run=null,lease_until=null
+          where scope_id=:s and generation=:g and writer_run=:r and lease_until>clock_timestamp()
+            and confirmed_page=:last and last_page=:last and snapshot_generation=:generation
+          """).param("s",l.scope).param("g",l.generation).param("r",run).param("last",last)
+          .param("generation",generation).update()!=1)throw lost();
+      unexpired(grant);
+      requireCheckpointLease(state);
+    }else{
+      runs.inputExhausted(l.claim);
+      release(l);
+    }
+  }
+
+  private static void requireCheckpointLease(JsonNode state){
+    if(java.time.Instant.now().getEpochSecond()>=LotFeed.position(state.at("/jobs/checkpoint/due")))throw lost();
+  }
+
+  void finishPage(Lease l,JsonNode state,ExecutionBundle bundle,VerticalSourceAdapter.Profile profile,
+                  int relative,int first,int end,String proof,long absolute,long generation){
+    for(int ordinal=first;ordinal<end;ordinal++){
+      if(state.required("rows").required(ordinal).isIntegralNumber())continue;
+      lotEvent(l,state,bundle,profile,relative,ordinal,ordinal-first,proof,absolute,generation);
+    }
+    advanceLotPosition(l,absolute,end-first,generation);
+  }
+
+  // Keep the native root identity. All child proofs belong to this same position,
+  // never to synthetic extra offsets or to separately deliverable native events.
+  private void lotEvent(Lease l,JsonNode state,ExecutionBundle bundle,VerticalSourceAdapter.Profile profile,
+                        int relative,int ordinal,int index,String proof,long absolute,long generation){
+    var row=state.required("rows").required(ordinal);
+    LotJson.require(LotFeed.position(row.required("page"))==relative && LotFeed.position(row.required("offset"))==index
+        && LotFeed.position(row.required("ordinal"))==ordinal);
+    // checkpointProof has already checked and hashed the mapping evidence for this position.
+    if(row.has("quarantine") || row.has("excluded")){
+      LotJson.require(row.required("items").isEmpty());
+      return;
+    }
+    LotJson.require(!row.required("items").isEmpty());
+    var item=LotSource.tree(Base64.getDecoder().decode(LotJson.str(row,"raw")));
+    LotJson.require(!"DELETE".equals(item.path("op").textValue()) || profile.explicit());
+    String object=LotJson.str(item,"id"),digest=VerticalSourceAdapter.itemDigest(item);
+    long revision=LotSource.revision(item,profile.revisionFromTime());
+    var evidence=LotJson.obj().put("proof",proof).put("itemSha256",digest);
+    var contributions=evidence.putArray("contributions");
+    JsonNode root=null,rootJob=null;
+    for(var n:row.required("items")){
+      var msg=state.required("handoffs").required(n.intValue());
+      var payload=msg.required("payload");
+      var job=state.at("/jobs/item-"+n.intValue());
+      var part=contributions.addObject();
+      part.set("item",msg.required("item"));
+      part.set("rawReceipt",job.required("rawReceipt"));
+      part.set("definitive",job.required("definitive"));
+      part.set("receipt",job.required("receipt"));
+      var occurrence=payload.required("lotOccurrence");
+      if(state.path("periodic").booleanValue()){
+        var observation=payload.required("apiObservation");
+        LotJson.require(LotFeed.position(observation.required("generation"))==generation
+            && LotFeed.position(payload.at("/changeRepresentation/eventSequence"))==generation
+            && profile.epoch().equals(LotJson.str(observation,"epoch"))
+            && profile.version().equals(LotJson.str(observation,"renderedSchemaVersion"))
+            && ("api-page:"+l.scope+"/"+absolute+"/"+index).equals(LotJson.str(job,"occurrenceRef")));
+      }
+      LotJson.require(occurrence.required("ordinal").intValue()==ordinal
+          && Long.toString(revision).equals(payload.at("/sourceIdentity/sourceRevision").textValue()));
+      if("record".equals(LotJson.str(occurrence,"node")) && occurrence.required("step").intValue()==0){
+        LotJson.require(root==null && object.equals(payload.at("/sourceIdentity/sourceObjectId").textValue()));
+        root=payload;
+        rootJob=job;
+      }
+    }
+    LotJson.require(root!=null);
+    UUID attempt=UUID.randomUUID(),run=l.claim.runId(),lineage=UUID.fromString(LotJson.str(root,"lineageId"));
+    String handoff=LotJson.str(root,"handoffId"),outcome=LotJson.str(rootJob.required("definitive"),"outcome");
+    String result=LotRows.result(state,row);
+    String attemptState=switch(result){
+      case "CONFLICT" -> "QUARANTINED";
+      case "SUPERSEDED" -> "SUPERSEDED";
+      default -> "SUCCEEDED";
+    };
+    String reason=rootJob.at("/definitive/published/failure_code").textValue();
+    if(reason==null && !"SUCCEEDED".equals(attemptState))reason=rowReason(state,row);
+    String publication=CanonicalRecordPipeline.bundleRef(bundle);
+    db.sql("""
+        insert into ouf_ingestion.processing_attempt(attempt_id,run_id,source_object_id,attempt_no,adapter_id,bundle_version,state,reason_code)
+        values(:id,:r,:o,:n,:adapter,:version,:state,:reason)
+        """).param("state",attemptState).param("reason",reason)
+        .param("id",attempt).param("r",run).param("o",object).param("n",runs.nextAttemptNumber(l.claim,object))
+        .param("adapter",VerticalSourceAdapter.ID).param("version",bundle.bundleVersion()).update();
+    db.sql("""
+        insert into ouf_ingestion.ing_lineage(lineage_id,run_id,attempt_id,source_object_id,bundle_ref,adapter_ref,evidence_json)
+        values(:id,:r,:a,:o,:b,:adapter,cast(:proof as jsonb))
+        """).param("id",lineage).param("r",run).param("a",attempt).param("o",object).param("b",publication)
+        .param("adapter",PublishedActivation.text(bundle.configuration(),"adapterProfileRef")).param("proof",encode(evidence)).update();
+    db.sql("""
+        insert into ouf_ingestion.api_event(handoff_id,scope_id,source_object_id,revision,publication_ref,
+          rendered_schema,item_sha256,lineage_id,first_envelope,retain_until,delta_rev4,outcome,rev4_outcome,
+          terminal_decision_ref,udp_failure_code)
+        values(:h,:s,:o,:rev,:pub,:v,:digest,:l,cast(:body as jsonb),clock_timestamp()+:keep*interval '1 second',true,
+          case when :result='REVISION_ADVANCED' then 'RETIRED' else :result end,
+          case when :result='REVISION_ADVANCED' then :result end,:terminal,:failure)
+        """).param("h",handoff).param("s",l.scope).param("o",object).param("rev",revision)
+        .param("pub","rev4:"+handoff).param("v",profile.version()).param("digest",digest).param("l",lineage)
+        .param("body",encode(root)).param("keep",RetryPolicy.seconds(profile.retention())).param("result",outcome)
+        .param("failure",rootJob.at("/definitive/published/failure_code").textValue())
+        .param("terminal",rootJob.at("/definitive/conclusion/decisionRef").asText(
+            "CONFLICT".equals(outcome)?"udp-lot:"+proof:null)).update();
+    db.sql("""
+        insert into ouf_ingestion.api_delivery(handoff_id,local_id,run_id,owner_run,sequence_no,receipt_ref)
+        values(:h,:id,:r,:r,:n,:ack)
+        """).param("h",handoff).param("id",UUID.randomUUID()).param("r",run)
+        .param("n",state.path("periodic").booleanValue()?PeriodicGeneration.delivery(absolute,index):ordinal+1)
+        .param("ack",LotJson.str(rootJob,"receipt")).update();
+    db.sql("""
+        insert into ouf_ingestion.api_occurrence(scope_id,page_no,item_index,original_handoff,
+          item_sha256,rejected,occurrence_lineage_id,acquired_at)
+        values(:s,:n,:i,:h,:digest,false,:l,cast(:at as timestamptz))
+        """).param("s",l.scope).param("n",absolute).param("i",index).param("h",handoff).param("digest",digest)
+        .param("l",lineage).param("at",LotJson.str(root,"acquiredAt")).update();
+  }
+
+  /** Why UDP did not apply the row, when it says so. */
+  private static String rowReason(JsonNode state,JsonNode row){
+    for(var n:row.required("items")){
+      var reason=state.at("/jobs/item-"+n.intValue()+"/definitive/published/row_reason");
+      if(reason.isTextual())return "UDP_"+reason.textValue();
+    }
+    return "UDP_"+LotRows.result(state,row);
+  }
+
+  private void advanceLotPosition(Lease l,long absolute,int count,long generation){
+    if(db.sql("""
+        update ouf_ingestion.api_page p set next_index=item_count where scope_id=:s and run_id=:r
+          and page_no=:n and next_index=0 and item_count=:count and snapshot_generation=:generation
+          and position_mode='SNAPSHOT' and not cancelled and quarantine_id is null and confirmed_at is null
+          and exists(select 1 from ouf_ingestion.api_cursor c join ouf_ingestion.ing_partition part
+            on part.run_id=c.writer_run and part.partition_key=:pk
+            where c.scope_id=p.scope_id and part.lease_generation=:lease and part.lease_owner=:owner
+            and part.state='RUNNING' and part.lease_until>clock_timestamp()
+            and c.generation=:writer and c.writer_run=p.run_id and c.lease_until>clock_timestamp()
+            and c.snapshot_generation=p.snapshot_generation and c.last_page=p.page_no)
+        """).param("s",l.scope).param("r",l.claim.runId()).param("n",absolute).param("count",count).param("writer",l.generation)
+        .param("pk",l.claim.partitionKey()).param("lease",l.claim.generation()).param("owner",l.claim.worker())
+        .param("generation",generation).update()!=1)throw lost();
+  }
+
   @Transactional public void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication){
+    startSnapshot(l,profile,publication,false);
+  }
+  private void startSnapshot(Lease l,VerticalSourceAdapter.Profile profile,String publication,boolean periodic){
     fence(l);
     var state=state(l);
     if(inFlight(l)!=0 || state.block!=null || snapshot(l).isPresent())throw lost();
@@ -1040,6 +1571,8 @@ public class VerticalCursorRepository {
       select :s,:g,:epoch,:p,'READING',:n,:last,:mode,recovery_snapshot from ouf_ingestion.api_cursor where scope_id=:s
       """).param("s",l.scope).param("g",generation).param("epoch",profile.epoch()).param("p",publication)
       .param("n",state.confirmed).param("last",state.last).param("mode",profile.mode()).update();
+    // C5 admits explicit tombstones only. Never synthesize ABSENCE pages for a periodic snapshot.
+    if(periodic)return;
     db.sql("""
       insert into ouf_ingestion.api_snapshot_base(scope_id,generation,source_object_id,last_revision)
       select :s,:g,source_object_id,revision from (
@@ -1050,7 +1583,7 @@ public class VerticalCursorRepository {
           from ouf_ingestion.api_event e join ouf_ingestion.api_delivery d using(handoff_id)
           join ouf_ingestion.api_page p on p.scope_id=e.scope_id and p.page_no=d.sequence_no/1024
           where e.scope_id=:s and (p.confirmed_at is not null and p.page_no<=:n
-            or p.cancelled and p.position_mode in ('CURSOR','WATERMARK'))
+            or p.cancelled and (p.position_mode in ('CURSOR','WATERMARK') or p.copy_id is not null))
             and coalesce(e.rev4_outcome,e.outcome) in ('APPLIED','REACTIVATED','RETIRED','REVISION_ADVANCED')
         ) ranked where observation_epoch=latest_epoch
         order by source_object_id,revision desc,sequence_no desc
@@ -1059,18 +1592,22 @@ public class VerticalCursorRepository {
   }
   @Transactional public boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile,List<String> seen){
+    return stageSnapshot(l,snapshot,page,profile,seen,false);
+  }
+  private boolean stageSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile,List<String> seen,boolean journaled){
     fence(l);
     Snapshot current=snapshot(l).orElseThrow(VerticalCursorRepository::lost);
     if(!snapshot.equals(current) || !"READING".equals(snapshot.state))throw lost();
     var body=page.body();
     String id=VerticalSourceAdapter.required(body,"snapshotId"),at=VerticalSourceAdapter.required(body,"snapshotAt");
     java.time.OffsetDateTime.parse(at);
-    String next=pageCursor(body,"SNAPSHOT",snapshot.cursor,profile.pageSize());
+    String next=pageCursor(body,"SNAPSHOT",snapshot.cursor,page.copied()==null?profile.pageSize():page.copied().limit());
     if(!body.path("snapshotComplete").isBoolean() || body.path("snapshotComplete").booleanValue()!=(next==null)
         || snapshot.id!=null && (!snapshot.id.equals(id) || !snapshot.at.equals(at)))
       throw VerticalSourceAdapter.badPage();
     if(next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
-    if(!readSucceeded(l))return false;
+    if(!journaled && !readSucceeded(l))return false;
     var s=state(l);
     insertPage(l,s.last+1,snapshot.cursor,next,page,snapshot.publication,"SNAPSHOT",snapshot.generation);
     if(snapshot.id==null)db.sql("""
@@ -1082,18 +1619,23 @@ public class VerticalCursorRepository {
           and :g>n.frozen_generation and jsonb_exists(n.payload,'reason'))
       """).param("s",l.scope).param("page",s.last+1).param("g",snapshot.generation).param("recovery",snapshot.recovery)
         .param("pub",snapshot.publication).update();
-    for(String value:seen){
-      int inserted=db.sql("""
-        insert into ouf_ingestion.api_snapshot_seen(scope_id,generation,source_object_id)
-        values(:s,:g,:id) on conflict do nothing
-        """).param("s",l.scope).param("g",snapshot.generation).param("id",value).update();
-      if(inserted!=1)throw VerticalSourceAdapter.badPage();
-    }
+    remember(l,snapshot.generation,seen,journaled);
     db.sql("update ouf_ingestion.api_snapshot set snapshot_id=:id,snapshot_at=:at,cursor=:c where scope_id=:s and generation=:g")
       .param("s",l.scope).param("g",snapshot.generation).param("id",id).param("at",at).param("c",next).update();
     if(next==null)validateSnapshot(l,snapshot,page,profile,id,at);
+    if(next==null && page.copied()!=null)copies.applied(l.scope);
     return true;
   }
+  void remember(Lease l,long generation,List<String> seen,boolean journaled){
+    if(seen.isEmpty())return;
+    // The generation's primary key deduplicates across pages, including repeated held identities.
+    int inserted=db.sql("""
+      insert into ouf_ingestion.api_snapshot_seen(scope_id,generation,source_object_id)
+      select :s,:g,x.id from unnest(cast(:ids as text[])) x(id) on conflict do nothing
+      """).param("s",l.scope).param("g",generation).param("ids",seen.toArray(String[]::new)).update();
+    if(!journaled && inserted!=seen.size())throw VerticalSourceAdapter.badPage();
+  }
+
   private void validateSnapshot(Lease l,Snapshot snapshot,VerticalSourceAdapter.Page page,
       VerticalSourceAdapter.Profile profile,String id,String at){
     var resume=page.body().path("resume");
@@ -1143,6 +1685,94 @@ public class VerticalCursorRepository {
     db.sql("update ouf_ingestion.api_cursor set resume_override=true where scope_id=:s")
       .param("s",l.scope).update();
   }
+  // Copies of the source. See VerticalCopy for their states.
+  private VerticalCopy.Settings copySettings(){
+    return new VerticalCopy.Settings(copyEnabled,copyMaxBytes,copyReserveBytes,copyRetention);
+  }
+  public Optional<VerticalCopy.Copy> copy(Lease l){return copies.open(l.scope);}
+  /** Turned off, the copy already begun still goes on to its end. */
+  public boolean copying(Lease l){return copyEnabled || copies.open(l.scope).isPresent();}
+  public boolean copyEnabled(){return copyEnabled;}
+  @Transactional public boolean startCopy(Lease l,ExecutionBundle b,VerticalSourceAdapter.Profile p,String publication,String mode,
+      String from,java.time.Instant since,int limit){
+    fence(l);
+    String contract=VerticalSourceAdapter.contract(b,p);
+    if(copies.tooLarge(l.scope,l.claim.runId(),publication,contract,mode,from,since,limit,copyMaxBytes))
+      transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+    else if(!copies.start(l.scope,l.claim.runId(),publication,contract,VerticalSourceAdapter.approvedFields(b),
+        mode,from,since,limit,copySettings()))transientFailure(l,"ING_API_COPY_SPACE",null);
+    else return true;
+    return false;
+  }
+  @Transactional public boolean resumeCopy(Lease l,VerticalCopy.Copy copy){
+    if(copy.stored()<=copyMaxBytes)return true;
+    fence(l);
+    copies.oversized(copy);
+    transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+    return false;
+  }
+  @Transactional public VerticalCopy.Saved saveCopy(Lease l,VerticalCopy.Copy copy,VerticalSourceAdapter.Page page,
+      VerticalSourceAdapter.Profile profile){
+    fence(l);
+    String next=pageCursor(page.body(),copy.mode(),copy.next(),copy.limit());
+    if(page.body().hasNonNull("positionExpiresAt"))
+      java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(page.body(),"positionExpiresAt"));
+    if("SNAPSHOT".equals(copy.mode()))checkSnapshotPage(page.body(),next,profile);
+    var saved=copies.save(copy,page,next,copySettings());
+    switch(saved){
+      case TOO_LARGE -> transientFailure(l,"ING_API_COPY_TOO_LARGE",null);
+      case NO_SPACE -> transientFailure(l,"ING_API_COPY_SPACE",null);
+      case MORE, COMPLETE -> {if(!readSucceeded(l))throw lost();}
+      case INCONSISTENT -> { /* The reader schedules a fresh download. */ }
+    }
+    return saved;
+  }
+  private static void checkSnapshotPage(JsonNode body,String next,VerticalSourceAdapter.Profile profile){
+    String at=VerticalSourceAdapter.required(body,"snapshotAt");
+    java.time.OffsetDateTime.parse(at);
+    if(!body.path("snapshotComplete").isBoolean() || body.path("snapshotComplete").booleanValue()!=(next==null)
+        || next!=null && body.hasNonNull("resume"))throw VerticalSourceAdapter.badPage();
+    if(next!=null)return;
+    var resume=body.path("resume");
+    if(!at.equals(VerticalSourceAdapter.required(resume,"snapshotAt")))throw VerticalSourceAdapter.badPage();
+    if("CURSOR".equals(profile.mode()))VerticalSourceAdapter.required(resume,"cursor");
+    if("WATERMARK".equals(profile.mode()))
+      java.time.OffsetDateTime.parse(VerticalSourceAdapter.required(resume.path("watermark"),"changedSince"));
+  }
+  public Optional<VerticalSourceAdapter.Page> copiedPage(VerticalCopy.Copy copy,VerticalSourceAdapter.Profile p,String from){
+    return copies.page(copy,p.epoch(),from);
+  }
+  @Transactional public void abandonCopy(Lease l,String reason){fence(l);copies.abandon(l.scope,reason);}
+  public int copyRestarts(Lease l){return copies.restarts(l.scope);}
+  public boolean copiedSnapshot(Lease l,Snapshot snapshot){
+    return db.sql("select exists(select 1 from ouf_ingestion.api_page where scope_id=:s and snapshot_generation=:g and copy_id is not null)")
+      .param("s",l.scope).param("g",snapshot.generation).query(Boolean.class).single();
+  }
+  @Transactional public void adoptSnapshot(Lease l,Snapshot snapshot,String publication){
+    fence(l);
+    db.sql("update ouf_ingestion.api_snapshot set publication_ref=:p where scope_id=:s and generation=:g and state='VALIDATED'")
+      .param("p",publication).param("s",l.scope).param("g",snapshot.generation).update();
+  }
+  /**
+   * The pages not confirmed cannot be used any more: their copy is gone, or another publication approves other fields.
+   * They stay as evidence of what was already delivered. The source is read again from the confirmed position.
+   */
+  @Transactional public void discardUnconfirmed(Lease l){
+    fence(l);
+    copies.abandon(l.scope,"CONTRACT_CHANGED");
+    snapshot(l).ifPresent(current->{
+      db.sql("update ouf_ingestion.api_snapshot set state='CANCELLED' where scope_id=:s and generation=:g")
+        .param("s",l.scope).param("g",current.generation).update();
+      db.sql("update ouf_ingestion.api_page set cancelled=true where scope_id=:s and snapshot_generation=:g")
+        .param("s",l.scope).param("g",current.generation).update();
+    });
+    cancelUnconfirmedDelta(l);
+    db.sql("update ouf_ingestion.api_cursor set resume_override=true where scope_id=:s").param("s",l.scope).update();
+  }
+  public List<UUID> withdrawnCopies(){return copies.withdrawn();}
+  @Transactional public void withdrawCopies(UUID scope){copies.withdraw(scope);}
+  @Transactional public int expireCopies(){return copies.expire(copySettings());}
+
   @Transactional public void advanceSnapshot(Lease l){
     fence(l);
     advance(l);

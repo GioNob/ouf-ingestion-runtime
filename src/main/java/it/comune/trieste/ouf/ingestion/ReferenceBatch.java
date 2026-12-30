@@ -43,6 +43,10 @@ final class ReferenceBatch {
   }
 
   void verify(List<?> bindings, Collection<?> expected, PublicationGatewayClient.Resolution mode) {
+    verifyPins(compile(bindings,expected),mode);
+  }
+
+  List<Pin> compile(List<?> bindings, Collection<?> expected) {
     List<Pin> pins = new ArrayList<>(bindings.size());
     var remaining = new HashSet<>(expected);
     if (remaining.size() != expected.size()) throw new IllegalArgumentException(MISMATCH);
@@ -60,7 +64,10 @@ final class ReferenceBatch {
       } catch (JsonProcessingException invalid) { throw new IllegalArgumentException("ING_REFERENCE_BATCH_ENCODING_INVALID"); }
     }
     if (!remaining.isEmpty()) throw new IllegalArgumentException(MISMATCH);
+    return List.copyOf(pins);
+  }
 
+  void verifyPins(List<Pin> pins,PublicationGatewayClient.Resolution mode) {
     if (fallbackUntil - System.nanoTime() <= 0) {
       try {
         for (int attempt = 0; attempt < 3; attempt++)
@@ -92,11 +99,14 @@ final class ReferenceBatch {
     int cap = settings.batchItems;
     String version = null;
     ValuePins.BindingFailure firstFailure = null;
+    var boundaries = new ArrayDeque<Integer>();
+    boundaries.push(pins.size());
     for (int start = 0; start < pins.size();) {
+      if (start == boundaries.peek()) boundaries.pop();
       var body = new ByteArrayOutputStream();
       body.writeBytes(PREFIX);
       int end = start;
-      while (end < pins.size() && end - start < cap) {
+      while (end < boundaries.peek() && end - start < cap) {
         byte[] tuple = pins.get(end).bytes();
         int comma = end == start ? 0 : 1;
         if ((long)body.size() + comma + tuple.length + 2 > settings.batchBytes) break;
@@ -114,26 +124,39 @@ final class ReferenceBatch {
         cap = (end - start) / 2;
         continue;
       }
-      if (!"ouf.semantic.reference-batch.v1".equals(page.get("contract")) ||
-          !(page.get("registryVersion") instanceof String marker) || marker.isBlank() ||
-          version != null && !version.equals(marker) ||
-          !(page.get("results") instanceof List<?> rows) || rows.size() != end - start) return false;
+      if (!"ouf.semantic.reference-batch.v1".equals(page.get("contract"))
+          || !(page.get("registryVersion") instanceof String marker) || marker.isBlank()
+          || version != null && !version.equals(marker)) return false;
       version = marker;
-      for (int i = 0; i < rows.size(); i++) {
-        Pin pin = pins.get(start + i);
-        if (!(rows.get(i) instanceof Map<?,?> row) || !Integer.valueOf(i).equals(row.get("index")) || !pin.matches(row)) return false;
-        if ("NOT_RESOLVABLE".equals(row.get("outcome"))) {
-          if (firstFailure == null) firstFailure = pin.failure(MISMATCH, ValuePins.BindingFailure.UNRESOLVABLE);
-        } else if ("RESOLVED".equals(row.get("outcome")) && row.get("resolved") instanceof Map<?,?> resolved) {
-          try {
-            pin.verifyIdentity(resolved, mode);
-            // The batch carries the CONCEPT definition (vocabularyRef) exactly as the GET: membership is
-            // verified from the batch. A CONCEPT row without it violates the contract: reread the whole set.
-            if ("CONCEPT".equals(resolved.get("artifact_type")) && !(resolved.get("definition") instanceof Map<?,?>))
-              return false;
-            pin.verifyDefinition(resolved, true);
-          } catch (ValuePins.BindingFailure invalid) { if (firstFailure == null) firstFailure = invalid; }
-        } else return false;
+      // Discard provisional results from a malformed page. Never mix registry versions across halves.
+      var before = firstFailure;
+      try {
+        if (!(page.get("results") instanceof List<?> rows) || rows.size() != end-start)
+          throw new InvalidReply();
+        for (int i = 0; i < rows.size(); i++) {
+          Pin pin = pins.get(start + i);
+          if (!(rows.get(i) instanceof Map<?,?> row) || !Integer.valueOf(i).equals(row.get("index")) || !pin.matches(row)) throw new InvalidReply();
+          if ("NOT_RESOLVABLE".equals(row.get("outcome"))) {
+            if (firstFailure == null) firstFailure = pin.failure(MISMATCH, ValuePins.BindingFailure.UNRESOLVABLE);
+          } else if ("RESOLVED".equals(row.get("outcome")) && row.get("resolved") instanceof Map<?,?> resolved) {
+            try {
+              pin.verifyIdentity(resolved, mode);
+              // The batch carries the CONCEPT definition (vocabularyRef) exactly as the GET: membership is
+              // verified from the batch. A CONCEPT row without it violates the contract.
+              if ("CONCEPT".equals(resolved.get("artifact_type")) && !(resolved.get("definition") instanceof Map<?,?>))
+                throw new InvalidReply();
+              pin.verifyDefinition(resolved, true);
+            } catch (ValuePins.BindingFailure invalid) { if (firstFailure == null) firstFailure = invalid; }
+          } else throw new InvalidReply();
+        }
+      } catch (InvalidReply invalid) {
+        firstFailure = before;
+        if (end-start > 1) {
+          boundaries.push(start+(end-start)/2);
+          continue;
+        }
+        if (firstFailure == null)
+          firstFailure = pins.get(start).failure("ING_REFERENCE_BATCH_INCONSISTENT", ValuePins.BindingFailure.UNRESOLVABLE);
       }
       start = end;
     }

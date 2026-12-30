@@ -22,9 +22,13 @@ public class OnboardingReadinessService {
   @PreDestroy public void close(){workers.shutdownNow();}
   public Map<String,Object> verify(String source,UUID version,String hash,Runnable authorize){
     Future<Map<String,Object>> future;
-    try{future=workers.submit(()->attempt(source,version,hash,authorize));}
+    var deadline=ExchangeDeadline.after(java.time.Duration.ofSeconds(29));
+    try(var scope=ExchangeDeadline.enter(deadline)){
+      var attempt=ExchangeDeadline.capture(()->attempt(source,version,hash,authorize));
+      future=workers.submit(attempt::get);
+    }
     catch(RejectedExecutionException pressure){throw transientFailure("ING_READINESS_CAPACITY_PAUSED");}
-    try{return future.get(30,TimeUnit.SECONDS);}
+    try{return future.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
     catch(TimeoutException timeout){future.cancel(true);throw transientFailure("ING_READINESS_DEADLINE");}
     catch(InterruptedException cancelled){future.cancel(true);Thread.currentThread().interrupt();throw transientFailure("ING_READINESS_CANCELLED");}
     catch(ExecutionException failure){if(failure.getCause() instanceof RuntimeException e)throw e;throw new IllegalArgumentException("ING_READINESS_UNPROVEN");}

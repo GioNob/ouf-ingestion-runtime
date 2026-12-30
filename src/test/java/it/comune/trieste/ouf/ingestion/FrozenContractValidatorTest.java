@@ -24,4 +24,8 @@ class FrozenContractValidatorTest {
     handoff.put("dataAccessLabels",List.of(Map.of("version","1")));
     assertThatThrownBy(()->validator.validate("/contracts/rc3/handoff-payload-v1.json",handoff)).isInstanceOf(FrozenContractValidator.ContractViolation.class).extracting("paths").asList().contains("$.dataAccessLabels[0].labelId");
   }
+  @Test void aViolationThatLeavesTheValidatorSaysWhereItWasFound(){
+    assertThatThrownBy(()->validator.validate("/contracts/rc3/handoff-payload-v1.json",Map.of())).satisfies(e->
+        assertThat(e.getStackTrace()).anyMatch(f->f.getClassName().startsWith(getClass().getName())));
+  }
 }

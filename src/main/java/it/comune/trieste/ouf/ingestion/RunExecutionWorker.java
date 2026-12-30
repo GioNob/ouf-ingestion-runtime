@@ -26,6 +26,8 @@ public final class RunExecutionWorker {
     var context=runs.context(claim.runId());
     try{
       ExecutionBundle snapshot=runs.bundle(claim.runId());
+      if(runs.legacyReserved(claim.runId(),snapshot))
+        throw new IllegalStateException("ING_MAPPING_BUNDLE_REQUIRED");
       if(claim.publicationRetry())verifyRetry.accept(snapshot);
       ExecutionBundle bundle=PublishedExecutionMapper.map(snapshot);
       if(bundle.configuration().containsKey(RowProvenance.MAPPINGS))pipeline.validateConfiguration(bundle);

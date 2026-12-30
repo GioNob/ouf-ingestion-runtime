@@ -99,9 +99,76 @@ final class VerticalSourceAdapter implements AdapterSpi {
   record Schema(JsonNode fields,JsonNode geometry,JsonNode key) {
     Schema(JsonNode fields,JsonNode geometry){this(fields,geometry,null);}
   }
-  record Page(JsonNode body,String version,String fields,String epoch,Schema schema,RuntimePorts.GatewayFailure verificationFailure) {
+  record Page(JsonNode body,String version,String fields,String epoch,Schema schema,RuntimePorts.GatewayFailure verificationFailure,Copied copied) {
+    Page(JsonNode body,String version,String fields,String epoch,Schema schema,RuntimePorts.GatewayFailure verificationFailure){
+      this(body,version,fields,epoch,schema,verificationFailure,null);
+    }
     Page(JsonNode body,String version,String fields,String epoch,Schema schema){this(body,version,fields,epoch,schema,null);}
     boolean approved(Profile p){return p.version.equals(version) && p.fields.equals(fields);}
+  }
+  /** The identity of an item as the source sent it, taken before the fields not approved are removed. */
+  record Proof(String id,String sha256,String legacySha256) {}
+  /** Where a page lies in a local copy. With fields null the whole approved schema is in use. */
+  record Copied(UUID copy,int number,Set<String> fields,List<Proof> proofs,int limit) {
+    // Before storage the download validates the page against its own frozen limit.
+    Copied(UUID copy,int number,Set<String> fields,List<Proof> proofs){this(copy,number,fields,proofs,0);}
+  }
+  /** The fields named by the approved publication, or null when it takes the whole approved schema. */
+  static SortedSet<String> approvedFields(ExecutionBundle b){
+    if(!(b.configuration().get("expectedFieldNames") instanceof List<?> projection))return null;
+    var fields=new TreeSet<String>();
+    for(Object name:projection)fields.add((String)name);
+    fields.add("id");
+    if(b.configuration().get("publishedBundle") instanceof Map<?,?> published
+        && published.get(RowProvenance.MAPPINGS) instanceof Map<?,?> rules && rules.get("mappings") instanceof List<?> mappings)
+      for(Object rule:mappings)if(rule instanceof Map<?,?> named && named.get("sourceField") instanceof String field)fields.add(field);
+    return fields;
+  }
+  /** Everything a copy depends on. With the same value another publication can use the same copy. */
+  static String contract(ExecutionBundle b,Profile p){
+    return VerticalCanonicalJson.hash(LotJson.JSON.valueToTree(Arrays.asList(b.bindingRef(),p.collection,p.epoch,p.version,p.fields,
+        p.mode,p.explicit,p.revisionFromTime,approvedFields(b))));
+  }
+  /**
+   * Checks every item against the approved contract and removes the fields not approved. An item refused here is refused
+   * again, with its evidence, when the checks reach it. A snapshot with such an item is not a snapshot: it is not saved.
+   */
+  Page approvedCopy(Page page,ExecutionBundle b,Profile p,String tenant,String mode){
+    var fields=approvedFields(b);
+    var body=(com.fasterxml.jackson.databind.node.ObjectNode)page.body.deepCopy();
+    var proofs=new ArrayList<Proof>();
+    if(!body.path("items").isArray())throw badPage();
+    var items=(com.fasterxml.jackson.databind.node.ArrayNode)body.path("items");
+    for(int i=0;i<items.size();i++){
+      var item=items.get(i);
+      try{
+        var event=event(item,page.schema,p,tenant,b,proofs.size());
+        proofs.add(new Proof(event.id,event.digest,event.legacyDigest));
+      }catch(IllegalArgumentException|DateTimeException|ArithmeticException refused){
+        if("SNAPSHOT".equals(mode))throw refused;
+        proofs.add(new Proof(null,null,null));
+        // Preserve the ordinal and refusal, never the malformed input.
+        items.set(i,json.createObjectNode());
+        continue;
+      }
+      ((com.fasterxml.jackson.databind.node.ObjectNode)item).retain("id","op","changedAt","revision","properties");
+      if(fields!=null && item.path("properties") instanceof com.fasterxml.jackson.databind.node.ObjectNode properties)
+        properties.retain(fields);
+    }
+    return new Page(body,page.version,page.fields,page.epoch,page.schema,null,new Copied(null,0,fields,proofs));
+  }
+  private Schema projected(Schema schema,Set<String> names){
+    if(names==null || schema==null || schema.fields==null)return schema;
+    var fields=json.createArrayNode();
+    schema.fields.forEach(field->{if(names.contains(field.path("name").textValue()))fields.add(field);});
+    return new Schema(fields,schema.geometry,schema.key);
+  }
+  /** The event of an item already checked and reduced. Its digests are those of what the source sent. */
+  Event copied(JsonNode item,Copied copy,int index,Schema schema,Profile p,String tenant,ExecutionBundle b,long ordinal,
+      Long generation,String snapshotAt){
+    var proof=copy.proofs.get(index);
+    if(proof.id==null || !proof.id.equals(required(item,"id")))throw badPage();
+    return observation(item,projected(schema,copy.fields),p,tenant,b,ordinal,generation,snapshotAt,proof);
   }
   Page fetch(ExecutionBundle b,Profile p,String cursor,String correlation){
     return fetch(b,p,p.mode,cursor,null,correlation);
@@ -168,8 +235,12 @@ final class VerticalSourceAdapter implements AdapterSpi {
     }
   }
   JsonNode parse(byte[] bytes){
-    try{var node=json.readTree(bytes);if(node==null || !node.isObject())throw badPage();return node;}
-    catch(IOException invalid){throw badPage();}
+    try{
+      var node=json.readTree(bytes);
+      if(node!=null && node.isObject())return node;
+    }catch(IOException malformed){ /* Unconfirmed remote reply. */ }
+    if(ExchangeScope.active())throw new LotRuntime.Transient(null);
+    throw badPage();
   }
   /** A publication can outlive source retention. Check after reading the tokenless page, before admitting it. */
   String bootstrapBlock(ExecutionBundle b,Profile p,String correlation){
@@ -262,6 +333,10 @@ final class VerticalSourceAdapter implements AdapterSpi {
     return observation(item,schema,p,tenant,b,ordinal,null,null);
   }
   Event observation(JsonNode item,Schema schema,Profile p,String tenant,ExecutionBundle b,long ordinal,Long generation,String snapshotAt){
+    return observation(item,schema,p,tenant,b,ordinal,generation,snapshotAt,null);
+  }
+  private Event observation(JsonNode item,Schema schema,Profile p,String tenant,ExecutionBundle b,long ordinal,Long generation,
+      String snapshotAt,Proof proof){
     String id=required(item,"id");
     if(id.codePointCount(0,id.length())>256 || id.codePoints().anyMatch(Character::isISOControl))throw badPage();
     String op=required(item,"op"), changed=required(item,"changedAt");
@@ -275,6 +350,9 @@ final class VerticalSourceAdapter implements AdapterSpi {
       revision=r.longValue();
     }
     var properties=item.path("properties");
+    if("UPSERT".equals(op) && CodelistIndexCache.vertical(b)
+        && b.configuration().get("expectedFieldNames") instanceof List<?> projected
+        && projected.stream().anyMatch(name->!properties.has((String)name)))throw new LotRuntime.Transient(null);
     if("UPSERT".equals(op))validateProperties(properties,schema,ordinal);
     if("UPSERT".equals(op) && b.configuration().get("expectedFieldNames") instanceof List<?> expected
         && expected.stream().anyMatch(field->!properties.has((String)field)))throw badPage();
@@ -285,7 +363,7 @@ final class VerticalSourceAdapter implements AdapterSpi {
     Map<String,Object> data=properties.isObject()?json.convertValue(properties,
         new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}):Map.of();
     return observation(p,tenant,b,ordinal,id,revision,kind,generation,snapshotAt,changed,op,data,
-        itemDigest(item),VerticalCanonicalJson.hash(item));
+        proof==null?itemDigest(item):proof.sha256,proof==null?VerticalCanonicalJson.hash(item):proof.legacySha256);
   }
   static String itemDigest(JsonNode item){
     if(!item.isObject())throw badPage();

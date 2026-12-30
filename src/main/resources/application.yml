@@ -1,3 +1,8 @@
+ouf.ingestion.codelist-v1-enabled: false
+ouf.ingestion.codelist-v2-enabled: false
+ouf.ingestion.codelist-v3-enabled: false
+ouf.ingestion.codelist-first-lot-enabled: false
+ouf.ingestion.codelist-recovery-enabled: false
 spring:
   http.converters.preferred-json-mapper: jackson2
   application.name: ouf-ingestion-runtime
@@ -5,6 +10,9 @@ spring:
     url: ${OUF_ING_DB_URL}
     username: ${OUF_ING_DB_USER}
     password: ${OUF_ING_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      connection-init-sql: set jit=off
   flyway:
     schemas: ouf_ingestion
     default-schema: ouf_ingestion
@@ -39,13 +47,49 @@ ouf.ingestion.gateway-read:
 
 ouf.ingestion.recovery:
   human-decision-window: ${OUF_ING_RECOVERY_HUMAN_DECISION_WINDOW:PT24H}
+  # After the ordinary attempts the same operation is asked again at this pace, until it answers.
+  probe-interval: ${OUF_ING_RECOVERY_PROBE_INTERVAL:PT15M}
+  probe-poll: ${OUF_ING_RECOVERY_PROBE_POLL:PT1M}
 
 # Abilitare l'invio ROW solo dopo la ricevuta D-080 positiva del sito per immagini, configurazione e rotta effettive.
 ouf.ingestion.provenance.row:
   enabled: ${OUF_ING_PROVENANCE_ROW_ENABLED:false}
+
+ouf.ingestion.mapping-bundle.enabled: false
+
+# Reading of an approved file from Onboarding. The size is the ceiling of ouf.onboarding.files.csv.max-bytes.
+ouf.ingestion.file-read:
+  connect-timeout: ${OUF_INGESTION_FILE_READ_CONNECT_TIMEOUT:PT3S}
+  idle-timeout: ${OUF_INGESTION_FILE_READ_IDLE_TIMEOUT:PT40S}
+  call-timeout: ${OUF_INGESTION_FILE_READ_CALL_TIMEOUT:PT40S}
+  max-bytes: ${OUF_INGESTION_FILE_READ_MAX_BYTES:104857600}
+
+# Bulk delivery of the files (ouf.lot-bulk.v1). Turn it on after the routes of UDP and of the Gateway.
+ouf.ingestion.lot-bulk:
+  enabled: ${OUF_INGESTION_LOT_BULK_ENABLED:false}
+  max-rows: ${OUF_INGESTION_LOT_BULK_MAX_ROWS:100000}
+  max-original-bytes: ${OUF_INGESTION_LOT_BULK_MAX_ORIGINAL_BYTES:10485760}
+  group-elements: ${OUF_INGESTION_LOT_BULK_GROUP_ELEMENTS:1000}
+  group-bytes: ${OUF_INGESTION_LOT_BULK_GROUP_BYTES:2097152}
+  in-flight: ${OUF_INGESTION_LOT_BULK_IN_FLIGHT:4}
+  workers: ${OUF_INGESTION_LOT_BULK_WORKERS:0}
+  max-open: ${OUF_INGESTION_LOT_BULK_MAX_OPEN:2}
+  max-outcome-bytes: ${OUF_INGESTION_LOT_BULK_MAX_OUTCOME_BYTES:2097152}
+  max-check-bytes: ${OUF_INGESTION_LOT_BULK_MAX_CHECK_BYTES:16777216}
+  request-seconds: ${OUF_INGESTION_LOT_BULK_REQUEST_SECONDS:40}
 
 # vertical-source-v1 (ouf.delta-position.v1). Off until UDP serves definitive outcomes (§14) and the Gateway
 # admits fetch, the outcome read and the schema notice for the Ingestion workload. Values come from the installation profile.
 ouf.ingestion.vertical:
   schema-change-enabled: ${OUF_INGESTION_VERTICAL_SCHEMA_CHANGE_ENABLED:false}
   enabled: ${OUF_ING_VERTICAL_ENABLED:false}
+  # The whole source is downloaded and left alone before the checks begin (D-154).
+  copy:
+    enabled: ${OUF_INGESTION_VERTICAL_COPY_ENABLED:false}
+    max-bytes: ${OUF_INGESTION_VERTICAL_COPY_MAX_BYTES:2147483648}
+    reserve-bytes: ${OUF_INGESTION_VERTICAL_COPY_RESERVE_BYTES:67108864}
+    retention: ${OUF_INGESTION_VERTICAL_COPY_RETENTION:P7D}
+    clean-ms: ${OUF_INGESTION_VERTICAL_COPY_CLEAN_MS:60000}
+    withdrawal-ms: ${OUF_INGESTION_VERTICAL_COPY_WITHDRAWAL_MS:300000}
+
+ouf.ingestion.codelist-semantic-enabled: false

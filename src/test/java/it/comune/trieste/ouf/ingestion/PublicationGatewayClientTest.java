@@ -16,6 +16,38 @@ class PublicationGatewayClientTest {
  private static final int TWO_MIB=2*1024*1024, THREE_MIB=3*1024*1024;
  private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications";
 
+ @Test void pendingBatchExpiresWithItsCallerAndCancelsTransport(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
+   var pending=new CompletableFuture<HttpResponse<byte[]>>();
+   var token=Files.writeString(dir.resolve("token"),"fixture-workload");
+   var client=new PublicationGatewayClient(PublishedActivationTest.JSON,"https://gateway.invalid",token.toString(),"tenant-a",
+       (request,handler)->pending);
+   try(var scope=ExchangeDeadline.enter(ExchangeDeadline.after(java.time.Duration.ofSeconds(1)))){
+     var failure=catchThrowableOfType(()->client.resolveBatch(utf8("{}")),RuntimePorts.GatewayFailure.class);
+     assertThat(failure.safeCode()).isEqualTo("ING_ACTIVATION_TIMEOUT");
+     assertThat(failure.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+     assertThat(pending.isCancelled()).isTrue();
+   }
+ }
+
+ @Test void ownerRoutesHaveTheirOwnWholeExchangeLimit(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
+   var calls=new ArrayList<Long>();
+   var client=inMemoryClient(dir.resolve("token"),request->{
+     calls.add(request.timeout().orElseThrow().toSeconds());
+     return new Reply(request.uri().getPath().endsWith("ingestion-runtime") && request.method().equals("POST")?201:200,
+         List.of(utf8("{\"items\":[],\"nextAfter\":\"\"}")));
+   });
+   var version=UUID.randomUUID();
+   client.discover("");
+   client.frozenConfiguration("source",version,"hash");
+   client.compatibility("source",version,"hash");
+   client.attestCompatibility("source",version,"hash",1);
+   client.resolveBatch(utf8("{}"));
+   client.mappingDocument("/api/internal/v1/onboarding/mapping-evidence/resolve?bundleRef=x",null,MappingAuthority.EVIDENCE);
+   client.mappingDocument(PUBLICATIONS+"/s/active",null,LotRuntime.READ);
+   client.csvLists(LotJson.obj(),null);
+   assertThat(calls).containsExactly(15L,65L,15L,65L,15L,40L,40L,40L);
+ }
+
  @Test void frozenConfigurationAcceptsThreeMebibytesAndCompatibilityRemainsAtTwo() throws Exception {
   var size=new AtomicInteger(THREE_MIB);
   var token=Files.createTempFile("frozen-response-test-",".token");
@@ -308,7 +340,7 @@ class PublicationGatewayClientTest {
   }finally{exchange.close();}});server.start();
   try{var client=new PublicationGatewayClient(PublishedActivationTest.JSON,"http://127.0.0.1:"+server.getAddress().getPort(),token.toString(),"tenant-a");var a=client.decode(envelope);var claim=new RunStateRepository.ScheduleClaim(UUID.randomUUID(),"tenant-a","test-source",60,"worker",a.publicationId(),a.execution().checksum(),java.time.OffsetDateTime.now(),1);
    assertThat(client.loadAndVerify(claim).checksum()).isEqualTo(a.execution().checksum());client.preflight(a.execution());assertThat(query.get()).contains("revisionId=00000000-0000-0000-0000-000000000001","publicationSetId=00000000-0000-0000-0000-000000000002");
-   mode.set(1);assertThatThrownBy(()->client.preflight(a.execution())).hasMessage("ING_SEMANTIC_BINDING_MISMATCH");mode.set(2);assertThatThrownBy(()->client.loadAndVerify(claim)).hasMessage("ING_ACTIVE_PUBLICATION_CHANGED");mode.set(3);assertThatThrownBy(()->client.loadAndVerify(claim)).isInstanceOf(RuntimePorts.GatewayFailure.class).hasMessage("ING_ACTIVATION_GATEWAY_403");
+   mode.set(1);assertThatThrownBy(()->client.preflight(a.execution())).hasMessage("ING_SEMANTIC_BINDING_MISMATCH");mode.set(2);assertThatThrownBy(()->client.loadAndVerify(claim)).hasMessage("ING_ACTIVE_PUBLICATION_CHANGED");mode.set(3);assertThatThrownBy(()->client.loadAndVerify(claim)).isInstanceOf(RuntimePorts.GatewayFailure.class).hasMessage("ING_PUBLICATION_OMITTED");assertThatThrownBy(()->client.preflight(a.execution())).isInstanceOf(RuntimePorts.GatewayFailure.class).hasMessage("ING_ACTIVATION_GATEWAY_403");
   }finally{server.stop(0);Files.deleteIfExists(token);}
  }
 

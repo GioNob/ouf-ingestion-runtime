@@ -12,6 +12,13 @@ const base = 'http://127.0.0.1:18133';
 const gatewayPort = 18134;
 const fixtureDir = scratch + '/fixture';
 const read = async file => (await readFile(scratch + '/' + file, 'utf8')).trim();
+const migrationVersions = async role => (await read(role + '.migrations')).split(/\r?\n/).map(script => {
+  const match = /^V([0-9]+(?:[._][0-9]+)*)__.+\.sql$/.exec(script);
+  assert.ok(match, `Invalid ${role} migration filename: ${script}`);
+  return match[1].replaceAll('_', '.');
+}).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+const oldVersions = await migrationVersions('old');
+const newVersions = await migrationVersions('new');
 const docker = async (...args) => (await exec('docker', args, { timeout: 50000 })).stdout.trim();
 const sql = async (query, readOnly = true) => (await exec('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', '-c', query], {
   timeout: 8000, env: { ...process.env, PGOPTIONS: `-c default_transaction_read_only=${readOnly ? 'on' : 'off'} -c search_path=ouf_ingestion,public` },
@@ -21,6 +28,28 @@ assert.equal(await sql("select current_setting('server_version_num')::int / 1000
 assert.equal(await sql("select to_regnamespace('ouf_ingestion') is null"), 't', 'expected empty module database');
 const fixture = await startFixture(fixtureDir);
 let running;
+
+async function reportReadinessFailure() {
+  // Never print response bodies, log messages or exec errors (they may include credentials).
+  try {
+    const response = await fetch(base + '/actuator/health/readiness', { signal: AbortSignal.timeout(2000) });
+    const health = await response.json().catch(() => null);
+    const component = health?.components?.ingestionReadiness;
+    const status = value => ['UP', 'DOWN', 'OUT_OF_SERVICE', 'UNKNOWN'].includes(value) ? value : 'unavailable';
+    const reason = component?.details?.reason;
+    console.error('Readiness', response.status, status(health?.status), 'ingestionReadiness', status(component?.status),
+      ['ING_SCHEMA_COMPATIBILITY_FAILED', 'ING_DB_READINESS_FAILED'].includes(reason) ? reason : 'no known reason');
+  } catch {
+    console.error('Readiness unavailable');
+  }
+  try {
+    const { stdout, stderr } = await exec('docker', ['logs', '--tail', '250', running], { timeout: 5000 });
+    const errors = (stdout + '\n' + stderr).match(/\b(?:[A-Z][A-Za-z0-9]{0,80}(?:Exception|Error)|ERROR|FATAL)\b/g) ?? [];
+    console.error('Recent container error types', errors.slice(-10).join(', ') || 'none found');
+  } catch {
+    console.error('Container diagnostics unavailable');
+  }
+}
 
 async function waitFor(label, condition) {
   console.log(label);
@@ -48,6 +77,7 @@ async function start(role, restart = false, futureMigrations = 0) {
       '-e', 'OUF_ING_DB_USER=' + PGUSER, '-e', 'OUF_ING_DB_PASSWORD=' + PGPASSWORD, image,
       '--server.address=127.0.0.1', '--server.port=18133', '--spring.flyway.enabled=true',
       '--spring.flyway.ignore-migration-patterns=*:future',
+      ...(role === 'new' ? ['--ouf.ingestion.recovery.probe-poll=PT1S'] : []),
       ...(role === 'off' ? ['--ouf.ingestion.provenance.row.enabled=false'] : []),
       ...(role === 'enabled' ? ['--ouf.ingestion.provenance.row.enabled=true'] : []),
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
@@ -68,7 +98,7 @@ async function start(role, restart = false, futureMigrations = 0) {
     const health = await response.json();
     if (health.status !== 'UP') return false;
     const details = health.components.ingestionReadiness.details;
-    assert.equal(details.schemaVersion, role === 'old' ? '25' : '30');
+    assert.equal(details.schemaVersion, (role === 'old' ? oldVersions : newVersions).at(-1));
     assert.equal(details.schemaCompatibility, futureMigrations ? 'FUTURE_MIGRATIONS_PRESENT' : 'EXACT');
     assert.equal(details.futureMigrations, futureMigrations);
     return true;
@@ -164,9 +194,10 @@ try {
   await start('new');
   const upgradedHistory = await history('new');
   const rollbackMigrations = upgradedHistory.length - oldHistory.length;
+  console.log('Future SQL migrations for predecessor:', rollbackMigrations);
   assert.deepEqual(upgradedHistory.slice(0, oldHistory.length), oldHistory, 'candidate changed the predecessor migrations');
-  assert.equal(oldHistory.at(-1).version, '25');
-  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), ['26', '27', '28', '29', '30']);
+  assert.equal(oldHistory.at(-1).version, oldVersions.at(-1));
+  assert.deepEqual(upgradedHistory.slice(oldHistory.length).map(row => row.version), newVersions.slice(oldVersions.length));
   await verifyRead('status', [[first, baseline]], true);
   await verifyRead('history', [[first, baseline]], true);
   fixture.dropLakeReceipt = true;
@@ -316,41 +347,87 @@ try {
   await docker('stop', '-t', '35', running);
   await start('old', true, rollbackMigrations);
   fixture.holdAck = true;
+  const archiveStart = fixture.deliveryBodies.length;
+  const acceptedBeforeArchive = fixture.acceptedHandoffs.size;
   const fourth = fixture.publish(6, 'Archive');
-  const held = await record(fourth, 'FAILED_RETRYABLE');
+  const held = await record(fourth, 'FAILED_RETRYABLE', 1);
+  assert.ok(held.idempotency_key);
+  const archiveBody = fixture.deliveryBodies[archiveStart];
+  assert.deepEqual(JSON.parse(archiveBody), held.payload_json);
   assert.equal(held.last_error_code, 'ING_EXECUTION_GATEWAY_503');
   assert.match(held.run_id, /^[0-9a-f-]{36}$/);
   // Advance only the CI fixture's existing timer. The predecessor must detect exhaustion and write the pause itself.
   await sql(`update handoff_outbox set delivery_started_at=clock_timestamp()-interval '25 hours'
     where run_id='${held.run_id}' and state='FAILED_RETRYABLE'`, false);
-  const expectedDeadlineMs = await waitFor('Predecessor pauses an exhausted legacy handoff on the upgraded schema', async () => {
-    return await sql(`select floor(extract(epoch from r.paused_at+interval '24 hours')*1000)::bigint
+  const pausedAt = await waitFor('Predecessor pauses an exhausted legacy handoff on the upgraded schema', async () => {
+    return await sql(`select floor(extract(epoch from r.paused_at)*1000)::bigint
       from ing_run r join handoff_outbox h using(run_id)
       where r.run_id='${held.run_id}' and r.state='PAUSED' and r.failure_code='ING_HANDOFF_BLOCKED'
         and r.paused_at is not null
-        and h.state='FAILED_TERMINAL' and h.delivery_stop_reason='ING_HANDOFF_BUDGET_EXHAUSTED' and h.attempts=1`);
+        and h.state='FAILED_TERMINAL' and h.delivery_stop_reason='ING_HANDOFF_BUDGET_EXHAUSTED' and h.attempts=1
+        and h.last_error_code='ING_EXECUTION_GATEWAY_503'`);
   });
+  const pausedMs = Number(pausedAt);
+  const hourMs = 3600000;
   const [predecessorPause] = await fixture.read(base, 'status');
   assert.equal(predecessorPause.job_ref, held.run_id);
   assert.equal(predecessorPause.run_state, 'PAUSED');
-  assert.equal(Date.parse(predecessorPause.decisionDeadline), Number(expectedDeadlineMs));
+  assert.equal(Date.parse(predecessorPause.decisionDeadline), pausedMs + 24 * hourMs);
   await docker('stop', '-t', '35', running);
   await start('new', true);
-  let firstDeadline;
+  let firstRetry;
   for (const operation of ['status', 'history', 'status', 'history']) {
     const items = await fixture.read(base, operation);
     const row = items.find(item => item.job_ref === held.run_id);
     assert.ok(row, operation);
     assert.equal(row.runId, held.run_id);
-    assert.equal(row.recoveryAction, 'HUMAN_RESUME_OR_ABORT');
-    assert.equal(Date.parse(row.decisionDeadline), Number(expectedDeadlineMs));
+    assert.equal(row.run_state, 'PAUSED');
+    assert.equal(row.udpHandoffConfirmed, false);
+    assert.equal(row.recoveryAction, 'AUTOMATIC_RETRY');
+    assert.equal(row.optionalDecision, 'RESUME_OR_ABORT');
+    assert.equal(Date.parse(row.retryAt), pausedMs + 15 * 60_000);
+    firstRetry ??= row.retryAt;
+    assert.equal(row.retryAt, firstRetry);
+    assert.equal(Object.hasOwn(row, 'decisionDeadline'), false);
+    assert.equal(Object.hasOwn(row, 'scheduleDecisionDeadline'), false);
     assert.equal(Object.hasOwn(row, 'reviewUrl'), false);
-    firstDeadline ??= row.decisionDeadline;
-    assert.equal(row.decisionDeadline, firstDeadline);
   }
-  console.log('PASS: predecessor pause has a stable decision deadline in status and history.');
+  assert.deepEqual(fixture.deliveryBodies.slice(archiveStart), [archiveBody]);
+  assert.equal(fixture.acceptedHandoffs.has(held.handoff_id), false);
+  assert.equal(held.committed_handoff_id, fresh.handoff_id);
+
+  // Age only the pause. The probe must respect Retry-After, open its own session and renew the outbox.
+  fixture.holdAck = false;
+  assert.equal(await sql(`update ing_run set paused_at=paused_at-interval '15 minutes'
+    where run_id='${held.run_id}' and state='PAUSED' and failure_code='ING_HANDOFF_BLOCKED'
+    returning 'due'`, false), 'due');
+  await waitFor('Automatic probe renews the predecessor handoff', async () =>
+    await sql(`select count(*) from handoff_outbox h join run_recovery_session g
+      on g.session_id=h.delivery_session_id and g.run_id=h.run_id
+      where h.run_id='${held.run_id}' and g.actor_subject='service:ouf-ingestion-recovery'
+        and g.reason_code='AUTOMATIC_PROBE' and g.granted_at>=h.next_attempt_at`) === '1');
+  const resumed = await record(fourth, 'ACKED', 2);
+  verifyAck(resumed, 2, 'Archive');
+  assert.equal(resumed.run_id, held.run_id);
+  assert.equal(resumed.handoff_id, held.handoff_id);
+  assert.equal(resumed.idempotency_key, held.idempotency_key);
+  assert.deepEqual(resumed.payload_json, held.payload_json);
+  assert.deepEqual(fixture.deliveryBodies.slice(archiveStart), [archiveBody, archiveBody]);
+  assert.equal(fixture.acceptedHandoffs.get(held.handoff_id), archiveBody);
+  assert.equal(fixture.acceptedHandoffs.size, acceptedBeforeArchive + 1);
+  for (const operation of ['status', 'history']) {
+    const [row] = await fixture.read(base, operation);
+    assert.equal(row.job_ref, held.run_id);
+    assert.equal(row.runState, 'COMPLETED');
+    assert.equal(row.recoveryAction, 'TERMINAL');
+    assert.equal(row.udpHandoffConfirmed, true);
+    for (const field of ['retryAt', 'decisionDeadline', 'scheduleDecisionDeadline', 'optionalDecision', 'reviewUrl'])
+      assert.equal(Object.hasOwn(row, field), false, operation + ': ' + field);
+  }
+  console.log('PASS: automatic recovery of the exhausted predecessor handoff with one acceptance and no human deadline.');
 
   // A candidate legacy handoff must be replayable by the deployed image with exactly the same bytes and key.
+  fixture.holdAck = true;
   fixture.reconciledWrite = false;
   fixture.dropLakeReceipt = true;
   const legacy = fixture.publish(7, 'Station', '45.6501234567890123450', undefined, 'source-legacy-retry');
@@ -658,7 +735,7 @@ try {
 
   await docker('stop', '-t', '35', running);
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
-  console.log('PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V30 resumed the saved handoff.');
+  console.log(`PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V${newVersions.at(-1)} resumed the saved handoff.`);
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);
@@ -677,6 +754,7 @@ try {
   assert.deepEqual(await history('new', [probe]), nextHistory, 'history changed after candidate restart');
   console.log('PASS: candidate ready after next-release migration (FUTURE_MIGRATIONS_PRESENT, 1).');
 } catch (error) {
+  if (running) await reportReadinessFailure();
   // Keep failure evidence to schema versions, states and owner error codes.
   for (const query of [
     'select version, success from flyway_schema_history where version is not null order by installed_rank desc limit 1',

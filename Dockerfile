@@ -22,4 +22,6 @@ WORKDIR /app
 COPY --from=application-package /ingestion-runtime-*.jar app.jar
 USER 10002:10002
 STOPSIGNAL SIGTERM
+# A process without memory ends, and the container starts it again. MemoryGuard ends the one that only collects.
+ENV JDK_JAVA_OPTIONS="-XX:+ExitOnOutOfMemoryError"
 ENTRYPOINT ["java","-jar","/app/app.jar"]

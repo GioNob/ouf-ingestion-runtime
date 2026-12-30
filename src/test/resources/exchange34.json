@@ -1,0 +1,107 @@
+{
+  "child": {
+    "lot": {
+      "scope": {
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "typeCode": "MOD",
+        "bundleRef": "c6599295-18f9-5351-89b1-af222e421242:1:sha256:bc3340890e41788ff6f46a50da7e5b063a10f24fcb570ea751c9c3eefb683ded",
+        "bundleVersion": "1"
+      },
+      "bundleHash": "sha256:2f08f6222b6c9b84b67a77625f4e068a9eb5f90a1643b276130b4755e755fa5d",
+      "revision": 3,
+      "partitionKey": "part-0",
+      "lotId": "81d46c54-3483-5302-8db4-eb0a2c2e0346",
+      "ingestionRunId": "bdfdcd04-809f-51d1-af67-eef88eb20adb",
+      "sequenceNo": 1,
+      "baseVisibleHash": null
+    },
+    "unitProfileRef": {
+      "profileId": "a1f0ebe3-d01f-5132-9bbc-379e87f73c1c",
+      "profileVersion": 1,
+      "unitRef": "collection:0",
+      "schemaHash": "sha256:c4b727d89182c79f0f658dd94bbb9c72733c7af8c09eb25839de83548ef1e962"
+    },
+    "group": "all",
+    "ordinal": 7,
+    "node": "ente",
+    "step": 1,
+    "indices": [],
+    "row": "sha256:8876634114fa2223d43bc75426263e5bdc37562947c2887ae72395b018419c92",
+    "id": "sha256:9b75b6002e287032bc03c46a7d172053fdd29a3cdd1e889f2ba7ee955ec1d086"
+  },
+  "csv": {
+    "lot": {
+      "scope": {
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-liste",
+        "typeCode": "MOD",
+        "bundleRef": "ab6045a9-bd49-520f-b915-965851ef0ea8:1:sha256:f95531f169ef73c8ff481a530d221efa700d4634ded3247e6031b9fecd33eb06",
+        "bundleVersion": "1"
+      },
+      "bundleHash": "sha256:177c52856a4919131a091022343d421f0064e1cfc67d9340a56361ae08d8fef3",
+      "revision": 3,
+      "partitionKey": "part-0",
+      "lotId": "81d46c54-3483-5302-8db4-eb0a2c2e0346",
+      "ingestionRunId": "bdfdcd04-809f-51d1-af67-eef88eb20adb",
+      "sequenceNo": 1,
+      "baseVisibleHash": null
+    },
+    "unitProfileRef": {
+      "profileId": "712728fc-c3a1-5aa3-b1aa-86233a324f76",
+      "profileVersion": 1,
+      "unitRef": "table:0",
+      "schemaHash": "sha256:cf871062ca43fee3583483b325bb00f6ae429165e1c4b17b09631a736baca753"
+    },
+    "group": "all",
+    "ordinal": 0,
+    "node": "record",
+    "step": 0,
+    "indices": [],
+    "row": "sha256:8c3aa95e53ffc2f08804b10ceafd185c1ea5dce6e6c1781f5964aa68bfd77d49",
+    "id": "sha256:2e891c7c51f3bde55c5f1b908cdac3efdb7d351dde0d7e7332557fe991c4ac21"
+  },
+  "raw": {
+    "objectRef": "lake://bdfdcd04-809f-51d1-af67-eef88eb20adb",
+    "contentHash": "sha256:8d80eb77663257748c38ac824c7ec1a194b732791077610778a68afb006408a5",
+    "durable": true,
+    "typeCode": "MOD",
+    "state": "VERIFIED"
+  },
+  "withdrawals": [
+    {
+      "event": {
+        "eventId": "00000000-0000-4000-8000-000000000001",
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "bundleRef": "c6599295-18f9-5351-89b1-af222e421242:1:sha256:bc3340890e41788ff6f46a50da7e5b063a10f24fcb570ea751c9c3eefb683ded",
+        "sequence": 1,
+        "version": "10000000-0000-4000-8000-000000000002",
+        "effectiveAt": "2025-12-31T23:59:00Z"
+      },
+      "ack": {
+        "eventId": "00000000-0000-4000-8000-000000000001",
+        "bodyHash": "sha256:4564d2d228aae54921febc227fcdd7ba7121f1986991b8dc57d61d7591a09982",
+        "receiptRef": "ingestion:4564d2d228aae54921febc227fcdd7ba7121f1986991b8dc57d61d7591a09982",
+        "duplicate": false
+      }
+    },
+    {
+      "event": {
+        "eventId": "00000000-0000-4000-8000-000000000002",
+        "tenant": "9872343b-fad8-59d7-a048-8d39e2462db5",
+        "sourceId": "prisma-gestione",
+        "bundleRef": "ab6045a9-bd49-520f-b915-965851ef0ea8:1:sha256:f95531f169ef73c8ff481a530d221efa700d4634ded3247e6031b9fecd33eb06",
+        "sequence": 2,
+        "version": "10000000-0000-4000-8000-000000000001",
+        "effectiveAt": "2025-12-31T23:59:00Z"
+      },
+      "ack": {
+        "eventId": "00000000-0000-4000-8000-000000000002",
+        "bodyHash": "sha256:eafe0db950ef0a59f4b540cab58d540f6b5099d08fb31e2237529341bb7c2fab",
+        "receiptRef": "ingestion:eafe0db950ef0a59f4b540cab58d540f6b5099d08fb31e2237529341bb7c2fab",
+        "duplicate": false
+      }
+    }
+  ]
+}

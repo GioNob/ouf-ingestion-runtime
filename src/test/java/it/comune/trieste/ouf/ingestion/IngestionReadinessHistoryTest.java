@@ -3,14 +3,25 @@ package it.comune.trieste.ouf.ingestion;
 import static it.comune.trieste.ouf.ingestion.IngestionReadinessHealthIndicator.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.health.contributor.Status;
 
 class IngestionReadinessHistoryTest {
+  @Test void longNumericVersions() {
+    String version = "1" + ".2_3".repeat(25_000);
+    assertThat(numericVersion(version)).isTrue();
+    assertThat(numericVersion(version + ".")).isFalse();
+  }
+
   private final List<HistoryRow> rows = new ArrayList<>();
 
   IngestionReadinessHistoryTest() {
@@ -37,16 +48,27 @@ class IngestionReadinessHistoryTest {
     assertThat(health.getDetails()).containsOnlyKeys("reason").containsEntry("reason", "ING_SCHEMA_COMPATIBILITY_FAILED");
   }
 
+  @Test void releaseCoversEveryVersionedSqlScriptInFlywayOrder() throws IOException {
+    try (var files = Files.list(Path.of("src/main/resources/db/migration"))) {
+      var scripts = files.map(path -> path.getFileName().toString())
+          .filter(name -> name.startsWith("V") && name.endsWith(".sql"))
+          .sorted(Comparator.comparing(name -> MigrationVersion.fromVersion(name.substring(1, name.indexOf("__")))))
+          .toList();
+      assertThat(scripts).isNotEmpty();
+      assertThat(EXPECTED).extracting(Migration::script).containsExactlyElementsOf(scripts);
+    }
+  }
+
   @Test void exactHistoryWithOrWithoutSchemaMarker() {
     assertReady("EXACT", 0);
     rows.addFirst(new HistoryRow(0, null, "\"ouf_ingestion\"", "SCHEMA", null, true));
     assertReady("EXACT", 0);
   }
 
-  @Test void acceptsSixteenFutureVersionsAndRejectsOverflow() {
-    for (int i = 1; i <= 16; i++) append(EXPECTED.getLast().version() + "." + i, "SQL", true);
-    assertReady("FUTURE_MIGRATIONS_PRESENT", 16);
-    append(EXPECTED.getLast().version() + ".17", "SQL", true);
+  @Test void acceptsBoundedFutureVersionsAndRejectsOverflow() {
+    for (int i = 1; i <= 64; i++) append(EXPECTED.getLast().version() + "." + i, "SQL", true);
+    assertReady("FUTURE_MIGRATIONS_PRESENT", 64);
+    append(EXPECTED.getLast().version() + ".65", "SQL", true);
     assertIncompatible();
   }
 

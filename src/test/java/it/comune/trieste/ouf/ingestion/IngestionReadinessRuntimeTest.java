@@ -16,13 +16,35 @@ import org.springframework.test.context.*;
   @Autowired IngestionReadinessHealthIndicator readiness;
   @Autowired JdbcTemplate admin;
 
+  @Test void discoveryGatesDatabaseReadiness(){
+    var health=new IngestionReadinessHealthIndicator(admin.getDataSource());
+    var clock=org.mockito.Mockito.mock(java.time.Clock.class);
+    org.mockito.Mockito.when(clock.instant()).thenReturn(java.time.Instant.EPOCH);
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    var iam=new IamDiscovery(clock,Runnable::run,()->{
+      if(calls.getAndIncrement()==0)throw new IllegalStateException();
+      return token->{throw new org.springframework.security.oauth2.jwt.BadJwtException("invalid");};
+    });
+    health.bindDecoder(iam);
+    iam.probe();
+    assertThat(health.health().getStatus()).isEqualTo(Status.DOWN);
+    org.mockito.Mockito.when(clock.instant()).thenReturn(java.time.Instant.EPOCH.plusSeconds(6));
+    iam.probe();
+    assertThat(health.health().getStatus()).isEqualTo(Status.UP);
+  }
+
   @Test void readinessRequiresAuthenticatedPostgresAndSuccessfulFlyway() {
+    var versions = admin.queryForList("""
+        SELECT version FROM ouf_ingestion.flyway_schema_history
+        WHERE type = 'SQL' ORDER BY installed_rank
+        """, String.class);
     var health = readiness.health();
     assertThat(health.getStatus()).isEqualTo(Status.UP);
-    assertThat(health.getDetails()).containsEntry("schemaVersion", "30").containsEntry("schemaCompatibility", "EXACT")
+    assertThat(health.getDetails()).containsEntry("schemaVersion", versions.getLast())
+        .containsEntry("sqlMigrations", versions.size()).containsEntry("schemaCompatibility", "EXACT")
         .containsEntry("futureMigrations", 0).containsEntry("transactionReadOnly", true);
     assertThat((Integer) health.getDetails().get("postgresVersion")).isBetween(170000, 179999);
-    assertThat((Integer) health.getDetails().get("flywayRank")).isGreaterThanOrEqualTo(13);
+    assertThat((Integer) health.getDetails().get("flywayRank")).isGreaterThanOrEqualTo(versions.size());
   }
 
   @Test void checksTheWholePrefixAndBoundedTailOnPostgres() {
@@ -45,7 +67,9 @@ import org.springframework.test.context.*;
           SELECT max(installed_rank) + 1, ?, 'CI probe', 'SQL', 'probe.sql', 42, current_user, 0, true
           FROM ouf_ingestion.flyway_schema_history
           """;
-      String release = (String) probe.health().getDetails().get("schemaVersion");
+      var migrated = probe.health().getDetails();
+      assertThat(migrated).containsEntry("schemaCompatibility", "EXACT").containsEntry("futureMigrations", 0);
+      String release = (String) migrated.get("schemaVersion");
       assertThat(release).isNotBlank();
       String future = release + ".1";
       sql.update(insertFuture, future);
@@ -57,10 +81,10 @@ import org.springframework.test.context.*;
       sql.update("UPDATE " + history + " SET success = false WHERE version = ?", future);
       assertIncompatible(probe);
       sql.update("UPDATE " + history + " SET success = true WHERE version = ?", future);
-      for (int i = 2; i <= 17; i++) sql.update(insertFuture, release + "." + i);
+      for (int i = 2; i <= 65; i++) sql.update(insertFuture, release + "." + i);
       assertIncompatible(probe);
-      sql.update("DELETE FROM " + history + " WHERE version = ?", release + ".17");
-      assertThat(probe.health().getDetails()).containsEntry("futureMigrations", 16);
+      sql.update("DELETE FROM " + history + " WHERE version = ?", release + ".65");
+      assertThat(probe.health().getDetails()).containsEntry("futureMigrations", 64);
 
       sql.update("UPDATE " + history + " SET checksum = checksum + 1 WHERE version = ?", release);
       assertIncompatible(probe);

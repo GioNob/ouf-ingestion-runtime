@@ -29,7 +29,19 @@ public class RunLifecycleService {
     // after the original Retry-After, with a fresh lease. The grant alone cannot start it.
     if(!baseline.admissionPending())contracts.preflight(baseline.bundle());
     return transactions.execute(status->resumeVerified(run,version,actor,correlation,budget));}
-  private Map<String,Object> resumeVerified(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,RunRecoveryBudget.Request budget){Map<String,Object> current=locked(run,actor);expectVersion(current,version);if(!"PAUSED".equals(current.get("state")))throw new IllegalStateException("ING_RUN_NOT_PAUSED");
+  /** The scheduler repeats the operation that spent the budget. Same baseline, checks and effects as a HUMAN resume. */
+  Map<String,Object> probe(UUID run,long version,String tenant,String correlation){
+    var actor=RunRecoveryBudget.service(tenant);
+    var baseline=snapshot(run,actor);
+    if(!baseline.admissionPending())contracts.preflight(baseline.bundle());
+    return transactions.execute(status->resumeVerified(run,version,actor,correlation,RunRecoveryBudget.PROBE));
+  }
+  private Map<String,Object> resumeVerified(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation,RunRecoveryBudget.Request budget){
+    boolean automatic=budget==RunRecoveryBudget.PROBE;
+    Map<String,Object> current=locked(run,actor);expectVersion(current,version);if(!"PAUSED".equals(current.get("state")))throw new IllegalStateException("ING_RUN_NOT_PAUSED");
+    // A withdrawal, a pause or a new wait may have been recorded during the remote check.
+    if(automatic && !sql.sql("select exists(select 1 from ouf_ingestion.ing_run r where r.run_id=:r and "+PROBE_ELIGIBLE+")")
+        .param("r",run).query(Boolean.class).single())throw new IllegalStateException("ING_RUN_STATE_CONFLICT");
     // A HUMAN retry authorizes each blocking record before the original cursor resumes.
     sql.sql("select lifecycle_state from ouf_ingestion.ing_quarantine where run_id=:r and "
       +BLOCKING_QUARANTINE+" for update").param("r",run).query().listOfRows();
@@ -47,7 +59,8 @@ public class RunLifecycleService {
     }
     boolean handoff=RecoveryAction.flag(facts,"handoff_recovery");
     boolean reconcileLake="HUMAN_RESUME_REQUIRED".equals(facts.get("lake_next_action"));
-    UUID session=RunRecoveryBudget.grant(sql,run,version,actor,correlation,budget);
+    UUID session=automatic?RunRecoveryBudget.probe(sql,run,version,actor.tenantId(),correlation)
+      :RunRecoveryBudget.grant(sql,run,version,actor,correlation,budget);
     if("ING_SCHEMA_INCOMPATIBLE".equals(current.get("failure_code")) && sql.sql("""
         select exists(select 1 from ouf_ingestion.api_page where item_run=:r and quarantine_id is not null)
         """).param("r",run).query(Boolean.class).single()){
@@ -117,7 +130,7 @@ public class RunLifecycleService {
       audit("HANDOFF_BUDGET_RENEWED",run,actor,correlation,Map.of("handoffId",renewed.getFirst().get("handoff_id"),
           "previousAttempts",renewed.getFirst().get("attempts"),"sessionId",session));
     }
-    int n=sql.sql("update ouf_ingestion.ing_run set state=:target,failure_code=null,control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and state='PAUSED' and control_version=:v").param("target",target).param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);sql.sql("update ouf_ingestion.ing_partition set state=case when :handoff then coalesce(handoff_resume_state,:target) else :target end,handoff_resume_state=null,retry_started_at=null,retry_attempts=0,retry_at=case when retry_at>clock_timestamp() then retry_at end,lease_owner=null,lease_until=null where run_id=:r and state='PAUSED'").param("handoff",handoff).param("target",target).param("r",run).update();
+    int n=sql.sql("update ouf_ingestion.ing_run set state=:target,failure_code=null,recovery_retry_at=null,control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and state='PAUSED' and control_version=:v").param("target",target).param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);sql.sql("update ouf_ingestion.ing_partition set state=case when :handoff then coalesce(handoff_resume_state,:target) else :target end,handoff_resume_state=null,retry_started_at=null,retry_attempts=0,retry_at=case when retry_at>clock_timestamp() then retry_at end,lease_owner=null,lease_until=null where run_id=:r and state='PAUSED'").param("handoff",handoff).param("target",target).param("r",run).update();
     if(reconcileLake){
       sql.sql("""
           update ouf_ingestion.lake_write_evidence set human_review=false,
@@ -135,7 +148,7 @@ public class RunLifecycleService {
   @Transactional public Map<String,Object> abort(UUID run,long version,TrustedAuthorizationContext.Context actor,String correlation){
     if(actor==null || !"HUMAN".equals(actor.actorType()) || !actor.capabilities().contains("ingestion.run.abort")
         || actor.decisionRef()==null || actor.decisionRef().isBlank())throw new SecurityException("ING_HUMAN_ABORT_AUTHORITY_REQUIRED");
-    Map<String,Object> current=locked(run,actor);expectVersion(current,version);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='ABORTED',failure_code='ING_OPERATOR_ABORTED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);
+    Map<String,Object> current=locked(run,actor);long approved=version;version=abortVersion(run,current,approved);String state=String.valueOf(current.get("state"));if(RecoveryAction.RunState.valueOf(state).terminal())throw new IllegalStateException("ING_RUN_TERMINAL");int n=sql.sql("update ouf_ingestion.ing_run set state='ABORTED',failure_code='ING_OPERATOR_ABORTED',control_version=control_version+1,updated_at=transaction_timestamp() where run_id=:r and tenant_id=:t and control_version=:v").param("r",run).param("t",actor.tenantId()).param("v",version).update();changed(n);
     var pending=sql.sql("""
       select count(*) filter(where pending) without_ack,count(*) filter(where delivering) in_flight from (
         select state<>'ACKED' pending,state='DELIVERING' delivering from ouf_ingestion.handoff_outbox where run_id=:r
@@ -165,7 +178,23 @@ public class RunLifecycleService {
         and not exists(select 1 from ouf_ingestion.api_cursor c where c.incident_id=runtime_issue.issue_id
           and c.block_code='API_DELIVERY_RECONCILIATION')
       """).param("actor",actor.subject()).param("decision",actor.decisionRef()).param("r",run).update();
-    audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
+    audit("RUN_ABORTED",run,actor,correlation,Map.of("previousState",state,"version",version,"approvedVersion",approved,"handoffsWithoutAck",pending.get("without_ack"),"inFlightHandoffs",pending.get("in_flight")));return view(run,actor);}
+  /**
+   * An interruption approved by a person stays valid when only the scheduler has moved the run since: a probe resumes
+   * it, and a delivery that fails again stops it, each with a new version. Any other decision of a person asks again.
+   */
+  private long abortVersion(UUID run,Map<String,Object> current,long approved){
+    long actual=((Number)current.get("control_version")).longValue();
+    if(approved==actual)return actual;
+    boolean probesOnly=approved<actual && sql.sql("""
+        select count(*)>0 and bool_and(g.reason_code=:probe) and not exists(select 1 from ouf_ingestion.audit_event a
+            where a.event_type='RUN_PAUSED' and a.resource_type='RUN' and a.resource_id=cast(:r as text)
+              and (a.detail_json->>'version')::bigint>=:v)
+        from ouf_ingestion.run_recovery_session g where g.run_id=:r and g.expected_control_version>=:v
+        """).param("probe",RunRecoveryBudget.PROBE.reasonCode()).param("r",run).param("v",approved).query(Boolean.class).single();
+    if(!probesOnly)throw new IllegalStateException("ING_RUN_STATE_CONFLICT");
+    return actual;
+  }
   public Map<String,Object> view(UUID run,TrustedAuthorizationContext.Context actor){
     List<Map<String,Object>> rows=sql.sql("select run_id,source_id,bundle_id,bundle_version,bundle_checksum,mode,ouf_ingestion.logical_run_state(state) state,phase,failure_code,control_version,created_at,updated_at,lake_cause_code,lake_next_action from ouf_ingestion.ing_run join ouf_ingestion.run_lake_recovery using(run_id) where run_id=:r and tenant_id=:t").param("r",run).param("t",actor.tenantId()).query().listOfRows();
     if(rows.isEmpty())throw new NoSuchElementException("ING_RUN_NOT_FOUND");

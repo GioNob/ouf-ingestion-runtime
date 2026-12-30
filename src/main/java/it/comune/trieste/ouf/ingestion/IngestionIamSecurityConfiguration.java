@@ -47,15 +47,37 @@ public class IngestionIamSecurityConfiguration {
     return new OAuth2AuthenticationException(new OAuth2Error("invalid_token", reason, null));
   }
 
-  @Bean JwtDecoder ingestionJwtDecoder(@Value("${ouf.ingestion.iam.issuer}") String issuer,
+  static final class IamRequests extends org.springframework.http.client.SimpleClientHttpRequestFactory {
+    private volatile javax.net.ssl.SSLSocketFactory sockets;
+
+    IamRequests(org.springframework.boot.ssl.SslBundles bundles){
+      setConnectTimeout(5000);
+      setReadTimeout(5000);
+      if(bundles!=null)GatewayHttp.watch(bundles,bundle->sockets=bundle.createSslContext().getSocketFactory());
+    }
+
+    @Override protected void prepareConnection(java.net.HttpURLConnection connection,String method)throws IOException{
+      super.prepareConnection(connection,method);
+      var current=sockets;
+      if(current!=null && connection instanceof javax.net.ssl.HttpsURLConnection https)
+        https.setSSLSocketFactory(current);
+    }
+  }
+
+  @Bean JwtDecoder ingestionJwtDecoder(org.springframework.beans.factory.ObjectProvider<org.springframework.boot.ssl.SslBundles> bundles,
+                                 @Value("${ouf.ingestion.iam.issuer}") String issuer,
                                  @Value("${ouf.ingestion.iam.audience}") String audience) {
     var location=java.net.URI.create(issuer);
     if (!"https".equals(location.getScheme()) || location.getHost()==null || location.getUserInfo()!=null
         || location.getQuery()!=null || location.getFragment()!=null || audience.isBlank())
       throw new IllegalStateException("INGESTION_IAM_BINDING_REQUIRED");
-    var decoder = NimbusJwtDecoder.withIssuerLocation(issuer).build();
-    decoder.setJwtValidator(validators(issuer, audience));
-    return decoder;
+    var requests=new IamRequests(bundles.getIfAvailable());
+    return new IamDiscovery(java.time.Clock.systemUTC(),Thread::startVirtualThread,()->{
+      var decoder=NimbusJwtDecoder.withIssuerLocation(issuer)
+          .restOperations(new org.springframework.web.client.RestTemplate(requests)).build();
+      decoder.setJwtValidator(validators(issuer,audience));
+      return decoder;
+    });
   }
 
 
@@ -106,13 +128,19 @@ public class IngestionIamSecurityConfiguration {
     };
   }
 
+  @Value("${ouf.ingestion.codelist-v1-enabled:false}") private boolean codelists;
+  @Value("${ouf.ingestion.codelist-first-lot-enabled:false}") private boolean firstLot;
+
   @Bean SecurityFilterChain ingestionIamChain(HttpSecurity http,
       Converter<Jwt, ? extends AbstractAuthenticationToken> ingestionTrustedJwtConverter) throws Exception {
     http.csrf(csrf -> csrf.disable());
     http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
-    http.authorizeHttpRequests(auth -> auth
-        .requestMatchers("/api/trusted-human/v1/ingestion/**", "/api/ingestion/**", "/api/internal/v1/**").authenticated()
-        .anyRequest().permitAll());
+    http.authorizeHttpRequests(auth -> {
+      // The exact HEAD uses the dedicated mTLS grant checked by First.ready.
+      if(codelists && firstLot)auth.requestMatchers(org.springframework.http.HttpMethod.HEAD,
+          "/api/internal/v1/ingestion/codelist/first-lot").permitAll();
+      auth.requestMatchers("/api/trusted-human/v1/ingestion/**", "/api/ingestion/**", "/api/internal/v1/**").authenticated()
+        .anyRequest().permitAll();});
     http.oauth2ResourceServer(oauth -> oauth.jwt(jwt -> jwt.jwtAuthenticationConverter(ingestionTrustedJwtConverter)));
     // The servlet API adapter wraps the request and supplies its own principal.
     // Bind the SDK principal on the final request passed to the controller.

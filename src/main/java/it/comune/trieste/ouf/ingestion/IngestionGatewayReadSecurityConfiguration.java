@@ -37,9 +37,12 @@ public class IngestionGatewayReadSecurityConfiguration {
     return new GatewayReadReceiptVerifier(file,issuer,audience,workload);
   }
   @Bean @Order(0) SecurityFilterChain ingestionGatewayReadChain(HttpSecurity http,GatewayReadReceiptVerifier verifier,
-      @Value("${ouf.ingestion.iam.enabled:false}") boolean iamEnabled)throws Exception {
+      @Value("${ouf.ingestion.iam.enabled:false}") boolean iamEnabled,
+      @Value("${ouf.ingestion.acquisition-reader:false}") boolean acquisitionReader)throws Exception {
     var routes = PathPatternRequestMatcher.withDefaults();
-    var ownerReads = Arrays.stream(GatewayReadReceiptVerifier.paths()).<RequestMatcher>map(path -> {
+    var ownerReads = Arrays.stream(GatewayReadReceiptVerifier.paths())
+        .filter(path -> acquisitionReader == GatewayReadReceiptVerifier.ACQUISITION_PATH.equals(path))
+        .<RequestMatcher>map(path -> {
       var route = routes.matcher(path);
       if (!iamEnabled || !GatewayReadReceiptVerifier.EXPLAIN_PATH.equals(path)) return route;
       return new AndRequestMatcher(route, request -> request.getHeader("Authorization") == null

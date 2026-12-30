@@ -1,0 +1,35 @@
+{
+  "version": "ouf.codelist.v3",
+  "engine": {
+    "G14.java": "sha256:a0925ce56378c0806bb0350496f2cd78cfc0d79e4cb7a50055cb94b74cf63705",
+    "Neighbors.java": "sha256:9251b8150c63573cbbb40acbeb6de7e162d62bf807fd489912de19c916926225",
+    "Projection.java": "sha256:e9ff12fe9f12e7804ea6e83bfd89cbf7081efeeca5a6ec312b5183a082dd2a82",
+    "RowIndex.java": "sha256:da55c701c007157a2155996ce4e19653e0a45a3941b55372852914091d431ad6"
+  },
+  "engineHash": "sha256:9bce1435628e0fcd6cf65b0c74537c12330485ef9edfa3cab4816c8e064f78a4",
+  "equivalentEngines": [
+    "sha256:20f255a79baff0e23bd0e44504b51ce43c40aab974f352eccd9ec7b16746158a"
+  ],
+  "listsHash": "sha256:7bb5a0dba81adbe6824fdd27f7e723c0d2e530abf9024e5425cc8962090127b4",
+  "files": {
+    "g14.txt": "sha256:7bb5a0dba81adbe6824fdd27f7e723c0d2e530abf9024e5425cc8962090127b4",
+    "index.json": "sha256:79d4b4b466f747806381bf62bc748c9349f3d66d79f6e980a1070bdebef4ae30",
+    "negotiation.json": "sha256:61fc05e50a294fa077598802da22e92d45bc1d60a26bd07f07942878cc30c110",
+    "oracle.json": "sha256:9b70d31fdedb69edd8cf8735fad295d9617097d97041b12f4bda07cadffa7ea0",
+    "ouf.codelist.v3.schema.json": "sha256:280a30b7bfd3dbf905033e681f20d4bd7fb4cabf938b25d9b0bbfa1b9a1dcc99",
+    "vectors/01-lexical.json": "sha256:463487b8caecd4e0af1dd3445d0a571f20ab8146b3ab2a0072d135a562907577",
+    "vectors/02-identifier.json": "sha256:bad1eea9598a709979ed82eaa1820403f76888525af3620afd6f9bfcac2222ca",
+    "vectors/03-datatype.json": "sha256:2c3688a38775dfd7470ef08af9b33488784ddc02c6a5cf492127389069d68db9",
+    "vectors/04-label.json": "sha256:650f71d3fbbd39f4869887896674f3abf8fee13874c129b85d3087d3a0b447b9",
+    "vectors/05-languages.json": "sha256:2a25f5bcb8f9a8585adfc556fd16118cf6de8b6ca34890bb2f0d6448cc39a774",
+    "vectors/06-union.json": "sha256:42064dd74752c2888f8a318336f68ddcd3f4aeee9c4be58647f2ab19ddd97103",
+    "vectors/07-collision.json": "sha256:784d742b976573759d16e5e38640dd749bb667b6a2c58499f5c6c7a841ba3771",
+    "vectors/08-intersection.json": "sha256:16dc598d33c81a0e7133528c15906840a264adcfdd3971b90c226678191ca528",
+    "vectors/09-optional.json": "sha256:8aa4e7a5e1345046602e1252a946ac93743ed0f86246e0075e4c6651c49e8f7a",
+    "vectors/10-time.json": "sha256:f55b4e8fc7ffb152c29593e249e6bb1562050cc7c750711edf59bb64420c7c54",
+    "vectors/11-observed.json": "sha256:efbf0e824bda573a5087653d03849f6a2143ec0e0df963c1177fe8dd5c824a2c",
+    "vectors/12-optional-interval.json": "sha256:8b08dab2941c5c93c7a4fbf30ecb0763ad29b0c97ff7f16b36ee4ed8bc979a5b",
+    "vectors/13-earlier-engine.json": "sha256:eab75ac1862f91d1ca6b530268129c7bc1480e57ff0f23dc35babd8ebf00cd45",
+    "verify.mjs": "sha256:660ecec61a6782ddfaecfc4f87880a0653712092eba5ee4a852032f978871b39"
+  }
+}

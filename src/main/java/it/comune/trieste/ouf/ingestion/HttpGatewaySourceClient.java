@@ -5,6 +5,7 @@ import java.io.*;
 import java.net.*;
 import java.net.http.*;
 import java.time.*;
+import java.util.concurrent.*;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -17,7 +18,13 @@ import org.springframework.stereotype.Service;
 @Service
 @ConditionalOnProperty(name="ouf.ingestion.gateway.base-url")
 public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySourcePort {
-  private final HttpClient http;private final URI endpoint;private final ObjectMapper json;private final Duration requestTimeout;private final int maxResponseBytes;private final GatewayPacing pacing;
+  private volatile HttpClient http;private final URI endpoint;private final ObjectMapper json;private final Duration requestTimeout;private final int maxResponseBytes;private final GatewayPacing pacing;
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
+    var timeout=http.connectTimeout().orElseThrow();
+    GatewayHttp.watch(bundles,bundle->http=GatewayHttp.client(timeout,bundle));
+  }
 
   public HttpGatewaySourceClient(ObjectMapper json,String endpoint,long connectTimeoutMs,long requestTimeoutMs,int maxResponseBytes){
     this(json,endpoint,connectTimeoutMs,requestTimeoutMs,maxResponseBytes,new GatewayPacing(key->null));
@@ -29,7 +36,7 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
       @Value("${ouf.ingestion.gateway.connect-timeout-ms:5000}") long connectTimeoutMs,
       @Value("${ouf.ingestion.gateway.request-timeout-ms:30000}") long requestTimeoutMs,
       @Value("${ouf.ingestion.gateway.max-response-bytes:50000000}") int maxResponseBytes,GatewayPacing pacing){
-    this(HttpClient.newBuilder().connectTimeout(positive(connectTimeoutMs,"ING_GATEWAY_CONNECT_TIMEOUT_INVALID")).followRedirects(HttpClient.Redirect.NEVER).build(),uri(endpoint),json,positive(requestTimeoutMs,"ING_GATEWAY_REQUEST_TIMEOUT_INVALID"),maxResponseBytes,pacing);
+    this(GatewayHttp.client(positive(connectTimeoutMs,"ING_GATEWAY_CONNECT_TIMEOUT_INVALID"),null),uri(endpoint),json,positive(requestTimeoutMs,"ING_GATEWAY_REQUEST_TIMEOUT_INVALID"),maxResponseBytes,pacing);
   }
 
   HttpGatewaySourceClient(HttpClient http,URI endpoint,ObjectMapper json,Duration requestTimeout,int maxResponseBytes,GatewayPacing pacing){
@@ -38,26 +45,45 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
     if(maxResponseBytes<1)throw new IllegalArgumentException("ING_GATEWAY_MAX_RESPONSE_INVALID");this.maxResponseBytes=maxResponseBytes;
   }
 
+  @Override public RuntimePorts.SourcePage fetchPage(String binding,Map<String,Object> request,String correlation,Duration timeout){
+    var maximum=timeout.compareTo(requestTimeout)<0?timeout:requestTimeout;
+    return new RuntimePorts.SourcePage(fetch(binding,request,correlation,maximum),null,null);
+  }
   @Override public byte[] fetch(String governedBindingRef,Map<String,Object> request,String correlationId){
+    return fetch(governedBindingRef,request,correlationId,requestTimeout);
+  }
+  private byte[] fetch(String governedBindingRef,Map<String,Object> request,String correlationId,Duration maximum){
     if(governedBindingRef==null||!governedBindingRef.startsWith("gateway://"))throw failure("ING_GATEWAY_BINDING_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION,null);
     if(request==null)throw failure("ING_GATEWAY_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION,null);
     if(correlationId==null||!correlationId.matches("[A-Za-z0-9._:-]{1,128}"))throw failure("ING_GATEWAY_CORRELATION_INVALID",AdapterSpi.ErrorClass.CONFIGURATION,null);
     byte[] body;try{body=json.writeValueAsBytes(Map.of("bindingRef",governedBindingRef,"parameters",request,"correlationId",correlationId));}catch(Exception e){throw failure("ING_GATEWAY_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION,null);}
-    HttpRequest outbound=HttpRequest.newBuilder(endpoint).timeout(requestTimeout).header("Content-Type","application/json").header("Accept","application/octet-stream, application/json, application/xml").header("X-Correlation-ID",correlationId).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+    var outbound=HttpRequest.newBuilder(endpoint).timeout(ExchangeDeadline.limit(maximum))
+        .header("Content-Type","application/json").header("Accept","application/octet-stream, application/json, application/xml")
+        .header("X-Correlation-ID",correlationId).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+    var deadline=ExchangeDeadline.after(outbound.timeout().orElseThrow());
+    var pending=http.sendAsync(outbound,info->info.statusCode()>=200 && info.statusCode()<300
+        ?new ExecutionGatewayClient.BoundedBody(maxResponseBytes):ExecutionGatewayClient.errorBody(0));
     try{
-      HttpResponse<InputStream> response=http.send(outbound,HttpResponse.BodyHandlers.ofInputStream());int status=response.statusCode();
-      try(InputStream input=response.body()){
-        byte[] bytes=input.readNBytes(maxResponseBytes+1);if(bytes.length>maxResponseBytes)throw failure("ING_GATEWAY_RESPONSE_TOO_LARGE",AdapterSpi.ErrorClass.DATA,null);
-        if(status>=200&&status<300)return bytes;
-      }
+      var response=new GatewayHttp.Reply(pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS));
+      int status=response.statusCode();
+      if(status>=200 && status<300)return response.body();
+      if(ExchangeScope.active())throw CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_GATEWAY_"+status);
       throw classified(status,response.headers());
-    }catch(RuntimePorts.GatewayFailure e){throw e;}catch(HttpTimeoutException|ConnectException e){throw failure("ING_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,GatewayPacing.NO_HEADERS));}catch(InterruptedException e){Thread.currentThread().interrupt();throw failure("ING_GATEWAY_INTERRUPTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);}catch(IOException e){throw failure("ING_GATEWAY_IO_FAILURE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,GatewayPacing.NO_HEADERS));}
+    }catch(InterruptedException stopped){
+      Thread.currentThread().interrupt();
+      throw failure("ING_GATEWAY_INTERRUPTED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,null);
+    }catch(ExecutionException | TimeoutException | CancellationException lost){
+      if(lost.getCause() instanceof IOException io && "ING_RESPONSE_LIMIT".equals(io.getMessage()))
+        throw failure("ING_GATEWAY_RESPONSE_TOO_LARGE",AdapterSpi.ErrorClass.DATA,null);
+      String code=lost.getCause() instanceof IOException io && !(io instanceof HttpTimeoutException || io instanceof ConnectException)
+          ?"ING_GATEWAY_IO_FAILURE":"ING_GATEWAY_UNAVAILABLE";
+      throw failure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,GatewayPacing.NO_HEADERS));
+    }finally{pending.cancel(true);}
   }
 
   private RuntimePorts.GatewayFailure classified(int status,HttpHeaders headers){
-    if(status==408||status==429||status>=500)return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(null,headers));
-    if(status==401||status==403)return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.AUTH_ROUTE,null);
-    return failure("ING_GATEWAY_"+status,AdapterSpi.ErrorClass.CONFIGURATION,null);
+    Duration wait=RetryPolicy.waitForService(status)?pacing.retryDelay(null,headers):null;
+    return RuntimePorts.GatewayFailure.http("ING_GATEWAY_",status,wait,null);
   }
 
   private static RuntimePorts.GatewayFailure failure(String code,AdapterSpi.ErrorClass type,Duration retry){return new RuntimePorts.GatewayFailure(code,type,retry);}

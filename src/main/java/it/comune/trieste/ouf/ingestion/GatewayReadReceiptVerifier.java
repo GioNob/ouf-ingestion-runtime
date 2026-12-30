@@ -20,8 +20,12 @@ public final class GatewayReadReceiptVerifier {
   static final String PREFIX="/api/internal/v1/ingestion/operations/", DOMAIN="ouf-ingestion-read-owner-v1.";
   static final String EXPLAIN_PATH = PREFIX + "incidents/explain";
   static final String EXPLAIN_SCOPE = "operations.incident.explain";
-  private record Operation(String capability, String scope) {}
+  static final String ACQUISITION_PATH = PREFIX + "acquisition";
+  private record Operation(String capability, Set<String> scopes) {
+    Operation(String capability,String scope){this(capability,Set.of(scope));}
+  }
   private static final Map<String, Operation> OPERATIONS = Map.of(
+      ACQUISITION_PATH, new Operation("ouf.ingestion.acquisition.read", AcquisitionEvidenceService.CAPABILITIES),
       PREFIX + "status", new Operation("ouf.ingestion.status", SCOPE),
       PREFIX + "history", new Operation("ouf.ingestion.history", SCOPE),
       PREFIX + "delta", new Operation("ouf.ingestion.delta.read", SCOPE),
@@ -94,7 +98,7 @@ public final class GatewayReadReceiptVerifier {
         if(!scope.matches("[A-Za-z0-9_:./-]{1,256}")||!scopes.add(scope)||scopes.size()>128)throw denied();
       String bodyHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
       if (!path.equals(r.path()) || !operation.capability().equals(r.capability())
-          || !scopes.contains(operation.scope()) || !bodyHash.equals(r.bodyHash())) {
+          || !scopes.containsAll(operation.scopes()) || !bodyHash.equals(r.bodyHash())) {
         throw new BindingMismatch();
       }
       return new PrincipalContext(r.subject(),r.tenant(),PrincipalContext.ActorType.HUMAN,r.workload(),r.acr(),r.issuer(),r.audience(),

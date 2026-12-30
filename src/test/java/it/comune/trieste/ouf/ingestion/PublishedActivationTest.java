@@ -6,6 +6,18 @@ import org.junit.jupiter.api.Test;
 
 class PublishedActivationTest {
  static final ObjectMapper JSON=new ObjectMapper();
+ @Test void publisherHashesUtf8ColumnNames(){
+  var e=envelope("file",true,1);
+  var b=PublishedActivation.map(e,"bundle");
+  b.put("extractionProfile",Map.of("projection",Map.of("MOD",List.of("sigla","titolo😀"))));
+  b.remove("checksum");
+  String checksum=LotJson.h(JSON.valueToTree(b));
+  b.put("checksum",checksum);
+  e.put("checksum",checksum);
+  assertThat(PublishedActivation.decode(e,"tenant-a",JSON).execution().checksum()).isEqualTo(checksum);
+  b.put("extractionProfile",Map.of("projection",Map.of("MOD",List.of("sigla","titolo"))));
+  assertThatThrownBy(()->PublishedActivation.decode(e,"tenant-a",JSON)).hasMessage("ING_PUBLICATION_HASH_MISMATCH");
+ }
  static Map<String,Object> envelope(String source,boolean once,long sequence){
   var policy=new LinkedHashMap<String,Object>(Map.of("timeZone","Europe/Rome","misfireToleranceSeconds",60,"sourceTimeoutSeconds",30,"maxRetryAttempts",3,"maxRetryElapsedSeconds",300,"incidentDedupWindowSeconds",300,"operationalVisibilityClass","TENANT_OPERATIONAL","operationalRetentionDays",30));
   var sync=new LinkedHashMap<String,Object>(Map.of("bootstrap","FULL_SNAPSHOT","incremental","NONE","retryBackoffSeconds",5,"operationalPolicy",policy));if(!once)sync.put("pollInterval","PT1M");

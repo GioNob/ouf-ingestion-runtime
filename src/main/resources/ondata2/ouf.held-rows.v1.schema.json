@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ouf:contract:held-rows:v1",
+  "title": "ouf.held-rows.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "rows", "withoutId", "complete", "ids", "excludedIds"],
+  "properties": {
+    "contract": {"const": "ouf.held-rows.v1"},
+    "rows": {"$ref": "#/$defs/count"},
+    "withoutId": {"$ref": "#/$defs/count"},
+    "complete": {"type": "boolean"},
+    "ids": {"$ref": "#/$defs/list"},
+    "excludedIds": {"$ref": "#/$defs/list"}
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "list": {
+      "type": "array",
+      "maxItems": 10000,
+      "uniqueItems": true,
+      "items": {"type": "string", "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$"}
+    }
+  }
+}

@@ -14,10 +14,10 @@ Read `lake_next_action` and `lake_cause_code` in Ingestion status or history for
 |---|---|
 | `NONE` | No lake recovery step is pending. A completed run can still show its last cause. |
 | `AUTO_RECONCILING` | The worker uses the stored cursor, hash, effect key and finite run budget. Inspect the retry time and remaining budget. |
-| `HUMAN_RESUME_REQUIRED` | After restoring the dependency and verifying the publication, submit the current `expectedVersion` via THS to `POST /api/trusted-human/v1/ingestion/runs/{id}/resume` with `ingestion.run.resume`. The grant admits a worker to reconcile missing receipts. Confirm the final run state and downstream ACKs. |
+| `HUMAN_RESUME_REQUIRED` | This legacy field describes the paused lake write. Check the run recovery action in Operational Awareness. An eligible service probe reconciles the pinned write automatically after verifying the publication. An authorized operator can also grant a new finite session via THS with the current `expectedVersion` and `ingestion.run.resume` at `POST /api/trusted-human/v1/ingestion/runs/{id}/resume`. A deliberate operator pause still stands. |
 | `ABORT_REQUIRED` | Inspect the cause and use the governed `/runs/{id}/abort` with `ingestion.run.abort` and the current version. Correct the input or lake condition and admit a new run through normal publication control. |
 
-A V21 pause can show `ING_LAKE_LEGACY_CAUSE_UNKNOWN`. Resume uses the V21 evidence and pinned bundle. An identical replay can finish the original run after restart. An HTTP 500 without a recognized owner code on a fresh write requires HUMAN review. An HTTP 500 on a matching replay blocks further attempts and exposes the abort path. The classified HTTP status remains visible. Token rotation and restore are specified in the [configuration register](CONFIGURATION_REGISTER.md).
+A V21 pause can show `ING_LAKE_LEGACY_CAUSE_UNKNOWN`. Automatic recovery requires the persisted hash and the pinned bundle. It checks the hash again before reusing the original key. An identical replay can finish the original run after restart. An HTTP 5xx without a recognized owner code is an unavailable service, on a fresh write and on a matching replay: the worker replays the same key and content, then probes once per `ouf.ingestion.recovery.probe-interval`. `ING_LAKE_OBJECT_UNUSABLE` and `ING_LAKE_CONTENT_DIVERGED` still expose the abort path. The classified HTTP status remains visible. Token rotation and restore are specified in the [configuration register](CONFIGURATION_REGISTER.md).
 
 ## Schema drift and replay
 

@@ -87,7 +87,7 @@ class IngestionOperationalReceiptHttpBoundaryTest {
   static void stubRows(OperationalAwarenessService service) {
     reset(service);
     doReturn(List.of(Map.of("incident_id", "safe-incident", "source_ref", "source-a", "lifecycle_state", "OPEN", "evidence_ref", "private")))
-        .when(service).incidents(any(), any(), any(), anyInt(), any());
+        .when(service).incidentBatch(any(), any(), any(), anyInt(), any(), isNull());
     doReturn(List.of()).when(service).status(any(), anyInt(), any());
     doReturn(List.of()).when(service).history(any(), any(), anyInt(), any());
     clearInvocations(service);
@@ -113,7 +113,7 @@ class IngestionOperationalReceiptHttpBoundaryTest {
         .andExpect(jsonPath("$.items[0].incident_id").value("safe-incident"))
         .andExpect(jsonPath("$.items[0].evidence_ref").doesNotExist());
       var actor = ArgumentCaptor.forClass(TrustedAuthorizationContext.Context.class);
-      verify(service).incidents(isNull(), isNull(), isNull(), eq(JSON.readTree(vector.get("body").asText()).get("limit").asInt()), actor.capture());
+      verify(service).incidentBatch(isNull(), isNull(), isNull(), eq(JSON.readTree(vector.get("body").asText()).get("limit").asInt()+1), actor.capture(), isNull());
       var principal = actor.getValue().owner().principal();
       assertEquals("human-a", principal.subjectId()); assertEquals("HUMAN", principal.actorType().name());
       assertEquals("tenant-a", principal.tenantId()); assertEquals("chatgpt", principal.servicePrincipalId());

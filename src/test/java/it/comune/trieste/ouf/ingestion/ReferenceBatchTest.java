@@ -14,6 +14,32 @@ import org.junit.jupiter.params.provider.ValueSource;
 class ReferenceBatchTest {
   @TempDir Path directory;
 
+  @Test void isolatesBrokenEcho() throws Exception {
+    var gateway=org.mockito.Mockito.mock(PublicationGatewayClient.class);
+    var json=LotJson.JSON;
+    var sizes=new ArrayList<Integer>();
+    org.mockito.Mockito.when(gateway.resolveBatch(org.mockito.ArgumentMatchers.any())).thenAnswer(call->{
+      var rows=new ArrayList<Map<String,Object>>();
+      var refs=json.readTree((byte[])call.getArgument(0)).required("references");
+      sizes.add(refs.size());
+      for(var ref:refs){
+        String id=ref.required("semanticId").asText();
+        if(id.equals("bad"))continue;
+        rows.add(Map.of("index",rows.size(),"semanticId",id,"revisionId","r","publicationSetId","p",
+            "outcome","RESOLVED","resolved",Map.of("semantic_id",id,"semantic_version","1","status","ACTIVE",
+            "revision_id","r","publication_set_id","p")));
+      }
+      return Map.of("contract","ouf.semantic.reference-batch.v1","registryVersion","v","results",rows);
+    });
+    var pins=new ArrayList<ReferenceBatch.Pin>();
+    for(String id:List.of("a","bad","c","d"))
+      pins.add(new ReferenceBatch.Pin(pins.size(),Map.of(),id,"1","r","p",json.writeValueAsBytes(Map.of("semanticId",id))));
+    var batch=new ReferenceBatch(json,gateway,new GatewayPacing(k->null));
+    assertThatThrownBy(()->batch.verifyPins(pins,PublicationGatewayClient.Resolution.PREPARATION))
+        .isInstanceOfSatisfying(ValuePins.BindingFailure.class,f->assertThat(f.index).isEqualTo(1));
+    assertThat(sizes).containsExactly(4,2,1,1,2);
+  }
+
   @DisplayName("ING-51B-BYTES")
   @Test void byteLimitIncludesUtf8EnvelopeAndCommas() throws Exception {
     try (var peer=new SemanticGatewayFixture(directory)) {
@@ -65,6 +91,7 @@ class ReferenceBatchTest {
   void corruptStructureHasFiniteWholeVerificationBudget(String fault) throws Exception {
     try (var peer=new SemanticGatewayFixture(directory)) {
       peer.change=rows->{
+        if(rows.size()==1 && Set.of("duplicate","order").contains(fault))return;
         switch(fault) {
           case "missing" -> rows.removeLast();
           case "duplicate" -> rows.set(1,rows.getFirst());
@@ -73,7 +100,9 @@ class ReferenceBatchTest {
           case "order" -> Collections.reverse(rows);
         }
       };
-      assertThatThrownBy(()->peer.client(Map.of()).prepare(SemanticGatewayFixture.bundle(2)))
+      var client=peer.client(Map.of());
+      if(Set.of("duplicate","order").contains(fault))client.prepare(SemanticGatewayFixture.bundle(2));
+      else assertThatThrownBy(()->client.prepare(SemanticGatewayFixture.bundle(2)))
           .hasMessage("ING_REFERENCE_BATCH_INCONSISTENT");
       assertThat(peer.batches).hasSize(3);
     }
@@ -102,10 +131,10 @@ class ReferenceBatchTest {
 
   @ParameterizedTest @ValueSource(ints={404,405})
   @DisplayName("ING-51B-LEGACY")
-  void missingEndpointUsesPacedGetsUntilCapabilityExpires(int status) throws Exception {
+  void missingEndpointUsesAvailableGetQuotaUntilCapabilityExpires(int status) throws Exception {
     try(var peer=new SemanticGatewayFixture(directory)){
       var attempts=new java.util.concurrent.atomic.AtomicInteger();
-      var gets=new java.util.concurrent.CopyOnWriteArrayList<Long>();
+      var gets=new java.util.concurrent.atomic.AtomicInteger();
       peer.server.removeContext(ReferenceBatch.PATH);
       var pin=SemanticGatewayFixture.pins(1).getFirst();
       var resolved=Map.of("semantic_id",pin.get("semanticId"),"semantic_version","1","revision_id",pin.get("revisionId"),
@@ -117,18 +146,30 @@ class ReferenceBatchTest {
                 "publicationSetId",pin.get("publicationSetId"),"outcome","RESOLVED","resolved",resolved))));
       }});
       peer.server.createContext("/api/semantic/v1/references:resolve",e->{try(e){
-        gets.add(System.nanoTime());
+        gets.incrementAndGet();
         peer.reply(e,200,resolved);
       }});
-      var client=peer.client(Map.of("reference-fallback-seconds","1","references-per-minute","300"));
+      var pacing=new GatewayPacing(k->k.endsWith("reference-fallback-seconds")?"1":null,
+          ()->0L,delay->{throw new AssertionError("Unexpected wait "+delay);});
+      var client=new PublicationGatewayClient(peer.json,peer.url,peer.token.toString(),"tenant-a",pacing);
       var bundle=SemanticGatewayFixture.bundle(1);
       client.prepare(bundle);client.preflight(bundle);
       assertThat(attempts).hasValue(1);
-      assertThat(gets).hasSize(2);
-      assertThat(Duration.ofNanos(gets.getLast()-gets.getFirst())).isGreaterThan(Duration.ofMillis(150));
+      assertThat(gets).hasValue(2);
       Thread.sleep(Duration.ofMillis(1050));
       client.prepare(bundle);
-      assertThat(attempts).hasValue(2);assertThat(gets).hasSize(2);
+      assertThat(attempts).hasValue(2);assertThat(gets).hasValue(2);
+    }
+  }
+
+  @Test void preparedMappingPinsStillDetectWithdrawal() throws Exception {
+    try(var peer=new SemanticGatewayFixture(directory)){
+      var client=peer.client(Map.of());
+      var bundle=SemanticGatewayFixture.bundle(1);
+      client.mappingPins(bundle);
+      peer.revoked=SemanticGatewayFixture.id(0);
+      assertThatThrownBy(()->client.mappingPins(bundle)).isInstanceOf(ValuePins.BindingFailure.class);
+      assertThat(peer.batches).hasSize(2);
     }
   }
 
@@ -161,7 +202,7 @@ class ReferenceBatchTest {
       }
     }
     var excessive=HttpHeaders.of(Map.of("Retry-After",List.of("9999999999999999999999")),(k,v)->true);
-    assertThat(RetryPolicy.serverWait(excessive,now,pace,cap)).isEqualTo(Duration.ofSeconds(14));
+    assertThat(RetryPolicy.serverWait(excessive,now,pace,cap)).isBetween(Duration.ofMillis(250),Duration.ofMillis(300));
     assertThat(RetryPolicy.serverWait(GatewayPacing.NO_HEADERS,now,pace,cap)).isBetween(Duration.ofMillis(250),Duration.ofMillis(300));
   }
 
@@ -226,12 +267,13 @@ class ReferenceBatchTest {
   void transientOnSecondBlockDiscardsProvisionalItemFailure(String fault) throws Exception {
     try(var peer=new SemanticGatewayFixture(directory)){
       var calls=new java.util.concurrent.atomic.AtomicInteger();
+      var release=new java.util.concurrent.CountDownLatch(1);
       peer.server.removeContext(ReferenceBatch.PATH);
       peer.server.createContext(ReferenceBatch.PATH,e->{
         if(calls.incrementAndGet()!=2){peer.batch(e);return;}
         try(e){
           if(fault.equals("timeout")){
-            try{Thread.sleep(Duration.ofMillis(5500));}
+            try{release.await(20,java.util.concurrent.TimeUnit.SECONDS);}
             catch(InterruptedException cancelled){Thread.currentThread().interrupt();}
           }else peer.reply(e,Integer.parseInt(fault),Map.of());
         }
@@ -239,7 +281,13 @@ class ReferenceBatchTest {
       var client=peer.client(Map.of("reference-batch-items","2"));
       var bundle=SemanticGatewayFixture.bundle(3);
       peer.revoked=SemanticGatewayFixture.id(1);
-      assertThatThrownBy(()->client.preflight(bundle)).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->{
+      var failure=catchThrowable(()->{
+        // Expire the caller while the second response is still pending.
+        try(var scope=ExchangeDeadline.enter(fault.equals("timeout")?ExchangeDeadline.after(Duration.ofSeconds(4)):null)){
+          client.preflight(bundle);
+        }finally{release.countDown();}
+      });
+      assertThat(failure).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->{
         var cause=RunCoordinator.classify(e);
         assertThat(cause.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         assertThat(cause.reference()).isNull();
@@ -294,6 +342,24 @@ class ReferenceBatchTest {
       withDefinition.set(false);
       assertThatThrownBy(()->client.prepare(bundle)).hasMessage("ING_REFERENCE_BATCH_INCONSISTENT");
       assertThat(gets).hasValue(0);
+    }
+  }
+
+  @DisplayName("ING-401-ANSWER")
+  @Test void anAnswerOwedToAnotherModuleDoesNotQueueBehindTheLoading() throws Exception {
+    try(var peer=new SemanticGatewayFixture(directory)){
+      var waits=new ArrayList<Duration>();
+      var pacing=new GatewayPacing(k->null,()->0L,waits::add);
+      var client=new PublicationGatewayClient(peer.json,peer.url,peer.token.toString(),"tenant-a",pacing);
+      for(int i=0;i<60;i++)pacing.references.acquire();
+      client.answering(()->{client.preflight(SemanticGatewayFixture.bundle(1));return null;});
+      assertThat(peer.batches).hasSize(1);
+      for(int i=0;i<59;i++)pacing.checks.acquire();
+      // Never a wait longer than the request that asked for it.
+      assertThatThrownBy(()->client.answering(()->{client.preflight(SemanticGatewayFixture.bundle(1));return null;}))
+          .isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->assertThat(e.retryAfter()).isPresent());
+      assertThat(waits).isEmpty();
+      assertThat(peer.batches).hasSize(1);
     }
   }
 
