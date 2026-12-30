@@ -13,20 +13,19 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Measures, not limits: two sources at once, 100,000 rows each, then the same file with ten different rows. */
-@EnabledIfEnvironmentVariable(named="OUF_CSV_VOLUME",matches="true")
 class CsvVersionVolumeTest {
   private static final int ROWS=100_000,GROUP=1000;
   @TempDir Path directory;
 
   private record File(ObjectNode asset,List<JsonNode> pages){}
-  private static File file(String source,int changed){
+  private static File file(String source,int changed,int rows){
     var hashes=arr();
     var labels=arr();
     var groups=arr();
     var pages=new ArrayList<JsonNode>();
-    var asset=obj().put("rows",ROWS).put("groupCount",ROWS/GROUP);
+    var asset=obj().put("rows",rows).put("groupCount",rows/GROUP);
     var version=asset.putObject("version").put("comparisonRef",UUID.randomUUID().toString()).put("comparisonHash",h(obj().put("s",source)));
-    for(int g=0;g<ROWS/GROUP;g++){
+    for(int g=0;g<rows/GROUP;g++){
       var items=arr();
       for(int i=g*GROUP;i<(g+1)*GROUP;i++){
         String hash=h(TextNode(source+i+(i<changed?"*":"")));
@@ -46,6 +45,28 @@ class CsvVersionVolumeTest {
   }
   private static JsonNode TextNode(String text){return com.fasterxml.jackson.databind.node.TextNode.valueOf(text);}
 
+  @Test void tenThousandRowsResumeFromTheSavedGroup(){
+    var sample=file("a",0,10_000);
+    var hash=h(sample.asset);
+    var numbers=new ArrayList<Integer>();
+    java.util.function.Function<JsonNode,JsonNode> fetch=query->{
+      int number=query.required("groupNo").intValue();
+      numbers.add(number);
+      return sample.pages.get(number-1);
+    };
+    class InterruptedAfterSave extends Error {}
+    var watch=new CsvLists.Watch(save->{
+      save.run();
+      if(numbers.size()==5)throw new InterruptedAfterSave();
+    },open->fail());
+    assertThrows(InterruptedAfterSave.class,()->CsvLists.collect(new LotJournal(directory,64L<<20),
+        hash,sample.asset,fetch,()->{},watch));
+    var lists=CsvLists.collect(new LotJournal(directory,64L<<20),hash,sample.asset,fetch,()->{});
+    assertEquals(List.of(1,2,3,4,5,6,7,8,9,10),numbers);
+    assertEquals(10_000,lists.required("rowHashes").size());
+    assertEquals(lists,CsvLists.collect(new LotJournal(directory,64L<<20),hash,sample.asset,q->fail(),()->{}));
+  }
+
   private long size()throws Exception{
     try(var files=Files.list(directory)){return files.mapToLong(f->f.toFile().length()).sum();}
   }
@@ -58,10 +79,11 @@ class CsvVersionVolumeTest {
         .mapToLong(p->p.getPeakUsage().getUsed()).sum()>>20;
   }
 
+  @EnabledIfEnvironmentVariable(named="OUF_CSV_VOLUME",matches="true")
   @Test void twoSourcesThenTenChanges()throws Exception{
     var journal=new LotJournal(directory,64L<<20);
     for(int changed:List.of(0,10)){
-      var files=List.of(file("a",changed),file("b",changed));
+      var files=List.of(file("a",changed,ROWS),file("b",changed,ROWS));
       reset();
       long before=size(),start=System.nanoTime();
       try(var pool=Executors.newFixedThreadPool(2)){

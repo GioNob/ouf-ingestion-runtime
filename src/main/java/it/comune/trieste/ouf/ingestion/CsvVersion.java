@@ -50,6 +50,7 @@ final class CsvVersion {
     if(told!=found)throw new Refused(422,"CSV_COUNTS");
   }
   static final String AMBIGUOUS="!NODE_IDENTITY_AMBIGUOUS";
+  private static final int MAX_TYPED_COLUMNS=512,MAX_COLUMNS=1024,MAX_CELLS=2_000_000;
 
   private static final class Schema {
     static final JsonNode DOCUMENT=load();
@@ -98,6 +99,14 @@ final class CsvVersion {
         && asset.path("groupCount").asInt()<=asset.path("rows").asInt()
         && asset.path("groupCount").asInt()*1000L>=asset.path("rows").asInt()
         && h(plan).equals(str(version,"identityPlanHash")));
+    // Excluded columns still occupy cells in the transported file.
+    var header=source.at("/projection/header");
+    int rows=asset.required("rows").intValue();
+    require(header.isArray() && !header.isEmpty());
+    if(header.size()>MAX_COLUMNS
+        || mapping.required("include").size()>MAX_TYPED_COLUMNS
+        || rows>LotBulkSettings.SINGLE_ROWS || (long)rows*header.size()>MAX_CELLS)
+      throw new Refused(413,"UDP_LOT_TOO_LARGE");
     var counts=version.required("confirmedCounts");
     int recognized=counts.path("recognized").intValue();
     int represented=counts.path("new").intValue()+recognized;
@@ -112,8 +121,9 @@ final class CsvVersion {
     }else{
       require(version.required("sourceId").equals(scope.required("sourceId"))
           && !version.required("basePublicationRef").equals(scope.required("bundleRef"))
-          && !version.required("basePracticeRef").equals(mapping.required("onboardingVersionId"))
-          && version.required("confirmReplacement").booleanValue()==(recognized==0 && counts.path("ceased").intValue()>0));
+          && !version.required("basePracticeRef").equals(mapping.required("onboardingVersionId")));
+      if(version.required("confirmReplacement").booleanValue()!=(recognized==0 && counts.path("ceased").intValue()>0))
+        throw new Refused(422,"CSV_REPLACEMENT_CONFIRMATION");
       for(String to:changes.values())require(has(source.at("/projection/header"),TextNode.valueOf(to)));
     }
     owners(mapping,plan);

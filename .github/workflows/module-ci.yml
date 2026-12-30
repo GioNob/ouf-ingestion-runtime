@@ -116,6 +116,31 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean test "-Dtest=${CLASSES:?}" -Dsurefire.failIfNoSpecifiedTests=true
+      - name: Require executed CSV succession cases in their Surefire shards
+        env:
+          CLASSES: ${{ steps.tests.outputs.standard }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import xml.etree.ElementTree as xml
+          from pathlib import Path
+          required = {
+              "CsvLotVersionTest": {"combinedInstallationLimits", "zeroRecognitionsRequireSeparateConfirmation",
+                                    "invalidVersionEvidenceIsRejected",
+                                    "successionAfterInterruption", "disabledCsvVersionPrecedesLegacyListValidation",
+                                    "staleBeforeGrantIsReportedWithoutAnyDelivery"},
+              "CsvAgreementV3Test": {"versionedVocabularyLinksAndVisibility"},
+              "CsvVersionVolumeTest": {"tenThousandRowsResumeFromTheSavedGroup"},
+          }
+          for name in os.environ["CLASSES"].split(","):
+              cases = required.get(name.rsplit(".", 1)[-1])
+              if cases:
+                  suite = xml.parse(Path("target/surefire-reports") / f"TEST-{name}.xml")
+                  ran = {case.get("name").split("(")[0] for case in suite.iter("testcase")
+                         if case.find("skipped") is None}
+                  if cases - ran:
+                      raise SystemExit(f"{name} missing or skipped: {sorted(cases - ran)}")
+          PY
       - name: Verify the codelist exchange against PostgreSQL
         if: steps.tests.outputs.codelist != ''
         env:

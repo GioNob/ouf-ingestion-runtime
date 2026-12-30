@@ -13,7 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 class CsvLotVersionTest {
   @TempDir Path directory;
 
-  private static ObjectNode vector(String name)throws Exception{
+  static ObjectNode vector(String name)throws Exception{
     var sample=(ObjectNode)parse(Files.readAllBytes(Path.of("src/test/resources/csv-version",name+".json")));
     sample.set("asset",sample.at("/candidate/asset"));
     sample.set("outcomeHash",sample.at("/outcome/outcomeHash"));
@@ -82,6 +82,82 @@ class CsvLotVersionTest {
       assertEquals(lists,CsvLists.collect(journal(),h(asset),asset,query->fail(),()->{}));
       previous=completed(sample);
     }
+  }
+
+  private static void dimensions(int typed,int width,int rows)throws Exception{
+    var candidate=vector("01-new").withObject("/candidate");
+    var projection=candidate.withObject("/evidence/model/source/projection");
+    var header=projection.withArray("header");
+    var columns=projection.withObject("/columns");
+    var leaves=candidate.withArray("/evidence/model/plan/leaves");
+    while(header.size()<width){
+      String name="c"+header.size();
+      header.add(name);
+      columns.set(name,columns.required("title").deepCopy());
+      if(header.size()<=typed){
+        ObjectNode leaf=leaves.get(1).deepCopy();
+        leaf.put("field",name).withObject("/target").put("propertyIri","urn:test:"+name);
+        leaves.add(leaf);
+      }
+    }
+    candidate.withObject("/asset").put("rows",rows).put("groupCount",(rows+999)/1000);
+    candidate.withObject("/asset/version/confirmedCounts").put("new",rows-1);
+    candidate.withObject("/evidence/model/source/observed").put("rowCount",rows);
+    CsvColumnAccessTest.bind(candidate);
+    assertEquals(typed,candidate.at("/mapping/include").size());
+    CsvVersion.verify(candidate,MappingExchange.grant(candidate,"2026-01-01T01:00:00Z"));
+  }
+
+  @Test void combinedInstallationLimits()throws Exception{
+    dimensions(512,512,3906);
+    dimensions(200,200,10000);
+    dimensions(512,1024,1953);
+    var tooLarge=assertThrows(CsvVersion.Refused.class,()->dimensions(512,512,3907));
+    assertEquals(413,MappingApi.versioned(tooLarge).getStatusCode().value());
+    assertEquals("UDP_LOT_TOO_LARGE",tooLarge.code);
+    assertThrows(CsvVersion.Refused.class,()->dimensions(200,201,10000));
+    assertThrows(CsvVersion.Refused.class,()->dimensions(512,512,10000));
+    assertThrows(CsvVersion.Refused.class,()->dimensions(513,513,10));
+    assertThrows(CsvVersion.Refused.class,()->dimensions(3,3,10001));
+    assertThrows(CsvVersion.Refused.class,()->dimensions(3,1025,10));
+  }
+
+  @Test void invalidVersionEvidenceIsRejected()throws Exception{
+    for(String change:List.of("missing","null","unknown","fraction","zero","uuid","hash","tenant","edition")){
+      var c=vector("01-new").withObject("/candidate");
+      var grant=MappingExchange.grant(c,"2026-01-01T01:00:00Z");
+      var asset=c.withObject("/asset");
+      var version=asset.withObject("/version");
+      switch(change){
+        case "missing" -> version.remove("comparisonRef");
+        case "null" -> version.putNull("comparisonHash");
+        case "unknown" -> version.put("extra",false);
+        case "fraction" -> asset.put("rows",1.5);
+        case "zero" -> asset.put("rows",0);
+        case "uuid" -> version.put("comparisonRef","invalid");
+        case "hash" -> version.put("comparisonHash","invalid");
+        case "tenant" -> grant.withObject("/scope").put("tenant","other");
+        case "edition" -> version.put("comparisonHash",h(arr()));
+      }
+      if(change.equals("tenant") || change.equals("edition"))
+        assertThrows(IllegalArgumentException.class,()->CsvVersion.verify(c,grant),change);
+      else assertThrows(FrozenContractValidator.ContractViolation.class,()->CsvVersion.shape("asset",asset),change);
+    }
+    assertThrows(IllegalArgumentException.class,()->parse("{\"rows\":1,\"rows\":2}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+  }
+
+  @Test void zeroRecognitionsRequireSeparateConfirmation()throws Exception{
+    var c=vector("02-corrected").withObject("/candidate");
+    var version=c.withObject("/asset/version");
+    version.withObject("/confirmedCounts").put("new",4).put("recognized",0).put("ceased",3);
+    var grant=MappingExchange.grant(c,"2026-01-01T01:00:00Z");
+    var refusal=assertThrows(IllegalArgumentException.class,()->CsvVersion.verify(c,grant));
+    var response=MappingApi.versioned(refusal);
+    assertEquals(422,response.getStatusCode().value());
+    assertEquals("CSV_REPLACEMENT_CONFIRMATION",response.getBody().get("code"));
+    version.put("confirmReplacement",true);
+    CsvVersion.verify(c,MappingExchange.grant(c,"2026-01-01T01:00:00Z"));
+    CsvVersion.balance(version,completed(vector("01-new")));
   }
 
   private static CsvPublication publication(ObjectNode sample){
@@ -418,6 +494,7 @@ class CsvLotVersionTest {
   private java.util.function.Consumer<CsvDispatchTest> prepare=csv->{};
   private String practice="Punto";
   private int ceased;
+  private boolean turnover;
   private CsvDispatchTest runtime(boolean bulk,JsonNode prior)throws Exception{
     var fixture=CsvLocalKeyTest.vector("V1");
     var candidate=CsvLocalKeyTest.candidate(fixture.required("revision2"));
@@ -434,7 +511,20 @@ class CsvLotVersionTest {
     var asset=candidate.withObject("/asset");
     var hashes=asset.remove("rowHashes");
     var labels=(ArrayNode)asset.remove("rowGroups");
-    if(prior==null)labels.set(0,TextNode.valueOf("!NODE_IDENTITY_AMBIGUOUS"));
+    if(turnover && prior!=null){
+      fixture.put("csv",str(fixture,"csv").replace(" 007 "," 008 "));
+      var bytes=str(fixture,"csv").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      String hash=digest(bytes);
+      ((ArrayNode)hashes).set(0,TextNode.valueOf(h(obj().put("id_sede"," 008 ").put("titolo","Uno"))));
+      asset.put("fileHash",hash);
+      var model=candidate.withObject("/evidence/model");
+      model.withObject("/source/observed").put("fileHash",hash);
+      model.withObject("/evidence/0").put("detail",hash);
+      model.withObject("/result/binding").put("profileHash",h(model.required("source")));
+      candidate.withObject("/publication/extractionProfile/runtime").put("contentHash",hash);
+      CsvColumnAccessTest.bind(candidate);
+    }
+    if(prior==null && !turnover)labels.set(0,TextNode.valueOf("!NODE_IDENTITY_AMBIGUOUS"));
     var sample=vector(prior==null?"01-new":"02-corrected");
     var version=sample.withObject("/asset/version");
     var plan=version.withObject("/identityPlan");
@@ -447,14 +537,11 @@ class CsvLotVersionTest {
       version.set("basePublicationRef",prior.at("/lot/scope/bundleRef"));
       version.set("baseOutcomeHash",prior.at("/outcome/outcomeHash"));
     }
-    var page=sample.withObject("/listGroup").put("lastRow",1);
-    var items=page.putArray("items");
-    for(int i=0;i<2;i++)items.addObject().put("ordinal",i).put("rowHash",hashes.get(i).asText()).put("group",labels.get(i).asText());
-    page.put("itemsHash",h(items));
-    csv.listPage=page;
-    asset.put("rows",2).put("groupCount",1).put("groupsHash",h(arr().add(obj().put("groupNo",1).put("itemsHash",h(items)))))
-        .put("rowHashesHash",h(hashes)).put("rowGroupsHash",h(labels)).set("version",version);
+    if(turnover)version.withObject("/confirmedCounts").put("new",prior==null?2:1)
+        .put("heldRows",0).put("ceased",prior==null?0:1);
+    csv.listPage=page(sample,asset,hashes,labels);
     prepare.accept(csv);
+
     if(csv.repository!=null && prior==null){
       // The unversioned PostgreSQL cases also use V1 in this database.
       candidate.withObject("/publication").put("bundleId",UUID.randomUUID().toString());
@@ -497,6 +584,58 @@ class CsvLotVersionTest {
         assertEquals(prior.required("lot"),csv.installation.journal.evidence(prior.required("lot")).required("lot"));
       }
       prior=state;
+    }
+  }
+
+  static ObjectNode page(ObjectNode sample,ObjectNode asset,JsonNode hashes,JsonNode labels){
+    var version=sample.at("/asset/version");
+    var page=sample.withObject("/listGroup").put("lastRow",hashes.size()-1);
+    var items=page.putArray("items");
+    for(int i=0;i<hashes.size();i++)items.addObject().put("ordinal",i).put("rowHash",hashes.get(i).asText()).put("group",labels.get(i).asText());
+    page.put("itemsHash",h(items));
+    asset.put("rows",hashes.size()).put("groupCount",1).put("groupsHash",h(arr().add(obj().put("groupNo",1).put("itemsHash",h(items)))))
+        .put("rowHashesHash",h(hashes)).put("rowGroupsHash",h(labels)).set("version",version);
+    return page;
+  }
+
+  @Test void successionAfterInterruption()throws Exception{
+    turnover=true;
+    var first=runtime(false,null);
+    for(int i=0;i<36;i++)first.worker(i*30L).poll();
+    var prior=first.lifecycle.state();
+    assertTrue(prior.path("finished").asBoolean());
+    assertEquals(1,first.lifecycle.promotions);
+    var next=runtime(false,prior);
+    next.visible=first.owners.active.deepCopy();
+    next.headStatus=503;
+    next.worker(0).poll();
+    assertEquals("PAUSED",str(next.admission(),"state"));
+    assertTrue(next.lifecycle.effects.isEmpty());
+    next.headStatus=200;
+    next.lifecycle.loseReplies=true;
+    for(int i=0;i<48;i++)next.worker(300+i*30L).poll();
+    var state=next.lifecycle.state();
+    assertTrue(state.path("finished").asBoolean(),state.path("jobs")::toString);
+    assertEquals(1,next.lifecycle.promotions);
+    assertEquals(2,next.lifecycle.handoffs);
+    assertEquals(2,state.at("/lot/sequenceNo").asInt());
+    assertEquals(1,next.listReads);
+    assertEquals(1,next.posts);
+    assertTrue(next.lifecycle.attempts.containsValue(2));
+    var version=state.required("csvVersion");
+    assertEquals(prior.at("/csvVersion/identityPlan"),version.required("identityPlan"));
+    assertEquals(prior.at("/outcome/outcomeHash"),version.required("baseOutcomeHash"));
+    assertEquals(prior.at("/bundle/onboardingVersionId"),version.required("basePracticeRef"));
+    assertEquals(prior.at("/lot/scope/bundleRef"),version.required("basePublicationRef"));
+    for(String key:List.of("new","recognized","ceased"))assertEquals(1,version.at("/confirmedCounts/"+key).asInt());
+    assertEquals(first.listPage.at("/items/1/rowHash"),next.listPage.at("/items/1/rowHash"));
+    assertNotEquals(first.listPage.at("/items/0/rowHash"),next.listPage.at("/items/0/rowHash"));
+    for(var run:List.of(first,next)){
+      var destination=parse(Files.readAllBytes(Path.of("src/test/resources/csv-version/b-destination-"+
+          (run==first?"new":"replace")+".json")));
+      var actual=(run==first?prior:state).required("csvVersion");
+      assertEquals(destination.required("mode"),actual.required("mode"));
+      for(var entry:destination.properties())assertEquals(entry.getValue().getNodeType(),actual.required(entry.getKey()).getNodeType());
     }
   }
 

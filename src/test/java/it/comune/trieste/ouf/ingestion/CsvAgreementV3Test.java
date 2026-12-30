@@ -68,10 +68,15 @@ class CsvAgreementV3Test {
     var grant=fixture.at("/grant/grant");
     assertEquals(h(candidate),str(grant,"candidateHash"));
     // The same door the candidate comes through, before anything reads it.
-    if(CodelistV2Exchange.selected(candidate.required("evidence")))
+    boolean versioned=candidate.required("asset").has("version");
+    if(versioned){
+      try{CsvVersion.exchange(candidate,true);}
+      catch(FrozenContractValidator.ContractViolation invalid){throw new AssertionError(invalid.paths().toString(),invalid);}
+    }
+    else if(CodelistV2Exchange.selected(candidate.required("evidence")))
       CodelistV2Exchange.request("CHECK_I",candidate,List.of(),16_777_216);
     var cache=cache(fixture);
-    var archive=MappingAuthority.candidateArchive(candidate,grant);
+    var archive=MappingAuthority.candidateArchive(candidate,grant,versioned);
     var gateway=new MappingActivation.Gateway(candidate,str(archive.scope(),"tenant"));
     var execution=PublishedExecutionMapper.map(gateway.mappingPublication(gateway.active).execution());
     var plan=new MappingPlan(candidate.required("mapping"),archive,execution,true,cache,true);
@@ -104,6 +109,11 @@ class CsvAgreementV3Test {
         for(String count:List.of("positive","total"))counts.put(count,counts.required(count).intValue()+rows-before);
       }
     }
+    return rebind(fixture);
+  }
+
+  private static JsonNode rebind(JsonNode fixture)throws Exception{
+    var candidate=fixture.required("candidate");
     JsonNode changed=fixture;
     var binding=candidate.at("/evidence/model/result/binding");
     changed=replaced(changed,str(binding,"profileHash"),h(candidate.at("/evidence/model/source")));
@@ -189,8 +199,109 @@ class CsvAgreementV3Test {
   void everyCandidateRunsAWholeLot(String name)throws Exception{
     var fixture=parse(Files.readAllBytes(ROOT.resolve(name+".json")));
     var candidate=fixture.required("candidate");
-    var grant=fixture.at("/grant/grant");
+    wholeLot(name,fixture,plan(fixture),candidate.required("asset"));
+  }
+
+  // Repeat the last string column, including its values, frequencies and visibility.
+  private static ObjectNode wide(ObjectNode fixture)throws Exception{
+    var candidate=fixture.withObject("/candidate");
+    var source=candidate.withObject("/evidence/model/source");
+    var projection=source.withObject("/projection");
+    var header=projection.withArray("header");
+    var publication=candidate.withObject("/publication");
+    var runtime=publication.withObject("/extractionProfile/runtime");
+    var manifest=candidate.withObject("/evidence/manifest");
+    var turtle=new StringBuilder(str(manifest,"turtle"));
+    var rows=parse(Files.readAllBytes(ROOT.resolve("lots/open-linked.json"))).required("rows");
+    var hashes=candidate.withObject("/asset").putArray("rowHashes");
+    String original=header.get(header.size()-1).asText();
+    var leaves=candidate.withArray("/evidence/model/plan/leaves");
+    var template=leaves.get(leaves.size()-1);
+    String property=str(template.required("target"),"propertyIri");
+    while(header.size()<512){
+      // Three bindings already describe the classes and the relationship. Reuse
+      // three properties across the two nodes, as in CsvRepeatedPropertyTest.
+      boolean linked=header.size()>=509;
+      String field="c"+header.size(),iri=property+(linked?header.size()-505:header.size());
+      header.add(field);
+      projection.withObject("/columns").set(field,projection.at("/columns/"+original));
+      source.withObject("/observed/columns").set(field,source.at("/observed/columns/"+original));
+      ObjectNode leaf=template.deepCopy();
+      leaf.put("field",field).withObject("/target").put("propertyIri",iri);
+      if(linked)leaf.withObject("/target").set("node",candidate.at("/mapping/nodes/0/id"));
+      leaves.add(leaf);
+      candidate.withArray("/mapping/include").add(leaf);
+      for(var row:rows)((ObjectNode)row).set(field,row.required(original));
+      publication.withArray("/semanticMapping/propertyMappings").addObject()
+          .put("sourceField",field).put("targetPropertyIri",iri).put("transform","IDENTITY");
+      if(linked)continue;
+      publication.withArray("dataAccessPolicies").addObject().put("scope","PROPERTY").put("target",iri).put("label","OPEN");
+      var props=runtime.withArray("/udp/materialization/properties");
+      ObjectNode prop=props.get(props.size()-1).deepCopy();
+      props.add(prop.put("propertyIri",iri).put("sourceField",iri));
+      for(var parent:List.of(publication,publication.withObject("/semanticMapping")))parent.withArray("semanticRefs").add(iri+"@1");
+      ObjectNode binding=publication.at("/semanticReferenceBindings/0").deepCopy();
+      publication.withArray("semanticReferenceBindings").add(binding.put("semanticId",iri)
+          .put("revisionId",UUID.nameUUIDFromBytes(canonical(leaf)).toString()));
+      turtle.append("\n<").append(iri).append("> a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range xsd:string .");
+    }
+    publication.withObject("/extractionProfile/projection").set(str(candidate.at("/mapping/scope"),"typeCode"),header);
+    manifest.put("turtle",turtle.toString());
+    var text=new StringBuilder();
+    for(var key:header)text.append(key.asText()).append(';');
+    text.setCharAt(text.length()-1,'\n');
+    for(var row:rows){
+      hashes.add(h(row));
+      for(var key:header)text.append(row.required(key.asText()).asText("")).append(';');
+      text.setCharAt(text.length()-1,'\n');
+    }
+    fixture.put("csv",text.toString());
+    byte[] bytes=text.toString().getBytes(StandardCharsets.UTF_8);
+    runtime.withObject("/execution").put("expectedSize",bytes.length);
+    var snapshot=obj().put("schemaVersion",str(source,"schemaVersion"));
+    snapshot.set("projection",projection);
+    var changed=replaced(fixture,str(source,"schemaHash"),h(snapshot));
+    changed=replaced(changed,str(candidate.at("/mapping/model/catalog"),"hash"),h(manifest));
+    changed=replaced(changed,str(candidate.required("asset"),"fileHash"),digest(bytes));
+    var result=(ObjectNode)rebind(changed);
+    result.withObject("/grant/grant").put("evidenceHash",h(result.at("/candidate/evidence")));
+    return result;
+  }
+
+  @Test void versionedVocabularyLinksAndVisibility(@org.junit.jupiter.api.io.TempDir Path directory)throws Exception{
+    String name="open-linked";
+    var original=(ObjectNode)parse(Files.readAllBytes(ROOT.resolve(name+".json")));
+    // Same frozen lot with versioning off, including the bytes of every handoff.
+    wholeLot(name,original,plan(original),original.at("/candidate/asset"));
+    var fixture=wide(original);
+    var candidate=fixture.withObject("/candidate");
+    var asset=candidate.withObject("/asset");
+    var hashes=asset.remove("rowHashes");
+    var labels=asset.remove("rowGroups");
+    var sample=CsvLotVersionTest.vector("01-new");
+    var version=sample.withObject("/asset/version");
+    var identity=version.withObject("/identityPlan");
+    identity.withObject("/groups/0/key/0").set("field",candidate.at("/mapping/groups/0/key/0"));
+    var node=candidate.at("/mapping/nodes/0");
+    var link=identity.withObject("/nodes/0");
+    link.set("node",node.required("id"));
+    link.set("propertyIri",node.at("/path/0/propertyIri"));
+    version.put("identityPlanHash",h(identity));
+    version.withObject("/confirmedCounts").put("new",hashes.size()).put("heldRows",0);
+    var page=CsvLotVersionTest.page(sample,asset,hashes,labels);
+    fixture.withObject("/grant/grant").put("candidateHash",h(candidate));
     var plan=plan(fixture);
+    assertTrue(plan.controlled && plan.v2);
+    var lists=CsvLists.collect(new LotJournal(directory,16L<<20),h(candidate),asset,q->page,()->{});
+    CsvLists.counts(candidate,lists);
+    var state=obj();
+    state.set("asset",asset);
+    state.set("lists",lists);
+    wholeLot(name,fixture,plan,CsvLists.expand(state));
+  }
+
+  private void wholeLot(String name,JsonNode fixture,MappingPlan plan,JsonNode asset)throws Exception{
+    var grant=fixture.at("/grant/grant");
     var lot=grant.required("lot");
     var client=new ExecutionGatewayClient(JSON,null,"https://test.invalid","unused"){
       @Override byte[] lotCsv(ExecutionBundle b,LotCredentials credentials,String scope){
@@ -205,7 +316,6 @@ class CsvAgreementV3Test {
     var rows=arr();
     var messages=arr();
     var raws=arr();
-    var asset=candidate.required("asset");
     for(var input:page.records()){
       int ordinal=rows.size();
       var row=new LotCells(plan,MappingInput.listChanges(grant)).read(input.original()).put("ordinal",ordinal);
@@ -225,7 +335,7 @@ class CsvAgreementV3Test {
       rows.add(row);
     }
     var outcome=LotQuality.measure(plan.bundle,lot,rows,messages,
-        new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj());
+        new LotQuality.Evidence("trace","measure","duplicate","raw","distinct"),obj(),asset.get("version"));
     assertEquals("COMPLETE",str(outcome,"status"),()->outcome.required("blocks").toString());
     assertEquals(rows.size(),outcome.required("represented").intValue());
     // The person approved these counts. The lot must find the same ones in the same file.
@@ -243,11 +353,27 @@ class CsvAgreementV3Test {
     result.set("handoffs",messages);
     result.set("outcome",outcome);
     var file=ROOT.resolve("lots/"+name+".json");
-    if(Boolean.getBoolean("csv.agreement.write")){
+    if(!asset.has("version") && Boolean.getBoolean("csv.agreement.write")){
       Files.createDirectories(file.getParent());
       Files.write(file,canonical(result));
     }
-    assertEquals(h(parse(Files.readAllBytes(file))),h(result));
+    var frozen=parse(Files.readAllBytes(file));
+    if(asset.has("version")){
+      assertEquals(512,plan.fields.size());
+      assertEquals(frozen.required("handoffs").size(),messages.size());
+      assertEquals(512,raws.get(0).size());
+      var last=str(plan.fields.get("c511").required("target"),"propertyIri");
+      var linked=messages.at("/1/payload");
+      assertEquals(raws.at("/0/c511"),linked.required("canonicalPayload").required(last));
+      for(int i=0;i<messages.size();i++){
+        var before=frozen.at("/handoffs/"+i+"/payload");
+        var after=messages.at("/"+i+"/payload");
+        assertEquals(before.required("lotOccurrence"),after.required("lotOccurrence"));
+        assertEquals(before.required("dataAccessLabels"),after.required("dataAccessLabels"));
+        assertEquals(before.path("codeResolutions"),after.path("codeResolutions"));
+      }
+    }else if(name.equals("open-linked"))assertArrayEquals(Files.readAllBytes(file),canonical(result));
+    else assertEquals(h(frozen),h(result));
   }
 
   /** The person confirmed day/month/year: the calendar date is stored, the cell of the file is kept. */

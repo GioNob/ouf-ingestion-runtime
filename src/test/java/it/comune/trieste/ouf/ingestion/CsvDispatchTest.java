@@ -1090,6 +1090,11 @@ class CsvDispatchTest {
     var bytes=requestBody(http);
     var request=parse(bytes);
     if(http.uri().getPath().equals("/api/internal/v1/udp/csv-version/lists")){
+      assertEquals("POST",http.method());
+      try{
+        assertTrue(http.headers().firstValue("Authorization").orElseThrow().equals(
+            "Bearer "+Files.readString(dir.resolve("csv/udp.candidate.write"))));
+      }catch(IOException failure){throw new AssertionError(failure);}
       assertEquals(3,request.size());
       for(String k:List.of("comparisonRef","comparisonHash","groupNo"))assertEquals(listPage.required(k),request.required(k));
       assertTrue(http.headers().firstValue("Idempotency-Key").isEmpty());
