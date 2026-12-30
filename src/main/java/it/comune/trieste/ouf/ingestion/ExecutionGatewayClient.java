@@ -279,8 +279,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         ExchangeDeadline.after(request.timeout().orElseThrow()).bound(http.sendAsync(request,
         info->info.statusCode()==200 || info.statusCode()==201?new BoundedBody(2_097_152):errorBody(65536,info))));
     return ()->{
-      HttpResponse<byte[]> response;
-      try{response=pending.get();}
+      HttpResponse<byte[]> received;
+      try{received=pending.get();}
       catch(InterruptedException interrupted){
         pending.cancel(true);
         Thread.currentThread().interrupt();
@@ -294,7 +294,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
             throw failure("ING_EXECUTION_TLS_FAILED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         throw failure("ING_LOT_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
       }
-      credentials.verify(response);
+      credentials.verify(received);
+      var response=new GatewayHttp.Reply(received);
       int status=response.statusCode();
       if(lane!=null)lane.observeQuota(response.headers());
       if(status==200 || status==201)return LotBulkContract.reply(sent,response.body());
@@ -444,28 +445,28 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     String id=receipt.path("noticeId").textValue();
     return receipt.size()==1 && id!=null && id.matches("[A-Za-z0-9._:-]{1,200}")?id:null;
   }
-  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source){
+  private GatewayHttp.Reply exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source){
     return exchangeResponse(path,body,limit,expected,timeout,source,null);
   }
-  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,String idempotencyKey){
+  private GatewayHttp.Reply exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,String idempotencyKey){
     return exchangeResponse(path,body,limit,expected,timeout,source,idempotencyKey,null,null);
   }
-  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+  private GatewayHttp.Reply exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope){
     return exchangeResponse(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,Map.of());
   }
-  private HttpResponse<byte[]> exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+  private GatewayHttp.Reply exchangeResponse(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     return start(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,headers).get();
   }
   /** The outcome of a lot was measured against the limit of the installation when it was written. */
   private static boolean outcome(String path){return LotRuntime.UDP.equals(path) || LotRuntime.ONBOARDING.equals(path);}
   /** Sends the request on the calling thread, inside the fence of its credentials. The supplier waits and classifies the reply. */
-  private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+  private Supplier<GatewayHttp.Reply> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers){
     return start(path,body,limit,expected,timeout,source,idempotencyKey,credentials,scope,headers,null);
   }
-  private Supplier<HttpResponse<byte[]>> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
+  private Supplier<GatewayHttp.Reply> start(String path,Object body,int limit,int expected,Duration timeout,boolean source,
       String idempotencyKey,LotCredentials credentials,String scope,Map<String,String> headers,Heard heard){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
@@ -535,7 +536,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     }catch(IllegalArgumentException invalid){throw failure("ING_EXECUTION_REQUEST_INVALID",AdapterSpi.ErrorClass.CONFIGURATION);}
     return ()->receive(path,body,expected,source,credentials,deadline,pending,lane,quota,heard);
   }
-  private HttpResponse<byte[]> receive(String path,Object body,int expected,boolean source,
+  private GatewayHttp.Reply receive(String path,Object body,int expected,boolean source,
       LotCredentials credentials,ExchangeDeadline deadline,CompletableFuture<HttpResponse<byte[]>> pending,GatewayPacing.Lane lane,GatewayPacing.Lane quota,Heard heard){
     boolean lake=LAKE_PATH.equals(path);
     boolean row=ROW_HANDOFF_PATH.equals(path);
@@ -544,8 +545,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     boolean notice=path.endsWith("/schema-surveillance");
     boolean conflictReport=body!=null && path.startsWith("/api/internal/v1/handoffs/") && path.endsWith("/conflicts");
     boolean rawRoute=credentials!=null && (lake || LotRuntime.HANDOFF.equals(path));
-    HttpResponse<byte[]> response;
-    try{response=heard!=null?await(pending,heard):pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
+    HttpResponse<byte[]> received;
+    try{received=heard!=null?await(pending,heard):pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
     catch(InterruptedException interrupted){
       pending.cancel(true);Thread.currentThread().interrupt();
       if(row)throw failure("ING_ROW_ACK_UNCONFIRMED",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
@@ -572,7 +573,8 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
         throw failure("ING_HANDOFF_OUTCOME_UNKNOWN",AdapterSpi.ErrorClass.CONFIGURATION);
       throw new RuntimePorts.GatewayFailure(lake?"ING_LAKE_TRANSPORT_UNCONFIRMED":"ING_EXECUTION_GATEWAY_UNAVAILABLE",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
     }
-    if(credentials!=null)credentials.verify(response);
+    if(credentials!=null)credentials.verify(received);
+    var response=new GatewayHttp.Reply(received);
     int status=response.statusCode();
     if(csvHandoff){
       quota.observeQuota(response.headers());
@@ -634,7 +636,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
   }
 
   /** ouf.source-api.v1 §2.2: typed source errors keep code, reason, schema, epoch and retryAfter. */
-  private RuntimePorts.GatewayFailure sourceError(HttpResponse<byte[]> response){
+  private RuntimePorts.GatewayFailure sourceError(GatewayHttp.Reply response){
     int status=response.statusCode();
     boolean transientError=RetryPolicy.waitForService(status);
     Duration header=CodelistExchange.retryAfter(response.headers().allValues("Retry-After"));
@@ -726,7 +728,7 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
       if(refusal!=null){
         int status=refusal.statusCode();
         result.completeExceptionally(new LotRuntime.Transient(
-            CodelistExchange.retryAfter(refusal.headers().allValues("Retry-After")),null,
+            CodelistExchange.retryAfter(GatewayHttp.headers(refusal.headers()).allValues("Retry-After")),null,
             status==401 || status==403?status:0));
       }
       else if(optional)result.complete(new byte[0]);

@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.ingestion;
 import jakarta.servlet.*;
 import jakarta.servlet.http.*;
 import java.io.IOException;
-import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
@@ -59,24 +58,48 @@ public final class OwnerReadFilter extends OncePerRequestFilter {
 
   // The timer never touches the request or the private buffer. Serialize access to the
   // container response, including header changes, and disarm it before returning to Jetty.
-  private static final class Reply {
+  private static final class Reply extends HttpServletResponseWrapper {
     final HttpServletResponse response;
     final ExchangeDeadline deadline;
     final ContentCachingResponseWrapper buffer;
     final boolean acquisition;
     boolean done;
     Reply(HttpServletResponse response,ExchangeDeadline deadline,boolean acquisition){
+      super(response);
       this.response=response;
       this.deadline=deadline;
       this.acquisition=acquisition;
-      var guarded=(HttpServletResponse)Proxy.newProxyInstance(HttpServletResponse.class.getClassLoader(),
-          new Class<?>[]{HttpServletResponse.class},this::delegate);
-      buffer=new ContentCachingResponseWrapper(guarded);
+      // Jetty's upgrade filter unwraps ServletResponseWrapper to locate its native response.
+      buffer=new ContentCachingResponseWrapper(this);
     }
-    private synchronized Object delegate(Object proxy,Method method,Object[] args)throws Throwable{
-      if(done && method.getReturnType()==void.class)return null;
-      try{return method.invoke(response,args);}
-      catch(InvocationTargetException failure){throw failure.getCause();}
+    @Override public synchronized void setStatus(int status){if(!done)super.setStatus(status);}
+    @Override public synchronized void setHeader(String name,String value){if(!done)super.setHeader(name,value);}
+    @Override public synchronized void addHeader(String name,String value){if(!done)super.addHeader(name,value);}
+    @Override public synchronized void setIntHeader(String name,int value){if(!done)super.setIntHeader(name,value);}
+    @Override public synchronized void addIntHeader(String name,int value){if(!done)super.addIntHeader(name,value);}
+    @Override public synchronized void setDateHeader(String name,long value){if(!done)super.setDateHeader(name,value);}
+    @Override public synchronized void addDateHeader(String name,long value){if(!done)super.addDateHeader(name,value);}
+    @Override public synchronized void addCookie(Cookie cookie){if(!done)super.addCookie(cookie);}
+    @Override public synchronized void setContentType(String type){if(!done)super.setContentType(type);}
+    @Override public synchronized void setContentLength(int length){if(!done)super.setContentLength(length);}
+    @Override public synchronized void setContentLengthLong(long length){if(!done)super.setContentLengthLong(length);}
+    @Override public synchronized void setCharacterEncoding(String charset){if(!done)super.setCharacterEncoding(charset);}
+    @Override public synchronized void setCharacterEncoding(java.nio.charset.Charset charset){if(!done)super.setCharacterEncoding(charset);}
+    @Override public synchronized void setLocale(java.util.Locale locale){if(!done)super.setLocale(locale);}
+    @Override public synchronized void setBufferSize(int size){if(!done)super.setBufferSize(size);}
+    @Override public synchronized void resetBuffer(){if(!done)super.resetBuffer();}
+    @Override public synchronized void reset(){if(!done)super.reset();}
+    @Override public synchronized void flushBuffer()throws IOException{if(!done)super.flushBuffer();}
+    @Override public synchronized void sendError(int status)throws IOException{if(!done)super.sendError(status);}
+    @Override public synchronized void sendError(int status,String message)throws IOException{if(!done)super.sendError(status,message);}
+    @Override public synchronized void sendRedirect(String url)throws IOException{if(!done)super.sendRedirect(url);}
+    @Override public synchronized void sendRedirect(String url,int status)throws IOException{if(!done)super.sendRedirect(url,status);}
+    @Override public synchronized void sendRedirect(String url,boolean clear)throws IOException{if(!done)super.sendRedirect(url,clear);}
+    @Override public synchronized void sendRedirect(String url,int status,boolean clear)throws IOException{
+      if(!done)super.sendRedirect(url,status,clear);
+    }
+    @Override public synchronized void setTrailerFields(java.util.function.Supplier<java.util.Map<String,String>> fields){
+      if(!done)super.setTrailerFields(fields);
     }
     synchronized void stop(){done=true;}
     void watch(){

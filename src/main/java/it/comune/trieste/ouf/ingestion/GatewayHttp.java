@@ -1,6 +1,8 @@
 package it.comune.trieste.ouf.ingestion;
 
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.function.Consumer;
 import org.springframework.boot.ssl.SslBundle;
@@ -8,6 +10,20 @@ import org.springframework.boot.ssl.SslBundles;
 
 final class GatewayHttp {
   private GatewayHttp(){}
+
+  static HttpHeaders headers(HttpHeaders headers){
+    return headers==null?GatewayPacing.NO_HEADERS:headers;
+  }
+
+  // Missing metadata and payload carry no evidence. Keep the status and let each
+  // contract validate an empty reply exactly as it would a zero-length HTTP body.
+  record Reply(int statusCode,HttpHeaders headers,byte[] body){
+    Reply(HttpResponse<byte[]> response){
+      this(response.statusCode(),GatewayHttp.headers(response.headers()),
+          java.util.Objects.requireNonNullElse(response.body(),EMPTY));
+    }
+    private static final byte[] EMPTY=new byte[0];
+  }
 
   static HttpClient client(Duration timeout,SslBundle bundle){
     var builder=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER);

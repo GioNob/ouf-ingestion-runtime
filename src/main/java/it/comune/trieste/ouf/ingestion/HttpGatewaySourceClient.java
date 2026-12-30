@@ -64,7 +64,7 @@ public final class HttpGatewaySourceClient implements RuntimePorts.GatewaySource
     var pending=http.sendAsync(outbound,info->info.statusCode()>=200 && info.statusCode()<300
         ?new ExecutionGatewayClient.BoundedBody(maxResponseBytes):ExecutionGatewayClient.errorBody(0));
     try{
-      var response=pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);
+      var response=new GatewayHttp.Reply(pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS));
       int status=response.statusCode();
       if(status>=200 && status<300)return response.body();
       if(ExchangeScope.active())throw CodelistExchange.failure(status,response.headers().allValues("Retry-After"),"ING_GATEWAY_"+status);

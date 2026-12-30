@@ -25,11 +25,13 @@ class OutboundFaultTest {
     public HttpClient.Version version(){return HttpClient.Version.HTTP_1_1;}
   }
   private Reply<byte[]> reply;
+  private boolean directReply;
   private int calls;
   private Duration requested;
   private CompletableFuture<HttpResponse<byte[]>> send(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler){
     calls++;
     requested=request.timeout().orElseThrow();
+    if(directReply)return CompletableFuture.completedFuture(reply);
     if(reply.statusCode()==0)return CompletableFuture.failedFuture(new ConnectException());
     if(reply.statusCode()==-1)throw new SecurityException("NO_POLICY_BUNDLE");
     var subscriber=handler.apply(reply);
@@ -443,6 +445,24 @@ class OutboundFaultTest {
     if(!failure.definitive())assertEquals(Duration.ofSeconds(90001),failure.after(),label);
     if(status==413 && route.equals(BULK+"GROUP") && body!=null)
       assertEquals(LotBulkContract.Action.SPLIT,assertInstanceOf(LotBulkContract.Refused.class,error).action,label);
+  }
+
+  @Test void missingHeadersAndBodyKeepTheServiceFailureOnEveryRoute(@TempDir Path dir)throws Exception{
+    register(dir);
+    for(boolean direct:List.of(false,true))for(var entry:routes.entrySet()){
+      directReply=direct;
+      reply=new Reply<>(503,null,null);
+      calls=0;
+      var error=assertThrows(RuntimeException.class,()->ExchangeScope.run(true,()->{
+        entry.getValue().run();return null;
+      }),entry.getKey());
+      assertEquals(1,calls,entry.getKey());
+      if(direct && entry.getKey().startsWith(BULK)){
+        var refusal=assertInstanceOf(LotBulkContract.Refused.class,error,entry.getKey());
+        assertEquals(503,refusal.status);
+        assertEquals(LotBulkContract.Action.RETRY_SAME,refusal.action);
+      }else assertInstanceOf(LotRuntime.Transient.class,error,entry.getKey());
+    }
   }
 
   @Test void matrix(@TempDir Path dir)throws Exception{

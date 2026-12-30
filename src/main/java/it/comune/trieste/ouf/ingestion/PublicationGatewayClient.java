@@ -325,8 +325,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
        :exchange?ExecutionGatewayClient.errorBody(batch && info.statusCode()==413?8192:0)
        :batch && info.statusCode()==413?new BoundedBody(8192)
        :HttpResponse.BodySubscribers.replacing(new byte[0])));
-   HttpResponse<byte[]> response;
-   try{response=pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
+   HttpResponse<byte[]> received;
+   try{received=pending.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);}
    catch(TimeoutException | CancellationException lost){
      pending.cancel(true);
      throw new RuntimePorts.GatewayFailure("ING_ACTIVATION_TIMEOUT",AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));
@@ -340,7 +340,8 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
          :failed.getCause() instanceof HttpTimeoutException || failed.getCause() instanceof TimeoutException
              ?"ING_ACTIVATION_TIMEOUT":"ING_ACTIVATION_RESPONSE_FAILED";
      throw new RuntimePorts.GatewayFailure(code,AdapterSpi.ErrorClass.TRANSIENT_SOURCE,pacing.retryDelay(lane,GatewayPacing.NO_HEADERS));}catch(InterruptedException cancelled){pending.cancel(true);throw cancelled;}
-   if(credentials!=null)credentials.verify(response);
+   if(credentials!=null)credentials.verify(received);
+   var response=new GatewayHttp.Reply(received);
    if(reads!=null)reads.renew.run();
    int status=response.statusCode();
    boolean waiting=RetryPolicy.waitForService(status);

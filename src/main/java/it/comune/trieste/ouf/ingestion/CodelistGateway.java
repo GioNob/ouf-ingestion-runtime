@@ -160,13 +160,13 @@ final class CodelistGateway implements CodelistPrepublicationReader.Source,Codel
     var retry=new java.util.concurrent.atomic.AtomicReference<Duration>();
     var deadline=ExchangeDeadline.after(req.timeout().orElseThrow());
     var exchange=http.<byte[]>sendAsync(req,info->{
-      retry.set(retryAfter(info.headers().allValues("Retry-After")));
+      retry.set(retryAfter(GatewayHttp.headers(info.headers()).allValues("Retry-After")));
       return info.statusCode()==200
           ?new ExecutionGatewayClient.BoundedBody(v2?CodelistV2Exchange.MAX_BYTES:route.required("responseBytes").intValue())
           :ExecutionGatewayClient.errorBody(0);
     });
     try{
-      var result=exchange.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS);
+      var result=new GatewayHttp.Reply(exchange.get(Math.max(0,deadline.left()),TimeUnit.NANOSECONDS));
       var after=retryAfter(result.headers().allValues("Retry-After"));
       if(firstLot && result.statusCode()==200 && after!=null)throw new LotRuntime.Transient(after);
       if(v2 && result.statusCode()!=200 && !CodelistV2Exchange.terminal(result.statusCode()))

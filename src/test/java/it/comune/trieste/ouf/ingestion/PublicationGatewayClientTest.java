@@ -16,6 +16,19 @@ class PublicationGatewayClientTest {
  private static final int TWO_MIB=2*1024*1024, THREE_MIB=3*1024*1024;
  private static final String PUBLICATIONS="/api/onboarding/v1/runtime/publications";
 
+ @Test void pendingBatchExpiresWithItsCallerAndCancelsTransport(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
+   var pending=new CompletableFuture<HttpResponse<byte[]>>();
+   var token=Files.writeString(dir.resolve("token"),"fixture-workload");
+   var client=new PublicationGatewayClient(PublishedActivationTest.JSON,"https://gateway.invalid",token.toString(),"tenant-a",
+       (request,handler)->pending);
+   try(var scope=ExchangeDeadline.enter(ExchangeDeadline.after(java.time.Duration.ofSeconds(1)))){
+     var failure=catchThrowableOfType(()->client.resolveBatch(utf8("{}")),RuntimePorts.GatewayFailure.class);
+     assertThat(failure.safeCode()).isEqualTo("ING_ACTIVATION_TIMEOUT");
+     assertThat(failure.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
+     assertThat(pending.isCancelled()).isTrue();
+   }
+ }
+
  @Test void ownerRoutesHaveTheirOwnWholeExchangeLimit(@org.junit.jupiter.api.io.TempDir Path dir)throws Exception{
    var calls=new ArrayList<Long>();
    var client=inMemoryClient(dir.resolve("token"),request->{

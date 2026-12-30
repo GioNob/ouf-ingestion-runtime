@@ -267,12 +267,13 @@ class ReferenceBatchTest {
   void transientOnSecondBlockDiscardsProvisionalItemFailure(String fault) throws Exception {
     try(var peer=new SemanticGatewayFixture(directory)){
       var calls=new java.util.concurrent.atomic.AtomicInteger();
+      var release=new java.util.concurrent.CountDownLatch(1);
       peer.server.removeContext(ReferenceBatch.PATH);
       peer.server.createContext(ReferenceBatch.PATH,e->{
         if(calls.incrementAndGet()!=2){peer.batch(e);return;}
         try(e){
           if(fault.equals("timeout")){
-            try{Thread.sleep(Duration.ofMillis(5500));}
+            try{release.await(20,java.util.concurrent.TimeUnit.SECONDS);}
             catch(InterruptedException cancelled){Thread.currentThread().interrupt();}
           }else peer.reply(e,Integer.parseInt(fault),Map.of());
         }
@@ -280,7 +281,13 @@ class ReferenceBatchTest {
       var client=peer.client(Map.of("reference-batch-items","2"));
       var bundle=SemanticGatewayFixture.bundle(3);
       peer.revoked=SemanticGatewayFixture.id(1);
-      assertThatThrownBy(()->client.preflight(bundle)).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->{
+      var failure=catchThrowable(()->{
+        // Expire the caller while the second response is still pending.
+        try(var scope=ExchangeDeadline.enter(fault.equals("timeout")?ExchangeDeadline.after(Duration.ofSeconds(4)):null)){
+          client.preflight(bundle);
+        }finally{release.countDown();}
+      });
+      assertThat(failure).isInstanceOfSatisfying(RuntimePorts.GatewayFailure.class,e->{
         var cause=RunCoordinator.classify(e);
         assertThat(cause.errorClass()).isEqualTo(AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
         assertThat(cause.reference()).isNull();
