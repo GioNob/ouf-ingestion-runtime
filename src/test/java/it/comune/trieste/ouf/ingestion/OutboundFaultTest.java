@@ -205,7 +205,7 @@ class OutboundFaultTest {
         "ExecutionGatewayClient.startBulk","HttpGatewaySourceClient.fetch","PublicationGatewayClient.exchange"),builders.stream().sorted().toList());
     // Count each transport call as well as the wrapper that supplies the credentials.
     var expectedSends=new ArrayList<>(builders);
-    expectedSends.addAll(List.of("ExecutionGatewayClient.start","ExecutionGatewayClient.startBulk","PublicationGatewayClient.exchange",
+    expectedSends.addAll(List.of("ExecutionGatewayClient.start","ExecutionGatewayClient.startBulk","PublicationGatewayClient.exchange","PublicationGatewayClient.send",
         "LotRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.perform","LotBulkRuntime.outcome","LotBulkRuntime.groups"));
     assertEquals(expectedSends.stream().sorted().toList(),sends.stream().sorted().toList());
     assertEquals(List.of("MappingDecisions.gateway","MappingInstallation.fetch","MappingInstallation.fetch",
