@@ -40,6 +40,8 @@ jobs:
           scope: r2a-onboarding
       - name: Package real applications and isolated publisher fixture
         run: |
+          # Pinned peers use older SDK versions. Never rely on a branch cache for them.
+          for peer in .pairwise/*/scripts/install-authorization-sdk.sh; do bash "$peer"; done
           bash scripts/install-authorization-sdk.sh
           mvn -B -ntp -DskipTests package
           bash scripts/ci/retry-osgeo-geotools.sh -B -ntp -f .pairwise/onboarding/pom.xml -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/r2-classpath.txt
