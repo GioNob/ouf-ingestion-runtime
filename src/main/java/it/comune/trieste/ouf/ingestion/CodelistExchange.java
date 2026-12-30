@@ -52,16 +52,7 @@ final class CodelistExchange {
     declared.put("type","integer").put("minimum",usual).put("maximum",LotBulkSettings.MAX_ROWS);
     return document;
   }
-  static final JsonNode ROUTES=routes();
-  // Overlay on frozen v1. readySNAPSHOT has 247 fixed canonical bytes (including
-  // a 16-digit fence), 4096 cursor scalars and up to 256 generation scalars.
-  // Canonical maximum: 247 + 4096*6 + 2 + 254*6 = 26349. On the wire even
-  // ASCII-only JSON writers can use 12 bytes/scalar for surrogate pairs.
-  private static JsonNode routes(){
-    var routes=load("routes.json").required("routes");
-    ((ObjectNode)routes.required("PROBE_SNAPSHOT")).put("responseBytes",65536);
-    return routes;
-  }
+  static final JsonNode ROUTES=load("routes.json").required("routes");
   static void validate(String definition,JsonNode value){
     CONTRACTS.exchange(SCHEMA,definition,"check".equals(definition)?withoutLinks(value):value);
   }

@@ -191,7 +191,7 @@ jobs:
       - name: Verify the owner transport and its vectors
         working-directory: contracts/ouf.codelist-exchange.v1
         run: |
-          echo 'da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03  manifest.json' | sha256sum -c -
+          echo '1f8b1d0ca0c9384190e4e715f1d2481539ac3b1e533a80b1351d2665722cd5db  manifest.json' | sha256sum -c -
           node verify.mjs
           test "$(sha256sum ../ouf.codelist.v1/manifest.json | cut -d ' ' -f1)" = "$(node -p "require('./routes.json').profileManifest.slice(7)")"
       - name: Verify the bulk lot transport and its vectors
