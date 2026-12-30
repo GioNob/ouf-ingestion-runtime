@@ -118,11 +118,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
  private final ObjectMapper json;private final URI gateway;private final Path tokenFile;private final String tenant;private volatile Transport transport;
  @Autowired(required=false)
  void gatewayTls(org.springframework.boot.ssl.SslBundles bundles){
-  GatewayHttp.watch(bundles,bundle->transport=GatewayHttp.client(Duration.ofSeconds(3),bundle)::sendAsync);
+  GatewayHttp.watch(bundles,bundle->transport=new HttpTransport(GatewayHttp.client(Duration.ofSeconds(3),bundle)));
  }
  @Autowired
  public PublicationGatewayClient(ObjectMapper json,@Value("${ouf.ingestion.activation.gateway-url}") String gateway,@Value("${ouf.ingestion.activation.token-file}") String token,@Value("${ouf.ingestion.activation.tenant-id}") String tenant,GatewayPacing pacing){
-  this(json,gateway,token,tenant,GatewayHttp.client(Duration.ofSeconds(3),null)::sendAsync,pacing);
+  this(json,gateway,token,tenant,new HttpTransport(GatewayHttp.client(Duration.ofSeconds(3),null)),pacing);
  }
  PublicationGatewayClient(ObjectMapper json,String gateway,String token,String tenant,Transport transport){
   this(json,gateway,token,tenant,transport,new GatewayPacing(key->null));
@@ -402,6 +402,11 @@ public class PublicationGatewayClient implements RuntimePorts.ActiveBundlePort,R
    for(Throwable cause=failure;cause!=null;cause=cause.getCause())
      if(cause instanceof javax.net.ssl.SSLException || cause instanceof java.security.GeneralSecurityException)return true;
    return false;
+ }
+ record HttpTransport(HttpClient client) implements Transport {
+  public CompletableFuture<HttpResponse<byte[]>> send(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler){
+   return client.sendAsync(request,handler);
+  }
  }
  @FunctionalInterface
  interface Transport {

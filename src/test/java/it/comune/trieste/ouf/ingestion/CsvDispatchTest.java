@@ -26,7 +26,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 class CsvDispatchTest {
   @TempDir Path dir;
   final Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS);
-  final String partition="csv-test",cert=digest(new byte[]{1}),udp=UUID.randomUUID().toString();
+  final String partition="csv-test",udp=UUID.randomUUID().toString();
+  String cert;
   final HttpClient http=mock(HttpClient.class);
   private final PeriodicReservationRepository reservations=mock(PeriodicReservationRepository.class);
   /** The real SQL, for the tests that have a database. */
@@ -119,9 +120,8 @@ class CsvDispatchTest {
         LotRuntime.WRITE,LotRuntime.UDP_WRITE,LotRuntime.ONBOARDING_WRITE))
       Files.writeString(Path.of(CsvWorkersPostgresTest.csvDirectory(dir)).resolve(name),token(name,Map.of()));
     Files.writeString(Path.of(CsvWorkersPostgresTest.apiDirectory(dir)).resolve(LotRuntime.WRITE),"synthetic");
-    var leaf=mock(X509Certificate.class);
-    when(leaf.getExtendedKeyUsage()).thenReturn(List.of("1.3.6.1.5.5.7.3.2"));
-    when(leaf.getEncoded()).thenReturn(new byte[]{1});
+    var leaf=TlsIdentityTest.leaf("primo");
+    cert="sha256:"+tlsIdentity(leaf);
     session=mock(SSLSession.class);
     when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{leaf});
     base=CsvGrantVectors.head(scope,partition);
@@ -661,7 +661,6 @@ class CsvDispatchTest {
   void expiredTokenWaitsForItsReplacement(String name)throws Exception{
     lifecycle=new Lifecycle();
     var file=dir.resolve("csv").resolve(name);
-    var valid=Files.readString(file);
     Files.writeString(file,token(name,Map.of(),now.minusSeconds(1)));
     ObjectNode state=null;
     for(int i=0;i<20;i++){
@@ -681,8 +680,16 @@ class CsvDispatchTest {
     assertTrue(lifecycle.state().path("jobs").findValues("stop").isEmpty());
     assertTrue(lifecycle.state().path("jobs").findValuesAsText("alert").contains("EXHAUSTED"));
     assertEquals("WAITINGTOKEN",notices.getLast());
-    Files.writeString(file,valid);
+    var lot=state.required("lot").deepCopy();
+    var renewed=TlsIdentityTest.leaf("rinnovato");
+    assertNotEquals(TlsIdentityTest.leaf("primo").getPublicKey(),renewed.getPublicKey());
+    assertEquals(cert,"sha256:"+tlsIdentity(renewed));
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{renewed});
+    clearInvocations(session);
+    Files.writeString(file,token(name,Map.of(),now.plusSeconds(7200)));
     finishOnce(1800);
+    verify(session,atLeastOnce()).getLocalCertificates();
+    assertEquals(lot,lifecycle.state().required("lot"));
     assertTrue(notices.contains("RUNNING"));
   }
 

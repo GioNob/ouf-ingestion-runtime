@@ -177,4 +177,94 @@ class PeriodicContinuityTest {
       prior=grant;
     }
   }
+
+  /**
+   * Four days written by the services of Onboarding, message by message: a lot of 56 hours whose renewals wait for
+   * its end, the certificate of the Gateway changed meanwhile, two more lots and a refusal. A new process every time.
+   */
+  @Test void readsFourDaysWithALotLongerThanItsGrant() throws Exception {
+    JsonNode journey;
+    try(var input=PeriodicContinuityTest.class.getResourceAsStream("/row-periodic-journey.json")){
+      journey=parse(Objects.requireNonNull(input).readAllBytes());
+    }
+    var answers=new HashMap<String,JsonNode>();
+    PeriodicPreflight proof=null;
+    JsonNode req=null,grant=null;
+    int lots=0,confirmed=0,decisions=0;
+    Instant started=null;
+    for(int n=0;n<journey.size();n++){
+      var entry=journey.get(n);
+      var now=Instant.parse(str(entry,"at"));
+      var body=entry.required("body");
+      var a=new MappingAuthority(dir,new LotJournal(dir,2000000),Clock.fixed(now,ZoneOffset.UTC),
+          str(journey.at("/0/body/scope"),"tenant"),"reader-i","reader-u",(producer,s)->answers.get(producer));
+      switch(str(entry,"kind")){
+        case "P" -> {
+          proof=PeriodicPreflight.parseWire(canonical(body));
+          a.preventive(proof);
+        }
+        case "INGESTION_RUNTIME" -> {
+          var reply=a.withdrawals.exchange(str(body,"producer"),true,false,body,str(body,"eventId"));
+          assertEquals(h(body),str(reply,"bodyHash"));
+          decisions++;
+        }
+        case "OUTCOME" -> {
+          assertEquals(req.required("lot"),body.required("lot"));
+          if(lots==1){
+            assertTrue(Duration.between(started,now).toHours()>=56);
+            assertTrue(now.isAfter(Instant.parse(str(grant,"expiresAt"))));
+            assertNotEquals(str(grant,"gatewayCertificateSha256"),proof.certificate());
+            assertTrue(confirmed>0);
+          }
+          finish(body);
+        }
+        case "REQUEST" -> req=body;
+        case "PAIR" -> {
+          started=now;
+          for(int k:List.of(n+1,n+2))answers.put(str(journey.get(k),"kind"),journey.get(k).required("body"));
+          grant=a.project(proof,req,body,"test.fetch");
+          assertEquals(h(body.required("grant")),h(grant));
+          assertEquals(grant,a.run(req.required("lot"),LotRuntime.READ));
+          lots++;
+        }
+        case "ONBOARDING","AUTHORIZATION" -> {
+          answers.put(str(entry,"kind"),body);
+          var overdue=a.overdue(req.required("lot"));
+          if("AUTHORIZATION".equals(str(entry,"kind")) && overdue.isPresent()){
+            a.confirm(overdue.get());
+            assertEquals(h(grant),h(a.run(req.required("lot"),LotRuntime.READ)));
+            confirmed++;
+          }
+        }
+        case "REFUSED" -> {
+          answers.put("ONBOARDING",body.deepCopy());
+          answers.put("AUTHORIZATION",body);
+          var lot=req.required("lot");
+          var last=grant;
+          assertThrows(IllegalArgumentException.class,()->a.confirm(last));
+          assertEquals(LotFailure.Reason.REVOKED,a.closure(lot,now));
+        }
+        default -> assertEquals("UDP",str(entry,"kind"));
+      }
+    }
+    assertEquals(3,lots);
+    assertTrue(confirmed>=4);
+    assertTrue(decisions>=6);
+  }
+
+  // An empty lot, as the runtime leaves it when its checkpoint is confirmed.
+  private void finish(JsonNode outcome){
+    var lot=outcome.required("lot");
+    new LotJournal(dir,2000000).update(LotJournal.partition(lot),state->{
+      state.set("lot",lot.deepCopy());
+      state.put("finished",true).put("closed",true).put("periodic",true).put("prefix",0).put("after",0).put("basePage",0);
+      for(String empty:List.of("rows","handoffs"))state.putArray(empty);
+      state.putArray("pages").addObject().put("prepared",true);
+      state.putObject("checkpoint").put("page",1);
+      state.set("outcome",outcome.deepCopy());
+      for(String job:List.of("udp","onboarding"))state.withObject("/jobs/"+job).put("receipt","receipt:"+job);
+      state.withObject("/jobs/checkpoint").put("receipt",LotRuntime.checkpointProof(state));
+      return null;
+    });
+  }
 }

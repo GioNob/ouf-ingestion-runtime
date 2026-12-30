@@ -47,16 +47,32 @@ public class IngestionIamSecurityConfiguration {
     return new OAuth2AuthenticationException(new OAuth2Error("invalid_token", reason, null));
   }
 
-  @Bean JwtDecoder ingestionJwtDecoder(@Value("${ouf.ingestion.iam.issuer}") String issuer,
+  static final class IamRequests extends org.springframework.http.client.SimpleClientHttpRequestFactory {
+    private volatile javax.net.ssl.SSLSocketFactory sockets;
+
+    IamRequests(org.springframework.boot.ssl.SslBundles bundles){
+      setConnectTimeout(5000);
+      setReadTimeout(5000);
+      if(bundles!=null)GatewayHttp.watch(bundles,bundle->sockets=bundle.createSslContext().getSocketFactory());
+    }
+
+    @Override protected void prepareConnection(java.net.HttpURLConnection connection,String method)throws IOException{
+      super.prepareConnection(connection,method);
+      var current=sockets;
+      if(current!=null && connection instanceof javax.net.ssl.HttpsURLConnection https)
+        https.setSSLSocketFactory(current);
+    }
+  }
+
+  @Bean JwtDecoder ingestionJwtDecoder(org.springframework.beans.factory.ObjectProvider<org.springframework.boot.ssl.SslBundles> bundles,
+                                 @Value("${ouf.ingestion.iam.issuer}") String issuer,
                                  @Value("${ouf.ingestion.iam.audience}") String audience) {
     var location=java.net.URI.create(issuer);
     if (!"https".equals(location.getScheme()) || location.getHost()==null || location.getUserInfo()!=null
         || location.getQuery()!=null || location.getFragment()!=null || audience.isBlank())
       throw new IllegalStateException("INGESTION_IAM_BINDING_REQUIRED");
+    var requests=new IamRequests(bundles.getIfAvailable());
     return new IamDiscovery(java.time.Clock.systemUTC(),Thread::startVirtualThread,()->{
-      var requests=new org.springframework.http.client.SimpleClientHttpRequestFactory();
-      requests.setConnectTimeout(5000);
-      requests.setReadTimeout(5000);
       var decoder=NimbusJwtDecoder.withIssuerLocation(issuer)
           .restOperations(new org.springframework.web.client.RestTemplate(requests)).build();
       decoder.setJwtValidator(validators(issuer,audience));

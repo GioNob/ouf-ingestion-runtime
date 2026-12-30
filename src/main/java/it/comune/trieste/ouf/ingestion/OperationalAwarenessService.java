@@ -733,5 +733,38 @@ public class OperationalAwarenessService {
     return decision.allowed() && (ordinary || "TENANT_OPERATIONAL".equals(decision.permittedDetailLevel()));
   }
 
+  record OpenQuarantine(String sourceId,String reasonCode,
+      @com.fasterxml.jackson.annotation.JsonFormat(shape=com.fasterxml.jackson.annotation.JsonFormat.Shape.STRING)
+      java.time.Instant oldestAt,long count){
+    OpenQuarantine merge(OpenQuarantine other){
+      return new OpenQuarantine(sourceId,reasonCode,oldestAt.isBefore(other.oldestAt)?oldestAt:other.oldestAt,
+          Math.addExact(count,other.count));
+    }
+  }
+
+  public Map<String,Object> quarantines(String source,TrustedAuthorizationContext.Context actor){
+    String capability=GatewayReadReceiptVerifier.SCOPE;
+    requireVisible(capability,Map.of("source_ref",source),actor);
+    var groups=new TreeMap<String,OpenQuarantine>();
+    boolean partial=false;
+    // Keep run identity only until the job-level decision, never in the response.
+    var rows=sql.sql("""
+        select r.source_id,r.run_id,q.reason_code,min(q.created_at) oldest_at,count(*) total
+        from ouf_ingestion.ing_quarantine q join ouf_ingestion.ing_run r on r.run_id=q.run_id
+        where r.tenant_id=:tenant and r.source_id=:source
+          and q.%s
+        group by r.source_id,r.run_id,q.reason_code
+        """.formatted(RecoveryPredicates.OPEN_QUARANTINE))
+        .param("tenant",actor.tenantId()).param("source",source).query().listOfRows();
+    for(var row:rows){
+      if(!visible(capability,row,actor)){partial=true;continue;}
+      String code=QuarantineService.safe((String)row.get("reason_code"));
+      var oldest=((java.sql.Timestamp)row.get("oldest_at")).toInstant();
+      groups.merge(code,new OpenQuarantine(source,code,oldest,((Number)row.get("total")).longValue()),OpenQuarantine::merge);
+    }
+    return Map.of("contract","ouf.ingestion-quarantine-summary.v1","items",groups.values(),
+        "partial",partial,"authorization",partial?"REDACTED":"AUTHORIZED");
+  }
+
   private static int bound(int value,int max){return Math.max(1,Math.min(value,max));}
 }

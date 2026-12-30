@@ -13,7 +13,8 @@ final class RecoveryPredicates {
   static final String ADMISSION_PUBLICATION = CURRENT_PUBLICATION
     + " and s.consumed_publication_id is distinct from s.publication_id";
 
-  static final String BLOCKING_QUARANTINE = "blocking and lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING')";
+  static final String OPEN_QUARANTINE = "lifecycle_state in ('OPEN','RETRY_READY','REPROCESSING')";
+  static final String BLOCKING_QUARANTINE = "blocking and "+OPEN_QUARANTINE;
   static final String QUARANTINE_NOT_READY = BLOCKING_QUARANTINE + " and lifecycle_state<>'RETRY_READY'";
   static final String HANDOFF_RECOVERY_PENDING = """
     (exists(select 1 from ouf_ingestion.handoff_outbox h where h.run_id=r.run_id

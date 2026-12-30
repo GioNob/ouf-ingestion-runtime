@@ -50,7 +50,10 @@ class GatewayHttpTest {
   }
 
   @Test void renewalReplacesBothExecutionClientsAndThePublicationAndCodelistTransports() throws Exception {
-    var bundles=new DefaultSslBundleRegistry("ingresso",bundle());
+    var first=material("primo");
+    var bundles=new DefaultSslBundleRegistry("ingresso",first);
+    var iam=new IngestionIamSecurityConfiguration.IamRequests(bundles);
+    var sourceClient=source(bundles);
     var json=new ObjectMapper();
     var execution=new ExecutionGatewayClient(json,null,"https://gateway.invalid","unused");
     var publication=new PublicationGatewayClient(json,"https://gateway.invalid","unused","tenant");
@@ -58,17 +61,23 @@ class GatewayHttpTest {
     execution.gatewayTls(bundles);
     publication.gatewayTls(bundles);
     lists.gatewayTls(bundles);
-    var previous=getField(publication,"transport");
-    var next=bundle();
-    bundles.updateBundle("ingresso",next);
-    assertNotSame(previous,getField(publication,"transport"));
-    var files=(HttpClient)getField(execution,"http");
-    var source=(HttpClient)getField(execution,"sourceHttp");
-    assertEquals(FileReadSettings.DEFAULT.connect(),files.connectTimeout().orElseThrow());
-    assertTrue(source.connectTimeout().isEmpty());
-    for(var http:java.util.List.of(files,source,(HttpClient)getField(lists,"http"))){
-      assertSame(next.createSslContext(),http.sslContext());
-      assertEquals(HttpClient.Redirect.NEVER,http.followRedirects());
+    var connection=mock(javax.net.ssl.HttpsURLConnection.class);
+    var sockets=org.mockito.ArgumentCaptor.forClass(javax.net.ssl.SSLSocketFactory.class);
+    for(String name:java.util.List.of("primo","rinnovato")){
+      if(!name.equals("primo"))bundles.updateBundle("ingresso",material(name));
+      var next=bundles.getBundle("ingresso");
+      iam.prepareConnection(connection,"GET");
+      verify(connection,atLeastOnce()).setSSLSocketFactory(sockets.capture());
+      assertSame(next.createSslContext().getSocketFactory(),sockets.getValue());
+      var files=(HttpClient)getField(execution,"http");
+      var source=(HttpClient)getField(execution,"sourceHttp");
+      assertEquals(FileReadSettings.DEFAULT.connect(),files.connectTimeout().orElseThrow());
+      assertTrue(source.connectTimeout().isEmpty());
+      var transport=(PublicationGatewayClient.HttpTransport)getField(publication,"transport");
+      for(var http:java.util.List.of(files,source,(HttpClient)getField(lists,"http"),client(sourceClient),transport.client())){
+        assertSame(next.createSslContext(),http.sslContext());
+        assertEquals(HttpClient.Redirect.NEVER,http.followRedirects());
+      }
     }
   }
 
@@ -92,5 +101,46 @@ class GatewayHttpTest {
     assertArrayEquals(new byte[]{42},source.fetch("gateway://binding",Map.of(),"test"));
     verify(active,never()).close();
     verify(active,never()).shutdownNow();
+  }
+
+  static SslBundle material(String name)throws Exception{
+    var store=java.security.KeyStore.getInstance("PKCS12");
+    store.load(null,null);
+    store.setCertificateEntry("leaf",TlsIdentityTest.leaf(name));
+    var bundle=spy(SslBundle.of(org.springframework.boot.ssl.SslStoreBundle.of(store,null,store)));
+    var context=spy(bundle.createSslContext());
+    doReturn(context.getSocketFactory()).when(context).getSocketFactory();
+    doReturn(context).when(bundle).createSslContext();
+    return bundle;
+  }
+
+  @Test void liveJettyConnectorReloadsWithoutOpeningAPort()throws Exception{
+    var first=material("primo");
+    var bundles=new DefaultSslBundleRegistry("ingresso",first);
+    var factory=new org.springframework.boot.jetty.servlet.JettyServletWebServerFactory();
+    factory.setSsl(org.springframework.boot.web.server.Ssl.forBundle("ingresso"));
+    try(var context=new AnnotationConfigApplicationContext()){
+      context.registerBean(DefaultSslBundleRegistry.class,()->bundles);
+      context.register(JettyTlsReload.class);
+      context.refresh();
+      context.getBean(JettyTlsReload.class).customize(factory);
+      var server=new org.eclipse.jetty.server.Server();
+      var tls=new org.eclipse.jetty.util.ssl.SslContextFactory.Server();
+      tls.setKeyStore(first.getStores().getKeyStore());
+      tls.setTrustStore(first.getStores().getTrustStore());
+      tls.setNeedClientAuth(true);
+      server.addConnector(new org.eclipse.jetty.server.ServerConnector(server,tls));
+      factory.getServerCustomizers().forEach(c->c.customize(server));
+      tls.start();
+      try{
+        var original=tls.getSslContext();
+        assertEquals(TlsIdentityTest.leaf("primo"),tls.getKeyStore().getCertificate("leaf"));
+        bundles.updateBundle("ingresso",material("rinnovato"));
+        assertNotSame(original,tls.getSslContext());
+        assertEquals(TlsIdentityTest.leaf("rinnovato"),tls.getKeyStore().getCertificate("leaf"));
+        assertEquals(TlsIdentityTest.leaf("rinnovato"),tls.getTrustStore().getCertificate("leaf"));
+        assertTrue(tls.getNeedClientAuth());
+      }finally{tls.stop();server.destroy();}
+    }
   }
 }

@@ -106,14 +106,25 @@ public class OperationalAwarenessApi {
     });
   }
 
-  @PostMapping("/delta")
-  Map<String,Object> delta(@RequestBody Query q,HttpServletRequest request){
+  @PostMapping("/quarantines")
+  Map<String,Object> quarantines(@RequestBody Query q,HttpServletRequest request){
+    return authorization.read(request,GatewayReadReceiptVerifier.SCOPE,
+        actor->service.quarantines(sourceOnly(q),actor));
+  }
+
+  private static String sourceOnly(Query q){
     nonPaged(q);
     if(q==null || q.sourceId()==null || !q.sourceId().matches("[A-Za-z0-9_.:-]{1,200}")
         || q.publicationId()!=null || q.state()!=null || q.since()!=null || q.limit()!=null)
       throw new IllegalArgumentException("ING_OPERATIONAL_QUERY_INVALID");
+    return q.sourceId();
+  }
+
+  @PostMapping("/delta")
+  Map<String,Object> delta(@RequestBody Query q,HttpServletRequest request){
+    String source=sourceOnly(q);
     var actor=authorization.owner(request,"ingestion.operations.read");
-    return service.envelope("ingestion.operations.read",q.sourceId(),service.delta(q.sourceId(),actor),actor);
+    return service.envelope("ingestion.operations.read",source,service.delta(source,actor),actor);
   }
 
   @PostMapping("/history")

@@ -34,11 +34,15 @@ final class GatewayHttp {
 
   // Replace only the reference used by new calls. Pending exchanges keep their client.
   static void watch(SslBundles bundles,Consumer<SslBundle> install){
-    if(!bundles.getBundleNames().contains("ingresso"))return;
+    watch(bundles,"ingresso",install);
+  }
+
+  static void watch(SslBundles bundles,String name,Consumer<SslBundle> install){
+    if(!bundles.getBundleNames().contains(name))return;
     Runnable refresh=()->{
-      synchronized(install){install.accept(bundles.getBundle("ingresso"));}
+      synchronized(install){install.accept(bundles.getBundle(name));}
     };
-    bundles.addBundleUpdateHandler("ingresso",updated->refresh.run());
+    bundles.addBundleUpdateHandler(name,updated->refresh.run());
     refresh.run();
   }
 }
