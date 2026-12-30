@@ -12,7 +12,7 @@ import java.util.*;
 
 class OperationalOwnerAuthorizationTest {
  static RequestPostProcessor actor(boolean detail){return request->{
-  TestAuthorization.bind(request,"reader","HUMAN",Set.of("operations.status.read","ingestion.operations.read"));
+  TestAuthorization.bind(request,"reader","HUMAN",Set.of("operations.status.read","ingestion.operations.read",OperationalAwarenessService.QUARANTINES));
   var engine=(LocalAuthorization)request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);var old=engine.currentSnapshot().bundle();
   var grants=old.grants().stream().map(g->new Grant(g.grantId(),g.capabilityId(),g.tenantId(),g.subjectId(),g.servicePrincipalId(),g.organizationId(),g.validFrom(),g.validUntil(),new GrantConstraints("ALLOW",null,"operational",null,Map.of("sourceRef","source-a"),Set.of(),detail?Set.of("TENANT_OPERATIONAL"):Set.of(),null,Set.of(),null))).toList();
   try{TestAuthorization.install(engine,new PolicyBundle(old.bundleId(),2,old.publishedAt(),old.capabilities(),grants));}catch(Exception failure){throw new IllegalStateException(failure);}return request;

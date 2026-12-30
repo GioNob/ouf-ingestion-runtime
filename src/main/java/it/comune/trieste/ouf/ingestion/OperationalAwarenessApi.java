@@ -108,7 +108,7 @@ public class OperationalAwarenessApi {
 
   @PostMapping("/quarantines")
   Map<String,Object> quarantines(@RequestBody Query q,HttpServletRequest request){
-    return authorization.read(request,GatewayReadReceiptVerifier.SCOPE,
+    return authorization.read(request,OperationalAwarenessService.QUARANTINES,
         actor->service.quarantines(sourceOnly(q),actor));
   }
 

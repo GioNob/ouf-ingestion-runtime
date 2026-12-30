@@ -11,7 +11,7 @@ import static org.assertj.core.api.Assertions.*;import java.util.*;import org.ju
  void openQuarantinesAreGroupedOnlyWithinTheAuthorizedTenantAndSource()throws Exception{
    var request=new org.springframework.mock.web.MockHttpServletRequest();
    OperationalOwnerAuthorizationTest.actor(true).postProcessRequest(request);
-   var actor=new TrustedAuthorizationContext().owner(request,"ingestion.operations.read");
+   var actor=new TrustedAuthorizationContext().owner(request,OperationalAwarenessService.QUARANTINES);
    var service=new OperationalAwarenessService(sql);
    String code="BAD_"+UUID.randomUUID().toString().replace("-","").toUpperCase(Locale.ROOT);
    for(int i=0;i<8;i++){

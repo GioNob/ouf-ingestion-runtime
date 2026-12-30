@@ -742,8 +742,10 @@ public class OperationalAwarenessService {
     }
   }
 
+  // Counts only: the reminder of Onboarding must not open status and history.
+  static final String QUARANTINES="ouf.ingestion.onboarding.quarantines.read";
   public Map<String,Object> quarantines(String source,TrustedAuthorizationContext.Context actor){
-    String capability=GatewayReadReceiptVerifier.SCOPE;
+    String capability=QUARANTINES;
     requireVisible(capability,Map.of("source_ref",source),actor);
     var groups=new TreeMap<String,OpenQuarantine>();
     boolean partial=false;
