@@ -129,8 +129,16 @@ final class VocabularyMemory {
   }
 
   static long heap(){
-    for(int i=0;i<2;i++)System.gc();
-    return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+    // Soft references and finished contexts of other tests leave over several collections.
+    long used=Long.MAX_VALUE;
+    for(int stable=0,i=0;stable<3 && i<40;i++){
+      System.gc();
+      java.util.concurrent.locks.LockSupport.parkNanos(20_000_000);
+      long now=ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+      stable=used-now<(16<<10)?stable+1:0;
+      used=Math.min(used,now);
+    }
+    return used;
   }
   static CodelistIndexCache cache(JdbcTemplate db){
     var cache=new CodelistIndexCache(db,true);

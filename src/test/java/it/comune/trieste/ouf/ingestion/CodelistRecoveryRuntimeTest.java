@@ -176,7 +176,7 @@ class CodelistRecoveryRuntimeTest {
     new CodelistPrepublicationReader(db,owner).read(retry);
     verify(db).page(eq(retry),eq(last),any(),eq(true));
     verify(owner,never()).authorizedSnapshot(any(),isNull(),anyLong());
-    assertFalse(ExecutionGatewayClient.validCursor("pagina:2"));
+    assertFalse(ExecutionGatewayClient.validCursor("pagina:2\n"));
   }
 
   @Test void localExpiryStillPreventsAnyRemoteAccess(){

@@ -104,7 +104,9 @@ public class ExecutionGatewayClient implements RuntimePorts.ManagedObjectPort,Ru
     return Map.of("bindingRef",binding,"parameters",parameters,"correlationId",correlation);
   }
   static boolean validCursor(Object value){
-    return value instanceof String cursor && cursor.matches("[A-Za-z0-9._~+/=-]{1,4096}");
+    // Opaque source position, same rule as the Gateway adapter, which owns its encoding.
+    if(!(value instanceof String cursor) || cursor.isEmpty() || cursor.codePointCount(0,cursor.length())>4096)return false;
+    return cursor.codePoints().noneMatch(c->Character.isISOControl(c) || c>=0xD800 && c<=0xDFFF);
   }
   private static boolean validFields(Object value){
     if(!(value instanceof List<?> fields) || fields.isEmpty() || fields.size()>1024)return false;
