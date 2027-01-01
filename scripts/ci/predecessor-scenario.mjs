@@ -82,7 +82,8 @@ async function start(role, restart = false, futureMigrations = 0) {
       ...(role === 'enabled' ? ['--ouf.ingestion.provenance.row.enabled=true'] : []),
       ...(role === 'next' ? ['--spring.flyway.locations=classpath:db/migration,filesystem:/fixture/next-migration'] : []),
       '--ouf.ingestion.activation.gateway-url=http://127.0.0.1:' + (verticalRuntime ? gatewayPort : fixture.port),
-      ...(verticalRuntime ? ['--ouf.ingestion.vertical.enabled=true', '--ouf.ingestion.vertical.schema-change-enabled=true'] : []),
+      '--ouf.ingestion.vertical.enabled=' + verticalRuntime,
+      '--ouf.ingestion.vertical.schema-change-enabled=' + verticalRuntime,
       ...fixture.args);
   }
   assert.equal(await docker('inspect', '-f', '{{.Image}}', running), image);
@@ -658,7 +659,7 @@ try {
   assert.equal(capacity.global_running_limit, saturatedLimit);
   assert.ok(capacity.active >= saturatedLimit, 'draining vertical sources must saturate the shared limit');
   for (const operation of ['status', 'history']) {
-    const items = await fixture.read(base, operation, { limit: 50 });
+    const items = await fixture.readMixed(base, operation);
     const draining = items.find(row => row.source_ref === 'ci-vertical-cantieri' && row.job_ref === drainingRun);
     const csv = items.find(row => row.source_ref === verticalReturnCsvSource && row.job_ref === controlCsv.run_id);
     assert.equal(draining?.run_state, 'DRAINING', operation + ': Cantieri persisted drain projection');
@@ -667,6 +668,8 @@ try {
     assert.equal(csv.udpHandoffConfirmed, true, operation + ': independent CSV receipt');
   }
   await docker('stop', '-t', '35', running);
+  // V41 discovers both schedules. THS still gates the first and saturated admission
+  // gates the second. The old container has no vertical poll, delivery or notice worker.
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '1',
     'Predecessor created a run for the due vertical slot');
@@ -691,8 +694,6 @@ try {
   assert.equal(resumedDelivery.owner_run, savedDelivery.owner_run);
   assert.equal(resumedDelivery.started_at, savedDelivery.started_at);
   assert.ok(resumedDelivery.attempts > savedDelivery.attempts);
-  const accepted = fixture.verticalReturnAttempts.find(attempt => attempt.status === 201);
-  assert.deepEqual(accepted, { ...pendingDelivery, status: 201 }, 'the resumed handoff changed its bytes or identity');
   // Now let a fresh Cantieri run reconcile the accepted outcome and confirm the page.
   await makeVerticalSlotDue(cantieri);
   const returnedNotice = await waitFor('Candidate resumes the saved notice and the independent collection advances', async () => {
@@ -726,6 +727,15 @@ try {
     'the tombstone must have one cancelled occurrence and one confirmed replay');
 
   await docker('stop', '-t', '35', running);
+  // Check again after reconciliation so a duplicate during replay cannot go unnoticed.
+  assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'
+    and schedule_due_at='${savedSlot.next_run_at}'::timestamptz`), '1', 'duplicate run for the saved slot');
+  for (const attempt of fixture.verticalReturnAttempts) {
+    assert.equal(attempt.handoffId, pendingDelivery.handoffId);
+    assert.equal(attempt.bodyText, pendingDelivery.bodyText, 'Cantieri retry changed its bytes');
+  }
+  assert.equal(fixture.verticalReturnAttempts.filter(attempt => attempt.status === 201).length, 1,
+    'Cantieri must have exactly one accepted delivery across retries and replay');
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
   console.log(`PASS: the predecessor preserved vertical state and read mixed pages at the global limit, and V${newVersions.at(-1)} resumed the saved handoff.`);
 

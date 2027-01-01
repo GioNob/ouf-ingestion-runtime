@@ -94,18 +94,25 @@ export async function startFixture(dir) {
   const noticeScopes = [noticeScope, ...['ci-vertical', 'ci-vertical-cantieri'].map(s => noticeScope + ':' + tenant + ':' + s)];
   let token;
   const key = randomBytes(32).toString('hex');
-  // Mixed operational pages keep source-scoped grants for every publication in the scenario.
+  // Keep the ordinary reader source-scoped. V41 also checks the collection without
+  // a sourceRef for unfiltered pages, even if every individual row is visible.
   const readableSources = [source, 'source-row-invalid', 'source-legacy-during-return', 'source-legacy-retry',
     'source-row-retry', 'source-row-first-seen-on-rollback', verticalReturnCsvSource,
     'ci-vertical', 'ci-vertical-cantieri', 'ci-vertical-pending', 'ci-vertical-slot'];
+  const collectionReader = 'collection-reader';
+  const readGrant = (subjectId, resourceAttributes) => ({
+    grantId: 'grant:read:' + (resourceAttributes.sourceRef ?? collectionReader),
+    capabilityId: scope, subjectId, tenantId: tenant,
+    validFrom: new Date(Date.now() - 60000).toISOString(), validUntil: new Date(Date.now() + 3600000).toISOString(),
+    constraints: { resourceType: 'operational', resourceAttributes, allowedDetailLevels: ['TENANT_OPERATIONAL'] },
+  });
   const policy = JSON.stringify({
     bundleId: 'fixture', version: 1, publishedAt: new Date().toISOString(),
     capabilities: [{ capabilityId: scope, operation: 'EXECUTE', requiredScope: scope, allowedActors: ['HUMAN'] }],
-    grants: readableSources.map(sourceRef => ({
-      grantId: 'grant:read:' + sourceRef, capabilityId: scope, subjectId: 'reader', tenantId: tenant,
-      validFrom: new Date(Date.now() - 60000).toISOString(), validUntil: new Date(Date.now() + 3600000).toISOString(),
-      constraints: { resourceType: 'operational', resourceAttributes: { sourceRef },
-        allowedDetailLevels: ['TENANT_OPERATIONAL'] } })),
+    grants: [
+      ...readableSources.map(sourceRef => readGrant('reader', { sourceRef })),
+      readGrant(collectionReader, { module: 'INGESTION' }),
+    ],
   });
   await mkdir(dir);
   for (const [file, data] of Object.entries({ key, policy })) {
@@ -436,14 +443,14 @@ export async function startFixture(dir) {
   ];
   // Same signed receipt and owner-policy boundaries as GatewayReadReceiptVerifierTest
   // and OperationalOwnerAuthorizationTest. Each request binds its own body and audit headers.
-  fixture.read = async (base, operation, args = { sourceId: source, limit: 10 }) => {
+  fixture.read = async (base, operation, args = { sourceId: source, limit: 10 }, subject = 'reader') => {
     const path = '/api/internal/v1/ingestion/operations/' + operation;
     const body = JSON.stringify(args);
     const iat = Math.floor(Date.now() / 1000);
     const receipt = { v: 1, purpose: 'ingestion-read-owner', method: 'POST', path, bodyHash: digest(body),
       capability: 'ouf.ingestion.' + (operation === 'delta' ? 'delta.read' : operation),
       iat, exp: iat + 30, issuer, audience: 'gateway', workload: 'workload',
-      actor: 'HUMAN', subject: 'reader', tenant, acr: '1', roles: '', scope, idempotencyKey: randomUUID(),
+      actor: 'HUMAN', subject, tenant, acr: '1', roles: '', scope, idempotencyKey: randomUUID(),
       correlationId: randomUUID(), attemptId: randomUUID(), decisionRef: 'decision:fixture' };
     const encoded = Buffer.from(JSON.stringify(receipt)).toString('base64url');
     const signature = createHmac('sha256', key).update('ouf-ingestion-read-owner-v1.' + encoded).digest('base64url');
@@ -453,9 +460,10 @@ export async function startFixture(dir) {
     } });
     assert.equal(response.status, 200, operation);
     const page = await response.json();
-    assert.equal(page.authorization, 'AUTHORIZED');
-    assert.equal(page.partial, false);
+    assert.equal(page.authorization, 'AUTHORIZED', operation + ': authorization');
+    assert.equal(page.partial, false, operation + ': incomplete page');
     return page.items;
   };
+  fixture.readMixed = (base, operation) => fixture.read(base, operation, { limit: 50 }, collectionReader);
   return fixture;
 }
