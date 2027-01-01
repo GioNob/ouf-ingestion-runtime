@@ -368,14 +368,16 @@ try {
         and h.last_error_code='ING_EXECUTION_GATEWAY_503'`);
   });
   const pausedMs = Number(pausedAt);
-  const hourMs = 3600000;
   const [predecessorPause] = await fixture.read(base, 'status');
   assert.equal(predecessorPause.job_ref, held.run_id);
   assert.equal(predecessorPause.run_state, 'PAUSED');
-  assert.equal(Date.parse(predecessorPause.decisionDeadline), pausedMs + 24 * hourMs);
+  // The predecessor already schedules automatic recovery. The upgrade must keep the same retry time.
+  assert.equal(predecessorPause.recoveryAction, 'AUTOMATIC_RETRY');
+  assert.equal(Date.parse(predecessorPause.retryAt), pausedMs + 15 * 60_000);
+  assert.equal(Object.hasOwn(predecessorPause, 'decisionDeadline'), false);
   await docker('stop', '-t', '35', running);
   await start('new', true);
-  let firstRetry;
+  const firstRetry = predecessorPause.retryAt;
   for (const operation of ['status', 'history', 'status', 'history']) {
     const items = await fixture.read(base, operation);
     const row = items.find(item => item.job_ref === held.run_id);
@@ -386,7 +388,6 @@ try {
     assert.equal(row.recoveryAction, 'AUTOMATIC_RETRY');
     assert.equal(row.optionalDecision, 'RESUME_OR_ABORT');
     assert.equal(Date.parse(row.retryAt), pausedMs + 15 * 60_000);
-    firstRetry ??= row.retryAt;
     assert.equal(row.retryAt, firstRetry);
     assert.equal(Object.hasOwn(row, 'decisionDeadline'), false);
     assert.equal(Object.hasOwn(row, 'scheduleDecisionDeadline'), false);
@@ -448,7 +449,7 @@ try {
     and effect='normalized' and cause_code='ING_LAKE_TRANSPORT_UNCONFIRMED' and receipt_ref is not null`), '1');
   await docker('stop', '-t', '35', running);
 
-  // V25 supports ROW acquisition with emission disabled. The saved retry must remain isolated from legacy delivery.
+  // The predecessor supports ROW acquisition with emission disabled. The saved retry must remain isolated from legacy delivery.
   await start('new', true);
   fixture.holdObjectRead = true;
   const rowRetry = fixture.publish(8, 'Gallery', undefined, rowEvidence, 'source-row-retry');
@@ -475,6 +476,10 @@ try {
   assert.equal(stagedByPredecessor.delivery_started_at, null);
   assert.equal(fixture.deliveries.length, legacyPosts);
   assert.equal(fixture.rowAttempts.length, rowPosts);
+  // Both versions count vertical drains. Complete the control CSV before saturating admission.
+  const control = fixture.publish(10, 'Theatre', undefined, undefined, verticalReturnCsvSource);
+  const controlCsv = await record(control, 'ACKED', 1);
+  verifyAck(controlCsv, 1, 'Theatre');
   await docker('stop', '-t', '35', running);
 
   const gatewayRoot = process.env.OUF_CI_GATEWAY_ROOT;
@@ -624,21 +629,13 @@ try {
   assert.equal(savedSlot.lease_owner, null);
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '1');
   const admission = async () => JSON.parse(await sql(`select row_to_json(capacity) from (
-    select global_running_limit, state as pressure, count(distinct source_id) as candidate,
-      count(distinct source_id) filter (where v25) as predecessor
+    select global_running_limit, state as pressure, count(distinct source_id) as active
     from runtime_pressure_policy cross join (
-      select r.source_id, r.state<>'VERTICAL_DRAINING' and not exists (
-        select 1 from runtime_configuration_snapshot snapshot where snapshot.run_id=r.run_id
-          and snapshot.snapshot_json->>'acquisitionMode'='VERTICAL_SOURCE_V1'
-      ) as v25 from ing_run r
-      where r.state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
-      union all select s.source_id, s.state<>'VERTICAL_ACTIVE'
-        and (s.discovered_bundle#>>'{configuration,publishedBundle,extractionProfile,runtime,execution,acquisitionMode}')
-          is distinct from 'VERTICAL_SOURCE_V1'
-      from ing_schedule s where s.lease_until>transaction_timestamp()
+      select source_id from ing_run where state in ('READY','PREFLIGHT','RUNNING','DRAINING','VERTICAL_DRAINING')
+      union all select source_id from ing_schedule where lease_until>transaction_timestamp()
     ) admitted where policy_key='GLOBAL' group by global_running_limit, state
   ) capacity`));
-  const { global_running_limit: originalLimit, candidate: saturatedLimit } = await admission();
+  const { global_running_limit: originalLimit, active: saturatedLimit } = await admission();
   await sql(`update runtime_pressure_policy set global_running_limit=${saturatedLimit} where policy_key='GLOBAL'`, false);
   const beforeReturn = await verticalEvidence();
   for (const [table, rows] of Object.entries(beforeReturn)) assert.ok(rows.length, table + ' has no candidate writes');
@@ -649,26 +646,21 @@ try {
   const beforePredecessorDiscovery = await sql("select clock_timestamp()");
   await start('old', true, rollbackMigrations);
   assert.deepEqual(await history('new'), upgradedHistory);
-  await waitFor('V25 rediscovers the upstream publication without admitting it', async () =>
+  await waitFor('Predecessor rediscovers the upstream publication without admitting it', async () =>
     await sql(`select count(*) from ing_schedule where publication_id='${pendingVertical}' and state='DISABLED'
       and not publication_enabled and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
-  await waitFor('V25 rediscovers the due confirmed vertical slot', async () =>
+  await waitFor('Predecessor rediscovers the due confirmed vertical slot', async () =>
     await sql(`select count(*) from ing_schedule where publication_id='${dueVertical}'
       and '${savedSlot.next_run_at}'::timestamptz<=clock_timestamp()
       and discovery_verified_at>'${beforePredecessorDiscovery}'::timestamptz`) === '1');
   const capacity = await admission();
   assert.equal(capacity.pressure, 'NORMAL');
   assert.equal(capacity.global_running_limit, saturatedLimit);
-  assert.ok(capacity.candidate >= saturatedLimit, 'draining vertical sources must saturate the candidate limit');
-  assert.ok(capacity.predecessor < saturatedLimit, 'V25 must have capacity with the vertical drain isolated');
-  const duringVerticalReturn = fixture.publish(10, 'Theatre', undefined, undefined, verticalReturnCsvSource);
-  const bridgeCsv = await record(duringVerticalReturn, 'ACKED', 1);
-  verifyAck(bridgeCsv, 1, 'Theatre');
-  assert.ok((await admission()).candidate >= saturatedLimit, 'the candidate limit must still be saturated after the CSV completes');
+  assert.ok(capacity.active >= saturatedLimit, 'draining vertical sources must saturate the shared limit');
   for (const operation of ['status', 'history']) {
     const items = await fixture.read(base, operation, { limit: 50 });
     const draining = items.find(row => row.source_ref === 'ci-vertical-cantieri' && row.job_ref === drainingRun);
-    const csv = items.find(row => row.source_ref === verticalReturnCsvSource && row.job_ref === bridgeCsv.run_id);
+    const csv = items.find(row => row.source_ref === verticalReturnCsvSource && row.job_ref === controlCsv.run_id);
     assert.equal(draining?.run_state, 'DRAINING', operation + ': Cantieri persisted drain projection');
     assert.equal(draining.runState, 'DRAINING', operation + ': Cantieri operational drain projection');
     assert.equal(csv?.run_state, 'SUCCEEDED', operation + ': independent CSV completion');
@@ -677,13 +669,13 @@ try {
   await docker('stop', '-t', '35', running);
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${pendingVertical}'`), '0');
   assert.equal(await sql(`select count(*) from ing_run where publication_id='${dueVertical}'`), '1',
-    'V25 created a run for the due vertical slot');
-  assert.deepEqual(await dueSlot(), savedSlot, 'V25 changed the confirmed slot');
-  assert.deepEqual(await cantieriDelivery(), savedDelivery, 'V25 changed the draining run or delivery');
+    'Predecessor created a run for the due vertical slot');
+  assert.deepEqual(await dueSlot(), savedSlot, 'Predecessor changed the confirmed slot');
+  assert.deepEqual(await cantieriDelivery(), savedDelivery, 'Predecessor changed the draining run or delivery');
   assert.equal(fixture.schemaNotices.length, priorNotices);
   assert.equal(fixture.verticalFetches, priorFetches);
   assert.equal(fixture.verticalReturnAttempts.length, priorVerticalPosts);
-  assert.deepEqual(await verticalEvidence(), beforeReturn, 'V25 changed saved vertical state');
+  assert.deepEqual(await verticalEvidence(), beforeReturn, 'Predecessor changed saved vertical state');
 
   fixture.holdVerticalAck = false;
   fixture.cantieriSchemaChanged = false;
@@ -735,7 +727,7 @@ try {
 
   await docker('stop', '-t', '35', running);
   await sql(`update runtime_pressure_policy set global_running_limit=${originalLimit} where policy_key='GLOBAL'`, false);
-  console.log(`PASS: the V25 bridge admitted an independent CSV and read mixed pages at the global limit, and V${newVersions.at(-1)} resumed the saved handoff.`);
+  console.log(`PASS: the predecessor preserved vertical state and read mixed pages at the global limit, and V${newVersions.at(-1)} resumed the saved handoff.`);
 
   const nextVersion = String(Number(upgradedHistory.at(-1).version.split('.')[0]) + 1);
   assert.match(nextVersion, /^\d+$/);

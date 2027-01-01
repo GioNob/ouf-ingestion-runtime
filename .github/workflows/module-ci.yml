@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       predecessor:
-        description: 'Predecessor commit SHA (defaults to the Ingestion V25 bridge)'
+        description: 'Predecessor commit SHA (defaults to Ingestion V41)'
         type: string
         required: false
 permissions: {contents: read}
@@ -48,10 +48,10 @@ jobs:
           persist-credentials: false
       - name: Test predecessor publication and retrieval offline
         run: python3 tests/test_predecessor_asset.py
-      - name: Verify V25 return, vertical isolation, and candidate migration restart
+      - name: Verify predecessor return, vertical isolation, and candidate migration restart
         env:
           GH_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.token || '' }}
-          PREDECESSOR: ${{ inputs.predecessor || '0fa4354dbc77d8198c79311bfe195eb0ab2fe06a' }}
+          PREDECESSOR: ${{ inputs.predecessor || '7afff4b9c59d6af18bc2d49a042646b206972af5' }}
           OUF_CI_GATEWAY_ROOT: ${{ github.workspace }}/.pairwise/gateway
           PGHOST: 127.0.0.1
           PGPORT: ${{ job.services.postgres.ports[5432] }}
