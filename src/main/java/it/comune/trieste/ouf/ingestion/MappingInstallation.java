@@ -467,6 +467,7 @@ class MappingInstallation implements MappingWorker.Installation,org.springframew
     }
     var plan=publications.answering(()->check(activation,candidate.required("mapping"),archive,periodic));
     // Before the approval is attested: afterwards nobody could correct it in the file.
+    if(plan.csv && rows>LotBulkSettings.SINGLE_ROWS)require(LotBulkRuntime.supportsGroups(plan));
     if(plan.csv && plan.execution.configuration().get("expectedSize") instanceof Number size)
       FileReadSettings.check(size.longValue(),maxFileBytes(rows));
     if(controlled)codelists.together(plan.v2Resolvers.values());

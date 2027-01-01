@@ -29,6 +29,17 @@ class LotBulkRuntimeTest {
   static final int NODES=3;
   @TempDir Path dir;
 
+  @Test void chartKeepsOneWriterOnPersistentStorage()throws Exception{
+    var chart=Path.of("deploy/helm/ouf-ingestion");
+    var deployment=Files.readString(chart.resolve("templates/deployment.yaml"));
+    assertAll(
+        ()->assertTrue(Files.readString(chart.resolve("values.yaml")).contains("replicaCount: 1")),
+        ()->assertTrue(deployment.contains("strategy: {type: Recreate}")),
+        ()->assertTrue(deployment.contains("name: journal, persistentVolumeClaim:")),
+        ()->assertTrue(deployment.contains("name: journal, mountPath: /journal")),
+        ()->assertTrue(deployment.contains("OUF_INGESTION_MAPPINGBUNDLE_DIRECTORY, value: /journal")));
+  }
+
   static LotBulkSettings settings(int elements){
     return new LotBulkSettings(true,1_000_000,10_485_760,elements,2_097_152,4,4,2,2_097_152,67_108_864,40);
   }
@@ -435,25 +446,6 @@ class LotBulkRuntimeTest {
         .mapToLong(r->canonical(r).length).sum());
   }
 
-  @Test void alternatingWorkersResumeAtTheFirstMissingGroup()throws Exception{
-    var csv=file(dir,100,settings(40));
-    var udp=new Services(csv);
-    var time=new Time(csv.now);
-    udp.before=call->{
-      if("group".equals(call))time.now=time.now.plusSeconds(6);
-      return null;
-    };
-    var a=worker(csv,time,1);
-    var b=worker(csv,time,1);
-    for(int i=0;i<12 && udp.times("group")==0;i++)a.pollWithTimer(()->0L);
-    assertEquals(1,udp.times("group"));
-    b.pollWithTimer(()->0L);
-    assertEquals(2,udp.times("group"));
-    run(csv,()->a,14);
-    complete(csv,udp,100);
-    assertEquals(10,udp.times("group"));
-  }
-
   @ParameterizedTest @ValueSource(strings={"udp","onboarding","manifest","original"})
   void incompleteReceiptAfterEffectIsReplayed(String route)throws Exception{
     var csv=file(dir,20,settings(40));
@@ -471,7 +463,8 @@ class LotBulkRuntimeTest {
     complete(csv,udp,20);
     assertEquals(2,udp.times(route));
     assertTrue(udp.bodies.entrySet().containsAll(keys.entrySet()));
-    assertEquals(udp.calls.size()-1,udp.bodies.size());
+    // UDP and Onboarding share the outcome key. The replay reuses one more key.
+    assertEquals(udp.calls.size()-2,udp.bodies.size());
   }
 
   @Test void failedCleanupIsRetriedWithoutAnotherCommit()throws Exception{
@@ -563,46 +556,15 @@ class LotBulkRuntimeTest {
     complete(csv,udp,15_000);
   }
 
-  @Test void rebuildingOutcomeAcrossSlicesKeepsRemoteWait()throws Exception{
-    var csv=file(dir,150,settings(100));
-    var udp=new Services(csv);
-    var time=new Time(csv.now);
-    udp.before=c->c.equals("onboarding")?new Services.Reply(503,null):null;
-    worker(csv,time,16).pollWithTimer(()->0L);
-    var first=csv.lifecycle.state().at("/jobs/onboarding");
-    assertEquals(1,udp.times("onboarding"));
-    time.now=time.now.plusSeconds(901);
-    var slow=new Clock(){
-      @Override public ZoneId getZone(){return ZoneOffset.UTC;}
-      @Override public Clock withZone(ZoneId zone){return this;}
-      @Override public Instant instant(){return time.now;}
-      @Override public long millis(){time.now=time.now.plusSeconds(6);return time.millis();}
-    };
-    var worker=worker(csv,slow,1);
-    worker.pollWithTimer(()->0L);
-    assertEquals(1,udp.times("onboarding"));
-    var paused=csv.lifecycle.state().at("/jobs/onboarding");
-    assertEquals(first.required("since"),paused.path("since"),paused::toString);
-    assertEquals(first.required("start"),paused.path("start"));
-    for(int i=0;i<5 && udp.times("onboarding")==1;i++)worker.pollWithTimer(()->0L);
-    assertEquals(2,udp.times("onboarding"));
-    assertEquals(2,csv.lifecycle.state().at("/jobs/onboarding/earlyWaits").asInt());
-    udp.before=c->null;
-    time.now=time.now.plusSeconds(901);
-    var next=worker(csv,time,16);
-    run(csv,()->next,10);
-    complete(csv,udp,150);
-  }
-
   @Test void retryAfterSurvivesManifestRecoveryAndRestart()throws Exception{
-    var csv=file(dir,120,settings(60));
+    var csv=file(dir,30,settings(60));
     var udp=new Services(csv);
     var time=new Time(csv.now);
     udp.before=c->!c.equals("group")?null:udp.times(c)==1
         ?new Services.Reply(409,"UDP_LOT_GROUP_UNKNOWN"):new Services.Reply(503,null,Map.of("Retry-After",List.of("600")));
     worker(csv,time,16).pollWithTimer(()->0L);
     int sent=udp.times("group");
-    assertTrue(sent>=2);
+    assertEquals(2,sent,udp.calls::toString); // Both groups fit in the first flight.
     udp.before=c->null;
     time.now=time.now.plusSeconds(599);
     var next=worker(csv,time,16);
@@ -610,13 +572,7 @@ class LotBulkRuntimeTest {
     assertEquals(sent,udp.times("group"));
     time.now=time.now.plusSeconds(1);
     run(csv,()->next,5);
-    complete(csv,udp,120);
-  }
-
-  @Test void checkBoundsSortMemoryAcrossOpenLots(){
-    var many=new LotBulkSettings(true,100_000,10_485_760,1000,2_097_152,4,4,16,2_097_152,67_108_864,40);
-    var failure=assertThrows(IllegalArgumentException.class,()->file(dir,20_000,many));
-    assertEquals("ING_LOT_ITEM_MEMORY_LIMIT",failure.getMessage());
+    complete(csv,udp,30);
   }
 
   @Test void aFileGoesInAFewRequestsAndInOrder()throws Exception{

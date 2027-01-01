@@ -84,12 +84,15 @@ final class LotBulkRuntime {
   boolean chosen(MappingPlan plan){
     int rows=Math.toIntExact(LotFeed.position(plan.source.at("/observed/rowCount")));
     long bytes=PublishedActivation.number(plan.execution.configuration(),"expectedSize");
-    // The decisions of a person on the values of a local list read the rows from the journal.
-    boolean reviewed=plan.fields.values().stream().anyMatch(l->l.has("codelist") && !l.at("/codelist/rule").isObject());
-    if(settings.enabled() && !reviewed && rows<=settings.maxRows() && bytes<=settings.maxOriginalBytes())return true;
+    if(settings.enabled() && supportsGroups(plan) && rows<=settings.maxRows() && bytes<=settings.maxOriginalBytes())return true;
     if(rows>LotBulkSettings.SINGLE_ROWS)
       throw new RuntimePorts.GatewayFailure("ING_LOT_BULK_REQUIRED",AdapterSpi.ErrorClass.CONFIGURATION);
     return false;
+  }
+
+  // Human decisions on a local list read the rows from the single-delivery journal.
+  static boolean supportsGroups(MappingPlan plan){
+    return plan.fields.values().stream().noneMatch(l->l.has("codelist") && !l.at("/codelist/rule").isObject());
   }
 
   /**
@@ -302,15 +305,14 @@ final class LotBulkRuntime {
   }
 
   /** UDP does not know something that was already sent: it is sent again. At once the first time, then less and less often. */
-  private void again(ObjectNode s,Phase phase){
+  private void again(ObjectNode s,Phase phase,Duration after){
     var jobs=s.withObject("/jobs");
     jobs.remove(List.of(Phase.MANIFEST.job,Phase.GROUPS.job));
     int times=s.path("returns").asInt();
     s.put("returns",times+1);
     var job=jobs.putObject(phase.job);
-    if(times==0)return;
-    long at=now();
-    job.put("reason",LotFailure.Reason.PENDING.name()).put("since",at).put("due",at+LotRetry.delay(times,null));
+    if(times==0 && after==null)return;
+    LotRetry.pause(job,LotFailure.Reason.PENDING,now(),times==0?0:LotRetry.delay(times,null),after);
   }
 
   private Dispatch fence(Claim c){
@@ -359,6 +361,15 @@ final class LotBulkRuntime {
           var work=work(id,c,grant);
           var measured=measure(work,lot);
           if(measured==null)yield Step.AGAIN;
+          if(!measured.groups.isEmpty() && "COMPLETE".equals(str(measured.outcome,"status"))){
+            var common=LotBulkContract.common(lot,work.source.position());
+            try{
+              LotBulkContract.manifest(lot,common,s.required("original"),measured.groups,str(measured.outcome,"outcomeHash"));
+            }catch(Refused refused){
+              if(refused.status!=413)throw refused;
+              throw new RuntimePorts.GatewayFailure("ING_LOT_MANIFEST_TOO_LARGE",AdapterSpi.ErrorClass.CONFIGURATION);
+            }
+          }
           yield Step.then((state,job)->{
             state.set("evidence",measured.evidence);
             state.set("references",JSON.valueToTree(measured.references));
@@ -397,7 +408,7 @@ final class LotBulkRuntime {
         }
       };
     }catch(Refused refused){
-      var way=recover(s,refused,-1,null);
+      var way=recover(s,refused,-1,null,refused.after);
       if(way==null)throw refused;
       return Step.then(way);
     }
@@ -590,9 +601,9 @@ final class LotBulkRuntime {
     if(failure==null)return new Step(receipts,(state,job)->conclude(state,job),null);
     work.stopReading();
     try{
-      var way=failure instanceof Refused refused?recover(s,refused,at,work):null;
+      var way=failure instanceof Refused refused?recover(s,refused,at,work,longest):null;
       return new Step(receipts,way==null?Step.NONE:way,way==null?failure:null,longest);
-    }catch(RuntimeException unresolved){return new Step(receipts,Step.NONE,unresolved);}
+    }catch(RuntimeException unresolved){return new Step(receipts,Step.NONE,unresolved,longest);}
   }
   private static int rank(RuntimeException failure){
     if(!(failure instanceof Refused r)){
@@ -631,11 +642,11 @@ final class LotBulkRuntime {
   }
 
   /** What to do when the answer is not simply to wait. Null: it is. */
-  private Commit recover(JsonNode s,Refused refused,int index,Work work){
+  private Commit recover(JsonNode s,Refused refused,int index,Work work,Duration after){
     return switch(refused.action){
-      case SEND_ORIGINAL -> (state,job)->again(state,Phase.ORIGINAL);
-      case SEND_OUTCOME -> (state,job)->again(state,Phase.UDP);
-      case SEND_MANIFEST -> (state,job)->again(state,Phase.MANIFEST);
+      case SEND_ORIGINAL -> (state,job)->again(state,Phase.ORIGINAL,after);
+      case SEND_OUTCOME -> (state,job)->again(state,Phase.UDP,after);
+      case SEND_MANIFEST -> (state,job)->again(state,Phase.MANIFEST,after);
       case SPLIT -> {
         var declared=s.required("groups").required(index);
         List<LotBulkGroup> halves;
@@ -649,7 +660,7 @@ final class LotBulkRuntime {
           groups.set(index,halves.getFirst().declared());
           groups.insert(index+1,halves.getLast().declared());
           state.remove("returns");
-          again(state,Phase.MANIFEST);
+          again(state,Phase.MANIFEST,after);
         };
       }
       case READ_STATE -> {

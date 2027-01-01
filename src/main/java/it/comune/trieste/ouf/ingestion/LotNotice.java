@@ -36,7 +36,7 @@ final class LotNotice {
     for(var job:state.path("jobs")){
       if(job.has("receipt") || job.has("done"))continue;
       if(job.has("stop"))return notice(LotRetry.State.CLOSED,job);
-      boolean announced=CsvDelivery.ANNOUNCED.name().equals(job.path("delivery").textValue())
+      boolean announced=!job.has("alert") && CsvDelivery.ANNOUNCED.name().equals(job.path("delivery").textValue())
           && LotFailure.Reason.PENDING.name().equals(job.path("reason").textValue());
       if(job.has("reason") && !announced && (waiting==null || preferred(job,waiting,periodic)))
         waiting=job;

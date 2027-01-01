@@ -228,7 +228,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
           if(csv && admissions.busy(state.at("/lot/scope")))continue;
           if(state.path("finished").asBoolean()){
             watch.idle(id,state,clock.millis());
-            if(rest.idle(id,head,state,true,clock.instant().getEpochSecond()))release(id,state);
+            idle(id,head,state,true);
             continue;
           }
           if(csv){
@@ -258,8 +258,7 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
           }
           if(result==LotRuntime.Tick.IDLE)watch.idle(id,state,clock.millis());
           if(result!=LotRuntime.Tick.IDLE)ticks++;
-          else if(rest.idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")),
-              clock.instant().getEpochSecond()))release(id,state);
+          else idle(id,head,state,!state.has("csvGrantHash") || CsvAdmission.completed(journal,state.required("lot")));
           // A definitive failure yields. Send its due notice after the partition lock is released.
           if((csv || state.path("periodic").asBoolean()) && (result==LotRuntime.Tick.YIELD ||
               result==LotRuntime.Tick.IDLE && LotRetry.State.CLOSED.name().equals(str(LotNotice.of(state),"state"))))
@@ -292,6 +291,10 @@ final class MappingWorker implements LotBulkRuntime.Owner, SchedulingConfigurer 
   }
   private int issue;
   // Only a new commit can move this lot again: keep nothing of it in memory.
+  private void idle(String id,String head,JsonNode state,boolean admitted){
+    if(head!=null && LotRest.closed(state))release(id,state);
+    rest.idle(id,head,state,admitted,clock.instant().getEpochSecond());
+  }
   private void release(String id,JsonNode state){
     journal.forget(id);
     proofs.forget(id);

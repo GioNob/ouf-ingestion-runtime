@@ -150,7 +150,13 @@ final class LotBulkContract {
         case UDP,ONBOARDING -> outcomeReceipt(answer,sent.key());
       };
     }catch(FrozenContractValidator.ContractViolation | IllegalArgumentException malformed){ours=false;}
-    if(!ours)throw invalidReply(answer);
+    if(!ours){
+      if(sent.route==Route.ORIGINAL && (answer.path("part").isIntegralNumber() && answer.path("part").asLong()!=1
+          || answer.path("bytes").isIntegralNumber() && answer.path("bytes").asLong()!=sent.body.length))
+        throw new Refused(Action.STOP,200,"ING_LOT_REPLY_INVALID",null);
+      if(sent.route.outcome())throw invalidReply(answer,"outcomeHash",sent.key());
+      throw invalidReply(answer,sent.route==Route.ORIGINAL?"contentHash":"manifestHash",sent.hash());
+    }
     return answer;
   }
 
@@ -158,7 +164,7 @@ final class LotBulkContract {
   // Never infer quarantine from a legacy rejection, a count, or the published head.
   private static JsonNode groupReceipt(Request sent,JsonNode answer){
     if(!answer.isObject() || !sent.key().equals("group:"+answer.path("itemsHash").textValue()))
-      throw invalidReply(answer);
+      throw invalidReply(answer,"itemsHash",sent.key().substring("group:".length()));
     try{
       var rejected=answer.required("rejected");
       var base=shallow(answer);
@@ -190,9 +196,9 @@ final class LotBulkContract {
     }
   }
 
-  static RuntimeException invalidReply(JsonNode answer){
-    if(answer.isObject() && (answer.has("receiptRef") || answer.has("outcomeHash") || answer.has("itemsHash")
-        || answer.has("manifestHash") || answer.has("contentHash")))
+  static RuntimeException invalidReply(JsonNode answer,String field,String expected){
+    String actual=answer.path(field).textValue();
+    if(actual!=null && !actual.isBlank() && !expected.equals(actual))
       return new Refused(Action.STOP,200,"ING_LOT_REPLY_INVALID",null);
     return new RuntimePorts.GatewayFailure("ING_LOT_REPLY_INVALID",AdapterSpi.ErrorClass.TRANSIENT_SOURCE);
   }

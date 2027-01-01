@@ -794,7 +794,7 @@ final class LotRuntime {
         boolean csv=s.has("csvGrantHash");
         var ack=deliver(csv,()->owner.send(udp?UDP:ONBOARDING,out,str(out,"outcomeHash"),null,csvFence(c)));
         boolean valid=LotBulkContract.outcomeReceipt(ack,str(out,"outcomeHash"));
-        if(csv && !valid)throw LotBulkContract.invalidReply(ack);
+        if(csv && !valid)throw LotBulkContract.invalidReply(ack,"outcomeHash",str(out,"outcomeHash"));
         acknowledged(valid);
         String receipt=str(ack,"receiptRef");
         return (Receipt)(state,job)->job.put("receipt",receipt);

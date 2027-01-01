@@ -42,7 +42,9 @@ public final class RunExecutionWorker {
       runs.requireCurrent(claim);
       var pending=pipeline.pendingEffects(claim);
       try(var cursor=adapter.open(bundle,new AdapterSpi.Checkpoint(claim.checkpoint()))){
-        for(int count=0;count<100 && System.nanoTime()<batchDeadline;count++){
+        // A slow open may spend the slice. Check the lease before taking the first row.
+        runs.requireCurrent(claim);
+        for(int count=0;count<100 && (count==0 || System.nanoTime()<batchDeadline);count++){
           var next=cursor.next();
           if(next.isEmpty()){pipeline.verifyPending(claim,pending,null,false);exhausted=true;break;}
           var record=next.orElseThrow();

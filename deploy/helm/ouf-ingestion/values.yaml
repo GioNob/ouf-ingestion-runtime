@@ -1,4 +1,5 @@
-replicaCount: 2
+replicaCount: 1
+journalSize: 10Gi
 image: {repository: CHANGE-ME, digest: "", pullPolicy: IfNotPresent}
 service: {port: 8080}
 runtime: {existingSecret: CHANGE-ME, existingConfigMap: CHANGE-ME}
