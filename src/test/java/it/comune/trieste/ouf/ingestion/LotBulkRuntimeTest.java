@@ -165,6 +165,7 @@ class LotBulkRuntimeTest {
     Function<JsonNode,Reply> refuse=group->null;
     int reject=-1,rejectFirst;
     boolean delayPromotion;
+    String incomplete;
     final Set<String> quarantined=new HashSet<>();
     CompletableFuture<Void> pendingRevocation;
     record Reply(int status,String code,Map<String,List<String>> headers){
@@ -230,6 +231,7 @@ class LotBulkRuntimeTest {
         };
       }catch(Refusal refused){return answer(refused.status,refused.getMessage()==null?new byte[0]:canonical(obj().put("code",refused.getMessage())),Map.of());}
       ack.put("duplicate",known!=null);
+      if(call.equals(incomplete))ack.remove("duplicate");
       if(after.test(call))return CompletableFuture.failedFuture(new EOFException());
       return answer(200,canonical(ack),Map.of());
     }
@@ -431,6 +433,190 @@ class LotBulkRuntimeTest {
     assertTrue(forecast[0]<=canonical(state).length);
     assertTrue(forecast[0]>=state.required("rows").valueStream().filter(r->r.has("excluded"))
         .mapToLong(r->canonical(r).length).sum());
+  }
+
+  @Test void alternatingWorkersResumeAtTheFirstMissingGroup()throws Exception{
+    var csv=file(dir,100,settings(40));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    udp.before=call->{
+      if("group".equals(call))time.now=time.now.plusSeconds(6);
+      return null;
+    };
+    var a=worker(csv,time,1);
+    var b=worker(csv,time,1);
+    for(int i=0;i<12 && udp.times("group")==0;i++)a.pollWithTimer(()->0L);
+    assertEquals(1,udp.times("group"));
+    b.pollWithTimer(()->0L);
+    assertEquals(2,udp.times("group"));
+    run(csv,()->a,14);
+    complete(csv,udp,100);
+    assertEquals(10,udp.times("group"));
+  }
+
+  @ParameterizedTest @ValueSource(strings={"udp","onboarding","manifest","original"})
+  void incompleteReceiptAfterEffectIsReplayed(String route)throws Exception{
+    var csv=file(dir,20,settings(40));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    udp.incomplete=route;
+    worker(csv,time,16).pollWithTimer(()->0L);
+    assertEquals(1,udp.times(route));
+    assertFalse(csv.lifecycle.state().has("hold"),()->csv.lifecycle.state().path("jobs").toString());
+    var keys=Map.copyOf(udp.bodies);
+    udp.incomplete=null;
+    time.now=time.now.plusSeconds(901);
+    var next=worker(csv,time,16);
+    run(csv,()->next,4);
+    complete(csv,udp,20);
+    assertEquals(2,udp.times(route));
+    assertTrue(udp.bodies.entrySet().containsAll(keys.entrySet()));
+    assertEquals(udp.calls.size()-1,udp.bodies.size());
+  }
+
+  @Test void failedCleanupIsRetriedWithoutAnotherCommit()throws Exception{
+    var csv=file(dir,20,settings(40));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    var worker=worker(csv,time,16);
+    worker.pollWithTimer(()->0L);
+    complete(csv,udp,20);
+    var file=source(csv);
+    var bytes=Files.readAllBytes(file);
+    Files.delete(file);
+    Files.createDirectory(file);
+    var held=Files.write(file.resolve("held"),bytes);
+    worker.pollWithTimer(()->0L);
+    assertTrue(Files.exists(held));
+    Files.delete(held);
+    Files.delete(file);
+    Files.write(file,bytes);
+    time.now=time.now.plusSeconds(901);
+    worker.pollWithTimer(()->0L);
+    assertTrue(Files.notExists(file));
+  }
+
+  @Test void reviewedListMustFitSingleDelivery()throws Exception{
+    reviewedList(Files.createDirectory(dir.resolve("small")),20);
+    assertThrows(IllegalArgumentException.class,()->reviewedList(Files.createDirectory(dir.resolve("large")),10_001));
+  }
+
+  private static void reviewedList(Path root,int rows)throws Exception{
+    var csv=new CsvDispatchTest();
+    csv.dir=root;
+    csv.bulk=LotBulkRuntimeTest.settings(1000);
+    var input=new StringBuilder("sigla;lista;voce\n");
+    var hashes=arr();
+    var groups=arr();
+    for(int i=0;i<rows;i++){
+      String id="M"+i,list=i%2==0?"R":"B";
+      input.append(id).append(';').append(list).append(";X\n");
+      hashes.add(h(obj().put("sigla",id).put("lista",list).put("voce","X")));
+      groups.add("all");
+    }
+    byte[] bytes=input.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var c=CsvWorkersPostgresTest.candidate(bytes);
+    var model=c.withObject("/evidence/model");
+    var observed=model.withObject("/source/observed").put("fileHash",digest(bytes)).put("rowCount",rows);
+    observed.withObject("/columns/sigla").put("distinctCount",rows);
+    model.withObject("/result/binding").put("profileHash",h(model.required("source")));
+    var runtime=c.withObject("/publication/extractionProfile/runtime").put("contentHash",digest(bytes));
+    runtime.withObject("/execution").put("maxRows",rows+1);
+    for(var node:c.findParents("propertyIri"))
+      if("urn:ns:dcterms:identifier".equals(node.path("propertyIri").asText()))
+        ((ObjectNode)node).put("propertyIri","http://purl.org/dc/terms/identifier");
+    var asset=c.withObject("/asset").put("fileHash",digest(bytes));
+    asset.set("rowHashes",hashes);
+    asset.set("rowGroups",groups);
+    var template=LotVectors.fixture("esempi/bundle-attesa");
+    var pin=template.at("/valueMaps/0");
+    model.withArray("/plan/valueMaps").add(pin);
+    c.withArray("/mapping/valueMaps").add(pin);
+    var list=(ObjectNode)model.at("/plan/leaves/1");
+    list.remove("nativeList");
+    list.put("reader","VALUE_MAP_V2").set("valueMapRef",pin.required("valueMapRef"));
+    var reviewed=template.required("include").valueStream().filter(l->l.has("codelist")).findFirst().orElseThrow();
+    ObjectNode rule=reviewed.required("codelist").deepCopy();
+    rule.put("basis","DISTINCT").put("evidenceRef","file").set("propertyIri",list.at("/target/propertyIri"));
+    rule.putObject("rows").put("matched",rows).put("ambiguous",0).put("unmatched",0);
+    list.set("codelist",rule);
+    ((ObjectNode)model.at("/plan/leaves/2")).remove("nativeList");
+    CsvColumnAccessTest.bind(c);
+    csv.setupCandidate(c,bytes);
+  }
+
+  @Test void oversizedManifestWaitsBeforeEitherOutcome()throws Exception{
+    var csv=file(dir,15_000,settings(1));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    var worker=worker(csv,time,16);
+    worker.pollWithTimer(()->0L);
+    var state=csv.lifecycle.state();
+    assertEquals(List.of("original"),udp.calls,()->state.path("jobs").toString());
+    assertEquals("CONFIGURATION",state.at("/jobs/measure/reason").asText());
+    assertFalse(state.has("hold"));
+    csv.bulk=settings(1000);
+    time.now=time.now.plusSeconds(901);
+    udp.keep=false;
+    var next=worker(csv,time,16);
+    run(csv,()->next,10);
+    complete(csv,udp,15_000);
+  }
+
+  @Test void rebuildingOutcomeAcrossSlicesKeepsRemoteWait()throws Exception{
+    var csv=file(dir,150,settings(100));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    udp.before=c->c.equals("onboarding")?new Services.Reply(503,null):null;
+    worker(csv,time,16).pollWithTimer(()->0L);
+    var first=csv.lifecycle.state().at("/jobs/onboarding");
+    assertEquals(1,udp.times("onboarding"));
+    time.now=time.now.plusSeconds(901);
+    var slow=new Clock(){
+      @Override public ZoneId getZone(){return ZoneOffset.UTC;}
+      @Override public Clock withZone(ZoneId zone){return this;}
+      @Override public Instant instant(){return time.now;}
+      @Override public long millis(){time.now=time.now.plusSeconds(6);return time.millis();}
+    };
+    var worker=worker(csv,slow,1);
+    worker.pollWithTimer(()->0L);
+    assertEquals(1,udp.times("onboarding"));
+    var paused=csv.lifecycle.state().at("/jobs/onboarding");
+    assertEquals(first.required("since"),paused.path("since"),paused::toString);
+    assertEquals(first.required("start"),paused.path("start"));
+    for(int i=0;i<5 && udp.times("onboarding")==1;i++)worker.pollWithTimer(()->0L);
+    assertEquals(2,udp.times("onboarding"));
+    assertEquals(2,csv.lifecycle.state().at("/jobs/onboarding/earlyWaits").asInt());
+    udp.before=c->null;
+    time.now=time.now.plusSeconds(901);
+    var next=worker(csv,time,16);
+    run(csv,()->next,10);
+    complete(csv,udp,150);
+  }
+
+  @Test void retryAfterSurvivesManifestRecoveryAndRestart()throws Exception{
+    var csv=file(dir,120,settings(60));
+    var udp=new Services(csv);
+    var time=new Time(csv.now);
+    udp.before=c->!c.equals("group")?null:udp.times(c)==1
+        ?new Services.Reply(409,"UDP_LOT_GROUP_UNKNOWN"):new Services.Reply(503,null,Map.of("Retry-After",List.of("600")));
+    worker(csv,time,16).pollWithTimer(()->0L);
+    int sent=udp.times("group");
+    assertTrue(sent>=2);
+    udp.before=c->null;
+    time.now=time.now.plusSeconds(599);
+    var next=worker(csv,time,16);
+    next.pollWithTimer(()->0L);
+    assertEquals(sent,udp.times("group"));
+    time.now=time.now.plusSeconds(1);
+    run(csv,()->next,5);
+    complete(csv,udp,120);
+  }
+
+  @Test void checkBoundsSortMemoryAcrossOpenLots(){
+    var many=new LotBulkSettings(true,100_000,10_485_760,1000,2_097_152,4,4,16,2_097_152,67_108_864,40);
+    var failure=assertThrows(IllegalArgumentException.class,()->file(dir,20_000,many));
+    assertEquals("ING_LOT_ITEM_MEMORY_LIMIT",failure.getMessage());
   }
 
   @Test void aFileGoesInAFewRequestsAndInOrder()throws Exception{

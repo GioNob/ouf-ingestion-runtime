@@ -227,7 +227,10 @@ class CsvDeliveryTest {
     assertTrue(item(1).path("due").asLong()<900);
   }
 
-  @Test void repeated202BacksOffAndNeverStops(){
+  @Test void repeated202BacksOffAndNeverStops(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir){
+    var disk=new LotJournal(dir,1_000_000);
+    var scope=lot.required("scope");
+    var key=arr().add("lot-state").add(scope);
     stage(1);
     waiting=true;
     item(0).put("attempts",125).put("start",0).put("delivery","PENDING");
@@ -247,10 +250,20 @@ class CsvDeliveryTest {
     assertFalse(item(0).has("stop"));
     assertEquals("EXHAUSTED",item(0).path("alert").asText());
     assertEquals(1,item(0).path("since").asLong()); // the first 202
+    for(int n=0;n<2;n++){
+      var notice=LotNotice.of(state);
+      LotNotice.csvIncident(disk,scope,notice,LotNotice.exhausted(state),millis/1000);
+      assertEquals("OPEN",disk.control(key,s->s.at("/incident/state").asText()));
+      assertEquals(1L,(long)disk.control(key,s->s.at("/incident/version").asLong()));
+      millis=item(0).required("due").asLong()*1000;
+      runtime.step(id);
+    }
     waiting=false;
     millis=item(0).required("due").asLong()*1000;
     finish();
     assertFalse(item(0).has("alert"));
+    LotNotice.csvIncident(disk,scope,LotNotice.of(state),LotNotice.exhausted(state),millis/1000);
+    assertEquals("RESOLVED",disk.control(key,s->s.at("/incident/state").asText()));
   }
 
   @Test void lastProbeFitsTheRemainingTimeAndAReceiptStillReleasesTheRow(){

@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.ingestion;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.*;
@@ -14,6 +15,30 @@ class ManagedTabularAdapterTest {
   // Captured with ManagedTabularAdapter and ManagedIdentity from 0437dec, sourceId "source".
   private static final String PLAIN="managed:239a05a0c88e625fcdd6e4a1a636e437657645fa95b1d1f37fc041fd02dd6e6f";
   private static final String PADDED="managed:c0079eb9497eb0ccb0d263a6947055e33762de7aa01f841ff6fc138deaab3c5c";
+
+  @Test void aSlowOpenStillProcessesTheFirstRow(){
+    var runs=mock(RunExecutionRepository.class);
+    var pipeline=mock(CanonicalRecordPipeline.class);
+    var schemas=mock(SchemaSurveillanceService.class);
+    var health=mock(RunStateRepository.class);
+    var run=UUID.randomUUID();
+    var claim=new RunExecutionRepository.Claim(run,"p",Map.of(),1,"worker");
+    var bytes="id,name\n1,Alpha\n".getBytes(StandardCharsets.UTF_8);
+    var adapter=new ManagedTabularAdapter((ref,size,hash)->{
+      try{Thread.sleep(46_000);}catch(InterruptedException e){throw new AssertionError(e);}
+      return bytes;
+    });
+    when(runs.claim(anyString(),any())).thenReturn(Optional.of(claim));
+    when(runs.context(run)).thenReturn(new RunExecutionRepository.RunContext("source-1","test"));
+    when(runs.bundle(run)).thenReturn(bundle("INTERNAL_MANAGED_CSV",bytes,Map.of(
+        "adapterId",adapter.adapterId(),"adapterRuntimeVersion","1.0.0","identityFields",List.of("id"))));
+    when(schemas.observe(eq(run),any(),any(),any())).thenReturn(
+        new SchemaSurveillanceService.Observation(run,SchemaSurveillanceService.Outcome.MATCH,"hash"));
+    when(pipeline.process(any())).thenReturn(new CanonicalRecordPipeline.Result(run,run,run,null));
+    new RunExecutionWorker(runs,b->adapter,pipeline,schemas,health).executeOne("worker");
+    verify(pipeline).process(argThat(command->command.sequenceNo()==1));
+    verify(health).recordSuccess("source-1");
+  }
 
   @Test void historicalUnicodeIdentityMatchesHead(){
     historicalRows("\u00a0A\u0085,Alpha\n",List.of("id"),List.of(PADDED));

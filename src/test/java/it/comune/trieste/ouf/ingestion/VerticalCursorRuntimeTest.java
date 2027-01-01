@@ -177,12 +177,12 @@ class VerticalCursorRuntimeTest {
     }
     if("SNAPSHOT".equals(parameters.get("mode"))){
       String token=(String)parameters.get("cursor");
-      int number=token==null?0:Integer.parseInt(token.substring(1));
+      int number=token==null?0:token.equals(opaque)?1:Integer.parseInt(token.substring(1));
       boolean more=number+1<snapshotPages.size();
       var page=new LinkedHashMap<String,Object>(Map.of("collection","places","mode","SNAPSHOT","epoch",epoch,
         "schemaVersion",observed,"fieldsSha256",fields,"snapshotId",snapshotId,"snapshotAt",snapshotCut.toString(),
         "snapshotComplete",!more,"hasMore",more,"items",snapshotPages.get(number)));
-      page.put("next",more?"s"+(number+1):null);
+      page.put("next",more?(number==0 && opaque!=null?opaque:"s"+(number+1)):null);
       if(!more)page.put("resume",Map.of("snapshotAt",snapshotCut.toString(),"cursor","c0",
         "watermark",Map.of("changedSince",snapshotCut.minus(Duration.ofMinutes(10)).toString())));
       return new RuntimePorts.SourcePage(toBytes(page),observed,epoch);
@@ -2222,6 +2222,23 @@ class VerticalCursorRuntimeTest {
   private RuntimePorts.SourceFailure expired(){
     return new RuntimePorts.SourceFailure(410,RuntimePorts.SourceCode.SOURCE_CURSOR_EXPIRED,"RETENTION",version,epoch,new byte[0],
       AdapterSpi.ErrorClass.CONFIGURATION,null);
+  }
+
+  private String opaque;
+
+  @Test void copyCanSaveAndReadAFullLengthOpaqueCursor()throws Exception{
+    copyFirst();
+    threePages("SNAPSHOT");
+    var random=new byte[3072];
+    new Random(1409).nextBytes(random);
+    opaque=Base64.getUrlEncoder().encodeToString(random);
+    poll();
+    assertThat(copiedPages()).isEqualTo(3);
+    assertThat(db.sql("""
+        select from_cursor from ouf_ingestion.api_copy_page join ouf_ingestion.api_copy using(copy_id)
+        where scope_id=:s and copy_page=2
+        """).param("s",state().get("scope_id")).query(String.class).single()).isEqualTo(opaque);
+    untilDelivered(4);
   }
 
   @ParameterizedTest @ValueSource(strings={"SNAPSHOT","CURSOR","WATERMARK"})
